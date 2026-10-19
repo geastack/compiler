@@ -26,6 +26,7 @@
 import { vcpkgInstalled, vcpkgPackages, vcpkgRoot, vcpkgTriplet } from './host-toolchain.mjs'
 import { posixShell } from './host-shell.mjs'
 import { assertLfCheckout } from './checkout-line-ends.mjs'
+import { installUnlessLinked } from './linked-modules.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -87,11 +88,11 @@ for (const repository of [compiler, ...siblings.map((name) => join(workspace, na
     .filter((file) => /(^|\/)package-lock\.json$/.test(file))
   for (const lock of locks) {
     const directory = join(repository, dirname(lock))
-    if (reinstall || !installed(directory)) step(directory, ['npm', 'ci', '--no-audit', '--no-fund'])
+    if (reinstall || !installed(directory)) installUnlessLinked(directory, ['npm', 'ci', '--no-audit', '--no-fund'], step)
   }
   // A package that locks nothing (parallel) installs its declared ranges.
   if (!locks.length && existsSync(join(repository, 'package.json')) && (reinstall || !installed(repository)))
-    step(repository, ['npm', 'install', '--no-package-lock', '--no-audit', '--no-fund'])
+    installUnlessLinked(repository, ['npm', 'install', '--no-package-lock', '--no-audit', '--no-fund'], step)
 }
 
 const windowsPackage = join(workspace, 'windows/packages/geastack-windows')
