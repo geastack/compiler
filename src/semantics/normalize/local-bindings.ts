@@ -35,7 +35,7 @@ import { emptyParameterBindingCensus, type ParameterBindingCensus } from './para
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { iteratorYieldTypesOf } from './producers/iteration-yield.js'
-import { holdsUndefined, stringIndexPresence, testsItsOperand } from './producers/nullish.js'
+import { flowsIntoUndefinedHome, holdsUndefined, stringIndexPresence, testsItsOperand } from './producers/nullish.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import {
   arrayAssignmentPatternSourceExpression,
@@ -1638,9 +1638,12 @@ export const censusLocalBindings = (
    * `undefined`. The property producer already knows how to emit both optional
    * reads; this map supplies the missing fact across the local binding.
    *
-   * Only the declaration, initializer and direct comparison references are
-   * widened. Reads after the fallback assignment keep the checker's narrowed
-   * element type, as do indexed reads whose absence is not observed.
+   * Only the declaration, initializer and observing references are widened:
+   * a direct comparison or test, or -- for a dictionary read -- a use whose
+   * destination has a home for `undefined` (`flowsIntoUndefinedHome`), as
+   * `console.log(value)` or `f(value)` into an `unknown` parameter has. Reads
+   * after the fallback assignment keep the checker's narrowed element type,
+   * as do indexed reads whose absence is not observed.
    */
   const observedIndexedAbsence = new Map<ts.Node, ts.Type>()
   const exportedStringIndices = new Map<ts.Declaration, ts.Type>()
@@ -1688,6 +1691,7 @@ export const censusLocalBindings = (
       key !== null &&
       (key.flags & ts.TypeFlags.NumberLike) !== 0 &&
       constituents.every((member) => checker.isArrayType(member) && !checker.isTupleType(member))
+    const symbolKey = key !== null && (key.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) !== 0
     const indexKind = key !== null && (key.flags & ts.TypeFlags.NumberLike) !== 0 ? ts.IndexKind.Number : ts.IndexKind.String
     // A literal element access names the same declared member as a dot
     // access. In particular, a tuple's numeric index signature does not
@@ -1697,9 +1701,17 @@ export const censusLocalBindings = (
       : key?.isNumberLiteral() || key?.isStringLiteral()
         ? String(key.value)
         : undefined
+    // `IndexKind` names only string and number; a `[key: symbol]` signature is
+    // found among the index infos by its key type.
+    const hasIndexForKey = (member: ts.Type): boolean =>
+      symbolKey
+        ? checker
+            .getIndexInfosOfType(member)
+            .some((info) => (info.keyType.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) !== 0)
+        : checker.getIndexTypeOfType(member, indexKind) !== undefined
     const dictionaryRead = constituents.every(
       (member) =>
-        checker.getIndexTypeOfType(checker.getNonNullableType(member), indexKind) !== undefined &&
+        hasIndexForKey(checker.getNonNullableType(member)) &&
         // A declared field has its own presence contract. Only a name resolved
         // through the index signature shares a computed lookup's missing key.
         (memberName === undefined || checker.getPropertyOfType(member, memberName) === undefined)
@@ -1724,8 +1736,15 @@ export const censusLocalBindings = (
       ts.isVariableDeclarationList(declaration.parent) &&
       (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
       (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export) !== 0
+    const dictionaryOnly =
+      dictionaryRead &&
+      constituents.every((member) => {
+        const held = checker.getNonNullableType(member)
+        return !checker.isArrayType(held) && !checker.isTupleType(held)
+      })
     const observing = references.filter((reference) => {
       if (exportedIndex || directUndefinedComparison(reference) || testsItsOperand(reference)) return true
+      if (dictionaryOnly && flowsIntoUndefinedHome(checker, reference)) return true
       if (!stringIndex || !ts.isCallExpression(reference.parent)) return false
       const expected = checker.getContextualType(reference)
       return expected !== undefined && holdsUndefined(expected)
