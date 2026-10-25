@@ -804,6 +804,7 @@ json-parse-base-of-open-sub-interface.runtime.ts.cpp 80ba328e6a7c
 json-parse-of-stringify-result-that-may-be-undefined.runtime.ts.cpp c8661d4fb8ed
 json-parse-reviver.runtime.ts.cpp 15f2478af43a
 json-parse-sub-interface-open-field-decodes.runtime.ts.cpp 3b0f49fa216c
+json-parse-syntax-error-messages.runtime.ts.cpp 257d59b60e10
 json-reader-dispatch.ts.cpp ed866c82311f
 json-stringify-class-own-fields.ts.cpp 4cddddb7cf31
 json-stringify-class-with-to-json.ts.cpp a8e5efe8b93f
