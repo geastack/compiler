@@ -35,7 +35,17 @@ import { emptyParameterBindingCensus, type ParameterBindingCensus } from './para
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { iteratorYieldTypesOf } from './producers/iteration-yield.js'
-import { flowsIntoUndefinedHome, holdsUndefined, stringIndexPresence, testsItsOperand } from './producers/nullish.js'
+import {
+  dictionaryReadHeldBy,
+  flowsIntoUndefinedHome,
+  holdsUndefined,
+  isIndexSignatureRead,
+  soleWriteOf,
+  stringIndexPresence,
+  testsItsOperand,
+  untypedLocalWrittenBy,
+  withoutParentheses
+} from './producers/nullish.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import {
   arrayAssignmentPatternSourceExpression,
@@ -1638,12 +1648,13 @@ export const censusLocalBindings = (
    * `undefined`. The property producer already knows how to emit both optional
    * reads; this map supplies the missing fact across the local binding.
    *
-   * Only the declaration, initializer and observing references are widened:
-   * a direct comparison or test, or -- for a dictionary read -- a use whose
-   * destination has a home for `undefined` (`flowsIntoUndefinedHome`), as
-   * `console.log(value)` or `f(value)` into an `unknown` parameter has. Reads
-   * after the fallback assignment keep the checker's narrowed element type,
-   * as do indexed reads whose absence is not observed.
+   * Only the declaration, its writes and observing references are widened:
+   * a direct comparison or test of the initializer's read, or -- for a local
+   * whose only write holds a dictionary read (`dictionaryReadHeldBy`) -- a use
+   * whose destination has a home for `undefined` (`flowsIntoUndefinedHome`),
+   * as `console.log(value)` or `f(value)` into an `unknown` parameter has.
+   * Reads after the fallback assignment keep the checker's narrowed element
+   * type, as do indexed reads whose absence is not observed.
    */
   const observedIndexedAbsence = new Map<ts.Node, ts.Type>()
   const exportedStringIndices = new Map<ts.Declaration, ts.Type>()
@@ -1677,53 +1688,39 @@ export const censusLocalBindings = (
     return other !== null && (checker.getTypeAtLocation(other).flags & ts.TypeFlags.Undefined) !== 0
   }
 
+  // The same gap for a named read through an `as` whose value's real arms
+  // may lack the member (`asserted-arm-absence.ts`): the checker types the
+  // cell as the asserted arm's member, and JavaScript reads `undefined`.
+  const isAssertedRead = (read: ts.Expression): boolean =>
+    ts.isPropertyAccessExpression(read) &&
+    assertedReceiverArmMayLackMember(checker, read, (receiver) => checker.getTypeAtLocation(receiver))
+
+  const reachesUndefinedHome = (reference: ts.Expression, visited: ReadonlySet<ts.VariableDeclaration>): boolean => {
+    if (flowsIntoUndefinedHome(checker, reference)) return true
+    const local = untypedLocalWrittenBy(checker, reference)
+    if (local === null || visited.has(local) || soleWriteOf(flow, local) === null) return false
+    const symbol = checker.getSymbolAtLocation(local.name)
+    const next = new Set([...visited, local])
+    return symbol !== undefined && flow.referencesToSymbol(symbol).some((use) => reachesUndefinedHome(use, next))
+  }
+
   const registerObservedIndexedAbsence = (declaration: ts.VariableDeclaration): void => {
-    if (declaration.type || ts.getJSDocType(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer) return
-    let initializer: ts.Expression = declaration.initializer
-    while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression
-    if (!ts.isElementAccessExpression(initializer) && !ts.isPropertyAccessExpression(initializer)) return
-    const key = ts.isElementAccessExpression(initializer) ? checker.getTypeAtLocation(initializer.argumentExpression) : null
-    const receiver = checker.getTypeAtLocation(initializer.expression)
-    const stringIndex = key && stringIndexPresence(receiver, key)
+    if (declaration.type || ts.getJSDocType(declaration) || !ts.isIdentifier(declaration.name)) return
+    const initializer = declaration.initializer && withoutParentheses(declaration.initializer)
+    const stringIndex =
+      initializer !== undefined && ts.isElementAccessExpression(initializer)
+        ? stringIndexPresence(checker.getTypeAtLocation(initializer.expression), checker.getTypeAtLocation(initializer.argumentExpression))
+        : null
     if (stringIndex === 'present') return
-    const constituents = receiver.isUnion() ? receiver.types : [receiver]
-    const arrayRead =
-      key !== null &&
-      (key.flags & ts.TypeFlags.NumberLike) !== 0 &&
-      constituents.every((member) => checker.isArrayType(member) && !checker.isTupleType(member))
-    const symbolKey = key !== null && (key.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) !== 0
-    const indexKind = key !== null && (key.flags & ts.TypeFlags.NumberLike) !== 0 ? ts.IndexKind.Number : ts.IndexKind.String
-    // A literal element access names the same declared member as a dot
-    // access. In particular, a tuple's numeric index signature does not
-    // make its required positions into potentially missing dictionary keys.
-    const memberName = ts.isPropertyAccessExpression(initializer)
-      ? initializer.name.text
-      : key?.isNumberLiteral() || key?.isStringLiteral()
-        ? String(key.value)
-        : undefined
-    // `IndexKind` names only string and number; a `[key: symbol]` signature is
-    // found among the index infos by its key type.
-    const hasIndexForKey = (member: ts.Type): boolean =>
-      symbolKey
-        ? checker
-            .getIndexInfosOfType(member)
-            .some((info) => (info.keyType.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) !== 0)
-        : checker.getIndexTypeOfType(member, indexKind) !== undefined
-    const dictionaryRead = constituents.every(
-      (member) =>
-        hasIndexForKey(checker.getNonNullableType(member)) &&
-        // A declared field has its own presence contract. Only a name resolved
-        // through the index signature shares a computed lookup's missing key.
-        (memberName === undefined || checker.getPropertyOfType(member, memberName) === undefined)
-    )
-    // The same gap for a named read through an `as` whose value's real arms
-    // may lack the member (`asserted-arm-absence.ts`): the checker types the
-    // cell as the asserted arm's member, and JavaScript reads `undefined`.
-    const assertedRead =
-      ts.isPropertyAccessExpression(initializer) &&
-      assertedReceiverArmMayLackMember(checker, initializer, (receiver) => checker.getTypeAtLocation(receiver))
-    if (!arrayRead && !dictionaryRead && !assertedRead && !stringIndex) return
-    const value = checker.getTypeAtLocation(initializer)
+    const testedRead =
+      initializer !== undefined && (stringIndex !== null || isIndexSignatureRead(checker, initializer) || isAssertedRead(initializer))
+        ? initializer
+        : null
+    const soleWrite = soleWriteOf(flow, declaration)
+    const heldRead = soleWrite === null ? null : dictionaryReadHeldBy(checker, flow, soleWrite)
+    const read = testedRead ?? heldRead
+    if (read === null) return
+    const value = checker.getTypeAtLocation(read)
     const untyped = isAnyType(value)
     if (!untyped && (isUnusableEvidence(value) || (value.flags & ts.TypeFlags.Unknown) !== 0)) return
     const symbol = checker.getSymbolAtLocation(declaration.name)
@@ -1736,15 +1733,10 @@ export const censusLocalBindings = (
       ts.isVariableDeclarationList(declaration.parent) &&
       (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
       (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export) !== 0
-    const dictionaryOnly =
-      dictionaryRead &&
-      constituents.every((member) => {
-        const held = checker.getNonNullableType(member)
-        return !checker.isArrayType(held) && !checker.isTupleType(held)
-      })
     const observing = references.filter((reference) => {
-      if (exportedIndex || directUndefinedComparison(reference) || testsItsOperand(reference)) return true
-      if (dictionaryOnly && flowsIntoUndefinedHome(checker, reference)) return true
+      if (exportedIndex) return true
+      if (testedRead !== null && (directUndefinedComparison(reference) || testsItsOperand(reference))) return true
+      if (heldRead !== null && reachesUndefinedHome(reference, new Set([declaration]))) return true
       if (!stringIndex || !ts.isCallExpression(reference.parent)) return false
       const expected = checker.getContextualType(reference)
       return expected !== undefined && holdsUndefined(expected)
@@ -1756,11 +1748,8 @@ export const censusLocalBindings = (
     }
     const optional = checker.getNullableType(value, ts.TypeFlags.Undefined)
     if (exportedIndex) exportedStringIndices.set(declaration, optional)
-    observedIndexedAbsence.set(declaration, optional)
-    observedIndexedAbsence.set(declaration.name, optional)
-    observedIndexedAbsence.set(declaration.initializer, optional)
-    observedIndexedAbsence.set(initializer, optional)
-    for (const reference of observing) observedIndexedAbsence.set(reference, optional)
+    const writes = [declaration.initializer, soleWrite].flatMap((write) => (write ? [write, withoutParentheses(write)] : []))
+    for (const node of [declaration, declaration.name, ...writes, ...observing]) observedIndexedAbsence.set(node, optional)
     // With unchecked indexing the checker assumes a number[] lookup is
     // always a number. The other branch of a typeof test then narrows to
     // never even when it runs on an out-of-range lookup. An immutable
