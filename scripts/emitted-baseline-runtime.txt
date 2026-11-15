@@ -1089,6 +1089,7 @@ nullish-property-access-order.runtime.js.cpp 060fa2319b7e
 nullish-record-field-through-array.runtime.js.cpp d8cb6adf1a1e
 nullish-union.ts.cpp fc13291c7b97
 number-format-exact-ties-round-up.runtime.ts.cpp 1dd31f0d3a83
+number-key-reads-a-string-index-signature.runtime.ts.cpp 58e7e52ec9e1
 number-keyed-index-signature-with-any-key.runtime.ts.cpp b17bf98adbfd
 number-of-class-with-value-of.runtime.ts.cpp 25713a7a7bac
 number-predicates-over-a-dynamic-argument.runtime.ts.cpp f7c30578b103
