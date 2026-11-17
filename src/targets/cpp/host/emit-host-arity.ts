@@ -55,13 +55,16 @@ export interface HostArityCall {
   /** Arguments carried as optionals, in call order; every one of them trails the fixed arguments. */
   readonly optionals: readonly HostCallArgument[]
   /**
-   * The assignment target for the call's result and the carrier the program
-   * holds it in, or `null` when the call publishes none. The carrier travels
-   * with the name because the crossing back is decided by it -- see
-   * `hostResultText`.
+   * Where the call's result goes and the carrier the program holds it in, or
+   * `null` when the call publishes none. The carrier travels with the target
+   * because the crossing back is decided by it -- see `hostResultText`.
    */
-  readonly result: { readonly name: string; readonly representation: Representation } | null
+  readonly result: HostCallResult | null
 }
+
+export type HostCallResult =
+  | { readonly kind: 'assign'; readonly name: string; readonly representation: Representation }
+  | { readonly kind: 'return'; readonly representation: Representation }
 
 /**
  * One argument, as the host takes it.
@@ -242,6 +245,12 @@ const callText = (spelling: HostCallSpelling, args: readonly string[]): string =
   return filled
 }
 
+const leafText = (call: HostArityCall, text: string): string => {
+  if (call.result === null) return `${text};`
+  const bound = hostResultText(call.result.representation, text, call.spelling)
+  return call.result.kind === 'return' ? `return ${bound};` : `${call.result.name} = ${bound};`
+}
+
 const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], indent: string, depth: number): readonly string[] => {
   const sum = passed.findIndex(
     ({ representation, required }) => representation.kind === 'tagged-union' || (required && representation.kind === 'optional')
@@ -252,8 +261,7 @@ const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], ind
       call.spelling,
       passed.map((argument) => hostArgumentText(argument.representation, argument.text, call.spelling.arrayArguments))
     )
-    const bound = call.result === null ? null : hostResultText(call.result.representation, text, call.spelling)
-    return [`${indent}${call.result === null ? `${text};` : `${call.result.name} = ${bound};`}`]
+    return [`${indent}${leafText(call, text)}`]
   }
   // Bound once, then branched on: the argument's text is an expression, and
   // testing `index()` on it and then reading an arm out of it would evaluate

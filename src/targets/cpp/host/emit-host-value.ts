@@ -5,7 +5,7 @@ import { cppAbiParameterType, cppResultTypeOf, cppStringLiteral, cppTypeOf } fro
 import { toStringTextOver } from '../emit-tostring.js'
 import { booleanTestText } from '../emit-presence.js'
 import { typedArrayConstructorValueText } from '../typed-array-constructor-value.js'
-import { hostArgumentText } from './emit-host-arity.js'
+import { hostArgumentText, hostArityCallLines } from './emit-host-arity.js'
 import type { HostCallSpelling, HostMember } from './host-members.js'
 import { fillHostTemplate } from './host-members.js'
 import { dateGetters, dateSetters, dateStringForms } from '../prototype/emit-prototype-date.js'
@@ -36,7 +36,12 @@ import { dateGetters, dateSetters, dateStringForms } from '../prototype/emit-pro
  */
 export const hostFunctionValueText = (representation: Representation, spelling: HostCallSpelling): string | null => {
   if (spelling.kind !== 'path') return null
-  return capturelessHostThunkText(representation, (names) => `${spelling.text}(${names.join(', ')})`)
+  return capturelessHostThunkText(representation, (names, abi) => {
+    if (!abi.parameters.some((parameter) => parameter.value.kind === 'tagged-union')) return `${spelling.text}(${names.join(', ')})`
+    const fixed = abi.parameters.map((parameter, index) => ({ text: names[index] as string, representation: parameter.value }))
+    const result = abi.result.kind === 'void' ? null : { kind: 'return' as const, representation: abi.result }
+    return { statements: hostArityCallLines({ spelling, fixed, optionals: [], result }) }
+  })
 }
 
 /**
@@ -57,7 +62,7 @@ export const hostFunctionValueText = (representation: Representation, spelling: 
  */
 const capturelessHostThunkText = (
   representation: Representation,
-  callText: (names: readonly string[], abi: CallableAbi) => string | null
+  callText: (names: readonly string[], abi: CallableAbi) => string | { readonly statements: readonly string[] } | null
 ): string | null => {
   if (representation.kind !== 'function-value-dispatch') return null
   const abi = representation.abi
@@ -67,7 +72,7 @@ const capturelessHostThunkText = (
   const result = cppResultTypeOf(abi.result)
   const call = callText(names, abi)
   if (call === null) return null
-  const body = abi.result.kind === 'void' ? `${call};` : `return ${call};`
+  const body = typeof call !== 'string' ? call.statements.join(' ') : abi.result.kind === 'void' ? `${call};` : `return ${call};`
   const signature = `${result}(${abi.parameters.map(cppAbiParameterType).join(', ')})`
   return `gea::CallableObject<${signature}>(+[](void*${formals.map((formal) => `, ${formal}`).join('')}) -> ${result} { ${body} }, nullptr)`
 }

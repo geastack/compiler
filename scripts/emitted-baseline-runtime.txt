@@ -673,6 +673,7 @@ hook-receives-arguments-its-declaration-omits.runtime.ts.cpp 626ea5ece801
 hook-replacements-narrower-than-the-call-receive-every-argument.runtime.ts.cpp 28bee05d5653
 host-accessor-call-through-module-helper.runtime.ts.cpp 896b1bb48c49
 host-function-call-through-captured-binding.runtime.ts.cpp f87680874941
+host-function-value-over-a-union-parameter.runtime.ts.cpp 17a1a92d5b84
 host-method-alias.runtime.js.cpp 61ceae313c3d
 host-method-read-as-value.ts.cpp 35bdd2b7d40a
 host-number-and-string-as-callback-values.runtime.ts.cpp ee76a340c6ec
