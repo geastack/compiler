@@ -24,6 +24,7 @@ any-copy-stores-a-dynamic-value-under-a-key-the-copy-may-hold.runtime.ts.cpp abf
 any-dictionary-into-named-interface.runtime.ts.cpp d23a03415e2d
 any-generic-binding-takes-its-consumer-representation.runtime.ts.cpp 6ad9137c3060
 any-member-of-a-typed-record-into-inferred-field.runtime.js.cpp 3e47039febab
+any-narrowed-by-isarray-reads-through-a-live-array-view.runtime.ts.cpp 64014d0b6aba
 any-object-literal-accessors-enumerate-through-get.runtime.ts.cpp 17611b8f6302
 any-record-union-arm-into-interface-parameter.runtime.ts.cpp 4b24d71522bc
 any-sourced-null-into-optional-class-field.runtime.ts.cpp 2bc4d853d1c1
@@ -63,7 +64,7 @@ array-logical-receiver-with-dynamic-this.runtime.ts.cpp 5ebba3e75c80
 array-loop-that-resizes-keeps-its-length-live.runtime.ts.cpp c1d6bbb233d6
 array-multiple-windows.ts.cpp e34dc4ba5882
 array-mutator-frozen-integrity.ts.cpp 3053c797d3d5
-array-narrowed-box-method-call-keeps-receiver.runtime.ts.cpp 1d28a85a48d5
+array-narrowed-box-method-call-keeps-receiver.runtime.ts.cpp 74fcc4682d70
 array-object-call-argument-aliasing.ts.cpp d61d7a1c5ca8
 array-pattern-defaults-keep-positions.ts.cpp e6488ea25180
 array-pattern-elision-over-generator.ts.cpp af2437109d7c
@@ -159,7 +160,7 @@ bound-method-read-of-a-this-stating-field.runtime.ts.cpp 4ebfcb88ecad
 bound-methods-into-promiselike-then.runtime.ts.cpp f1fc8e8a8461
 bound-rest-method-packs-fixed-interface-arguments.runtime.ts.cpp ba79d7f781f2
 boxed-byte-block-property-test.runtime.ts.cpp d95715e00743
-boxed-date-narrowed-by-instanceof-calls-its-method.runtime.ts.cpp 21c5665f12f3
+boxed-date-narrowed-by-instanceof-calls-its-method.runtime.ts.cpp 05bd49405c68
 boxed-date-reads-absent-member.runtime.ts.cpp e092eaf60cbd
 boxed-live-view-enumerates-the-original.runtime.js.cpp f5e6325a9dc6
 boxed-payload-scope.ts.cpp 3593bf832bd1
@@ -413,7 +414,7 @@ downcast-method-read-absent-on-other-arm.ts.cpp 9db8adb41515
 drift.txt 2ab08faa5530
 dynamic-array-absent-element.ts.cpp 8e609a6e13c0
 dynamic-array-literal-gather.runtime.js.cpp 1e9a550b8677
-dynamic-array-projection.ts.cpp 046bbb92d26e
+dynamic-array-projection.ts.cpp b639f31c3719
 dynamic-array-rebuild-keeps-holes-and-order.runtime.ts.cpp cb536c6de47c
 dynamic-bag-method-call-behind-property-guard.runtime.js.cpp 830c106a1487
 dynamic-call-argument-views-the-callers-record-and-array.runtime.js.cpp 0c9bf001bebe
@@ -693,7 +694,7 @@ implicit-arguments-actual-frame.runtime.js.cpp 79f827c69dfe
 implicit-arguments-number.js.cpp 6d574394fa32
 implicit-arguments-returned-member.js.cpp 546662efc5d2
 import-meta-url-is-the-module-file-url.runtime.ts.cpp 3da18a5b31d1
-in-boxed-key-over-string-dictionary.ts.cpp ac82d0e7c309
+in-boxed-key-over-string-dictionary.ts.cpp 74ee6c48fa8c
 in-boxed-key.ts.cpp 14990bb803ed
 in-dynamic-key-on-guarded-open-interface.runtime.ts.cpp 10278d2fa28c
 in-over-error-or-interface-extending-error.runtime.ts.cpp 931479071abe
@@ -849,7 +850,7 @@ jump-threading.ts.cpp e91fd0d24489
 key-order-cases.ts.cpp 961f34c2a391
 key-order-unobserved-record-copies-values-and-observed-chain-keeps-order.runtime.ts.cpp 24157490278a
 keyed-collection-seeded-from-map-and-iterator.ts.cpp ec45bf09f48d
-keyed-read-of-optional-fields-narrowed-by-a-loop-key.runtime.ts.cpp 99206715ff3e
+keyed-read-of-optional-fields-narrowed-by-a-loop-key.runtime.ts.cpp 813e449b2094
 keyed-table-and-union-array-reads-answer-once.runtime.ts.cpp cfb1be82da79
 labeled-break-skips-unreachable-expression.runtime.ts.cpp bd1aabc78e82
 last-transferring-use-moves-after-in-place-reads.runtime.ts.cpp 602083111415
@@ -1055,7 +1056,7 @@ nested-dynamic-operand-roles.ts.cpp 81256627015a
 nested-function-fills-uninitialized-let.runtime.js.cpp 788573de2648
 nested-generic-construct-alias-filling.runtime.ts.cpp 04b5af082b4d
 nested-generic-construct-object-filling.runtime.ts.cpp d67d8a4455ec
-nested-literal-in-document-array-reads-absent-member.runtime.ts.cpp 61d63bbd1e64
+nested-literal-in-document-array-reads-absent-member.runtime.ts.cpp b0a870a87b5c
 nested-loop-rereads-what-its-continue-loop-hoisted.runtime.ts.cpp e69f435dba3a
 nested-typed-array-union-narrowing.ts.cpp 79c859e77c4d
 nested-union-arm-recast-keeps-inner-discriminant.ts.cpp 04b77d76558c
@@ -1237,7 +1238,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 5486a8a9cd81
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 2e368a2a5b1d
+printer-drift.txt 12932aeed084
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1616,7 +1617,7 @@ unknown-narrowed-by-instanceof-date-unboxes-to-native-date.runtime.ts.cpp ae1189
 unknown-narrowed-by-instanceof-host-types-unboxes-natively.runtime.ts.cpp 0757dc298895
 unknown-narrowed-by-instanceof-map-unboxes-to-native-map.runtime.ts.cpp ac6df54ee60f
 unknown-narrowed-by-instanceof-regexp-unboxes-to-native-pattern.runtime.ts.cpp e8403cd7f2a1
-unknown-narrowed-by-typeof-and-isarray-reads-natively.runtime.ts.cpp ce012d9ffbaa
+unknown-narrowed-by-typeof-and-isarray-reads-natively.runtime.ts.cpp 5f36ab791ef2
 unknown-valued-dictionary-parameter-takes-its-argument-dictionary.runtime.ts.cpp 85fc40245f27
 unshared-array-fresh-factory.ts.cpp 30c3c4a7fda3
 unshared-array-read-only-argument.ts.cpp 38feb9c26ad1
