@@ -1664,6 +1664,8 @@ typeof-runtime-string.ts.cpp da9b50fcc2df
 typeof-self-guards-a-host-scope-handle.runtime.js.cpp 0b2f4ecde6e1
 typeof-then-discriminates-a-union.ts.cpp 95b96f1f5dc0
 typescript-function-arguments-object.runtime.ts.cpp 443c3fe449a2
+unannotated-local-index-read-flows-into-undefined-home.runtime.ts.cpp cb9679f17a0f
+unannotated-local-index-read-keeps-bare-carrier.runtime.ts.cpp 924b76069e39
 unbound-native-method-absence-transport.runtime.ts.cpp cde8a1fbc971
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062

@@ -17,6 +17,10 @@
 //! expect: symbol union key local missing undefined
 //! expect: symbol union key direct missing undefined
 //! expect: symbol union key direct present present y
+//! expect: after a branch missing undefined
+//! expect: after a branch present present x
+//! expect: after a loop missing undefined
+//! expect: after an exclusion and a branch present x skip
 // With `noUncheckedIndexedAccess` off the checker types a missing key's read
 // as `string`. An unannotated local holding that read is widened to
 // `string | undefined` only where a use observes the absence. A use whose
@@ -97,3 +101,23 @@ const pickedMark = marks[absentPick]
 console.log('symbol union key local missing', consume(pickedMark))
 console.log('symbol union key direct missing', consume(marks[absentPick]))
 console.log('symbol union key direct present', consume(marks[pickMark(true)]))
+function afterBranch(key: string, loud: boolean): string {
+  const value = words[key]
+  if (loud) console.log('loud')
+  return consume(value)
+}
+function afterLoop(key: string, times: number): string {
+  const value = words[key]
+  for (let index = 0; index < times; index++) console.log('turn')
+  return consume(value)
+}
+function afterExclusionAndBranch(key: string): string {
+  const value = words[key]
+  if (value === undefined) return 'skip'
+  if (value === 'x') console.log('x')
+  return consume(value)
+}
+console.log('after a branch missing', afterBranch('b', false))
+console.log('after a branch present', afterBranch('a', true))
+console.log('after a loop missing', afterLoop('b', 1))
+console.log('after an exclusion and a branch', afterExclusionAndBranch('a'), afterExclusionAndBranch('b'))
