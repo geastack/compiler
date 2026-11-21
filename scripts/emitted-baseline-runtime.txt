@@ -1580,7 +1580,7 @@ typeof-self-guards-a-host-scope-handle.runtime.js.cpp 246f7e0b7178
 typeof-then-discriminates-a-union.ts.cpp 95b96f1f5dc0
 typescript-function-arguments-object.runtime.ts.cpp 443c3fe449a2
 unannotated-local-index-read-flows-into-undefined-home.runtime.ts.cpp 3326170f5c0a
-unannotated-local-index-read-keeps-bare-carrier.runtime.ts.cpp 4af852dab835
+unannotated-local-index-read-keeps-bare-carrier.runtime.ts.cpp 924b76069e39
 unbound-native-method-absence-transport.runtime.ts.cpp cde8a1fbc971
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
