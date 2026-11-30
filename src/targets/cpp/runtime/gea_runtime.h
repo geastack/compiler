@@ -33003,6 +33003,41 @@ bool embedsNativeRead(const void* type, const void* policy) {
   }
 }
 
+// Each fold step of embedNativeRead's union and callable branches is a named
+// function, not an immediately-invoked lambda: clang 18 crashes (a segfault in
+// Sema::collectUnexpandedParameterPacks while deducing the lambda's return
+// type) instantiating a deduced-return lambda inside a pack expansion inside a
+// generic lambda, as readDeclaredField<Optional<CallableObject<...>>> does.
+template <typename T, typename Policy>
+bool embedNativeRead(std::optional<T>& out, const void* type, const void* policy, const void* value);
+
+template <typename T, typename Policy, std::size_t Index>
+bool embedNativeUnionArm(std::optional<T>& out, const void* type, const void* policy, const void* value) {
+  using Arm = typename T::template ArmType<Index>;
+  std::optional<Arm> arm;
+  if (!embedNativeRead<Arm, typename NativeFieldUnionPolicyInfo<Policy>::template Arm<Index>>(arm, type, policy, value)) return false;
+  out.emplace(T::template ofArm<Index>(std::move(*arm)));
+  return true;
+}
+
+template <typename T, typename Policy, std::size_t... Index>
+bool embedNativeUnionArms(std::optional<T>& out, const void* type, const void* policy, const void* value, std::index_sequence<Index...>) {
+  return (embedNativeUnionArm<T, Policy, Index>(out, type, policy, value) || ...);
+}
+
+template <typename T, std::size_t K>
+bool embedCallablePrefix(std::optional<T>& out, const void* type, const void* value) {
+  using Source = typename CallablePrefixOf<T, K>::type;
+  if (type != payloadTypeTagFor<Source>()) return false;
+  out.emplace(T(*static_cast<const Source*>(value)));
+  return true;
+}
+
+template <typename T, std::size_t... K>
+bool embedCallablePrefixes(std::optional<T>& out, const void* type, const void* value, std::index_sequence<K...>) {
+  return (embedCallablePrefix<T, K>(out, type, value) || ...);
+}
+
 /** `embedsNativeRead`'s construction: the declared carrier holding `value`. */
 template <typename T, typename Policy>
 bool embedNativeRead(std::optional<T>& out, const void* type, const void* policy, const void* value) {
@@ -33027,28 +33062,13 @@ bool embedNativeRead(std::optional<T>& out, const void* type, const void* policy
     }
   } else if constexpr (NativeTaggedUnion<T>::value) {
     if constexpr (NativeFieldUnionPolicyInfo<Policy>::value && NativeFieldUnionPolicyInfo<Policy>::arity == T::arity) {
-      return [&]<std::size_t... Index>(std::index_sequence<Index...>) {
-        return ([&]() {
-          using Arm = typename T::template ArmType<Index>;
-          std::optional<Arm> arm;
-          if (!embedNativeRead<Arm, typename NativeFieldUnionPolicyInfo<Policy>::template Arm<Index>>(arm, type, policy, value)) return false;
-          out.emplace(T::template ofArm<Index>(std::move(*arm)));
-          return true;
-        }() || ...);
-      }(std::make_index_sequence<T::arity>{});
+      return embedNativeUnionArms<T, Policy>(out, type, policy, value, std::make_index_sequence<T::arity>{});
     } else {
       return false;
     }
   } else if constexpr (IsNativeCallableObject<T>::value && std::is_same_v<Policy, NativeFieldLeafPolicy>) {
     if (policy != payloadTypeTagFor<NativeFieldLeafPolicy>()) return false;
-    return [&]<std::size_t... K>(std::index_sequence<K...>) {
-      return ([&]() {
-        using Source = typename CallablePrefixOf<T, K>::type;
-        if (type != payloadTypeTagFor<Source>()) return false;
-        out.emplace(T(*static_cast<const Source*>(value)));
-        return true;
-      }() || ...);
-    }(std::make_index_sequence<T::physicalArgumentCount>{});
+    return embedCallablePrefixes<T>(out, type, value, std::make_index_sequence<T::physicalArgumentCount>{});
   } else {
     return false;
   }
