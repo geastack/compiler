@@ -72,6 +72,15 @@ export interface HostArityCall {
  * runtime performs it (`gea::detail::hostArrayArgument`), including refusing a
  * hole rather than filling one in.
  *
+ * A native handle the program holds behind an absence needs one too: a module
+ * `let view: NSTextField` assigned later is read as an `optional`, and a host
+ * template spells the handle's own members
+ * (`objc::object({arg0}.handle)`), which an `Optional` does not have. The
+ * argument is a load the program never tested, so it is spelled the way every
+ * unproven load is (`ir/presence-proof.ts`): `presentOrThrow` raises the
+ * TypeError the language raises for a missing receiver instead of handing the
+ * host a default-constructed handle.
+ *
  * Everything else passes through untouched, which is the point: this is not a
  * universal wrapper around host arguments but the named list of carriers whose
  * host spelling differs, and a carrier absent from it reaches the host exactly
@@ -79,6 +88,7 @@ export interface HostArityCall {
  */
 export const hostArgumentText = (representation: Representation, text: string, arrayArguments?: 'snapshot' | 'native'): string => {
   if (arrayArguments === 'native') return text
+  if (representation.kind === 'optional' && representation.payload.kind === 'native-handle') return `(*gea::host::presentOrThrow(${text}))`
   if (representation.kind === 'array-object' && arrayArguments === 'snapshot') return `gea::detail::hostArraySnapshotArgument(${text})`
   if (representation.kind === 'array-object') return `gea::detail::hostArrayArgument(${text})`
   // A typed array is held behind a pointer and every host takes the sequence,
