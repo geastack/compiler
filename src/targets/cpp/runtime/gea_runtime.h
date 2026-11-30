@@ -49727,6 +49727,90 @@ inline void clearMicrotasks() {
   retiredReactive.swap(microtaskQueue());
   std::deque<gea::detail::PromiseJob> retiredPromises;
   retiredPromises.swap(gea::detail::promiseJobs());
+  // The outgoing tree's node subscriptions are released here, while its
+  // program's code is mapped and before `Application::unmount` clears the
+  // tree, which does not release them. Left registered, an entry is keyed by
+  // a node id the next program reuses: removing that node runs the old
+  // program's release against an unrelated node, or -- once a loaded
+  // program's image is freed -- runs freed code.
+  NodeSubscriptionTable retiredSubscriptions;
+  std::swap(retiredSubscriptions, nodeSubscriptions());
+#if defined(GEA_RUNTIME_COMPACT_CODE) && GEA_RUNTIME_COMPACT_CODE
+  for (NodeSubscription* entry = retiredSubscriptions.head; entry;) {
+    NodeSubscription* next = entry->next;
+    if (entry->alive) *entry->alive = false;
+    try {
+      if (entry->release) entry->release();
+    } catch (...) {
+    }
+    delete entry;
+    entry = next;
+  }
+#else
+  for (auto& [node, releases] : retiredSubscriptions) {
+    (void)node;
+    for (auto& release : releases) {
+      try {
+        if (release) release();
+      } catch (...) {
+      }
+    }
+  }
+  retiredSubscriptions.clear();
+#endif
+}
+
+// extern "C" inside gea::jsx::detail: the names core's `runtime.cpp` calls are unqualified.
+/**
+ * Collects what an unloading program's module cells held, once the host has
+ * reset them (the program's `releaseGlobals`) and before its static
+ * destructors run: every object those graphs reach is still intact then, so
+ * tracing them is safe, and a store tree held in a cycle is freed instead of
+ * outliving the program.
+ */
+extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() { gea::collectCycles(); }
+
+/**
+ * What a program loaded at runtime leaves after its static destructors ran,
+ * retired without running or tracing any of it. Called by the host between a
+ * program's finalize and the release of its image (core `runtime.cpp`).
+ *
+ * A geapp's objects are buffered in the host's cycle state and carry
+ * operation tables that live in the geapp's image. Left buffered, the next
+ * collection -- the incoming program's first, at the end of its init -- calls
+ * through those tables after the image was freed and its memory reused: the
+ * Mosaico panicked there on the second launch of Settings from Home. So
+ * queued work and node subscriptions are dropped unrun, and buffered
+ * candidates are forgotten: a live one gives up its pin, a dead one keeps its
+ * block pinned, since returning it would call into the image being unloaded.
+ * What they held stays allocated.
+ */
+extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
+  using namespace gea::jsx::detail;
+  clearMicrotasks();
+  NodeSubscriptionTable retiredSubscriptions;
+  std::swap(retiredSubscriptions, nodeSubscriptions());
+#if defined(GEA_RUNTIME_COMPACT_CODE) && GEA_RUNTIME_COMPACT_CODE
+  for (NodeSubscription* entry = retiredSubscriptions.head; entry;) {
+    NodeSubscription* next = entry->next;
+    if (entry->alive) *entry->alive = false;
+    delete entry;
+    entry = next;
+  }
+#else
+  retiredSubscriptions.clear();
+#endif
+  auto& state = gea::detail::cycleState();
+  if (state.collecting) return;
+  gea::detail::flushDipCache(state);
+  auto forget = [](std::vector<gea::detail::CycleReference>& list) {
+    for (const auto& reference : list)
+      if (reference.counts->strong > 0) reference.counts->weak &= ~gea::detail::cycleBuffered;
+    list.clear();
+  };
+  forget(state.candidates);
+  forget(state.deferred);
+  state.filtered = 0;
 }
 
 /**
