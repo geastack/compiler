@@ -17,6 +17,7 @@ import { recordShapeLayoutsOf } from '../../projection/fields.js'
 import type { RecordLayoutPolicy } from '../../representation/policies.js'
 import { cppBodyName, cppConstantLiteral, cppRecordFieldName, cppTypeOf } from './types.js'
 import { memberAccessOperator } from './emit-carrier-members.js'
+import { representationCanCell } from './records.js'
 import { cppDateType, isDateCarrier } from './prototype/emit-prototype-date.js'
 
 /**
@@ -468,6 +469,19 @@ const holdsTypedCallable = (carrier: Representation): boolean => {
 }
 
 /**
+ * An operand's text as one `gea::concatStrings` piece. A celled reactive string field reads as its
+ * `Signal<std::string>` member, which reaches the pieces' `string_view` only through two user
+ * conversions -- one more than an initializer list allows. The cast is the first, and is a no-op where
+ * the read was already copied out to a `std::string`.
+ */
+const concatPieceText = (ctx: EmitContext, operand: IrOperand): string => {
+  const text = operandText(ctx, operand)
+  const carrier = operand.representation
+  const celled = carrier.kind === 'string' && ctx.reactiveFieldReads.has(operand.value) && representationCanCell(carrier)
+  return celled ? `static_cast<const std::string&>(${text})` : text
+}
+
+/**
  * ToString over a list of operands, folded with `separator` inserted between
  * every pair -- the one machine behind two different joins: a template
  * literal's own adjacency (`separator: null`, `templateText` below) and
@@ -508,7 +522,7 @@ const joinedToStringText = (
     // A template or `+` throws on a symbol; `console.log` inspects it instead, so only the
     // separator-less fold may state that throw. The console fold also inspects its numbers.
     const converted = toStringText(
-      operandText(ctx, operand),
+      concatPieceText(ctx, operand),
       operand.representation,
       ctx.classes,
       ctx.deriver,
@@ -639,7 +653,7 @@ const stringAppendSuffixText = (ctx: EmitContext, operands: readonly IrOperand[]
     if (code >= 0x20 && code <= 0x7e && text !== "'" && text !== '\\') return `'${text}'`
     return operandText(ctx, only)
   }
-  return `gea::concatStrings({${operands.map((operand) => operandText(ctx, operand)).join(', ')}})`
+  return `gea::concatStrings({${operands.map((operand) => concatPieceText(ctx, operand)).join(', ')}})`
 }
 
 /**
