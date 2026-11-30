@@ -773,6 +773,7 @@ jsx-reactive-block-map.tsx.cpp d88141928754
 jsx-reactive-getter-branch.tsx.cpp ef95c3b79b49
 jsx-reactive-indexed-alias.tsx.cpp 3821a16963b8
 jsx-reactive-list-row-style.tsx.cpp 5373eaf76e78
+jsx-reactive-string-field-concatenation.tsx.cpp 8f71b7f5afe2
 jsx-reactive-style-slot.tsx.cpp 8bceb3568396
 jsx-shared-store-drawing-math.tsx.cpp b1c42e0df077
 jsx-shared-store-forty-methods.tsx.cpp 3e4a393f41f5
