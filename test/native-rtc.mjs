@@ -68,7 +68,10 @@ for (const fixture of ['native-rtc', 'native-rtc-dom']) {
         '#include "gea/embedded.h"\n#define GEA_HOST_DECLARED 1\n' +
         result.source +
         `
-namespace gea::platform::storage { bool ensureMounted() { return false; } }
+namespace gea::platform::storage {
+bool ensureMounted() { return false; }
+std::string hostPath(const std::string& path) { return path; }
+}
 namespace gea::host::rtc {
 void platform_create_channel(uint32_t, const std::string&, const RTCDataChannelInit&) {}
 }
