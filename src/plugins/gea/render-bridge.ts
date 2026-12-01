@@ -13,7 +13,14 @@ import {
 } from '../../ir/lower-operands.js'
 import { declaredRecordFieldOf } from '../../projection/fields.js'
 import type { IrBlockId, IrOperand } from '../../ir/model.js'
-import { geaAfterRenderMemberName, geaMountedElementMemberName, geaRenderBridgeMemberName, geaRenderMemberName } from './contract.js'
+import type { Representation } from '../../representation/model.js'
+import {
+  geaAfterRenderMemberName,
+  geaCreatedMemberName,
+  geaMountedElementMemberName,
+  geaRenderBridgeMemberName,
+  geaRenderMemberName
+} from './contract.js'
 
 /**
  * `primitives.ts`'s mount-time bridge, ported rather than redesigned.
@@ -262,6 +269,7 @@ const tryLowerRenderBridgeCall = (
   // bridge casts it away unconditionally (`(void)_index;`), and no lowering
   // in either compiler ever gives it operational meaning. Not resolving it
   // at all is that same fact, not an omission of it.
+  lowerGeaCreatedHook(ctx, block, lineage, receiver, null)
   const templateRepresentation = { kind: 'function-value-dispatch' as const, abi: templateAbi }
   const bound = ctx.builder.allocateCallable(block, lineage, callable, [], templateRepresentation)
   const templateResult = ctx.builder.call(
@@ -338,6 +346,49 @@ export const lowerGeaMountedLifecycle = (
     const hook = ctx.builder.allocateCallable(block, lineage, afterRender, [], hookRepresentation)
     ctx.builder.call(block, lineage, { value: hook, representation: hookRepresentation }, receiver, [], afterRenderAbi.result)
   }
+}
+
+/**
+ * Calls the class's `created` hook, when it or a base declares one, ahead of
+ * the first template call -- the order the framework's JS runtime runs them
+ * in, so the first render reads whatever `created` set up.
+ *
+ * `propsFor` answers the props the hook receives, in its own parameter's
+ * carrier; a JSX child has its attributes to give, a root passed to `mount()`
+ * has none. A hook asking for props where there are none is refused rather
+ * than handed an invented value.
+ */
+export const lowerGeaCreatedHook = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  receiver: IrOperand,
+  propsFor: ((parameter: Representation) => IrOperand) | null
+): void => {
+  if (receiver.representation.kind !== 'class-ref') return
+  const declaration = receiver.representation.declaration
+  const created = inheritedMethodOf(ctx, declaration, geaCreatedMemberName)
+  const abi = created ? ctx.program.abis.get(created) : undefined
+  if (!created || !abi) return
+  if (abi.parameters.length > 1) {
+    throw new IrLoweringBlockedError(
+      `class ${declaration}'s "${geaCreatedMemberName}" declares ${abi.parameters.length} parameters; the lifecycle hook is called ` +
+        'with at most its props'
+    )
+  }
+  const parameter = abi.parameters[0]
+  const args: IrOperand[] = []
+  if (parameter) {
+    if (!propsFor) {
+      throw new IrLoweringBlockedError(
+        `class ${declaration}'s "${geaCreatedMemberName}" takes props, and a component passed to mount() is given none`
+      )
+    }
+    args.push(propsFor(parameter.value))
+  }
+  const hookRepresentation = { kind: 'function-value-dispatch' as const, abi }
+  const hook = ctx.builder.allocateCallable(block, lineage, created, [], hookRepresentation)
+  ctx.builder.call(block, lineage, { value: hook, representation: hookRepresentation }, receiver, args, abi.result)
 }
 
 /** Both halves, tried in the order they are read: a "get" first, the call that reads it second. */

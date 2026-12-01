@@ -1,7 +1,13 @@
 import type { DeclarationId, OperationId } from '../../identity/ids.js'
 import type { CompilerPlugin, PluginInstance, PluginOptions } from '../model.js'
 import type { GeaElementFacts } from './contract.js'
-import { createGeaProviderAuthority, geaAfterRenderMemberName, geaRenderBridgeMemberName, geaRenderMemberName } from './contract.js'
+import {
+  createGeaProviderAuthority,
+  geaAfterRenderMemberName,
+  geaCreatedMemberName,
+  geaRenderBridgeMemberName,
+  geaRenderMemberName
+} from './contract.js'
 import { createGeaComponentClassProducer, type GeaReactiveFields } from './component-classes.js'
 import { geaHostConstructors } from './constructors.js'
 import {
@@ -222,11 +228,12 @@ export const geaPlugin: CompilerPlugin = {
         // naming them, so `reachability.ts` never drops one: the render bridge
         // rebuilds `instance.render(root, depth)` as a call to the class's own
         // `template` (`render-bridge.ts`), and attaches the mounted tree by
-        // calling `onAfterRender` when the class declares it. `render` itself
+        // calling `onAfterRender` when the class declares it, after calling
+        // `created` ahead of the first template call. `render` itself
         // is spelled by every app that mounts a component, but a component
         // whose `render` is reached only through the framework's own mount
         // path is not, so it is stated rather than assumed.
-        reachedMemberKeys: new Set([geaRenderMemberName, geaRenderBridgeMemberName, geaAfterRenderMemberName]),
+        reachedMemberKeys: new Set([geaRenderMemberName, geaRenderBridgeMemberName, geaAfterRenderMemberName, geaCreatedMemberName]),
         // Filled by the producer above while this program is normalized, and
         // read by the target after it -- the same shared-by-reference state as
         // `facts` and `componentClasses`, and per-compilation for the same
