@@ -53,7 +53,23 @@ import { isReactiveComponentChild, openingOf, namesAComponent } from './reactive
  *
  *   - a JSX ATTRIBUTE of an intrinsic element (`prop`, `styleProperty`), or
  *   - a CHILD expression that contains no JSX of its own (`child`, whose
- *     reactive forms set text on the node that is already there).
+ *     reactive forms set text on the node that is already there), or
+ *   - the body of a function that IS an attribute's value -- an event handler
+ *     such as `onClick={() => props.onPick()}`. The handler is installed once
+ *     on the node that stays; reading the prop when it fires reads its current
+ *     value, which is what a fine-grained binding means by it.
+ *
+ * A call site may hand a prop three kinds of expression, and each is allowed
+ * only where moving it is still the same program:
+ *
+ *   - an effect-free expression (property reads, operators, literals) may be
+ *     read any number of times, anywhere above;
+ *   - a function literal (`onPick={() => showFilter('all')}`) may be read only
+ *     as a handler's callee or as an attribute's whole value: creating it has no
+ *     effect, and those are the positions that use it as a function;
+ *   - anything that calls (`label={playLabel(store.position)}`) must be read
+ *     EXACTLY ONCE, outside a handler -- then it is evaluated once per change,
+ *     exactly as the subtree re-run evaluated it, and never at a different time.
  *
  * A prop reaching anywhere else is refused, and the invocation keeps
  * `reactiveNodeApply`. A conditional element, a list, a nested component, an
@@ -77,11 +93,18 @@ import { isReactiveComponentChild, openingOf, namesAComponent } from './reactive
  */
 type ComponentBody = ts.FunctionDeclaration | ts.ArrowFunction | ts.MethodDeclaration
 
-/** One prop: the attribute that supplies it at the call site, and the name the body reads it by. */
+/**
+ * One prop: the attribute that supplies it at the call site, and the key its
+ * reads are found under -- the local's name for a destructured prop, `.label`
+ * for a `props.label` read (a key no identifier can spell).
+ */
 interface ComponentParameter {
   readonly attribute: string
-  readonly local: string
+  readonly key: string
 }
+
+/** Where one read of a prop lands, after locals are seen through. */
+type ReadPosition = 'prop' | 'whole-prop' | 'child' | 'handler'
 
 /** One `const` the body computes before returning, inlined at each of its references. */
 interface ComponentLocal {
@@ -91,10 +114,16 @@ interface ComponentLocal {
 
 interface InlinableComponent {
   readonly parameters: readonly ComponentParameter[]
+  /** The name of a whole-props parameter (`function C(props)`), or `null` for the destructured form. */
+  readonly propsName: string | null
   readonly locals: readonly ComponentLocal[]
   readonly element: ts.JsxElement | ts.JsxSelfClosingElement
   /** Names the body reads but neither declares nor receives; they must still resolve where the body is moved to. */
   readonly free: ReadonlySet<string>
+  /** Names bound INSIDE the element (handler parameters, their locals); an argument reading one would be captured. */
+  readonly bound: ReadonlySet<string>
+  /** Every position each prop is read in, keyed by its attribute, one entry per read. */
+  readonly uses: ReadonlyMap<string, readonly ReadPosition[]>
 }
 
 const unwrapParentheses = (expression: ts.Expression): ts.Expression =>
@@ -199,6 +228,84 @@ const readsUnder = (root: ts.Node): readonly ts.Identifier[] => {
   return reads
 }
 
+const propKey = (attribute: string): string => `.${attribute}`
+
+/** The prop a `props.label` read names, or `null` when `node` is not one. */
+const propsMemberOf = (node: ts.Node, propsName: string | null): string | null => {
+  if (propsName === null || !ts.isPropertyAccessExpression(node) || node.questionDotToken) return null
+  if (!ts.isIdentifier(node.expression) || node.expression.text !== propsName || !ts.isIdentifier(node.name)) return null
+  return node.name.text
+}
+
+interface KeyedRead {
+  readonly node: ts.Node
+  readonly key: string
+}
+
+/**
+ * Every read under `root` keyed for substitution: `props.label` as `.label`,
+ * any other name as itself. `null` when the props object is used WHOLE --
+ * passed on, spread, indexed -- which is a value no call site supplies.
+ */
+const keyedReadsUnder = (root: ts.Node, propsName: string | null): readonly KeyedRead[] | null => {
+  const reads: KeyedRead[] = []
+  let whole = false
+  const visit = (node: ts.Node): void => {
+    if (whole) return
+    const member = propsMemberOf(node, propsName)
+    if (member !== null) {
+      reads.push({ node, key: propKey(member) })
+      return
+    }
+    const name = readNameOf(node)
+    if (name !== null) {
+      if (name === propsName) {
+        whole = true
+        return
+      }
+      reads.push({ node, key: name })
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(root)
+  return whole ? null : reads
+}
+
+/** Whether a read is the target of a write, which a substituted expression could not be. */
+const isWriteTarget = (node: ts.Node): boolean => {
+  const parent = node.parent
+  if (!parent) return false
+  if (ts.isBinaryExpression(parent) && parent.left === node) {
+    const operator = parent.operatorToken.kind
+    return operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment
+  }
+  if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+    return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken
+  }
+  return ts.isDeleteExpression(parent)
+}
+
+/**
+ * Whether a function is an attribute's whole value -- a handler the element
+ * installs once. One that builds JSX is a render callback, whose result is
+ * elements, and is not one.
+ */
+const isAttributeHandler = (node: ts.Node): boolean => {
+  if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return false
+  if (holdsJsx(node)) return false
+  let parent: ts.Node | undefined = node.parent
+  while (parent && ts.isParenthesizedExpression(parent)) parent = parent.parent
+  return !!parent && ts.isJsxExpression(parent) && !!parent.parent && ts.isJsxAttribute(parent.parent)
+}
+
+/** Whether `reference` is the entire value of `attribute`, not a part of a computation. */
+const isWholeAttributeValue = (reference: ts.Node, attribute: ts.JsxAttribute): boolean => {
+  const initializer = attribute.initializer
+  return (
+    !!initializer && ts.isJsxExpression(initializer) && !!initializer.expression && unwrapParentheses(initializer.expression) === reference
+  )
+}
+
 /**
  * The kind of slot a reference sits in, or `null` when it sits somewhere a
  * re-run could change the shape of the tree.
@@ -206,15 +313,24 @@ const readsUnder = (root: ts.Node): readonly ts.Identifier[] => {
  * `prop` and `child` are the two positions whose reactive forms write into a
  * node that already exists. A child expression holding JSX is not one of them:
  * what it produces is elements, and re-running it produces DIFFERENT elements.
+ * `handler` is a read inside a function that is an attribute's value, one level
+ * deep: a function nested in the handler runs at a time nothing here can name.
  */
-const slotPositionOf = (reference: ts.Node, root: ts.Node): 'prop' | 'child' | null => {
+const slotPositionOf = (reference: ts.Node, root: ts.Node): ReadPosition | null => {
   let node: ts.Node = reference
+  let inHandler = false
   while (node !== root) {
     const parent: ts.Node | undefined = node.parent
     if (!parent) return null
-    if (isFunctionLike(parent) || ts.isClassLike(parent)) return null
-    if (ts.isJsxAttribute(parent)) return 'prop'
-    if (ts.isJsxExpression(node) && (ts.isJsxElement(parent) || ts.isJsxFragment(parent))) return holdsJsx(node) ? null : 'child'
+    if (isFunctionLike(parent) || ts.isClassLike(parent)) {
+      if (inHandler || !isAttributeHandler(parent)) return null
+      inHandler = true
+    } else if (ts.isJsxAttribute(parent)) {
+      if (inHandler) return 'handler'
+      return isWholeAttributeValue(reference, parent) ? 'whole-prop' : 'prop'
+    } else if (ts.isJsxExpression(node) && (ts.isJsxElement(parent) || ts.isJsxFragment(parent))) {
+      return inHandler || holdsJsx(node) ? null : 'child'
+    }
     node = parent
   }
   return null
@@ -241,16 +357,22 @@ const buildsFixedIntrinsicTree = (root: ts.JsxElement | ts.JsxSelfClosingElement
   return fixed
 }
 
-/** The props a component destructures, or `null` for any parameter shape this rewrite cannot supply. */
-const parametersOf = (parameters: ts.NodeArray<ts.ParameterDeclaration>): readonly ComponentParameter[] | null => {
-  if (parameters.length === 0) return []
+/**
+ * The props a component receives, or `null` for any parameter shape this
+ * rewrite cannot supply.
+ *
+ * Two shapes: the destructured one names its props up front, and the whole
+ * `props` one names them at each `props.x` read -- its parameters are found
+ * from the body, and a body that hands `props` anywhere whole is refused there.
+ */
+const parametersOf = (
+  parameters: ts.NodeArray<ts.ParameterDeclaration>
+): { readonly parameters: readonly ComponentParameter[] | null; readonly propsName: string | null } | null => {
+  if (parameters.length === 0) return { parameters: [], propsName: null }
   if (parameters.length > 1) return null
   const parameter = parameters[0]
   if (!parameter || parameter.dotDotDotToken || parameter.initializer) return null
-  // Only the destructured form. `function C(props)` would need every
-  // `props.x` rewritten instead, and `props` handed anywhere whole -- passed
-  // on, spread, `Object.keys`ed -- is a use this rewrite cannot supply, so the
-  // shape it can answer for is the one that names its props up front.
+  if (ts.isIdentifier(parameter.name)) return { parameters: null, propsName: parameter.name.text }
   if (!ts.isObjectBindingPattern(parameter.name)) return null
   const found: ComponentParameter[] = []
   for (const element of parameter.name.elements) {
@@ -258,9 +380,9 @@ const parametersOf = (parameters: ts.NodeArray<ts.ParameterDeclaration>): readon
     if (!ts.isIdentifier(element.name)) return null
     const propertyName = element.propertyName
     if (propertyName !== undefined && !ts.isIdentifier(propertyName)) return null
-    found.push({ attribute: propertyName ? propertyName.text : element.name.text, local: element.name.text })
+    found.push({ attribute: propertyName ? propertyName.text : element.name.text, key: element.name.text })
   }
-  return found
+  return { parameters: found, propsName: null }
 }
 
 /** The body's `const`s and the element it returns, or `null` for any body that does more than that. */
@@ -305,40 +427,80 @@ const bodyOf = (
 const analyzeComponent = (declaration: ComponentBody): InlinableComponent | null => {
   if (declaration.typeParameters && declaration.typeParameters.length > 0) return null
   if (declaration.asteriskToken) return null
-  const parameters = parametersOf(declaration.parameters)
-  if (parameters === null) return null
+  const shape = parametersOf(declaration.parameters)
+  if (shape === null) return null
+  const { propsName } = shape
   const body = bodyOf(declaration)
   if (body === null) return null
   if (!buildsFixedIntrinsicTree(body.element)) return null
 
-  const supplied = new Set(parameters.map((parameter) => parameter.local))
+  const elementReads = keyedReadsUnder(body.element, propsName)
+  if (elementReads === null) return null
+  const localReads: (readonly KeyedRead[])[] = []
+  for (const local of body.locals) {
+    const reads = keyedReadsUnder(local.initializer, propsName)
+    if (reads === null) return null
+    localReads.push(reads)
+  }
+
+  const parameters: readonly ComponentParameter[] =
+    shape.parameters ??
+    [...new Set([...elementReads, ...localReads.flat()].map((read) => read.key).filter((key) => key.startsWith('.')))].map((key) => ({
+      attribute: key.slice(1),
+      key
+    }))
+
+  const supplied = new Set(parameters.map((parameter) => parameter.key))
   const declared = new Set(body.locals.map((local) => local.name))
-  for (const name of declared) if (supplied.has(name)) return null
+  for (const name of declared) if (supplied.has(name) || name === propsName) return null
+  const known = (key: string): boolean => supplied.has(key) || declared.has(key)
 
   // A local may read the props and the locals BEFORE it; a later one is a
   // temporal dead zone the substitution order cannot reproduce.
   const visible = new Set(supplied)
-  for (const local of body.locals) {
-    for (const read of readsUnder(local.initializer)) {
-      if (declared.has(read.text) && !visible.has(read.text)) return null
-      if (ts.isShorthandPropertyAssignment(read.parent) && (supplied.has(read.text) || declared.has(read.text))) return null
+  for (const [index, local] of body.locals.entries()) {
+    for (const read of localReads[index] ?? []) {
+      if (declared.has(read.key) && !visible.has(read.key)) return null
+      if (ts.isShorthandPropertyAssignment(read.node.parent) && known(read.key)) return null
     }
     visible.add(local.name)
   }
 
   const free = new Set<string>()
-  for (const read of readsUnder(body.element)) {
-    const name = read.text
-    if (!supplied.has(name) && !declared.has(name)) {
-      free.add(name)
+  const uses = new Map<string, ReadPosition[]>()
+  const use = (key: string, positions: readonly ReadPosition[]): void => {
+    const list = uses.get(key)
+    if (list) list.push(...positions)
+    else uses.set(key, [...positions])
+  }
+  for (const read of elementReads) {
+    if (!known(read.key)) {
+      free.add(read.key)
       continue
     }
-    if (ts.isShorthandPropertyAssignment(read.parent)) return null
-    if (slotPositionOf(read, body.element) === null) return null
+    if (ts.isShorthandPropertyAssignment(read.node.parent) || isWriteTarget(read.node)) return null
+    const position = slotPositionOf(read.node, body.element)
+    if (position === null) return null
+    use(read.key, [position])
   }
-  for (const local of body.locals)
-    for (const read of readsUnder(local.initializer)) if (!supplied.has(read.text) && !declared.has(read.text)) free.add(read.text)
-  return { parameters, locals: body.locals, element: body.element, free }
+  // A local is substituted at each of its reads, so what it reads is read
+  // there too. A whole-value read of a local is not a whole-value read of the
+  // prop inside its initializer, so it is counted as an ordinary one.
+  for (let index = body.locals.length - 1; index >= 0; index -= 1) {
+    const local = body.locals[index]
+    if (!local) continue
+    const positions = (uses.get(local.name) ?? []).map((position): ReadPosition => (position === 'whole-prop' ? 'prop' : position))
+    for (const read of localReads[index] ?? []) {
+      if (known(read.key)) use(read.key, positions)
+      else free.add(read.key)
+    }
+  }
+
+  const bound = new Set<string>()
+  collectBoundNames(body.element, bound)
+  const usesByAttribute = new Map<string, readonly ReadPosition[]>()
+  for (const parameter of parameters) usesByAttribute.set(parameter.attribute, uses.get(parameter.key) ?? [])
+  return { parameters, propsName, locals: body.locals, element: body.element, free, bound, uses: usesByAttribute }
 }
 
 /**
@@ -427,38 +589,98 @@ const namesBoundAround = (element: ts.Node): ReadonlySet<string> => {
   return names
 }
 
-/** The C++-bound expression text an attribute supplies, or `null` when this rewrite cannot move it. */
-const attributeExpressionText = (attribute: ts.JsxAttribute, file: ts.SourceFile): string | null => {
+/**
+ * Whether an expression that may CALL is still movable to one other place and
+ * evaluated there once: no write, no `await`/`yield` (which belong to the
+ * function they are written in), no JSX. A nested function is a value and is
+ * not looked inside.
+ */
+const isEvaluableOnce = (node: ts.Node): boolean => {
+  if (holdsJsx(node) || ts.isClassExpression(node)) return false
+  if (isFunctionLike(node)) return true
+  if (ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isDeleteExpression(node)) return false
+  if (ts.isPostfixUnaryExpression(node)) return false
+  if (ts.isPrefixUnaryExpression(node)) {
+    if (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) return false
+  }
+  if (ts.isBinaryExpression(node)) {
+    const operator = node.operatorToken.kind
+    if (operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment) return false
+  }
+  let movable = true
+  ts.forEachChild(node, (child) => {
+    if (movable && !isEvaluableOnce(child)) movable = false
+  })
+  return movable
+}
+
+/**
+ * A function literal whose parameters are all annotated. At the call site it
+ * was typed against the prop's declared signature; moved into the body it is
+ * typed by itself, and an unannotated parameter would become `any`.
+ */
+const isSelfTypedFunction = (node: ts.Expression): boolean =>
+  (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+  !holdsJsx(node) &&
+  node.parameters.every((parameter) => parameter.type !== undefined)
+
+/** What a call site hands one prop: its text, how it may be moved, and the names it reads. */
+interface ComponentArgument {
+  readonly text: string
+  readonly kind: 'pure' | 'function' | 'evaluated'
+  readonly reads: ReadonlySet<string>
+}
+
+/** What an attribute supplies, or `null` when this rewrite cannot move it at all. */
+const attributeArgument = (attribute: ts.JsxAttribute, file: ts.SourceFile): ComponentArgument | null => {
   const initializer = attribute.initializer
-  if (initializer === undefined) return 'true'
+  if (initializer === undefined) return { text: 'true', kind: 'pure', reads: new Set() }
   if (ts.isStringLiteral(initializer)) {
     // A JSX attribute string is not a TypeScript string literal: it may hold a
     // raw backslash and it may hold an HTML entity, neither of which means what
     // it would mean once the same characters sit in an expression.
     const raw = initializer.getText(file)
-    return raw.includes('\\') || raw.includes('&') ? null : raw
+    return raw.includes('\\') || raw.includes('&') ? null : { text: raw, kind: 'pure', reads: new Set() }
   }
   if (!ts.isJsxExpression(initializer) || initializer.dotDotDotToken || !initializer.expression) return null
-  if (!isPureExpression(initializer.expression)) return null
-  return initializer.expression.getText(file)
+  const expression = initializer.expression
+  const reads = new Set(readsUnder(expression).map((read) => read.text))
+  const text = expression.getText(file)
+  if (isPureExpression(expression)) return { text, kind: 'pure', reads }
+  const unwrapped = unwrapParentheses(expression)
+  if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+    return isSelfTypedFunction(unwrapped) ? { text, kind: 'function', reads } : null
+  }
+  if (isEvaluableOnce(expression)) return { text, kind: 'evaluated', reads }
+  return null
 }
 
 /** What each prop is given at this call site, or `null` when the invocation cannot be inlined. */
-const argumentsAt = (element: ts.JsxElement | ts.JsxSelfClosingElement, file: ts.SourceFile): ReadonlyMap<string, string> | null => {
+const argumentsAt = (
+  element: ts.JsxElement | ts.JsxSelfClosingElement,
+  file: ts.SourceFile
+): ReadonlyMap<string, ComponentArgument> | null => {
   if (ts.isJsxElement(element)) {
     for (const child of element.children) {
       if (ts.isJsxText(child) && child.containsOnlyTriviaWhiteSpaces) continue
       return null
     }
   }
-  const given = new Map<string, string>()
+  const given = new Map<string, ComponentArgument>()
   for (const attribute of openingOf(element).attributes.properties) {
     if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) return null
-    const text = attributeExpressionText(attribute, file)
-    if (text === null) return null
-    given.set(attribute.name.text, text)
+    const argument = attributeArgument(attribute, file)
+    if (argument === null) return null
+    given.set(attribute.name.text, argument)
   }
   return given
+}
+
+/** Whether an argument of this kind may land in these positions. */
+const argumentFits = (argument: ComponentArgument, positions: readonly ReadPosition[]): boolean => {
+  if (argument.kind === 'pure') return true
+  if (argument.kind === 'function') return positions.every((position) => position === 'handler' || position === 'whole-prop')
+  return positions.length === 1 && positions[0] !== 'handler'
 }
 
 /**
@@ -471,41 +693,45 @@ const argumentsAt = (element: ts.JsxElement | ts.JsxSelfClosingElement, file: ts
  * inlinable at all. Purity is what allows the repetition; `isPureExpression`
  * is asked of both halves.
  */
-const substituteInto = (node: ts.Node, file: ts.SourceFile, values: ReadonlyMap<string, string>): string => {
+const substituteInto = (node: ts.Node, file: ts.SourceFile, values: ReadonlyMap<string, string>, propsName: string | null): string => {
   const text = node.getText(file)
   const base = node.getStart(file)
   let out = ''
   let cursor = base
-  for (const read of readsUnder(node)) {
-    const value = values.get(read.text)
+  for (const read of keyedReadsUnder(node, propsName) ?? []) {
+    const value = values.get(read.key)
     if (value === undefined) continue
-    const start = read.getStart(file)
+    const start = read.node.getStart(file)
     if (start < cursor) continue
     out += text.slice(cursor - base, start - base) + value
-    cursor = read.end
+    cursor = read.node.end
   }
   return out + text.slice(cursor - base)
 }
 
-const inlinedText = (component: InlinableComponent, given: ReadonlyMap<string, string>, file: ts.SourceFile): string | null => {
+const inlinedText = (component: InlinableComponent, given: ReadonlyMap<string, ComponentArgument>, file: ts.SourceFile): string | null => {
   const values = new Map<string, string>()
+  const consumed = new Set<string>()
   for (const parameter of component.parameters) {
+    const positions = component.uses.get(parameter.attribute) ?? []
     const argument = given.get(parameter.attribute)
     if (argument === undefined) {
       // A prop the body never reads needs no argument; one it does read and
       // was not given would inline `undefined` in place of a value the
       // component's own declaration says it has.
-      const read = readsUnder(component.element).some((identifier) => identifier.text === parameter.local)
-      const inLocal = component.locals.some((local) =>
-        readsUnder(local.initializer).some((identifier) => identifier.text === parameter.local)
-      )
-      if (read || inLocal) return null
+      if (positions.length > 0) return null
       continue
     }
-    values.set(parameter.local, `(${argument})`)
+    if (!argumentFits(argument, positions)) return null
+    if (positions.length > 0 && [...argument.reads].some((name) => component.bound.has(name))) return null
+    consumed.add(parameter.attribute)
+    values.set(parameter.key, `(${argument.text})`)
   }
-  for (const local of component.locals) values.set(local.name, `(${substituteInto(local.initializer, file, values)})`)
-  return substituteInto(component.element, file, values)
+  // An attribute that calls and that no read consumes would be evaluated by
+  // the invocation and by nothing after the rewrite.
+  for (const [attribute, argument] of given) if (argument.kind === 'evaluated' && !consumed.has(attribute)) return null
+  for (const local of component.locals) values.set(local.name, `(${substituteInto(local.initializer, file, values, component.propsName)})`)
+  return substituteInto(component.element, file, values, component.propsName)
 }
 
 /**
