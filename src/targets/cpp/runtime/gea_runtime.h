@@ -48686,6 +48686,11 @@ void bindNodeListener(Node& node, const std::string& name, Invoke invoke) {
 #endif
   const auto listenerId = gea::embedded::ui::Document::instance().body().addEventListener(
     name.c_str(), gea::framework::events::explicitEventCallback([](auto& target, auto& run, gea::framework::events::PointerEvent& event) {
+      // Every delegated handler is a listener on the body, so to the engine they are
+      // listeners of ONE node, and stopPropagation (rightly) does not skip a node's
+      // other listeners. Bubbling between the nodes they were written on is ours to
+      // honour: a deeper handler that stopped propagation ends the walk here.
+      if (event.propagationStopped) return;
       if (!gea::embedded::ui::Tree::instance().containsNode(target.id(), event.targetId)) return;
       run(event);
     }, target, std::move(run)));
