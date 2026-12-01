@@ -1,4 +1,4 @@
-import { lowerGeaMountedLifecycle } from './render-bridge.js'
+import { lowerGeaCreatedHook, lowerGeaMountedLifecycle } from './render-bridge.js'
 import type { OperationId } from '../../identity/ids.js'
 import type { Representation } from '../../representation/model.js'
 import { representationKey } from '../../representation/model.js'
@@ -183,6 +183,14 @@ const lowerClassComponent = (
     instance
   )
   const receiver: IrOperand = { value: created, representation: instance }
+  // The props `created` sees are the ones the render is given: the same record
+  // when the two declare one carrier, otherwise the attributes built again in
+  // the hook's own.
+  lowerGeaCreatedHook(ctx, block, lineage, receiver, (parameter) => {
+    const shared = render.parameters.findIndex((candidate) => representationKey(candidate.value) === representationKey(parameter))
+    const same = shared >= 0 ? built[shared] : undefined
+    return same ?? buildPropsRecord(ctx, block, operation, keys, children, parameter)
+  })
   // The render member's function object, allocated with no environment: a
   // method declared on a class captures nothing, and its receiver travels as
   // the convention's own receiver rather than as a capture. The carrier is

@@ -86,6 +86,18 @@ export const geaMountedElementMemberName = 'el'
 export const geaAfterRenderMemberName = 'onAfterRender'
 
 /**
+ * The hook a component's own code runs once, before its template is first
+ * called.
+ *
+ * The framework's JS runtime calls `this.created(this.props)` the first time a
+ * component receives props or renders, ahead of `template`, so state it sets
+ * is what the first render reads. Natively there is no runtime to make that
+ * call: a `created` nothing reaches is dead code, and an app that starts its
+ * loops there compiles clean and never starts them.
+ */
+export const geaCreatedMemberName = 'created'
+
+/**
  * The one attribute name that is the framework's and never the component's.
  *
  * `key` is declared on gea's own `NativeViewProps` (`index.d.ts:420`) so an
