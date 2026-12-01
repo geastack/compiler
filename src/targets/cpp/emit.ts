@@ -187,7 +187,7 @@ import {
 } from './emit-typeof.js'
 import { emitHasProperty } from './emit-in.js'
 import { mergeWritesOf } from './emit-namespaces.js'
-import { stringStoreText, templateText, toStringRefusal } from './emit-tostring.js'
+import { stringStoreText, templateText, toStringRefusal, uncelledStringText } from './emit-tostring.js'
 import { mixedDynamicPlusText } from './emit-mixed-binary.js'
 import { emitFieldStore, emitGet, isPlainMemberRead } from './emit-properties.js'
 import { classMemberOf, lazyCalleeReadsOf, structNameOfReceiver } from './class-layout.js'
@@ -823,7 +823,9 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
     // is a different table and stays on the operator map below.
     if (operation.operator === '!') {
       const name = defineValue(ctx, operation.result)
-      lines.push(`${name} = !${booleanTestText(operandText(ctx, first), first.representation, isIntegerStorageValue(ctx, first.value))};`)
+      lines.push(
+        `${name} = !${booleanTestText(uncelledStringText(ctx, first), first.representation, isIntegerStorageValue(ctx, first.value))};`
+      )
       return
     }
     // `delete o.p`'s value is the boolean its own `[[Delete]]` published.
@@ -1529,7 +1531,7 @@ const emitTest = (ctx: EmitContext, lines: string[], operation: TestOperation): 
       ? presenceTestText(text, carrier)
       : operation.predicate === 'is-defined'
         ? definedTestText(text, carrier)
-        : booleanTestText(text, carrier, isIntegerStorageValue(ctx, operation.value.value))
+        : booleanTestText(uncelledStringText(ctx, operation.value), carrier, isIntegerStorageValue(ctx, operation.value.value))
   lines.push(`${name} = ${answer};`)
 }
 
