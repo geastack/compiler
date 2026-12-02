@@ -319,6 +319,147 @@ interface Claim {
    * `enclosingLocalConstInitializer`.
    */
   readonly text?: string
+  /** A conditional child whose thunk keeps the mounted arm: see `armKeyedConditionalOf`. */
+  readonly arm?: ArmKeyedConditional
+  /** Not a claim but a declaration written at `start` (zero width): an arm-keyed conditional's cache. */
+  readonly insert?: string
+}
+
+/** Source ranges, as `[start, end)` offsets into the file's text. */
+type Range = readonly [number, number]
+
+/**
+ * A conditional child -- `{open ? <Panel/> : null}`, `{count > 0 && <Badge/>}` -- whose arms are JSX (or
+ * nothing), split into its parts so its thunk can tell WHICH arm it renders before building one.
+ *
+ * ## Why
+ *
+ * A conditional child's thunk is the whole expression, and its dependencies are everything the CONDITION reads.
+ * `targets/cpp/emit-jsx.ts` binds it with `reactiveOptionalNodeApply`, which re-runs the thunk on every one of
+ * those notifications and puts whatever subtree comes back in place of the old one. Re-running the thunk is the
+ * only way to learn the condition's new value, so the subtree is rebuilt even when the condition did not change:
+ * `{isEmpty(store.notes) ? <Empty/> : <NoteList/>}` built a new `NoteList` -- a new scroll container at the top,
+ * new element ids, every row anew -- whenever any note changed. The JS runtime's `conditional()` never did this:
+ * it compares the condition with the last one and returns when the arm is the same.
+ *
+ * So the thunk does what `conditional()` does, in the source: it computes the condition into an arm number first,
+ * and while that number matches the arm already built it returns the node it built, untouched. The apply sees the
+ * node it already holds and leaves the slot alone (`reactiveOptionalNodeApply` in the C++ runtime). The cache
+ * holding the arm and its node is a plain local of the frame that builds the tree -- written just before the
+ * statement the JSX is in, so every build of that frame (every component instance, every loop iteration) has its
+ * own -- and the thunk reads it through its closure like any other capture.
+ *
+ * ## What is not split
+ *
+ * - **An arm that is a component reading state in its props.** `{sel ? <Detail note={store.selected}/> : null}`
+ *   has to rebuild when `store.selected` changes even though the arm did not: the props record is built by the
+ *   call, and only re-running the call reads the new value. Such a conditional keeps the whole-expression thunk.
+ *   An intrinsic arm needs no such care: its own attributes and children are slots of their own, bound where they
+ *   are (`claimedExpressionsOf` recurses into them), and never were the conditional's dependencies.
+ * - **A conditional with no frame of its own to hold the cache.** The cache has to live in the function that runs
+ *   the JSX, beside it, so the walk up from the JSX to the statement it belongs to must not leave that function: a
+ *   conditional in a concise arrow's body (`rows.map((row) => <div>{row.on ? <A/> : null}</div>)`) has nowhere
+ *   to put a per-row cache without rewriting the arrow, and keeps the whole-expression thunk.
+ * - **`&&` over something that is not plainly boolean.** `{count && <Badge/>}` renders `0` when `count` is 0; the
+ *   split form would render nothing. Only a comparison, a negation or a `&&`/`||` of those is split.
+ * - **A condition that contains JSX**, or an arm that is neither JSX nor `null`.
+ */
+interface ArmKeyedConditional {
+  readonly condition: Range
+  readonly whenTrue: Range | null
+  readonly whenFalse: Range | null
+  /** The cache local's name. */
+  readonly name: string
+}
+
+const unparenthesized = (expression: ts.Expression): ts.Expression =>
+  ts.isParenthesizedExpression(expression) ? unparenthesized(expression.expression) : expression
+
+/** Whether an arm can be split: JSX, unless it is a component whose props read state (see `ArmKeyedConditional`). */
+const isKeyableArm = (expression: ts.Expression): boolean => {
+  const inner = unparenthesized(expression)
+  if (ts.isJsxFragment(inner)) return true
+  if (ts.isJsxElement(inner) || ts.isJsxSelfClosingElement(inner))
+    return !(namesAComponent(openingOf(inner).tagName) && attributesReadAProperty(inner))
+  return false
+}
+
+const isNullLiteral = (expression: ts.Expression): boolean => unparenthesized(expression).kind === ts.SyntaxKind.NullKeyword
+
+const isPlainlyBoolean = (expression: ts.Expression): boolean => {
+  const inner = unparenthesized(expression)
+  if (inner.kind === ts.SyntaxKind.TrueKeyword || inner.kind === ts.SyntaxKind.FalseKeyword) return true
+  if (ts.isPrefixUnaryExpression(inner)) return inner.operator === ts.SyntaxKind.ExclamationToken
+  if (!ts.isBinaryExpression(inner)) return false
+  switch (inner.operatorToken.kind) {
+    case ts.SyntaxKind.EqualsEqualsEqualsToken:
+    case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+    case ts.SyntaxKind.EqualsEqualsToken:
+    case ts.SyntaxKind.ExclamationEqualsToken:
+    case ts.SyntaxKind.LessThanToken:
+    case ts.SyntaxKind.LessThanEqualsToken:
+    case ts.SyntaxKind.GreaterThanToken:
+    case ts.SyntaxKind.GreaterThanEqualsToken:
+    case ts.SyntaxKind.InstanceOfKeyword:
+    case ts.SyntaxKind.InKeyword:
+      return true
+    case ts.SyntaxKind.AmpersandAmpersandToken:
+    case ts.SyntaxKind.BarBarToken:
+      return isPlainlyBoolean(inner.left) && isPlainlyBoolean(inner.right)
+    default:
+      return false
+  }
+}
+
+const isFunctionBoundary = (node: ts.Node): boolean =>
+  ts.isArrowFunction(node) ||
+  ts.isFunctionExpression(node) ||
+  ts.isFunctionDeclaration(node) ||
+  ts.isMethodDeclaration(node) ||
+  ts.isGetAccessorDeclaration(node) ||
+  ts.isSetAccessorDeclaration(node) ||
+  ts.isConstructorDeclaration(node) ||
+  ts.isClassDeclaration(node) ||
+  ts.isClassExpression(node)
+
+/** The statement of a block, in the same function as `node`, that `node` is part of; `null` when there is none. */
+const hostStatementOf = (node: ts.Node): ts.Statement | null => {
+  let current: ts.Node = node
+  while (current.parent) {
+    const parent: ts.Node = current.parent
+    if (ts.isBlock(parent) && ts.isStatement(current)) return current
+    if (isFunctionBoundary(parent) || ts.isSourceFile(parent)) return null
+    current = parent
+  }
+  return null
+}
+
+/** The parts of a conditional child whose thunk can keep its mounted arm, with where its cache goes; `null` otherwise. */
+const armKeyedConditionalOf = (
+  file: ts.SourceFile,
+  expression: ts.Expression,
+  name: string
+): { readonly arm: ArmKeyedConditional; readonly at: number } | null => {
+  const inner = unparenthesized(expression)
+  const range = (part: ts.Expression): Range => [part.getStart(file), part.end]
+  let arm: ArmKeyedConditional | null = null
+  if (ts.isConditionalExpression(inner)) {
+    const yes = inner.whenTrue
+    const no = inner.whenFalse
+    const yesKeyable = isKeyableArm(yes)
+    const noKeyable = isKeyableArm(no)
+    if (!(yesKeyable || isNullLiteral(yes)) || !(noKeyable || isNullLiteral(no))) return null
+    if (!yesKeyable && !noKeyable) return null
+    if (containsJsx(inner.condition)) return null
+    arm = { condition: range(inner.condition), whenTrue: yesKeyable ? range(yes) : null, whenFalse: noKeyable ? range(no) : null, name }
+  } else if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+    if (!isKeyableArm(inner.right) || !isPlainlyBoolean(inner.left) || containsJsx(inner.left)) return null
+    arm = { condition: range(inner.left), whenTrue: range(inner.right), whenFalse: null, name }
+  }
+  if (!arm) return null
+  const statement = hostStatementOf(expression)
+  if (!statement) return null
+  return { arm, at: statement.getStart(file) }
 }
 
 /**
@@ -463,6 +604,7 @@ const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): str
  */
 const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
   const claimed: Claim[] = []
+  let arms = 0
   const claim = (node: ts.Node, braced: boolean, text?: string): void => {
     claimed.push({ start: node.getStart(file), end: node.end, braced, ...(text === undefined ? {} : { text }) })
   }
@@ -519,7 +661,20 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
         !isDirectOrConstant(expression) &&
         containsPropertyAccess(expression)
       ) {
-        claim(expression, false)
+        // A conditional CHILD whose arms are JSX keeps the arm it mounted: see `ArmKeyedConditional`.
+        const keyed = ts.isJsxAttribute(parent) ? null : armKeyedConditionalOf(file, expression, `__geaArm${arms}`)
+        if (keyed) {
+          arms += 1
+          claimed.push({
+            start: keyed.at,
+            end: keyed.at,
+            braced: false,
+            insert: `const ${keyed.arm.name}: { key: number; node: JSX.Element | null } = { key: -1, node: null }; `
+          })
+          claimed.push({ start: expression.getStart(file), end: expression.end, braced: false, arm: keyed.arm })
+        } else {
+          claim(expression, false)
+        }
         // Recursed into anyway when it contains JSX of its own -- a list whose
         // rows have their own reactive slots. See `claimedExpressionsOf`.
         if (containsJsx(expression)) ts.forEachChild(expression, visit)
@@ -555,6 +710,38 @@ const rewriteClaims = (
   while (index < claims.length && claims[index]!.start < to) {
     const claim = claims[index]!
     out += text.slice(cursor, claim.start)
+    if (claim.insert !== undefined) {
+      out += claim.insert
+      cursor = claim.start
+      index += 1
+      continue
+    }
+    if (claim.arm) {
+      const arm = claim.arm
+      // Each part rewritten on its own, in source order, so the slots nested inside an arm are still claimed.
+      const condition = rewriteClaims(text, claims, arm.condition[0], arm.condition[1], index + 1)
+      let next = condition.next
+      const part = (range: Range | null): string => {
+        if (!range) return 'null'
+        const rewritten = rewriteClaims(text, claims, range[0], range[1], next)
+        next = rewritten.next
+        return `(${rewritten.text})`
+      }
+      const whenTrue = part(arm.whenTrue)
+      const whenFalse = part(arm.whenFalse)
+      while (next < claims.length && claims[next]!.start < claim.end) next += 1
+      const cache = arm.name
+      const thunk =
+        `(() => { const __arm = (${condition.text}) ? 1 : 0; ` +
+        `if (${cache}.key !== __arm) { ${cache}.key = __arm; ${cache}.node = __arm === 1 ? ${whenTrue} : ${whenFalse}; } ` +
+        // Both arms JSX: the slot always holds a node, as the expression's own type said, so the thunk keeps
+        // returning a node rather than widening the slot to an optional one.
+        `return ${cache}.node${arm.whenTrue && arm.whenFalse ? '!' : ''}; })()`
+      out += claim.braced ? `{${thunk}}` : thunk
+      cursor = claim.end
+      index = next
+      continue
+    }
     const inner = rewriteClaims(text, claims, claim.start, claim.end, index + 1)
     // A local-`const` claim carries its own expression -- the initializer the
     // identifier stands for -- and nothing else can be claimed inside an
@@ -575,6 +762,10 @@ export const geaReactiveSlotTransform = ({ fileName, text }: PluginSourceFile): 
   if (claimed.length === 0) return null
   // Source order, which for a nested pair is the enclosing claim first -- the
   // order `rewriteClaims` walks in.
-  const claims = [...claimed].sort((left, right) => left.start - right.start || right.end - left.end)
+  // A zero-width insertion goes before a claim starting at the same offset: it is never inside one there.
+  const claims = [...claimed].sort(
+    (left, right) =>
+      left.start - right.start || Number(right.insert !== undefined) - Number(left.insert !== undefined) || right.end - left.end
+  )
   return rewriteClaims(text, claims, 0, text.length, 0).text
 }
