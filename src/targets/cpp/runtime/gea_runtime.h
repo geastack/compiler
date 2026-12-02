@@ -50058,6 +50058,13 @@ std::function<void()> reactiveOptionalNodeApply(Node& node, Thunk thunk, const P
     // Absent, and already absent: the anchor is what belongs in the slot, and
     // replacing it with a second anchor would churn a node per notification.
     if (!next && !*rendered) return;
+    // The node already in the slot, handed back: the conditional's arm did not
+    // change and its thunk kept what it built (`plugins/gea/reactive-slots.ts`'s
+    // `ArmKeyedConditional`). Replacing it with itself would tear down and
+    // re-insert the same subtree -- its scroll offsets, its rows -- for
+    // nothing. Compared by id while it is still mounted, so a freshly built
+    // node can never share it.
+    if (next && *rendered && next.id() == (*current).id()) return;
     const Node placed = next ? next : detail::createSlotAnchor<Node>();
     const Node previous = *current;
     node.insertBefore(placed, previous);
