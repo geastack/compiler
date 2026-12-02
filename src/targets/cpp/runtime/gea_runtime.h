@@ -48614,7 +48614,42 @@ void setTextNodeText(const Node& node, const std::string& text) {
 // Declared here, defined with `nodeSubscriptions` below: a delegated listener is
 // owned by the node it was written on exactly as a signal subscription is, and
 // `addNodeListener` is the first thing in this header that has one to hand over.
-inline void recordNodeSubscription(int nodeId, std::function<void()> release);
+/**
+ * One node release: a function pointer and the context it works on, not a
+ * `std::function`. `fn(context, true)` runs the release and frees the context;
+ * `fn(context, false)` frees it unrun (a retired program's subscriptions). Two
+ * words an entry, and a caller that already owns its state -- `subscribeSignal`'s
+ * binding -- records it with no allocation of its own.
+ */
+struct NodeRelease {
+  using Fn = void (*)(void*, bool);
+  Fn fn = nullptr;
+  void* context = nullptr;
+  explicit operator bool() const { return fn != nullptr; }
+  void run() const { fn(context, true); }
+  void drop() const { fn(context, false); }
+};
+
+/** A release that owns a heap copy of `release` and frees it whether it runs or not. */
+template <typename F>
+NodeRelease makeNodeRelease(F&& release) {
+  using Release = std::decay_t<F>;
+  return NodeRelease{
+    [](void* context, bool run) {
+      // Freed even when the release throws: the batch's captures are gone
+      // before the first error escapes.
+      std::unique_ptr<Release> owned(static_cast<Release*>(context));
+      if (run) (*owned)();
+    },
+    new Release(std::forward<F>(release))
+  };
+}
+
+inline void recordNodeSubscription(int nodeId, NodeRelease release);
+template <typename F, typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, NodeRelease>>>
+void recordNodeSubscription(int nodeId, F&& release) {
+  recordNodeSubscription(nodeId, makeNodeRelease(std::forward<F>(release)));
+}
 
 /**
  * A token that says whether the node an apply writes to is still the node the
@@ -49524,7 +49559,7 @@ namespace detail {
 struct NodeSubscription {
   int node;
   gea::Ref<bool> alive;
-  std::function<void()> release;
+  NodeRelease release;
   NodeSubscription* next = nullptr;
 };
 struct NodeSubscriptionTable {
@@ -49532,7 +49567,7 @@ struct NodeSubscriptionTable {
   NodeSubscription* tail = nullptr;
 };
 #else
-using NodeSubscriptionTable = std::unordered_map<int, std::vector<std::function<void()>>>;
+using NodeSubscriptionTable = std::unordered_map<int, std::vector<NodeRelease>>;
 #endif
 
 inline NodeSubscriptionTable& nodeSubscriptions() {
@@ -49549,11 +49584,11 @@ inline void appendNodeSubscription(NodeSubscription* entry) {
 }
 #endif
 
-inline void recordNodeSubscription(int nodeId, std::function<void()> release) {
+inline void recordNodeSubscription(int nodeId, NodeRelease release) {
 #if defined(GEA_RUNTIME_COMPACT_CODE) && GEA_RUNTIME_COMPACT_CODE
-  appendNodeSubscription(new NodeSubscription{nodeId, gea::Ref<bool>{}, std::move(release)});
+  appendNodeSubscription(new NodeSubscription{nodeId, gea::Ref<bool>{}, release});
 #else
-  nodeSubscriptions()[nodeId].push_back(std::move(release));
+  nodeSubscriptions()[nodeId].push_back(release);
 #endif
 }
 
@@ -49586,7 +49621,7 @@ inline void releaseNodeSubscriptions(int nodeId) {
     releasing = entry->next;
     if (entry->alive) *entry->alive = false;
     try {
-      if (entry->release) entry->release();
+      if (entry->release) entry->release.run();
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
@@ -49595,14 +49630,14 @@ inline void releaseNodeSubscriptions(int nodeId) {
 #else
   const auto found = owned.find(nodeId);
   if (found != owned.end()) {
-    std::vector<std::function<void()>> releasing;
+    std::vector<NodeRelease> releasing;
     releasing.swap(found->second);
     owned.erase(found);
     // No map/vector iterator survives user cleanup or capture destruction.
     // Reentrant registration for the same node owns a fresh list.
-    for (auto& release : releasing) {
+    for (const auto& release : releasing) {
       try {
-        release();
+        release.run();
       } catch (...) {
         if (!failure) failure = std::current_exception();
       }
@@ -49644,7 +49679,7 @@ gea::Ref<bool> nodeLiveToken(const Node& node) {
   for (NodeSubscription* entry = nodeSubscriptions().head; entry; entry = entry->next)
     if (entry->node == node.id() && entry->alive) return entry->alive;
   auto alive = gea::makeRef<bool>(true);
-  appendNodeSubscription(new NodeSubscription{node.id(), alive, std::function<void()>{}});
+  appendNodeSubscription(new NodeSubscription{node.id(), alive, NodeRelease{}});
   return alive;
 #else
   auto alive = gea::makeRef<bool>(true);
@@ -49745,7 +49780,7 @@ inline void clearMicrotasks() {
     NodeSubscription* next = entry->next;
     if (entry->alive) *entry->alive = false;
     try {
-      if (entry->release) entry->release();
+      if (entry->release) entry->release.run();
     } catch (...) {
     }
     delete entry;
@@ -49754,9 +49789,9 @@ inline void clearMicrotasks() {
 #else
   for (auto& [node, releases] : retiredSubscriptions) {
     (void)node;
-    for (auto& release : releases) {
+    for (const auto& release : releases) {
       try {
-        if (release) release();
+        if (release) release.run();
       } catch (...) {
       }
     }
@@ -49799,10 +49834,17 @@ extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   for (NodeSubscription* entry = retiredSubscriptions.head; entry;) {
     NodeSubscription* next = entry->next;
     if (entry->alive) *entry->alive = false;
+    if (entry->release) entry->release.drop();
     delete entry;
     entry = next;
   }
 #else
+  // Freed unrun, as the table's `std::function`s were when it was cleared.
+  for (auto& [node, releases] : retiredSubscriptions) {
+    (void)node;
+    for (const auto& release : releases)
+      if (release) release.drop();
+  }
   retiredSubscriptions.clear();
 #endif
   auto& state = gea::detail::cycleState();
@@ -50178,6 +50220,23 @@ std::function<void()> reactiveStyleApply(Node& node, const std::string& key, con
   };
 }
 
+namespace detail {
+/** One `subscribeSignal` registration: the apply, and the cell it is registered on. */
+template <typename CellOwner, typename Declaring, typename T>
+struct SignalBinding {
+  std::function<void()> apply;
+  CellOwner owner;
+  gea::embedded::ui::Signal<T> Declaring::*member;
+  static void run(void* self) { static_cast<SignalBinding*>(self)->apply(); }
+  /** The node release: unsubscribe and free, whether the release runs or is retired unrun. */
+  static void release(void* self, bool) {
+    auto* binding = static_cast<SignalBinding*>(self);
+    ((*binding->owner).*(binding->member)).unsubscribe(&SignalBinding::run, binding);
+    delete binding;
+  }
+};
+}  // namespace detail
+
 /**
  * Register one apply against one reactive field.
  *
@@ -50199,11 +50258,16 @@ void subscribeSignal(
 ) {
   if (!owner) return;
   const auto cellOwner = nativeSignalOwner(owner);
-  const std::size_t token = ((*cellOwner).*member).subscribe(std::move(apply));
-  // Captures the owner by SHARED POINTER, never a reference to the cell: the
-  // release runs when the node is removed, which may be after the store has
-  // stopped holding this element.
-  detail::recordNodeSubscription(node.id(), [cellOwner, member, token]() { ((*cellOwner).*member).unsubscribe(token); });
+  // The binding is the subscriber's context: the cell stores a function
+  // pointer and this pointer, and the node's release owns the binding. It holds
+  // the owner by SHARED POINTER, never a reference to the cell: the release
+  // runs when the node is removed, which may be after the store has stopped
+  // holding this element. The release is the binding too, so recording it
+  // allocates nothing of its own.
+  using Binding = detail::SignalBinding<std::decay_t<decltype(cellOwner)>, Declaring, T>;
+  auto* binding = new Binding{std::move(apply), cellOwner, member};
+  ((*cellOwner).*member).subscribe(&Binding::run, binding);
+  detail::recordNodeSubscription(node.id(), detail::NodeRelease{&Binding::release, binding});
 }
 
 #endif  /* GEA_HOST_DECLARED */
