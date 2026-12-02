@@ -2,6 +2,7 @@ import { noHostNamespaces } from '../../targets/cpp/host/host-members.js'
 import type { CompilerPlugin, PluginInstance, PluginOptions } from '../model.js'
 import { appleNativeTypes, writeAppleBridgeArtifacts } from './host.js'
 import {
+  appleBridgePreambles,
   appleHostConstructors,
   appleHostFunctions,
   appleHostFunctionsByDeclaration,
@@ -122,9 +123,10 @@ export const applePlugin: CompilerPlugin = {
       // platform's globals; a program that also names one is describing a
       // second host, and that host is the one that should answer for it.
       absentGlobals: new Set<string>(),
-      // Apple's declarations arrive through `nativeIncludes` -- one header per
-      // carrier -- rather than per spelling.
-      hostPreambles: new Map(),
+      // Apple's classes arrive through `nativeIncludes` -- one header per
+      // carrier. Its free functions have no carrier, so each spelling brings the
+      // same bridge header, and only in a build that writes the bridge.
+      hostPreambles: appleMetadataPath(options) === null ? new Map() : appleBridgePreambles(),
       nativeBases: appleNativeBases(),
       nativeIncludes: appleNativeIncludes(),
       nativeConstants: appleNativeConstants(),
