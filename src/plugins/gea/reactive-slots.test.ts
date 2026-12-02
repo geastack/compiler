@@ -35,10 +35,10 @@ function Body() {
 `)
   assertParses(out)
   assert.ok(out.includes('const __geaArm0: { key: number; node: JSX.Element | null } = { key: -1, node: null }; return <div>'), out)
-  assert.ok(out.includes('const __arm = (!store.loading && store.notes.length === 0) ? 1 : 0;'), out)
   assert.ok(
     out.includes(
-      'if (__geaArm0.key !== __arm) { __geaArm0.key = __arm; __geaArm0.node = __arm === 1 ? (<span>empty</span>) : (<List />); }'
+      'if (!store.loading && store.notes.length === 0) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<span>empty</span>); } } ' +
+        'else if (__geaArm0.key !== 0) { __geaArm0.key = 0; __geaArm0.node = (<List />); }'
     ),
     out
   )
@@ -59,9 +59,12 @@ function Body() {
 }
 `)
   assertParses(out)
-  assert.ok(out.includes('__geaArm0.node = __arm === 1 ? (<List />) : null;'), out)
-  assert.ok(out.includes('const __arm = (store.count > 0) ? 1 : 0;'), out)
-  assert.ok(out.includes('__geaArm1.node = __arm === 1 ? (<b>{title}</b>) : null;'), out)
+  assert.ok(out.includes('if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<List />); } }'), out)
+  assert.ok(out.includes('else if (__geaArm0.key !== 0) { __geaArm0.key = 0; __geaArm0.node = null; }'), out)
+  assert.ok(
+    out.includes('if (store.count > 0) { if (__geaArm1.key !== 1) { __geaArm1.key = 1; __geaArm1.node = (<b>{title}</b>); } }'),
+    out
+  )
   assert.ok(out.includes('return __geaArm1.node; })()'), out)
   // Both caches are declared before the statement the JSX is in, after the locals it reads.
   assert.ok(out.indexOf("const title = 'x'") < out.indexOf('const __geaArm0'), out)
@@ -76,7 +79,7 @@ function Body() {
   assertParses(out)
   assert.ok(out.includes(`class={(() => (store.loading ? 'dim' : 'on'))()}`), out)
   assert.ok(out.includes('{(() => (store.selected.toUpperCase()))()}'), out)
-  assert.ok(out.includes('__geaArm0.node = __arm === 1 ?'), out)
+  assert.ok(out.includes('if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<p class='), out)
 })
 
 // What must still rebuild when the arm stays: a component whose props read state only sees the new value
@@ -99,4 +102,33 @@ function Body() {
 }
 `)
   assert.ok(!out.includes('__geaArm'), out)
+})
+
+/** Semantic diagnostics of the rewritten file, typechecked strictly against a minimal JSX namespace. */
+const semanticErrorsOf = (text: string): string[] => {
+  const jsx =
+    'declare namespace JSX { interface Element { readonly __jsx: true } interface IntrinsicElements { [name: string]: unknown } }\n'
+  const source = ts.createSourceFile('app.tsx', jsx + text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const options: ts.CompilerOptions = { strict: true, noEmit: true, noLib: true, jsx: ts.JsxEmit.Preserve, types: [] }
+  const host = ts.createCompilerHost(options)
+  host.getSourceFile = (name) => (name === 'app.tsx' ? source : undefined)
+  host.fileExists = (name) => name === 'app.tsx'
+  const program = ts.createProgram(['app.tsx'], options, host)
+  return program.getSemanticDiagnostics(source).map((item) => ts.flattenDiagnosticMessageText(item.messageText, '\n'))
+}
+
+// Settings' app page: `target !== null ? <b>{target.label}</b> : null` stopped compiling ("'target' is possibly
+// 'null'") when the arm was built under a 0/1 flag computed from the test, which narrows nothing.
+test('an arm is built under its own condition, so a null test still narrows inside it', () => {
+  const source = `declare function moveTarget(): { label: string } | null
+declare const store: { count: number }
+function Page() {
+  const target = moveTarget()
+  return <div>{target !== null ? <b>{\`Move to \${target.label}\`}</b> : null}{store.count > 0 && <i>{target?.label}</i>}</div>
+}
+`
+  assert.deepEqual(semanticErrorsOf(source), [], 'the source itself must typecheck')
+  const out = rewrite(source)
+  assert.ok(out.includes('__geaArm0'), out)
+  assert.deepEqual(semanticErrorsOf(out), [], out)
 })

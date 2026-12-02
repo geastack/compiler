@@ -731,9 +731,11 @@ const rewriteClaims = (
       const whenFalse = part(arm.whenFalse)
       while (next < claims.length && claims[next]!.start < claim.end) next += 1
       const cache = arm.name
+      // Each arm is built under the condition itself, not under a flag computed from it: the rewritten file is
+      // typechecked, and `x !== null ? <b>{x.label}</b> : null` only narrows `x` inside a branch of that test.
       const thunk =
-        `(() => { const __arm = (${condition.text}) ? 1 : 0; ` +
-        `if (${cache}.key !== __arm) { ${cache}.key = __arm; ${cache}.node = __arm === 1 ? ${whenTrue} : ${whenFalse}; } ` +
+        `(() => { if (${condition.text}) { if (${cache}.key !== 1) { ${cache}.key = 1; ${cache}.node = ${whenTrue}; } } ` +
+        `else if (${cache}.key !== 0) { ${cache}.key = 0; ${cache}.node = ${whenFalse}; } ` +
         // Both arms JSX: the slot always holds a node, as the expression's own type said, so the thunk keeps
         // returning a node rather than widening the slot to an optional one.
         `return ${cache}.node${arm.whenTrue && arm.whenFalse ? '!' : ''}; })()`
