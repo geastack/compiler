@@ -194,6 +194,23 @@ export const appleHostFunctions = (): HostFunctionTable => {
 }
 
 /**
+ * The bridge header, keyed by every Apple free function's spelling: a unit that
+ * calls one (`showSavePanel`, `randomUUID`) is compiled against the bridge that
+ * defines it even when it holds no Apple object, which is the only way
+ * `nativeIncludes` would bring the header in. That matters for an app on the
+ * embedded renderer, whose single unit never includes `generated_support.hpp`.
+ */
+export const appleBridgePreambles = (): ReadonlyMap<string, readonly string[]> => {
+  const include = [`#include "${appleNativeBridgeHeader}"`]
+  const rows = new Map<string, readonly string[]>()
+  for (const emit of appleHostFunctions().values()) rows.set(emit, include)
+  for (const spellings of appleHostFunctionsByDeclaration().values()) {
+    for (const emit of spellings.values()) rows.set(emit, include)
+  }
+  return rows
+}
+
+/**
  * The free functions whose spelling depends on which declaration the program
  * read, keyed by the file that declaration lives in.
  *
