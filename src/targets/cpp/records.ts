@@ -3939,7 +3939,9 @@ const renderStructDefinition = (
     // A reactive field whose own carrier cannot be a cell gets the companion
     // revision cell instead -- see `cppReactiveRevisionFieldName`.
     if (reactive.cell !== null && celled.has(field.key) && !representationCanCell(field.value)) {
-      lines.push(`  ${reactive.cell}<double> ${cppReactiveRevisionFieldName(field.key)};`)
+      // `<void>`: a revision is only ever notified, never read, so it carries
+      // no value -- only its subscribers.
+      lines.push(`  ${reactive.cell}<void> ${cppReactiveRevisionFieldName(field.key)};`)
     }
   }
   if (tailFields.size > 0) {
