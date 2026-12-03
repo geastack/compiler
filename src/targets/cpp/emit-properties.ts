@@ -1250,9 +1250,13 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   // from the read to every use (`ctx.stableFieldReads`), so the read names
   // the member. Only the plain member load qualifies: a presence test or a
   // narrowing is a new value at each evaluation, and a scalar's copy is free.
+  // Nor a reactive cell: its member is the `Signal<T>`, not the value, and two
+  // such names compared (`a->title != b->title`) are an ambiguous overload.
+  const struct = fieldDeclaringStructOf(ctx.classes, operation.receiver.representation, fieldName)
   if (
     ctx.stableFieldReads.has(operation.result.id) &&
     operation.result.representation.kind !== 'scalar' &&
+    (struct === null || ctx.hosts.reactive.celled.get(struct)?.has(fieldName) !== true) &&
     read === plainFieldReadText(ctx, operation, fieldName)
   ) {
     defineValueAlias(ctx, operation.result, read)
