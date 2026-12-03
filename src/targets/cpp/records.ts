@@ -3587,9 +3587,16 @@ const reactiveFieldsByStruct = (
       const elementStruct = cppRecordStructName(element.shapeId)
       const renders = bound.get(elementStruct)
       if (renders === undefined) continue
-      const cellable =
-        fieldsByStruct.get(elementStruct)?.fields.filter((member) => renders.has(member.key) && representationCanCell(member.value)) ?? []
-      if (cellable.length > 0) byStruct.set(elementStruct, new Set(cellable.map((member) => member.key)))
+      //
+      // A bound member whose carrier cannot be a cell -- `slot.words`, an
+      // array a row maps over -- is owned too, and gets the companion revision
+      // cell the struct renderer gives every such member. Leaving it out made
+      // replacing ONE row's array tick the whole list's revision: every row
+      // rebuilt to deliver a change only that row's inner list reads. The
+      // companion is a member beside the field, not a change of its carrier,
+      // so it cannot break the struct's other readers.
+      const owns = fieldsByStruct.get(elementStruct)?.fields.filter((member) => renders.has(member.key)) ?? []
+      if (owns.length > 0) byStruct.set(elementStruct, new Set(owns.map((member) => member.key)))
     }
   }
   return byStruct
