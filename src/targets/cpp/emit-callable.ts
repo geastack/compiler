@@ -36,7 +36,7 @@ import {
   unboxedLoadText
 } from './emit-narrowing.js'
 import { SIBLING_CLASS_ARGUMENT } from '../../conversion/sibling-class.js'
-import { memberAccessOperator, reactiveRevisionText } from './emit-carrier-members.js'
+import { memberAccessOperator, reactiveRevisedFieldText, reactiveRevisionText } from './emit-carrier-members.js'
 import { frameHandleText, sharedGroupMemberText } from './emit-binding-reference.js'
 import { restPacks } from '../../conversion/record-view.js'
 import { abiOfCallee } from '../../projection/callee.js'
@@ -66,6 +66,7 @@ import {
   type CaptureAdmission,
   type CaptureSlot,
   type EmitContext,
+  type ReactiveRevisionOrigin,
   type UnionMethodArm,
   captureFieldText
 } from './emit-context.js'
@@ -1290,18 +1291,21 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
   if (prototypeCall !== null) {
     const expression = typeof prototypeCall === 'string' ? prototypeCall : prototypeCall.expression
     const resultStorage = typeof prototypeCall === 'string' ? undefined : prototypeCall.resultStorage
+    // A call that CHANGED a reactive array's contents ticks its revision cell,
+    // so a list rendered from it updates. `push`/`splice`/`sort` mutate;
+    // `slice`/`concat`/`map` build a new array and owe nothing.
+    const mutated = ctx.reactiveOrigins.get(operation.callee.value)
+    const member = ctx.prototypeMethodReads.get(operation.callee.value)?.member
+    const ticks = mutated !== undefined && member !== undefined && mutatingArrayMembers.has(member)
+    const change = ticks ? listChangeOf(ctx, mutated, member, operation.arguments) : null
+    if (change) lines.push(change.begin)
     if (!operation.result) lines.push(`${expression};`)
     else if (operation.result.representation.kind === 'void') {
       lines.push(`${expression};`)
       defineValueAlias(ctx, operation.result, '(void)0')
     } else lines.push(`${defineValue(ctx, operation.result, resultStorage)} = ${expression};`)
-    // A call that CHANGED a reactive array's contents ticks its revision cell,
-    // so a list rendered from it rebuilds. `push`/`splice`/`sort` mutate;
-    // `slice`/`concat`/`map` build a new array and owe nothing.
-    const mutated = ctx.reactiveOrigins.get(operation.callee.value)
-    const member = ctx.prototypeMethodReads.get(operation.callee.value)?.member
-    if (mutated !== undefined && member !== undefined && mutatingArrayMembers.has(member))
-      lines.push(`${reactiveRevisionText(ctx, mutated)}.notify();`)
+    if (change) lines.push(change.notify)
+    else if (ticks) lines.push(`${reactiveRevisionText(ctx, mutated)}.notify();`)
     return
   }
   if (emitUnionMethodCall(ctx, lines, operation)) return
@@ -3492,4 +3496,48 @@ export const emitAllocateConstructor = (ctx: EmitContext, lines: string[], opera
   const shared = genericStaticOwnerOf(ctx, operation.result.representation)
   const state = constructorStateText(operation.result.representation, name)
   if (shared !== null && state !== null) lines.push(`gea::shareConstructorStatics(${state}, ${cppStringLiteral(shared)});`)
+}
+
+const listChangeKinds: ReadonlyMap<string, string> = new Map([
+  ['push', 'Push'],
+  ['pop', 'Pop'],
+  ['shift', 'Shift'],
+  ['unshift', 'Unshift'],
+  ['splice', 'Splice']
+])
+
+/**
+ * The splice a mutating call on a reactive array performed, attached to its
+ * revision tick (`gea::runtime::array::notifyListChange`) so a list bound to
+ * the array adds or removes only the affected rows.
+ *
+ * `null` for a mutation that is not a splice at an index -- `sort`, `reverse`,
+ * `fill` move elements the list cannot follow -- and for a splice whose
+ * position is not a plain number; those tick without a change, which a list
+ * reads as "rebuild".
+ */
+const listChangeOf = (
+  ctx: EmitContext,
+  origin: ReactiveRevisionOrigin,
+  member: string,
+  args: readonly IrOperand[]
+): { readonly begin: string; readonly notify: string } | null => {
+  const kind = listChangeKinds.get(member)
+  if (kind === undefined) return null
+  const array = reactiveRevisedFieldText(ctx, origin)
+  const revision = reactiveRevisionText(ctx, origin)
+  let positions = ''
+  if (kind === 'Splice') {
+    const numeric = (operand: IrOperand | undefined): operand is IrOperand =>
+      operand !== undefined && operand.representation.kind === 'scalar' && operand.representation.domain === 'number'
+    const [start, deleteCount] = args
+    if (start !== undefined && !numeric(start)) return null
+    if (deleteCount !== undefined && !numeric(deleteCount)) return null
+    const count = Math.min(args.length, 2)
+    positions = `, static_cast<double>(${start ? operandText(ctx, start) : '0'}), static_cast<double>(${deleteCount ? operandText(ctx, deleteCount) : '0'}), ${count}`
+  }
+  return {
+    begin: `gea::runtime::array::beginListChange(${array});`,
+    notify: `gea::runtime::array::notifyListChange(${revision}, ${array}, gea::runtime::array::ListChangeKind::${kind}${positions});`
+  }
 }

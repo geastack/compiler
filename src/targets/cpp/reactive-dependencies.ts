@@ -1,7 +1,7 @@
 import type { DeclarationId, FunctionId, IrValueId, RegionId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
 import type { BindingPlacement } from '../../projection/bindings.js'
-import type { IrBody, IrOperand, IrOperation } from '../../ir/model.js'
+import type { AllocateCallableOperation, IrBody, IrOperand, IrOperation } from '../../ir/model.js'
 import { classMemberOf } from '../../projection/fields.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import { representationKey } from '../../representation/model.js'
@@ -28,10 +28,27 @@ import type { ReactiveCellPlan } from './host/host-members.js'
  *     receiver and the enclosing template's receiver are the same object, so
  *     the caller subscribes through its own.
  *
- * Any other receiver -- a parameter, a local, a field of a field -- is NOT
- * recorded. The caller has no expression for such an object, and inventing one
- * would subscribe the wrong instance; the slot keeps its once-only behaviour
- * and is a stated gap rather than a binding to the wrong owner.
+ * Two more shapes reach a component's own slots, because a function component
+ * is handed its state through a PROPS RECORD rather than reading it from a
+ * module-scope store:
+ *
+ *   - `path` -- an object reached from a binding through record fields:
+ *     `<Files store={recorder}/>` and, inside `Files`, `{props.store.listed}`.
+ *     The props record is built once per invocation and never written, so
+ *     `props.store` names the same object for as long as the nodes this
+ *     invocation built exist, and the frame that builds them can spell it.
+ *     Only RECORD steps are followed: a step through a class field could be
+ *     reassigned while the subscription still held the old owner.
+ *   - `parameter` -- the same, rooted at one of the body's own parameters
+ *     (`note(store)` reading `store.listed`). No frame can subscribe through
+ *     it as it stands; it exists to be re-pointed through the ARGUMENT a
+ *     caller passed (`note(props.store)`), exactly as a `receiver` source is
+ *     re-pointed through the receiver a caller passed.
+ *
+ * Any other receiver -- a local, a field of a class field -- is NOT recorded.
+ * The caller has no expression for such an object, and inventing one would
+ * subscribe the wrong instance; the slot keeps its once-only behaviour and is
+ * a stated gap rather than a binding to the wrong owner.
  *
  * TRANSITIVE through a call whose callee this IR closed (`CallOperation.
  * closedCallee`), and it has to be. A GETTER is spelled exactly like a field --
@@ -66,7 +83,141 @@ export interface ReactiveDependency {
    * cannot be a cell. See `records.ts`'s `cppReactiveRevisionFieldName`.
    */
   readonly revision: boolean
-  readonly source: { readonly kind: 'receiver' } | { readonly kind: 'binding'; readonly declaration: DeclarationId }
+  readonly source: ReactiveDependencySource
+}
+
+/** One record field on the way from a binding to the object that owns a cell. */
+export interface ReactiveOwnerStep {
+  /** The record struct the field is read from. */
+  readonly struct: string
+  readonly key: string
+  /** `true` when the record is held by shared pointer (`->`), `false` when by value (`.`). */
+  readonly arrow: boolean
+}
+
+export type ReactiveDependencySource =
+  | { readonly kind: 'receiver' }
+  | { readonly kind: 'binding'; readonly declaration: DeclarationId }
+  | { readonly kind: 'path'; readonly declaration: DeclarationId; readonly steps: readonly ReactiveOwnerStep[] }
+  | { readonly kind: 'parameter'; readonly ordinal: number; readonly steps: readonly ReactiveOwnerStep[] }
+
+const stepsToken = (steps: readonly ReactiveOwnerStep[]): string => steps.map((step) => `${step.struct}.${step.key}`).join('/')
+
+const sourceToken = (source: ReactiveDependencySource): string => {
+  switch (source.kind) {
+    case 'receiver':
+      return 'receiver'
+    case 'binding':
+      return `binding|${source.declaration}`
+    case 'path':
+      return `path|${source.declaration}|${stepsToken(source.steps)}`
+    case 'parameter':
+      return `parameter|${source.ordinal}|${stepsToken(source.steps)}`
+  }
+}
+
+/**
+ * What the census reads out of one body: its operations by result, and which
+ * of its cells are a parameter it was handed.
+ *
+ * A parameter's cell is seeded by one `binding-write` of the `parameter`
+ * operation itself (`emit-bindings.ts`'s `collectFormalCells` reads the same
+ * shape). Where nothing else in the program writes that cell, a read of it IS
+ * the argument the caller passed, so a dependency through it can be re-pointed
+ * through that argument. A cell written again is a different value from the
+ * argument, and stays an ordinary binding.
+ */
+interface BodyReading {
+  readonly byResult: ReadonlyMap<IrValueId, IrOperation>
+  readonly parameterCells: ReadonlyMap<DeclarationId, number>
+}
+
+const writeCountsOf = (bodies: readonly IrBody[]): ReadonlyMap<DeclarationId, number> => {
+  const counts = new Map<DeclarationId, number>()
+  for (const body of bodies) {
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        if (operation.kind === 'binding-write') counts.set(operation.declaration, (counts.get(operation.declaration) ?? 0) + 1)
+      }
+    }
+  }
+  return counts
+}
+
+const readingOf = (body: IrBody, writeCounts: ReadonlyMap<DeclarationId, number>): BodyReading => {
+  const byResult = operationsByResult(body)
+  const parameterCells = new Map<DeclarationId, number>()
+  for (const block of body.blocks.values()) {
+    for (const operation of block.operations) {
+      if (operation.kind !== 'binding-write' || writeCounts.get(operation.declaration) !== 1) continue
+      const seed = byResult.get(operation.value.value)
+      if (seed?.kind === 'parameter') parameterCells.set(operation.declaration, seed.ordinal)
+    }
+  }
+  return { byResult, parameterCells }
+}
+
+/**
+ * The owner of the object `value` holds, as a source a caller can re-point or a
+ * frame can name, or `null` when it is none of the recorded shapes.
+ *
+ * A record step is followed only when the field is a plain member: a celled
+ * record field is a `Signal`, not the object, and naming it as an owner would
+ * hand `subscribeSignal` the wrong type.
+ */
+const ownerSourceOf = (
+  value: IrValueId,
+  reading: BodyReading,
+  reactive: ReactiveCellPlan,
+  seen: Set<IrValueId> = new Set()
+): ReactiveDependencySource | null => {
+  if (seen.has(value)) return null
+  seen.add(value)
+  const byResult = reading.byResult
+  const operation = byResult.get(value)
+  if (!operation) return null
+  switch (operation.kind) {
+    case 'receiver':
+      return { kind: 'receiver' }
+    case 'binding-read': {
+      const ordinal = reading.parameterCells.get(operation.declaration)
+      return ordinal === undefined ? { kind: 'binding', declaration: operation.declaration } : { kind: 'parameter', ordinal, steps: [] }
+    }
+    case 'parameter':
+      return { kind: 'parameter', ordinal: operation.ordinal, steps: [] }
+    case 'convert':
+      return ownerSourceOf(operation.source.value, reading, reactive, seen)
+    case 'get': {
+      const holder = operation.receiver.representation
+      if (holder.kind !== 'record' && holder.kind !== 'native-record-ref') return null
+      const struct = structNameOfReceiver(holder)
+      const keyOperation = byResult.get(operation.key.value)
+      if (struct === null || !keyOperation || keyOperation.kind !== 'constant') return null
+      const key = keyOperation.text
+      if (reactive.celled.get(struct)?.has(key) === true) return null
+      const base = ownerSourceOf(operation.receiver.value, reading, reactive, seen)
+      if (base === null || base.kind === 'receiver') return null
+      const step: ReactiveOwnerStep = { struct, key, arrow: holder.ownership === 'shared-refcount' }
+      if (base.kind === 'binding') return { kind: 'path', declaration: base.declaration, steps: [step] }
+      return { ...base, steps: [...base.steps, step] }
+    }
+    default:
+      return null
+  }
+}
+
+/** `source` with `steps` appended after whatever path it already names. */
+const extendedBy = (source: ReactiveDependencySource, steps: readonly ReactiveOwnerStep[]): ReactiveDependencySource | null => {
+  if (steps.length === 0) return source
+  switch (source.kind) {
+    case 'receiver':
+      return null
+    case 'binding':
+      return { kind: 'path', declaration: source.declaration, steps }
+    case 'path':
+    case 'parameter':
+      return { ...source, steps: [...source.steps, ...steps] }
+  }
 }
 
 const operationsByResult = (body: IrBody): ReadonlyMap<IrValueId, IrOperation> => {
@@ -128,10 +279,11 @@ interface FoundDependency {
 
 const dependenciesOfBody = (
   body: IrBody,
+  reading: BodyReading,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   reactive: ReactiveCellPlan
 ): readonly FoundDependency[] => {
-  const byResult = operationsByResult(body)
+  const byResult = reading.byResult
   const influenced = branchInfluencedValues(body)
   const found: FoundDependency[] = []
   const at = new Map<string, number>()
@@ -150,16 +302,10 @@ const dependenciesOfBody = (
       if (declaring === null) continue
       const revision = reactive.revisions.get(declaring)?.has(key) === true
       if (!revision && reactive.celled.get(declaring)?.has(key) !== true) continue
-      const receiverOperation = byResult.get(operation.receiver.value)
-      const source =
-        receiverOperation?.kind === 'binding-read'
-          ? ({ kind: 'binding', declaration: receiverOperation.declaration } as const)
-          : receiverOperation?.kind === 'receiver'
-            ? ({ kind: 'receiver' } as const)
-            : null
+      const source = ownerSourceOf(operation.receiver.value, reading, reactive)
       if (!source) continue
       const structural = influenced.has(operation.result.id)
-      const token = `${declaring}|${key}|${source.kind}|${source.kind === 'binding' ? source.declaration : ''}`
+      const token = `${declaring}|${key}|${sourceToken(source)}`
       const existing = at.get(token)
       if (existing !== undefined) {
         // The same field read twice: structural if EITHER read is. One read
@@ -174,8 +320,7 @@ const dependenciesOfBody = (
   return found
 }
 
-const tokenOf = (dependency: ReactiveDependency): string =>
-  `${dependency.struct}|${dependency.key}|${dependency.source.kind}|${dependency.source.kind === 'binding' ? dependency.source.declaration : ''}`
+const tokenOf = (dependency: ReactiveDependency): string => `${dependency.struct}|${dependency.key}|${sourceToken(dependency.source)}`
 
 /**
  * One callee dependency as the CALLER owns it, or `null` when the caller has no
@@ -184,23 +329,41 @@ const tokenOf = (dependency: ReactiveDependency): string =>
  * A `binding` source survives unchanged: it names a module-scope cell by a
  * global C++ name, and that name is the same one in every frame. A `receiver`
  * source is the callee's `this`, which the caller knows only as whatever it
- * passed -- so it is re-pointed through that operand under the SAME two shapes
+ * passed -- so it is re-pointed through that operand under the SAME shapes
  * `dependenciesOfBody` accepts for a read of its own, and refused otherwise.
+ * A `parameter` source is re-pointed the same way through the ARGUMENT at its
+ * ordinal, which is how `{note(props.store)}` comes to subscribe `listed`
+ * through `props.store` when only `note`'s body reads it. A `path` source is a
+ * binding with steps, and survives exactly when its binding would.
  */
-const throughReceiver = (
+const throughCall = (
   dependency: ReactiveDependency,
-  receiver: IrOperand | null,
-  byResult: ReadonlyMap<IrValueId, IrOperation>,
+  call: CallEdge,
+  reading: BodyReading,
+  reactive: ReactiveCellPlan,
   nameable: (declaration: DeclarationId) => boolean
 ): ReactiveDependency | null => {
-  if (dependency.source.kind === 'binding') return nameable(dependency.source.declaration) ? dependency : null
-  if (!receiver) return null
-  const receiverOperation = byResult.get(receiver.value)
-  if (receiverOperation?.kind === 'binding-read' && nameable(receiverOperation.declaration)) {
-    return { ...dependency, source: { kind: 'binding', declaration: receiverOperation.declaration } }
+  const source = dependency.source
+  const admitted = (carried: ReactiveDependencySource | null): ReactiveDependency | null => {
+    if (carried === null) return null
+    if ((carried.kind === 'binding' || carried.kind === 'path') && !nameable(carried.declaration)) return null
+    return { ...dependency, source: carried }
   }
-  if (receiverOperation?.kind === 'receiver') return { ...dependency, source: { kind: 'receiver' } }
-  return null
+  switch (source.kind) {
+    case 'binding':
+    case 'path':
+      return admitted(source)
+    case 'receiver': {
+      if (!call.receiver) return null
+      return admitted(ownerSourceOf(call.receiver.value, reading, reactive))
+    }
+    case 'parameter': {
+      const argument = call.arguments[source.ordinal]
+      if (!argument) return null
+      const base = ownerSourceOf(argument.value, reading, reactive)
+      return admitted(base === null ? null : extendedBy(base, source.steps))
+    }
+  }
 }
 
 /**
@@ -220,6 +383,30 @@ const receiverEdgesOf = (body: IrBody, classes: ReadonlyMap<DeclarationId, Class
   const edges: CallEdge[] = []
   const byResult = operationsByResult(body)
   const influenced = branchInfluencedValues(body)
+  // Which values are stored into a field of a record handed to a call -- a
+  // component's props record -- and which field: a lifted prop. A record that
+  // is not an argument (a `style={{...}}` object) is no props record.
+  const unconverted = (value: IrValueId): IrValueId => {
+    for (let source = byResult.get(value); source?.kind === 'convert'; source = byResult.get(value)) value = source.source.value
+    return value
+  }
+  const handed = new Set<IrValueId>()
+  for (const block of body.blocks.values()) {
+    for (const operation of block.operations) {
+      if (operation.kind === 'call') for (const argument of operation.arguments) handed.add(unconverted(argument.value))
+    }
+  }
+  const storedAs = new Map<IrValueId, { readonly struct: string; readonly key: string }>()
+  for (const block of body.blocks.values()) {
+    for (const operation of block.operations) {
+      if (operation.kind !== 'allocate-record' || !handed.has(operation.result.id)) continue
+      const struct = structNameOfReceiver(operation.result.representation)
+      if (struct === null) continue
+      for (const field of operation.fields) {
+        storedAs.set(unconverted(field.value.value), { struct, key: field.key })
+      }
+    }
+  }
   for (const block of body.blocks.values()) {
     for (const operation of block.operations) {
       if (operation.kind === 'call') {
@@ -228,8 +415,10 @@ const receiverEdgesOf = (body: IrBody, classes: ReadonlyMap<DeclarationId, Class
           edges.push({
             callee: closed.functionId,
             receiver: operation.receiver,
+            arguments: operation.arguments,
             selectsBranch: operation.result !== null && influenced.has(operation.result.id),
-            lifted: byResult.get(operation.callee.value)?.kind === 'allocate-callable'
+            lifted: byResult.get(operation.callee.value)?.kind === 'allocate-callable',
+            prop: operation.result === null ? null : (storedAs.get(operation.result.id) ?? null)
           })
         continue
       }
@@ -243,7 +432,9 @@ const receiverEdgesOf = (body: IrBody, classes: ReadonlyMap<DeclarationId, Class
       edges.push({
         callee: site.accessor.getter,
         receiver: operation.receiver,
+        arguments: [],
         lifted: false,
+        prop: null,
         selectsBranch: influenced.has(operation.result.id)
       })
     }
@@ -293,6 +484,14 @@ export interface ReactiveDependencyCensus {
   readonly node: ReadonlyMap<FunctionId | RegionId, readonly ReactiveDependency[]>
   /** The bodies that are nothing but a read of one cell -- see `projectionOfBody`. */
   readonly projections: ReadonlyMap<FunctionId | RegionId, ReactiveDependency>
+  /** The bodies that are nothing but one array field mapped by one row function -- see `listOfBody`. */
+  readonly lists: ReadonlyMap<FunctionId | RegionId, ReactiveList>
+}
+
+/** A list slot over one reactive array field: the field's revision dependency and the row function. */
+export interface ReactiveList {
+  readonly dependency: ReactiveDependency
+  readonly row: AllocateCallableOperation
 }
 
 const isNumberScalar = (operand: IrOperand): boolean =>
@@ -345,10 +544,62 @@ const projectionOfBody = (body: IrBody, found: readonly FoundDependency[]): Reac
   return returned === read.result.id ? dependency : null
 }
 
+/**
+ * The array field this body maps, and the function it maps it with, when that
+ * is ALL the body does: `{live.turns.map(turn => <Row/>)}`.
+ *
+ * Such a list can follow the array itself. A push or a splice on the field
+ * says which elements it added and removed (`notifyListChange` in the
+ * runtime), so the slot creates rows for exactly those and leaves every other
+ * row standing; it needs the field to read the elements from and the row
+ * function to build each one, which is what this hands the emitter.
+ *
+ * The shape is strict, like `projectionOfBody`'s: one block; the field read is
+ * the body's only dependency; the map's receiver is that read; its one
+ * argument is a callable the body allocates. Anything else -- a sorted or
+ * filtered copy, a second dependency -- is a derived list with no mutation of
+ * its own to follow, and stays a rebuild.
+ */
+const listOfBody = (
+  body: IrBody,
+  found: readonly FoundDependency[],
+  classes: ReadonlyMap<DeclarationId, ClassLayout>
+): ReactiveList | null => {
+  if (body.blocks.size !== 1 || found.length !== 1) return null
+  const dependency = found[0]!.dependency
+  if (!dependency.revision) return null
+  const block = [...body.blocks.values()][0]!
+  const terminator = block.terminator
+  if (terminator.kind !== 'return' || terminator.value === null) return null
+  const byResult = operationsByResult(body)
+  const through = (value: IrValueId): IrOperation | undefined => {
+    let operation = byResult.get(value)
+    while (operation?.kind === 'convert') operation = byResult.get(operation.source.value)
+    return operation
+  }
+  const constantText = (value: IrValueId): string | null => {
+    const operation = byResult.get(value)
+    return operation?.kind === 'constant' ? operation.text : null
+  }
+  const call = through(terminator.value.value)
+  if (call?.kind !== 'call' || call.arguments.length !== 1) return null
+  const method = byResult.get(call.callee.value)
+  if (method?.kind !== 'get' || constantText(method.key.value) !== 'map') return null
+  if (method.receiver.representation.kind !== 'array-object') return null
+  const field = through(method.receiver.value)
+  if (field?.kind !== 'get' || constantText(field.key.value) !== dependency.key) return null
+  if (fieldDeclaringStructOf(classes, field.receiver.representation, dependency.key) !== dependency.struct) return null
+  const row = byResult.get(call.arguments[0]!.value)
+  if (row?.kind !== 'allocate-callable') return null
+  return { dependency, row }
+}
+
 /** One (callee, receiver) edge, as `receiverEdgesOf` reports it. */
 type CallEdge = {
   readonly callee: FunctionId
   readonly receiver: IrOperand | null
+  /** The evaluated arguments, by position; a `parameter` source is re-pointed through the one at its ordinal. */
+  readonly arguments: readonly IrOperand[]
   /** A computed predicate can select this body's branch without branching in its own body. */
   readonly selectsBranch: boolean
   /**
@@ -365,6 +616,16 @@ type CallEdge = {
    * up made one footswitch tap rebuild the whole app.
    */
   readonly lifted: boolean
+  /**
+   * The component props record field this lifted call's result is stored
+   * into, when it is one -- `<Row picked={store.picked}/>` with the attribute
+   * lifted on its own. Such a prop reaches the component through the props
+   * record's cell when that field is held (`componentPropsRefresh` in
+   * `emit-jsx.ts`), and only then is excluding the edge from the node census
+   * sound: a prop whose field is NOT held still has no way to arrive except
+   * the invocation running again, so its reads stay on the node.
+   */
+  readonly prop: { readonly struct: string; readonly key: string } | null
 }
 
 /**
@@ -378,10 +639,11 @@ type CallEdge = {
 const closeOverCalls = (
   seed: ReadonlyMap<FunctionId | RegionId, readonly ReactiveDependency[]>,
   calls: ReadonlyMap<FunctionId | RegionId, readonly CallEdge[]>,
-  results: ReadonlyMap<FunctionId | RegionId, ReadonlyMap<IrValueId, IrOperation>>,
+  results: ReadonlyMap<FunctionId | RegionId, BodyReading>,
   callers: ReadonlyMap<FunctionId, ReadonlySet<FunctionId | RegionId>>,
   admits: (edge: CallEdge) => boolean,
-  nameable: (owner: FunctionId | RegionId, declaration: DeclarationId) => boolean
+  nameable: (owner: FunctionId | RegionId, declaration: DeclarationId) => boolean,
+  reactive: ReactiveCellPlan
 ): ReadonlyMap<FunctionId | RegionId, readonly ReactiveDependency[]> => {
   const grown = new Map<FunctionId | RegionId, ReactiveDependency[]>()
   const tokens = new Map<FunctionId | RegionId, Set<string>>()
@@ -398,13 +660,13 @@ const closeOverCalls = (
     for (const caller of callers.get(callee as FunctionId) ?? []) {
       const own = grown.get(caller)
       const seen = tokens.get(caller)
-      const byResult = results.get(caller)
-      if (!own || !seen || !byResult) continue
+      const reading = results.get(caller)
+      if (!own || !seen || !reading) continue
       let grew = false
       for (const call of calls.get(caller) ?? []) {
         if (call.callee !== callee || !admits(call)) continue
         for (const dependency of calleeDependencies) {
-          const carried = throughReceiver(dependency, call.receiver, byResult, (declaration) => nameable(caller, declaration))
+          const carried = throughCall(dependency, call, reading, reactive, (declaration) => nameable(caller, declaration))
           if (!carried) continue
           const token = tokenOf(carried)
           if (seen.has(token)) continue
@@ -427,7 +689,12 @@ export const reactiveDependenciesOfBodies = (
 ): ReactiveDependencyCensus => {
   const empty = new Map<FunctionId | RegionId, readonly ReactiveDependency[]>()
   if (reactive.cell === null || (reactive.celled.size === 0 && reactive.revisions.size === 0))
-    return { all: empty, node: empty, projections: new Map<FunctionId | RegionId, ReactiveDependency>() }
+    return {
+      all: empty,
+      node: empty,
+      projections: new Map<FunctionId | RegionId, ReactiveDependency>(),
+      lists: new Map<FunctionId | RegionId, ReactiveList>()
+    }
 
   const captures = new Map<FunctionId | RegionId, Set<DeclarationId>>()
   for (const body of bodies) {
@@ -444,15 +711,20 @@ export const reactiveDependenciesOfBodies = (
   }
   const direct = new Map<FunctionId | RegionId, readonly ReactiveDependency[]>()
   const projections = new Map<FunctionId | RegionId, ReactiveDependency>()
+  const lists = new Map<FunctionId | RegionId, ReactiveList>()
   const directStructural = new Map<FunctionId | RegionId, readonly ReactiveDependency[]>()
   const calls = new Map<FunctionId | RegionId, readonly CallEdge[]>()
-  const results = new Map<FunctionId | RegionId, ReadonlyMap<IrValueId, IrOperation>>()
+  const results = new Map<FunctionId | RegionId, BodyReading>()
+  const writeCounts = writeCountsOf(bodies)
   const callers = new Map<FunctionId, Set<FunctionId | RegionId>>()
   for (const body of bodies) {
     const owner = body.sourceOwner
-    const found = dependenciesOfBody(body, classes, reactive)
+    const reading = readingOf(body, writeCounts)
+    const found = dependenciesOfBody(body, reading, classes, reactive)
     const projection = projectionOfBody(body, found)
     if (projection) projections.set(owner, projection)
+    const list = listOfBody(body, found, classes)
+    if (list) lists.set(owner, list)
     direct.set(
       owner,
       found.map((entry) => entry.dependency)
@@ -461,7 +733,7 @@ export const reactiveDependenciesOfBodies = (
       owner,
       found.filter((entry) => entry.structural).map((entry) => entry.dependency)
     )
-    results.set(owner, operationsByResult(body))
+    results.set(owner, reading)
     const bodyCalls = receiverEdgesOf(body, classes)
     calls.set(owner, bodyCalls)
     for (const call of bodyCalls) {
@@ -472,7 +744,7 @@ export const reactiveDependenciesOfBodies = (
   }
 
   const bound = (edge: CallEdge): boolean => !edge.lifted
-  const all = closeOverCalls(direct, calls, results, callers, () => true, nameable)
+  const all = closeOverCalls(direct, calls, results, callers, () => true, nameable, reactive)
   // `get speaking() { return this.phase === 'speaking' }` has no branch of
   // its own. When its result selects a subtree here, its reads are structural
   // in THIS body. Seed them before closing over calls so outer components
@@ -480,11 +752,11 @@ export const reactiveDependenciesOfBodies = (
   for (const [owner, edges] of calls) {
     const merged = [...(directStructural.get(owner) ?? [])]
     const seen = new Set(merged.map(tokenOf))
-    const byResult = results.get(owner)!
+    const reading = results.get(owner)!
     for (const edge of edges) {
       if (!edge.selectsBranch) continue
       for (const dependency of all.get(edge.callee) ?? []) {
-        const carried = throughReceiver(dependency, edge.receiver, byResult, (declaration) => nameable(owner, declaration))
+        const carried = throughCall(dependency, edge, reading, reactive, (declaration) => nameable(owner, declaration))
         if (!carried || seen.has(tokenOf(carried))) continue
         seen.add(tokenOf(carried))
         merged.push(carried)
@@ -492,7 +764,7 @@ export const reactiveDependenciesOfBodies = (
     }
     directStructural.set(owner, merged)
   }
-  const structural = closeOverCalls(directStructural, calls, results, callers, bound, nameable)
+  const structural = closeOverCalls(directStructural, calls, results, callers, bound, nameable, reactive)
 
   // The node census: this body's own reads, plus only what its callees BRANCH
   // on. Assembled here rather than by a third closure because it is not a
@@ -506,12 +778,26 @@ export const reactiveDependenciesOfBodies = (
       seen.add(tokenOf(dependency))
       merged.push(dependency)
     }
-    const byResult = results.get(owner)
-    if (!byResult) continue
+    const reading = results.get(owner)
+    if (!reading) continue
     for (const call of calls.get(owner) ?? []) {
+      // A lifted prop whose field the props record does not hold still
+      // arrives only by the invocation running again: everything it reads
+      // stays on this node. A held one arrives through its cell instead.
+      const held = (prop: { readonly struct: string; readonly key: string }): boolean =>
+        reactive.celled.get(prop.struct)?.has(prop.key) === true || reactive.revisions.get(prop.struct)?.has(prop.key) === true
+      if (call.lifted && call.prop !== null && !held(call.prop)) {
+        for (const dependency of all.get(call.callee) ?? []) {
+          const carried = throughCall(dependency, call, reading, reactive, (declaration) => nameable(owner, declaration))
+          if (!carried || seen.has(tokenOf(carried))) continue
+          seen.add(tokenOf(carried))
+          merged.push(carried)
+        }
+        continue
+      }
       if (!bound(call)) continue
       for (const dependency of structural.get(call.callee) ?? []) {
-        const carried = throughReceiver(dependency, call.receiver, byResult, (declaration) => nameable(owner, declaration))
+        const carried = throughCall(dependency, call, reading, reactive, (declaration) => nameable(owner, declaration))
         if (!carried) continue
         const token = tokenOf(carried)
         if (seen.has(token)) continue
@@ -526,7 +812,7 @@ export const reactiveDependenciesOfBodies = (
   for (const [owner, dependencies] of all) {
     if (dependencies.length > 0) allByOwner.set(owner, dependencies)
   }
-  return { all: allByOwner, node, projections }
+  return { all: allByOwner, node, projections, lists }
 }
 
 /**
@@ -561,12 +847,32 @@ export interface ReactiveRecordBindings {
   readonly bound: ReadonlyMap<string, ReadonlySet<string>>
   readonly element: ReadonlyMap<string, ReadonlySet<string>>
   readonly revision: ReadonlyMap<string, ReadonlySet<string>>
+  /**
+   * The PROPS record fields a component binds whose value its caller computes
+   * reactively -- `<Files confirming={dash.confirming}/>`, with `Files`
+   * rendering `props.confirming`. The record copies the value once, so the
+   * callee has nothing to subscribe to and the caller nothing to write into.
+   * Celling the field gives both a target: the caller re-evaluates the prop
+   * into the cell when its own inputs move (`emit-jsx.ts`'s
+   * `componentPropsRefresh`), and the callee's slots bind the cell like any
+   * other -- so one prop changing updates the nodes that read it, and the
+   * invocation is never re-run to deliver it.
+   */
+  readonly props: ReadonlyMap<string, ReadonlySet<string>>
+}
+
+/** Whether `value` is the call of a callable this body allocated -- the shape a lifted JSX slot or prop has. */
+export const isLiftedThunkCall = (value: IrValueId, byResult: ReadonlyMap<IrValueId, IrOperation>): boolean => {
+  let operation = byResult.get(value)
+  while (operation?.kind === 'convert') operation = byResult.get(operation.source.value)
+  return operation?.kind === 'call' && byResult.get(operation.callee.value)?.kind === 'allocate-callable'
 }
 
 export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): ReactiveRecordBindings => {
   const bound = new Map<string, Set<string>>()
   const element = new Map<string, Set<string>>()
   const revision = new Map<string, Set<string>>()
+  const props = new Map<string, Set<string>>()
   const thunks = new Set<FunctionId | RegionId>()
 
   const indexedReceiver = (value: IrValueId, byResult: ReadonlyMap<IrValueId, IrOperation>, seen = new Set<IrValueId>()): boolean => {
@@ -757,6 +1063,14 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
             if (rendered === undefined) continue
             for (const field of record.fields) {
               const token = `${field.value.value}`
+              if (rendered.has(field.key) && isLiftedThunkCall(field.value.value, byResult) && struct !== null) {
+                const keys = props.get(struct) ?? new Set<string>()
+                if (!keys.has(field.key)) {
+                  keys.add(field.key)
+                  props.set(struct, keys)
+                  grew = true
+                }
+              }
               if (!rendered.has(field.key) || traced.has(token)) continue
               traced.add(token)
               queue.push(field.value.value)
@@ -771,5 +1085,5 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     sweep(propThunks, propSwept, revision)
     if (!grew) break
   }
-  return { bound, element, revision }
+  return { bound, element, revision, props }
 }
