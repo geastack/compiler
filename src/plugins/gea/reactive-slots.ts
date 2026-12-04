@@ -617,15 +617,19 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       // asymmetry is the difference between a claim that binds something and
       // one that only hides a dependency. A child of a component element is
       // built in THIS frame and handed over, so a slot inside it is an
-      // ordinary slot of this frame's own tree and binds normally. An
-      // attribute is not: nothing binds it, the outer thunk re-evaluates it
-      // whole -- and wrapping it in a thunk of its own would move the field
-      // read into a body the outer thunk merely CALLS, which
-      // `reactive-dependencies.ts` deliberately does not look through. The
-      // outer thunk would then subscribe to strictly fewer fields than it
-      // reads. `<LapRow value={s.lap1} active={s.lapCount >= 1}/>` is exactly
-      // that: `lapCount` would vanish from the row's dependency set.
-      if (ts.isJsxElement(node)) for (const child of node.children) visit(child)
+      // ordinary slot of this frame's own tree and binds normally.
+      //
+      // Its ATTRIBUTES are claimed one by one as well. Each becomes a thunk of
+      // its own, so the props record field it fills can be held in a cell the
+      // caller re-evaluates it into (`ReactiveRecordBindings.props`,
+      // `componentPropsRefresh`): `<LapRow active={s.lapCount >= 1}/>` then
+      // updates the one node of the row that reads `active`, rather than
+      // building the row again. The node census leaves such a prop off the
+      // element's own claim only when its field IS held; a prop the component
+      // does not bind still re-runs the invocation (`CallEdge.prop`), so the
+      // element claim stays as the fallback for exactly those.
+      openingOf(node).attributes.properties.forEach(visit)
+      if (ts.isJsxElement(node)) node.children.forEach(visit)
       return
     }
     if (ts.isJsxExpression(node) && node.expression && !node.dotDotDotToken) {

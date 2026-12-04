@@ -41032,6 +41032,116 @@ auto map(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
   return mapped;
 }
 
+/**
+ * What a mutating call did to a reactive array, carried alongside its revision
+ * tick.
+ *
+ * The revision is a `Signal<void>`: it says "this array changed" and nothing
+ * else, so a list bound to it could only rebuild every row. A push or a splice
+ * already knows exactly which elements it added and removed; this is that
+ * knowledge, set for the duration of the notification so a list subscriber
+ * (`gea::jsx::reactiveArrayListApply`) can add or take down only those rows.
+ * Any tick without one -- a whole-field assignment, an element store, a sort --
+ * is a reset, which is the truth: the subscriber cannot know what moved.
+ *
+ * Every change is spelled as one splice -- `start`, `removed`, `inserted` --
+ * since push, pop, shift and unshift are all splices at an end.
+ */
+struct ListChange {
+  const void* array = nullptr;
+  std::size_t start = 0;
+  std::size_t removed = 0;
+  std::size_t inserted = 0;
+};
+
+enum class ListChangeKind { Push, Pop, Shift, Unshift, Splice };
+
+// Not in a nested `detail`: one here would shadow `gea::detail` for every
+// unqualified `detail::` lookup in this namespace.
+struct ListChangeState {
+  ListChange current;
+  const void* beginArray = nullptr;
+  std::size_t lengthBefore = 0;
+};
+inline ListChangeState& listChangeState() {
+  static ListChangeState state;
+  return state;
+}
+
+/** The change being notified right now, or one with a null `array` outside a notification. */
+inline const ListChange& pendingListChange() { return listChangeState().current; }
+
+/** Before a mutating call: the length the change is measured against. */
+template <typename E>
+void beginListChange(const gea::Ref<ArrayObject<E>>& array) {
+  auto& state = listChangeState();
+  state.beginArray = array ? array->identity() : nullptr;
+  state.lengthBefore = array ? array->size() : 0;
+}
+
+/**
+ * After the call: describe it, tick the revision with it attached, detach it.
+ *
+ * `start`/`deleteCount` are the splice's own arguments, normalized the way
+ * `Array.prototype.splice` normalizes them against the length before the call;
+ * `argumentCount` distinguishes `splice()` (removes nothing) from `splice(i)`
+ * (removes the rest). The previous change is restored afterwards, so a
+ * mutation made by a subscriber while this one is being delivered does not
+ * erase the outer one.
+ */
+template <typename Revision, typename E>
+void notifyListChange(
+  Revision& revision,
+  const gea::Ref<ArrayObject<E>>& array,
+  ListChangeKind kind,
+  double startArgument = 0,
+  double deleteArgument = 0,
+  std::size_t argumentCount = 0
+) {
+  auto& state = listChangeState();
+  const ListChange outer = state.current;
+  ListChange change;
+  const void* identity = array ? array->identity() : nullptr;
+  if (identity != nullptr && identity == state.beginArray) {
+    const std::size_t before = state.lengthBefore;
+    const std::size_t after = array->size();
+    change.array = identity;
+    switch (kind) {
+      case ListChangeKind::Push:
+        change.start = before;
+        change.inserted = after > before ? after - before : 0;
+        break;
+      case ListChangeKind::Unshift:
+        change.inserted = after > before ? after - before : 0;
+        break;
+      case ListChangeKind::Pop:
+        change.removed = before > after ? before - after : 0;
+        change.start = after;
+        break;
+      case ListChangeKind::Shift:
+        change.removed = before > after ? before - after : 0;
+        break;
+      case ListChangeKind::Splice: {
+        const double length = static_cast<double>(before);
+        double start = argumentCount == 0 || std::isnan(startArgument) ? 0 : std::trunc(startArgument);
+        start = start < 0 ? std::max(length + start, 0.0) : std::min(start, length);
+        double removed = 0;
+        if (argumentCount == 1) removed = length - start;
+        else if (argumentCount >= 2) removed = std::isnan(deleteArgument) ? 0 : std::min(std::max(std::trunc(deleteArgument), 0.0), length - start);
+        change.start = static_cast<std::size_t>(start);
+        change.removed = static_cast<std::size_t>(removed);
+        const std::size_t kept = before - change.removed;
+        change.inserted = after > kept ? after - kept : 0;
+        break;
+      }
+    }
+  }
+  state.beginArray = nullptr;
+  state.current = change;
+  revision.notify();
+  state.current = outer;
+}
+
 /** Array.from's callback receives `(element, index)` and no source array. */
 template <typename Callable, typename E>
 auto fromCall(const Callable& fn, const E& element, double index) {
@@ -49980,6 +50090,183 @@ std::function<void()> reactiveListApply(Node& node, Thunk thunk, const Produced&
       *scheduled = false;
       rebuild();
     });
+  };
+}
+
+namespace detail {
+/** The node one list element renders as: `appendListRow`'s rules, without appending. */
+template <typename Node, typename Row>
+Node listRowNode(const Row& value) {
+  if constexpr (std::is_same_v<Row, Node>) return value;
+  else if constexpr (std::is_convertible_v<Row, std::string>) return detail::createTextNode(static_cast<std::string>(value));
+  else if constexpr (std::is_arithmetic_v<Row>) return detail::createTextNode(gea::host::detail::toString(static_cast<double>(value)));
+  else static_assert(detail::always_false_v<Row>, "gea::jsx::reactiveArrayListApply: no append rule installed for this list element's C++ type");
+}
+}  // namespace detail
+
+/**
+ * A LIST position that is one reactive array FIELD mapped by one row function:
+ * `{live.turns.map(turn => <Row turn={turn}/>)}`.
+ *
+ * The array's revision signal already says what changed when a push or a
+ * splice ticked it (`gea::runtime::array::notifyListChange`), so the list does
+ * what the array did: a push creates the new elements' rows and appends them,
+ * a splice takes down the removed rows and creates the inserted ones in place.
+ * Every other row is left exactly as it is -- its node, its subscriptions --
+ * and a write to an element's field updates that row's own cells without the
+ * list hearing about it at all. There is no diff: nothing is compared, the
+ * change is the array's own.
+ *
+ * A tick that carries no change -- the field reassigned, an element stored, a
+ * sort -- re-runs the slot's thunk and rebuilds the rows, coalesced to the
+ * microtask checkpoint like `reactiveListApply`; a granular change arriving
+ * while that is pending is absorbed, since the rebuild reads the array as it
+ * ends up.
+ *
+ * A row function that takes the element's INDEX makes every row after a
+ * change point stale when elements are inserted or removed before it, so for
+ * one the change is widened to run to the end of the array.
+ *
+ * `rows` holds one entry per array slot, a hole holding an empty node, so a
+ * change's indices are row indices.
+ */
+template <typename Node, typename Thunk, typename Produced, typename Owner, typename Declaring, typename Field, typename RowFunction>
+std::function<void()> reactiveArrayListApply(
+  Node& node,
+  Thunk thunk,
+  const Produced& first,
+  const gea::Ref<Owner>& owner,
+  Field Declaring::*field,
+  RowFunction rowFunction
+) {
+  struct State {
+    std::vector<Node> rows;
+    Node anchor;
+    bool resetScheduled = false;
+  };
+  auto state = gea::makeRef<State>();
+  auto alive = detail::nodeLiveToken(node);
+  const auto source = nativeSignalOwner(owner);
+
+  // Where the list ends: the anchor when it renders nothing, otherwise
+  // whatever follows its last row (an empty node meaning "append").
+  auto endMarker = [state]() -> Node {
+    if (state->anchor) return state->anchor;
+    for (auto it = state->rows.rbegin(); it != state->rows.rend(); ++it)
+      if (*it) return it->nextSiblingHandle();
+    return Node();
+  };
+  auto place = [node](const Node& row, const Node& before) mutable {
+    if (before) node.insertBefore(row, before);
+    else detail::appendNode(node, row);
+  };
+  auto settleAnchor = [state, node](const Node& end) mutable {
+    bool rendered = false;
+    for (const auto& row : state->rows) rendered = rendered || static_cast<bool>(row);
+    if (rendered && state->anchor) {
+      state->anchor.remove();
+      state->anchor = Node();
+    } else if (!rendered && !state->anchor) {
+      state->anchor = detail::createSlotAnchor<Node>();
+      if (end) node.insertBefore(state->anchor, end);
+      else detail::appendNode(node, state->anchor);
+    }
+  };
+  auto takeDown = [](Node& row) {
+    if (!row) return;
+    detail::releaseSubtreeSubscriptions(row);
+    row.remove();
+  };
+
+  // First render: the array the emitted call already produced, as
+  // `reactiveListApply` takes it, so no row is built twice.
+  if (first) {
+    for (std::size_t index = 0; index < first->size(); ++index) {
+      if (!first->present(index)) {
+        state->rows.push_back(Node());
+        continue;
+      }
+      const Node row = detail::listRowNode<Node>(first->readElement(index));
+      detail::appendNode(node, row);
+      state->rows.push_back(row);
+    }
+  }
+  settleAnchor(Node());
+
+  auto rebuild = [state, thunk, endMarker, place, settleAnchor, takeDown, alive]() mutable {
+    state->resetScheduled = false;
+    if (!*alive) return;
+    const Node end = endMarker();
+    // Hold the position while every row is down.
+    if (!state->anchor) {
+      state->anchor = detail::createSlotAnchor<Node>();
+      place(state->anchor, end);
+    }
+    for (auto& row : state->rows) takeDown(row);
+    state->rows.clear();
+    const auto produced = thunk.call();
+    if (produced) {
+      for (std::size_t index = 0; index < produced->size(); ++index) {
+        if (!produced->present(index)) {
+          state->rows.push_back(Node());
+          continue;
+        }
+        const Node row = detail::listRowNode<Node>(produced->readElement(index));
+        place(row, state->anchor);
+        state->rows.push_back(row);
+      }
+    }
+    settleAnchor(state->anchor);
+  };
+
+  return [state, source, field, rowFunction, rebuild, endMarker, place, settleAnchor, takeDown, alive]() mutable {
+    if (!*alive || state->resetScheduled) return;
+    const auto& change = gea::runtime::array::pendingListChange();
+    const auto& array = (*source).*field;
+    const std::size_t length = array ? array->size() : 0;
+    const bool described = change.array != nullptr && array && change.array == array->identity() &&
+      state->rows.size() + change.inserted == length + change.removed;
+    if (!described) {
+      state->resetScheduled = true;
+      detail::queueMicrotask([rebuild]() mutable { rebuild(); });
+      return;
+    }
+    std::size_t start = change.start;
+    std::size_t removed = change.removed;
+    std::size_t inserted = change.inserted;
+    using Element = std::decay_t<decltype(array->readElement(0))>;
+    if constexpr (!std::is_invocable_v<const RowFunction&, const Element&>) {
+      // Rows read their index: everything from the change point on moves.
+      if (removed != inserted) {
+        removed = state->rows.size() - start;
+        inserted = length - start;
+      }
+    }
+    const Node end = endMarker();
+    for (std::size_t index = start; index < start + removed; ++index) takeDown(state->rows[index]);
+    state->rows.erase(state->rows.begin() + static_cast<std::ptrdiff_t>(start), state->rows.begin() + static_cast<std::ptrdiff_t>(start + removed));
+    Node before = end;
+    for (std::size_t index = start; index < state->rows.size(); ++index) {
+      if (state->rows[index]) {
+        before = state->rows[index];
+        break;
+      }
+    }
+    std::vector<Node> created;
+    created.reserve(inserted);
+    for (std::size_t index = start; index < start + inserted; ++index) {
+      if (!array->present(index)) {
+        created.push_back(Node());
+        continue;
+      }
+      const Node row = detail::listRowNode<Node>(
+        gea::runtime::array::mapCall(rowFunction, array->readElement(index), static_cast<double>(index), array)
+      );
+      place(row, before);
+      created.push_back(row);
+    }
+    state->rows.insert(state->rows.begin() + static_cast<std::ptrdiff_t>(start), created.begin(), created.end());
+    settleAnchor(end);
   };
 }
 

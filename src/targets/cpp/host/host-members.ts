@@ -1,5 +1,5 @@
 import type { DeclarationId, FunctionId, RegionId } from '../../../identity/ids.js'
-import type { ReactiveDependency } from '../reactive-dependencies.js'
+import type { ReactiveDependency, ReactiveList } from '../reactive-dependencies.js'
 import type { HostIntrinsicMember } from '../../../semantics/host-protocols.js'
 import type { Representation } from '../../../representation/model.js'
 /**
@@ -414,6 +414,13 @@ export interface ReactiveCellPlan {
    * `targets/cpp/reactive-dependencies.ts`.
    */
   readonly projections: ReadonlyMap<FunctionId | RegionId, ReactiveDependency>
+  /**
+   * The bodies that only map one reactive array field through one capture-free
+   * row function, so a list slot can follow the array's own push/splice
+   * changes. See `listOfBody` in `targets/cpp/reactive-dependencies.ts`.
+   * Absent where no IR has been read.
+   */
+  readonly lists?: ReadonlyMap<FunctionId | RegionId, ReactiveList>
   /**
    * Which reactive fields hold a COMPANION revision cell rather than a cell of
    * their own -- `records.ts`'s own decision, reported by it and read back
