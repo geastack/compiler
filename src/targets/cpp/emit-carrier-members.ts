@@ -1039,6 +1039,13 @@ export const reactiveRevisionText = (ctx: EmitContext, origin: ReactiveRevisionO
   return `${operandText(ctx, origin.receiver)}${memberAccessOperator(ownership)}${cppReactiveRevisionFieldName(origin.key)}`
 }
 
+/** The array field itself whose companion `reactiveRevisionText` spells. */
+export const reactiveRevisedFieldText = (ctx: EmitContext, origin: ReactiveRevisionOrigin): string => {
+  const carrier = origin.receiver.representation
+  const ownership: Ownership = 'ownership' in carrier ? carrier.ownership : 'owned'
+  return `${operandText(ctx, origin.receiver)}${memberAccessOperator(ownership)}${cppRecordFieldName(origin.key)}`
+}
+
 /**
  * One key, spelled in the domain the keyed container is actually keyed by --
  * for a struct's index sidecar and for a bare `dictionary` receiver alike.

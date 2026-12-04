@@ -221,7 +221,7 @@ import {
 } from './types.js'
 import { awaitTickText, awaitedText, coroutineAwaitStatements } from './prototype/emit-prototype-promise.js'
 import { isAsyncCoroutineBody } from './coroutine-bodies.js'
-import { classTableRootsOf, emitElement, emitElementChild, emitElementProp } from './emit-jsx.js'
+import { classTableRootsOf, componentPropsRefresh, emitElement, emitElementChild, emitElementProp } from './emit-jsx.js'
 import { emitDeleteOperation, emitUnaryDelete } from './emit-dynamic-properties.js'
 import type { HostMethodAlias } from './host/host-method-aliases.js'
 import { setValues } from '../../collection-lists.js'
@@ -1987,9 +1987,15 @@ const emitOperationStatements = (
     case 'compute':
       emitCompute(ctx, lines, operation)
       return
-    case 'call':
+    case 'call': {
+      // A component invocation whose props record holds reactive props keeps
+      // them current -- see `componentPropsRefresh`.
+      const refresh = componentPropsRefresh(ctx, operation)
+      if (refresh !== null) lines.push(...refresh.before)
       emitCall(ctx, lines, operation)
+      if (refresh !== null) lines.push(...refresh.after())
       return
+    }
     case 'commonjs-require':
       lines.push(
         operation.target === null

@@ -1,10 +1,19 @@
-import type { ElementChildOperation, ElementOperation, ElementPropOperation, IrBlockId, IrBody, IrOperation } from '../../ir/model.js'
+import type {
+  CallOperation,
+  ElementChildOperation,
+  ElementOperation,
+  ElementPropOperation,
+  IrBlockId,
+  IrBody,
+  IrOperation
+} from '../../ir/model.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import { stringConstantsOf } from '../../ir/dead-values.js'
 import type { FunctionId, IrValueId } from '../../identity/ids.js'
 import {
   bindingReference,
   cppReceiverName,
+  cppThunkEntryText,
   createCppEmitBlockedError,
   defineValue,
   nameOfValue,
@@ -12,13 +21,14 @@ import {
   type EmitContext
 } from './emit-context.js'
 import { memberAccessOperator } from './emit-carrier-members.js'
+import { structNameOfReceiver } from './class-layout.js'
 import { alignedValueText } from './emit-narrowing.js'
 import { booleanTestText } from './emit-presence.js'
 import { cppReactiveRevisionFieldName, recordFieldsOfShape, representationCanCell, tailAwareFieldReadText } from './records.js'
 import type { ReactiveDependency } from './reactive-dependencies.js'
 import type { IrOperand } from '../../ir/model.js'
 import type { Representation } from '../../representation/model.js'
-import { cppRecordFieldName, cppStringLiteral, cppTypeOf } from './types.js'
+import { cppRecordFieldName, cppStringLiteral, cppTypeOf, sanitizeForCppIdentifier } from './types.js'
 
 /**
  * The three JSX operations, rendered against `gea::jsx` in the runtime header.
@@ -526,11 +536,83 @@ const reactiveTextReader = (ctx: EmitContext, plan: { readonly thunk: string; re
  * `subscribeSignal` would deduce `Owner` as the wrong type. It is a real gap
  * (a store captured by a closure that reassigns it), reported by falling
  * through rather than by emitting a binding to the wrong thing.
+ *
+ * A `path` owner is that binding followed by its record fields --
+ * `props.store` inside a function component, whose props record is built once
+ * per invocation and never written -- spelled with the same `->`/`.` choice a
+ * read of the field makes. A `parameter` owner is never named: it is only a
+ * placeholder the census re-points through a caller's argument, and one that
+ * reaches a frame unre-pointed has no expression here.
  */
 const subscriptionOwnerText = (ctx: EmitContext, dependency: ReactiveDependency): string | null => {
-  if (dependency.source.kind === 'receiver') return ctx.abi?.receiver ? cppReceiverName : null
-  const reference = bindingReference(ctx, dependency.source.declaration, 'a reactive subscription')
-  return reference.boxed ? null : reference.name
+  const source = dependency.source
+  if (source.kind === 'receiver') return ctx.abi?.receiver ? cppReceiverName : null
+  if (source.kind === 'parameter') return null
+  const reference = bindingReference(ctx, source.declaration, 'a reactive subscription')
+  if (reference.boxed) return null
+  if (source.kind === 'binding') return reference.name
+  return source.steps.reduce((owner, step) => `(${owner})${step.arrow ? '->' : '.'}${cppRecordFieldName(step.key)}`, reference.name)
+}
+
+/**
+ * The caller's half of a reactive component prop: `<Files confirming={dash.confirming}/>`.
+ *
+ * The props record is built once per invocation, so a prop whose value the
+ * caller computes from reactive state (`ReactiveRecordBindings.props`) is
+ * celled, and the component's own slots bind that cell like any other. What
+ * is left is writing it: this re-evaluates the prop's thunk into the cell
+ * whenever one of the cells the THUNK reads changes, registered against the
+ * node the invocation returns so removing the component releases it. The
+ * component is never re-invoked to deliver a prop -- the cell's subscribers,
+ * the nodes that read it, are the only thing that update.
+ *
+ * `before` copies the record handle: the invocation consumes its argument
+ * (`std::move`), and the apply must still reach the record afterwards.
+ * A field whose thunk reads no cell this frame can name gets nothing, the
+ * same once-only fallback a slot has. A carrier no cell holds -- an array, a
+ * record -- has the companion revision cell instead, ticked after the write.
+ */
+export const componentPropsRefresh = (
+  ctx: EmitContext,
+  operation: CallOperation
+): { readonly before: readonly string[]; readonly after: () => readonly string[] } | null => {
+  const result = operation.result
+  if (result === null || !isNodeChild(result.representation)) return null
+  for (const argument of operation.arguments) {
+    let record: IrOperand | undefined = argument
+    while (record !== undefined && !ctx.recordFieldSources.has(record.value)) record = ctx.conversionSources.get(record.value)
+    if (record === undefined) continue
+    const struct = structNameOfReceiver(record.representation)
+    if (struct === null) continue
+    const celled = ctx.hosts.reactive.celled.get(struct)
+    const revised = ctx.hosts.reactive.revisions.get(struct)
+    const fields = [...(ctx.recordFieldSources.get(record.value) ?? new Map<string, IrOperand>())].filter(
+      ([key]) => celled?.has(key) === true || revised?.has(key) === true
+    )
+    if (fields.length === 0) continue
+    const handle = `gea_props_${sanitizeForCppIdentifier(record.value)}`
+    const recordText = operandText(ctx, record)
+    return {
+      before: [`auto ${handle} = ${recordText};`],
+      after: () => {
+        const node = nameOfValue(ctx, result.id)
+        return fields.flatMap(([key, value]) => {
+          const plan = reactiveThunkPlan(ctx, node, value)
+          if (plan === null) return []
+          const field = cppRecordFieldName(key)
+          // A carrier no cell can hold -- an array, a record -- is written
+          // plainly and its companion revision ticked, which is what the
+          // component's reads of it subscribe to.
+          const tick = celled?.has(key) === true ? '' : ` ${handle}->${cppReactiveRevisionFieldName(key)}.notify();`
+          return reactiveApplyBlock(
+            `[${handle}, gea_thunk = ${plan.thunk}]() mutable { ${handle}->${field} = gea_thunk.call();${tick} }`,
+            plan.subscriptions
+          )
+        })
+      }
+    }
+  }
+  return null
 }
 
 // Every initialized local belongs inside the block: control-flow labels outside
@@ -603,6 +685,36 @@ const isOptionalNodeChild = (representation: Representation): boolean => {
   return nodes === 1
 }
 
+/**
+ * A list slot that follows its array: `gea::jsx::reactiveArrayListApply`.
+ *
+ * Taken when the slot's thunk is only `field.map(row)` (`listOfBody`), the
+ * field's revision is its one subscription, and the row function captures
+ * nothing -- so this frame can name the field's owner and spell the row
+ * function itself. The binding then adds and removes rows as the array's own
+ * push/splice changes say; anything else stays `reactiveListApply`'s rebuild.
+ */
+const arrayListApplyText = (
+  ctx: EmitContext,
+  operation: ElementChildOperation,
+  plan: { readonly thunk: string; readonly subscriptions: readonly string[]; readonly body: FunctionId }
+): string | null => {
+  const shape = ctx.hosts.reactive.lists?.get(plan.body)
+  if (shape === undefined || plan.subscriptions.length !== 1) return null
+  if ((ctx.hosts.reactive.nodeDependencies.get(plan.body) ?? []).length !== 1) return null
+  const row = shape.row
+  // The two carriers whose capture-free allocation is `CallableObject{entry, nullptr}` (`emitAllocateCallable`).
+  const carrier = row.result.representation.kind
+  if ((carrier !== 'function' && carrier !== 'function-value-dispatch') || row.callableOwnPrototype === true) return null
+  if (ctx.captures.of(row.functionId).kind !== 'none') return null
+  const owner = subscriptionOwnerText(ctx, shape.dependency)
+  if (owner === null) return null
+  const field = `&${shape.dependency.struct}::${cppRecordFieldName(shape.dependency.key)}`
+  const rowFunction = `${cppTypeOf(row.result.representation)}{${cppThunkEntryText(ctx, row.functionId)}, nullptr}`
+  const node = operandText(ctx, operation.node)
+  return `gea::jsx::reactiveArrayListApply(${node}, ${plan.thunk}, ${operandText(ctx, operation.child)}, ${owner}, ${field}, ${rowFunction})`
+}
+
 export const emitElementChild = (ctx: EmitContext, lines: string[], operation: ElementChildOperation): void => {
   // Before the single-value path: a list's thunk returns an array, which
   // `representationCanCell` rejects, so it would otherwise fall straight
@@ -610,6 +722,11 @@ export const emitElementChild = (ctx: EmitContext, lines: string[], operation: E
   // exists to fix (a store's array renders one frame and then never again).
   const list = reactiveThunkPlan(ctx, operandText(ctx, operation.node), operation.child, isListChild, 'node')
   if (list) {
+    const followed = arrayListApplyText(ctx, operation, list)
+    if (followed !== null) {
+      lines.push(...reactiveApplyBlock(followed, list.subscriptions))
+      return
+    }
     // The child operand is the array the emitted call already produced; it is
     // handed over so the first render appends it instead of building a second,
     // orphaned copy of every row.

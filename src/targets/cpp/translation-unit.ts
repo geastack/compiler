@@ -2488,7 +2488,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     (declaration, key) => constructionOnlyFields.holdsOlder(declaration, key),
     new Set(nativeViewTargets.map(cppRecordStructName)),
     (callable) => abiByBody.get(String(callable)) ?? null,
-    programSite
+    programSite,
+    recordBindings.props
   )
   const recursiveContainers = cppRecursiveContainerDeclarations(input.plan, emissionRepresentations)
 
@@ -2557,7 +2558,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
       ...reactive,
       dependencies: reactiveCensus.all,
       nodeDependencies: reactiveCensus.node,
-      projections: reactiveCensus.projections
+      projections: reactiveCensus.projections,
+      lists: reactiveCensus.lists
     }
   }
   const hostMethodAliases = buildHostMethodAliasIndex(input.bodies, input.placements, hosts)

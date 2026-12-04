@@ -3551,10 +3551,20 @@ const reactiveFieldsByStruct = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   reactive: ReactiveCellPlan,
   fieldsByStruct: ReadonlyMap<string, RecordLayout>,
-  bound: ReadonlyMap<string, ReadonlySet<string>>
+  bound: ReadonlyMap<string, ReadonlySet<string>>,
+  props: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>()
 ): ReadonlyMap<string, ReadonlySet<string>> => {
   const byStruct = new Map<string, ReadonlySet<string>>()
   if (reactive.cell === null) return byStruct
+  // A component's PROPS record, for the fields its caller computes
+  // reactively and the component binds (`ReactiveRecordBindings.props`): the
+  // caller writes the re-evaluated prop into the cell, and the component's
+  // slots that read it update -- nothing else is rebuilt to deliver it.
+  for (const [structName, keys] of props) {
+    const shape = fieldsByStruct.get(structName)
+    const owns = shape?.fields.filter((field) => keys.has(field.key)).map((field) => field.key) ?? []
+    if (owns.length > 0) byStruct.set(structName, new Set(owns))
+  }
   for (const layout of classes.values()) {
     const owned = reactive.fields.get(layout.declaration)
     if (!owned || owned.size === 0) continue
@@ -4253,7 +4263,9 @@ export const cppRecordDeclarations = (
   /** Getter/setter body ABIs authenticate erased native descriptor leaves. Required: no frame is not an answer. */
   accessorAbiOf: (body: FunctionId) => CallableAbi | null,
   /** Generated dynamic writes consume the selected artifact's certified pair. */
-  conversionSite?: ConversionSite
+  conversionSite?: ConversionSite,
+  /** The component PROPS record fields a caller refreshes reactively -- `ReactiveRecordBindings.props`. */
+  propsRecordFields: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>()
 ): {
   readonly declarations: readonly string[]
   readonly fieldDefinitionsByStruct: ReadonlyMap<string, readonly string[]>
@@ -4305,7 +4317,7 @@ export const cppRecordDeclarations = (
       )
     )
   )
-  const celledByStruct = reactiveFieldsByStruct(classes, reactive, fieldsByStruct, boundRecordFields)
+  const celledByStruct = reactiveFieldsByStruct(classes, reactive, fieldsByStruct, boundRecordFields, propsRecordFields)
 
   // A `native-record-ref` never carries its own layout (model.ts): the shape
   // it names is expanded wherever a `record`/`record-with-index` for that
