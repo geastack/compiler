@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import type { PluginSourceFile } from '../model.js'
+import { armCacheFields, type PluginSourceFile } from '../model.js'
 
 /**
  * A JSX expression that computes its value from other values, rewritten into an
@@ -358,9 +358,11 @@ type Range = readonly [number, number]
  * and the mounted `Detail` stays. Keeping the whole-expression thunk here rebuilt the component on every such
  * write -- a live transcript page replaced once a second because its row's clock moved, scroll and all.
  *
- * What this gives up is a prop the component reads only outside its slots -- a branch in its body that picks its
- * root, a value read once at mount -- which no cell delivers and which now changes only when the arm itself does.
- * The same is already true of a component nested inside an intrinsic arm.
+ * A prop the component also reads OUTSIDE its slots -- a branch in its body that picks its root, a value read once
+ * at mount -- is not delivered by a cell: the census leaves it unheld (`ReactiveRecordBindings.mounted`), and the
+ * invocation resets the cache's key when it changes (`componentArmReset` in `targets/cpp/emit-jsx.ts`), so the
+ * arm's next run builds the component again from the new value. The cache's members are `armCacheFields`, the
+ * spellings that store is recognised by.
  *
  * ## What is not split
  *
@@ -379,6 +381,8 @@ interface ArmKeyedConditional {
   /** The cache local's name. */
   readonly name: string
 }
+
+const { key: armKey, node: armNode } = armCacheFields
 
 const unparenthesized = (expression: ts.Expression): ts.Expression =>
   ts.isParenthesizedExpression(expression) ? unparenthesized(expression.expression) : expression
@@ -678,7 +682,7 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
             start: keyed.at,
             end: keyed.at,
             braced: false,
-            insert: `const ${keyed.arm.name}: { key: number; node: JSX.Element | null } = { key: -1, node: null }; `
+            insert: `const ${keyed.arm.name}: { ${armKey}: number; ${armNode}: JSX.Element | null } = { ${armKey}: -1, ${armNode}: null }; `
           })
           claimed.push({ start: expression.getStart(file), end: expression.end, braced: false, arm: keyed.arm })
         } else {
@@ -743,11 +747,11 @@ const rewriteClaims = (
       // Each arm is built under the condition itself, not under a flag computed from it: the rewritten file is
       // typechecked, and `x !== null ? <b>{x.label}</b> : null` only narrows `x` inside a branch of that test.
       const thunk =
-        `(() => { if (${condition.text}) { if (${cache}.key !== 1) { ${cache}.key = 1; ${cache}.node = ${whenTrue}; } } ` +
-        `else if (${cache}.key !== 0) { ${cache}.key = 0; ${cache}.node = ${whenFalse}; } ` +
+        `(() => { if (${condition.text}) { if (${cache}.${armKey} !== 1) { ${cache}.${armKey} = 1; ${cache}.${armNode} = ${whenTrue}; } } ` +
+        `else if (${cache}.${armKey} !== 0) { ${cache}.${armKey} = 0; ${cache}.${armNode} = ${whenFalse}; } ` +
         // Both arms JSX: the slot always holds a node, as the expression's own type said, so the thunk keeps
         // returning a node rather than widening the slot to an optional one.
-        `return ${cache}.node${arm.whenTrue && arm.whenFalse ? '!' : ''}; })()`
+        `return ${cache}.${armNode}${arm.whenTrue && arm.whenFalse ? '!' : ''}; })()`
       out += claim.braced ? `{${thunk}}` : thunk
       cursor = claim.end
       index = next

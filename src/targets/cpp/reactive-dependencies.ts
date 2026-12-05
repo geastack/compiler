@@ -785,7 +785,8 @@ export const reactiveDependenciesOfBodies = (
       // arrives only by the invocation running again: everything it reads
       // stays on this node. A held one arrives through its cell instead.
       const held = (prop: { readonly struct: string; readonly key: string }): boolean =>
-        reactive.celled.get(prop.struct)?.has(prop.key) === true || reactive.revisions.get(prop.struct)?.has(prop.key) === true
+        reactive.mountedProps?.get(prop.struct)?.has(prop.key) !== true &&
+        (reactive.celled.get(prop.struct)?.has(prop.key) === true || reactive.revisions.get(prop.struct)?.has(prop.key) === true)
       if (call.lifted && call.prop !== null && !held(call.prop)) {
         for (const dependency of all.get(call.callee) ?? []) {
           const carried = throughCall(dependency, call, reading, reactive, (declaration) => nameable(owner, declaration))
@@ -859,6 +860,16 @@ export interface ReactiveRecordBindings {
    * invocation is never re-run to deliver it.
    */
   readonly props: ReadonlyMap<string, ReadonlySet<string>>
+  /**
+   * The record fields a body reads off its OWN parameter outside every slot -- `if (props.row.done) return
+   * <Done/>`, `const { row } = props`, `<Inner row={props.row}/>` as the returned root. Such a read happens once,
+   * when the component is built, so writing a new value into the props record leaves it stale: a component
+   * that reads a prop this way gets it only by being built again. `props` leaves these out, the node census
+   * keeps their reads on the node that builds the component, and a keyed conditional arm resets its key when
+   * one changes (`componentArmReset` in `emit-jsx.ts`). A handler's or a slot's read is not one of them: those
+   * run in their own bodies and read the record as it is when they run.
+   */
+  readonly mounted: ReadonlyMap<string, ReadonlySet<string>>
 }
 
 /** Whether `value` is the call of a callable this body allocated -- the shape a lifted JSX slot or prop has. */
@@ -873,6 +884,7 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
   const element = new Map<string, Set<string>>()
   const revision = new Map<string, Set<string>>()
   const props = new Map<string, Set<string>>()
+  const mounted = new Map<string, Set<string>>()
   const thunks = new Set<FunctionId | RegionId>()
 
   const indexedReceiver = (value: IrValueId, byResult: ReadonlyMap<IrValueId, IrOperation>, seen = new Set<IrValueId>()): boolean => {
@@ -949,13 +961,15 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     stores: ReadonlyMap<IrValueId, readonly IrValueId[]>,
     queue: IrValueId[],
     into: Set<FunctionId | RegionId>,
-    forced?: Map<string, Set<string>>
+    forced?: Map<string, Set<string>>,
+    reached?: Set<IrValueId>
   ): void => {
     const seen = new Set<IrValueId>()
     while (queue.length > 0) {
       const value = queue.pop()
       if (value === undefined || seen.has(value)) continue
       seen.add(value)
+      reached?.add(value)
       for (const stored of stores.get(value) ?? []) queue.push(stored)
       const operation = byResult.get(value)
       if (!operation) continue
@@ -983,6 +997,39 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     }
   }
 
+  // A read of a record field off this body's own parameter that no slot of the body reaches -- see `mounted`.
+  const noteMountedReads = (body: IrBody, byResult: ReadonlyMap<IrValueId, IrOperation>, reached: ReadonlySet<IrValueId>): void => {
+    const unconverted = (value: IrValueId): IrOperation | undefined => {
+      let operation = byResult.get(value)
+      while (operation?.kind === 'convert') operation = byResult.get(operation.source.value)
+      return operation
+    }
+    // A parameter is read through the binding its entry writes it into, so the binding's reads are its reads.
+    const parameters = new Set<DeclarationId>()
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        if (operation.kind === 'binding-write' && unconverted(operation.value.value)?.kind === 'parameter')
+          parameters.add(operation.declaration)
+      }
+    }
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        if (operation.kind !== 'get' || reached.has(operation.result.id)) continue
+        const receiver = unconverted(operation.receiver.value)
+        if (receiver?.kind !== 'parameter' && !(receiver?.kind === 'binding-read' && parameters.has(receiver.declaration))) continue
+        let representation = operation.receiver.representation
+        while (representation.kind === 'optional') representation = representation.payload
+        if (representation.kind !== 'record' && representation.kind !== 'native-record-ref') continue
+        const struct = structNameOfReceiver(representation)
+        const key = byResult.get(operation.key.value)
+        if (struct === null || key?.kind !== 'constant') continue
+        const keys = mounted.get(struct) ?? new Set<string>()
+        keys.add(key.text)
+        mounted.set(struct, keys)
+      }
+    }
+  }
+
   // Pass one: what each body binds DIRECTLY into a JSX slot, and which thunks
   // those slots call.
   for (const body of bodies) {
@@ -993,7 +1040,10 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
         else if (operation.kind === 'element-child') queue.push(operation.child.value)
       }
     }
-    trace(operationsByResult(body), storedInto(body), queue, thunks)
+    const byResult = operationsByResult(body)
+    const reached = new Set<IrValueId>()
+    trace(byResult, storedInto(body), queue, thunks, undefined, reached)
+    noteMountedReads(body, byResult, reached)
   }
 
   // Pass two: a thunk's whole body is its dependency set -- every field it
@@ -1063,7 +1113,12 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
             if (rendered === undefined) continue
             for (const field of record.fields) {
               const token = `${field.value.value}`
-              if (rendered.has(field.key) && isLiftedThunkCall(field.value.value, byResult) && struct !== null) {
+              if (
+                rendered.has(field.key) &&
+                isLiftedThunkCall(field.value.value, byResult) &&
+                struct !== null &&
+                mounted.get(struct)?.has(field.key) !== true
+              ) {
                 const keys = props.get(struct) ?? new Set<string>()
                 if (!keys.has(field.key)) {
                   keys.add(field.key)
@@ -1085,5 +1140,5 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     sweep(propThunks, propSwept, revision)
     if (!grew) break
   }
-  return { bound, element, revision, props }
+  return { bound, element, revision, props, mounted }
 }
