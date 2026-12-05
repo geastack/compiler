@@ -20,7 +20,7 @@ assert(
 const choice = /&(gea_class_decl_\w+)::picked, gea_apply\)/.exec(cpp.replace(new RegExp(`&${record[1]}::picked`, 'g'), ''))
 assert(choice, 'Something must subscribe to the store the prop is computed from')
 const refresh = new RegExp(
-  `const auto gea_apply = \\[(gea_props_\\w+), gea_thunk = [^\\]]+\\]\\(\\) mutable \\{ \\1->picked = gea_thunk\\.call\\(\\); \\};\\n\\s*gea::jsx::subscribeSignal\\([^;]*&${choice[1]}::picked, gea_apply\\);`
+  `const auto gea_apply = gea::jsx::detail::propsRefreshApply\\(\\w+, \\[(gea_props_\\w+), gea_thunk = [^\\]]+\\]\\(\\) mutable \\{ \\1->picked = gea_thunk\\.call\\(\\); \\}\\);\\n\\s*gea::jsx::subscribeSignal\\([^;]*&${choice[1]}::picked, gea_apply\\);`
 )
 assert(refresh.test(cpp), 'The caller must write the re-evaluated prop into the cell when the store changes')
 assert(

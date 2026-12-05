@@ -82,16 +82,21 @@ function Body() {
   assert.ok(out.includes('if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<p class='), out)
 })
 
-// What must still rebuild when the arm stays: a component whose props read state only sees the new value
-// when its call runs again.
-test('an arm that is a component reading state in its props keeps the whole-expression thunk', () => {
+// A component arm stays mounted too: its state-reading prop is a thunk of its own, which the invocation writes into
+// the props cell in place.
+test('an arm that is a component reading state in its props keeps its arm, and the prop is its own thunk', () => {
   const out = rewrite(`${store}
 function Body() {
   return <div>{store.open ? <Detail note={store.selected} /> : null}</div>
 }
 `)
-  assert.ok(!out.includes('__geaArm'), out)
-  assert.ok(out.includes('{(() => (store.open ? <Detail note='), out)
+  assertParses(out)
+  assert.ok(
+    out.includes(
+      'if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<Detail note={(() => (store.selected))()} />); } }'
+    ),
+    out
+  )
 })
 
 test('a conditional in a concise arrow, an && over a number and a JSX condition are left whole', () => {

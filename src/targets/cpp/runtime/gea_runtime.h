@@ -49842,6 +49842,25 @@ inline std::vector<std::function<void()>>& microtaskQueue() {
   return pending;
 }
 
+/**
+ * The second phase of a turn's deferred work: component props written into
+ * their cells (`emit-jsx.ts`'s `componentPropsRefresh`), drained after each
+ * round's rebuilds rather than among them.
+ *
+ * A prop's thunk is valid only while the arm that built its component is still
+ * mounted: `{board.transit ? <Detail row={board.transit}/> : null}` reads
+ * `*board.transit` unchecked, because the condition proved it present. Written
+ * synchronously on the notification, the write ran BEFORE the conditional's
+ * own rebuild -- which waits in `microtaskQueue` -- so clearing `transit`
+ * dereferenced the empty optional while the arm was still up. Run after the
+ * rebuilds, a refresh whose component a rebuild took down finds its node dead
+ * and does nothing.
+ */
+inline std::vector<std::function<void()>>& propsRefreshQueue() {
+  GEA_REALM_LOCAL(std::vector<std::function<void()>>, pending, {});
+  return pending;
+}
+
 inline void drainMicrotasks() {
   // Swapped out rather than iterated: a task may queue another (a rebuild whose
   // row bodies subscribe cells that a later notification ticks), and appending
@@ -49851,10 +49870,15 @@ inline void drainMicrotasks() {
   gea::detail::HostCallbackScope scope;
   for (int round = 0; round < 64; round += 1) {
     gea::detail::drainPromiseJobs();
-    if (microtaskQueue().empty() && gea::detail::promiseJobs().empty()) return;
+    if (microtaskQueue().empty() && gea::detail::promiseJobs().empty() && propsRefreshQueue().empty()) return;
     std::vector<std::function<void()>> running;
     running.swap(microtaskQueue());
     for (auto& task : running) {
+      if (task) task();
+    }
+    std::vector<std::function<void()>> refreshing;
+    refreshing.swap(propsRefreshQueue());
+    for (auto& task : refreshing) {
       if (task) task();
     }
   }
@@ -49863,6 +49887,21 @@ inline void drainMicrotasks() {
 inline void queueMicrotask(std::function<void()> task) {
   if (!task || gea::detail::microtaskRetirementInProgress()) return;
   microtaskQueue().push_back(std::move(task));
+}
+
+/** The apply `componentPropsRefresh` registers: coalesced into the second phase above, and dropped once `node` is gone. */
+template <typename Node, typename Write>
+std::function<void()> propsRefreshApply(const Node& node, Write write) {
+  auto alive = nodeLiveToken(node);
+  auto scheduled = gea::makeRef<bool>(false);
+  return [write, scheduled, alive]() mutable {
+    if (!*alive || *scheduled || gea::detail::microtaskRetirementInProgress()) return;
+    *scheduled = true;
+    propsRefreshQueue().push_back([write, scheduled, alive]() mutable {
+      *scheduled = false;
+      if (*alive) write();
+    });
+  };
 }
 
 inline void clearMicrotasks() {
@@ -49875,6 +49914,8 @@ inline void clearMicrotasks() {
   // or retirement. Neither queue may be mutated while its owners are released.
   std::vector<std::function<void()>> retiredReactive;
   retiredReactive.swap(microtaskQueue());
+  std::vector<std::function<void()>> retiredRefreshes;
+  retiredRefreshes.swap(propsRefreshQueue());
   std::deque<gea::detail::PromiseJob> retiredPromises;
   retiredPromises.swap(gea::detail::promiseJobs());
   // The outgoing tree's node subscriptions are released here, while its
