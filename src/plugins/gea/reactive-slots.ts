@@ -359,7 +359,8 @@ type Range = readonly [number, number]
  * write -- a live transcript page replaced once a second because its row's clock moved, scroll and all.
  *
  * A prop the component also reads OUTSIDE its slots -- a branch in its body that picks its root, a value read once
- * at mount -- is not delivered by a cell: the census leaves it unheld (`ReactiveRecordBindings.mounted`), and the
+ * at mount, a callback its body runs on the spot (`props.legs.filter((leg) => leg.mode === props.mode)`) -- is not
+ * delivered by a cell: the census leaves it unheld (`ReactiveRecordBindings.mounted`), and the
  * invocation resets the cache's key when it changes (`componentArmReset` in `targets/cpp/emit-jsx.ts`), so the
  * arm's next run builds the component again from the new value. The cache's members are `armCacheFields`, the
  * spellings that store is recognised by.
