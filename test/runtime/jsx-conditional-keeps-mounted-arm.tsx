@@ -1,7 +1,7 @@
 //! compile-only
 //! emitted-has: gea::jsx::reactiveNodeApply(
-//! emitted-has: ->node = (gea::embedded::ui::NodeHandle());
-//! emitted-has: return gea_e->c0->node;
+//! emitted-has: ->geaArmNode = (gea::embedded::ui::NodeHandle());
+//! emitted-has: return gea_e->c0->geaArmNode;
 //! emitted-has: ::notes__rev, gea_apply);
 //! emitted-has: ::open, gea_apply);
 

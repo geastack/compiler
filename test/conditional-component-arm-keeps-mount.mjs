@@ -19,11 +19,11 @@ assert(
   "The component's slots must bind the prop"
 )
 // The arm's thunk builds the component only when its key changes, and hands back the node it kept otherwise.
-const check = /->key\) != \(1\)\)\) goto (block\d+);\n\{\n/.exec(cpp)
-assert(check, 'The conditional arm must be keyed: built only under `key != 1`')
+const check = /->geaArmKey\) != \(1\)\)\) goto (block\d+);\n\{\n/.exec(cpp)
+assert(check, 'The conditional arm must be keyed: built only under `geaArmKey != 1`')
 const after = cpp.slice(check.index + check[0].length)
 const built = after.slice(0, after.indexOf(`goto ${check[1]};\n}`))
-assert(after.slice(after.indexOf(`${check[1]}:`)).includes('return gea_e->c0->node;'), 'Otherwise the kept node is handed back')
+assert(after.slice(after.indexOf(`${check[1]}:`)).includes('return gea_e->c0->geaArmNode;'), 'Otherwise the kept node is handed back')
 assert(new RegExp(`makeRef<${props[1]}>\\(\\)`).test(built), 'The props record must be built only inside the key check')
 assert(
   /propsRefreshApply\(\w+, \[(gea_props_\w+), gea_thunk = [^\]]+\]\(\) mutable \{ \1->row = gea_thunk\.call\(\); \1->row__rev\.notify\(\); \}\);\n\s*gea::jsx::subscribeSignal\([^;]*::transit__rev, gea_apply\);/.test(

@@ -800,3 +800,12 @@ export const inertPluginInstance: PluginInstance = Object.freeze({
   lower: () => false,
   capabilities: noPluginCapabilities
 })
+
+/**
+ * The two members of the cache a keyed conditional arm keeps (`plugins/gea/reactive-slots.ts`'s
+ * `ArmKeyedConditional`), named here because the emitter writes one of them too: a component built into an arm
+ * whose prop no props cell delivers resets `key`, so the arm's next run builds the component again
+ * (`targets/cpp/emit-jsx.ts`'s `componentArmReset`). Spellings no program uses for its own records, so a store into `node` is never a
+ * program's own.
+ */
+export const armCacheFields = Object.freeze({ key: 'geaArmKey', node: 'geaArmNode' })
