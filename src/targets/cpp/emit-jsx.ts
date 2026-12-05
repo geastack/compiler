@@ -597,15 +597,23 @@ export const componentPropsRefresh = (
       after: () => {
         const node = nameOfValue(ctx, result.id)
         return fields.flatMap(([key, value]) => {
-          const plan = reactiveThunkPlan(ctx, node, value)
-          if (plan === null) return []
-          const field = cppRecordFieldName(key)
+          const inCell = celled?.has(key) === true
           // A carrier no cell can hold -- an array, a record -- is written
           // plainly and its companion revision ticked, which is what the
-          // component's reads of it subscribe to.
-          const tick = celled?.has(key) === true ? '' : ` ${handle}->${cppReactiveRevisionFieldName(key)}.notify();`
+          // component's reads of it subscribe to. Its thunk is admitted
+          // whatever its carrier: asking `representationCanCell` of a record
+          // prop answered no, so `<Detail row={store.row}/>` was never written
+          // at all and the component kept the row it was built with.
+          const plan = reactiveThunkPlan(ctx, node, value, inCell ? representationCanCell : () => true)
+          if (plan === null) return []
+          const field = cppRecordFieldName(key)
+          const tick = inCell ? '' : ` ${handle}->${cppReactiveRevisionFieldName(key)}.notify();`
+          // Deferred behind the turn's rebuilds (`propsRefreshApply`): the
+          // thunk is valid only while the arm that built this component is
+          // still up, and the conditional that may take it down is itself
+          // deferred.
           return reactiveApplyBlock(
-            `[${handle}, gea_thunk = ${plan.thunk}]() mutable { ${handle}->${field} = gea_thunk.call();${tick} }`,
+            `gea::jsx::detail::propsRefreshApply(${node}, [${handle}, gea_thunk = ${plan.thunk}]() mutable { ${handle}->${field} = gea_thunk.call();${tick} })`,
             plan.subscriptions
           )
         })

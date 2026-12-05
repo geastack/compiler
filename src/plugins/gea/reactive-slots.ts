@@ -349,13 +349,21 @@ type Range = readonly [number, number]
  * statement the JSX is in, so every build of that frame (every component instance, every loop iteration) has its
  * own -- and the thunk reads it through its closure like any other capture.
  *
+ * ## An arm that is a component reading state in its props
+ *
+ * `{sel ? <Detail note={store.selected}/> : null}` is split like any other. Each of its attributes is still claimed
+ * as a thunk of its own (`claimedExpressionsOf` recurses into the arm), so a props field the component binds is held
+ * in a cell and the invocation writes the re-evaluated prop into it in place (`componentPropsRefresh` in
+ * `targets/cpp/emit-jsx.ts`): `store.selected` becoming a new object updates the nodes that read `props.note`,
+ * and the mounted `Detail` stays. Keeping the whole-expression thunk here rebuilt the component on every such
+ * write -- a live transcript page replaced once a second because its row's clock moved, scroll and all.
+ *
+ * What this gives up is a prop the component reads only outside its slots -- a branch in its body that picks its
+ * root, a value read once at mount -- which no cell delivers and which now changes only when the arm itself does.
+ * The same is already true of a component nested inside an intrinsic arm.
+ *
  * ## What is not split
  *
- * - **An arm that is a component reading state in its props.** `{sel ? <Detail note={store.selected}/> : null}`
- *   has to rebuild when `store.selected` changes even though the arm did not: the props record is built by the
- *   call, and only re-running the call reads the new value. Such a conditional keeps the whole-expression thunk.
- *   An intrinsic arm needs no such care: its own attributes and children are slots of their own, bound where they
- *   are (`claimedExpressionsOf` recurses into them), and never were the conditional's dependencies.
  * - **A conditional with no frame of its own to hold the cache.** The cache has to live in the function that runs
  *   the JSX, beside it, so the walk up from the JSX to the statement it belongs to must not leave that function: a
  *   conditional in a concise arrow's body (`rows.map((row) => <div>{row.on ? <A/> : null}</div>)`) has nowhere
@@ -375,13 +383,10 @@ interface ArmKeyedConditional {
 const unparenthesized = (expression: ts.Expression): ts.Expression =>
   ts.isParenthesizedExpression(expression) ? unparenthesized(expression.expression) : expression
 
-/** Whether an arm can be split: JSX, unless it is a component whose props read state (see `ArmKeyedConditional`). */
+/** Whether an arm can be split: any JSX (see `ArmKeyedConditional`). */
 const isKeyableArm = (expression: ts.Expression): boolean => {
   const inner = unparenthesized(expression)
-  if (ts.isJsxFragment(inner)) return true
-  if (ts.isJsxElement(inner) || ts.isJsxSelfClosingElement(inner))
-    return !(namesAComponent(openingOf(inner).tagName) && attributesReadAProperty(inner))
-  return false
+  return ts.isJsxFragment(inner) || ts.isJsxElement(inner) || ts.isJsxSelfClosingElement(inner)
 }
 
 const isNullLiteral = (expression: ts.Expression): boolean => unparenthesized(expression).kind === ts.SyntaxKind.NullKeyword
