@@ -221,7 +221,15 @@ import {
 } from './types.js'
 import { awaitTickText, awaitedText, coroutineAwaitStatements } from './prototype/emit-prototype-promise.js'
 import { isAsyncCoroutineBody } from './coroutine-bodies.js'
-import { classTableRootsOf, componentPropsRefresh, emitElement, emitElementChild, emitElementProp } from './emit-jsx.js'
+import {
+  classTableRootsOf,
+  componentArmReset,
+  componentPropsRefresh,
+  isComponentCall,
+  emitElement,
+  emitElementChild,
+  emitElementProp
+} from './emit-jsx.js'
 import { emitDeleteOperation, emitUnaryDelete } from './emit-dynamic-properties.js'
 import type { HostMethodAlias } from './host/host-method-aliases.js'
 import { setValues } from '../../collection-lists.js'
@@ -2063,6 +2071,8 @@ const emitOperationStatements = (
     }
     case 'set':
       emitFieldStore(ctx, classTableLines(ctx, lines, operation.receiver.value), operation, 'set')
+      // A keyed arm keeping a component that must be built again when a prop changes -- see `componentArmReset`.
+      lines.push(...componentArmReset(ctx, operation))
       return
     case 'define-own-property':
       emitFieldStore(ctx, classTableLines(ctx, lines, operation.receiver.value), operation, 'define-own-property')
@@ -3267,6 +3277,15 @@ export const emitBody = (
     callCallees: origins.callCallees,
     calleeOnlyValues: origins.calleeOnlyValues,
     recordFieldSources: origins.recordFieldSources,
+    componentCalls: new Map(
+      [...body.blocks.values()].flatMap((block) =>
+        block.operations.flatMap((operation) =>
+          operation.kind === 'call' && operation.result !== null && isComponentCall(operation)
+            ? [[operation.result.id, operation] as const]
+            : []
+        )
+      )
+    ),
     thunkValues: origins.thunkValues,
     freshReceiverStores: origins.freshReceiverStores,
     outOfOrderFreshStores: origins.outOfOrderFreshStores,
