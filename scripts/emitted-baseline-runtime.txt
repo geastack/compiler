@@ -764,8 +764,9 @@ json-stringify-tuples-are-arrays.ts.cpp 59d135329def
 jsx-class-component-inherited-props-unread-template.tsx.cpp a01ff4a1b3dc
 jsx-class-map.tsx.cpp 32c70926c421
 jsx-component-prop-record-field-tick.tsx.cpp b9afdfb77966
-jsx-component-props-cells.tsx.cpp 7ef4bf88b73e
+jsx-component-props-cells.tsx.cpp 490240d6b067
 jsx-component-timer-initialization.tsx.cpp 6e8b641d63e6
+jsx-conditional-component-arm-keeps-mount.tsx.cpp 489c80a13d9f
 jsx-conditional-keeps-mounted-arm.tsx.cpp f2c62f6fcb99
 jsx-conditional-reactive-class.tsx.cpp f5548faa2aa8
 jsx-derived-getter-local-binding.tsx.cpp 43f522aa5a78
