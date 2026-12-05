@@ -442,6 +442,12 @@ export interface ReactiveCellPlan {
    */
   readonly celled: ReadonlyMap<string, ReadonlySet<string>>
   /**
+   * The component props fields a component reads outside its slots, by struct -- `ReactiveRecordBindings.mounted`.
+   * Such a field is never refreshed in place even when it is celled: the component gets a new value only by being
+   * built again. Absent where no IR has been read.
+   */
+  readonly mountedProps?: ReadonlyMap<string, ReadonlySet<string>>
+  /**
    * Which struct members a JSX slot actually BINDS, by struct name --
    * `reactive-dependencies.ts`'s `reactiveBoundRecordFields`.
    *

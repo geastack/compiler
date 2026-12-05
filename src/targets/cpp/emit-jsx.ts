@@ -1,5 +1,6 @@
 import type {
   CallOperation,
+  SetOperation,
   ElementChildOperation,
   ElementOperation,
   ElementPropOperation,
@@ -10,6 +11,7 @@ import type {
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import { stringConstantsOf } from '../../ir/dead-values.js'
 import type { FunctionId, IrValueId } from '../../identity/ids.js'
+import { armCacheFields } from '../../plugins/model.js'
 import {
   bindingReference,
   cppReceiverName,
@@ -577,7 +579,59 @@ export const componentPropsRefresh = (
   operation: CallOperation
 ): { readonly before: readonly string[]; readonly after: () => readonly string[] } | null => {
   const result = operation.result
-  if (result === null || !isNodeChild(result.representation)) return null
+  const props = componentPropsOf(ctx, operation)
+  if (result === null || props === null || props.refreshed.length === 0) return null
+  const { celled, refreshed, record } = props
+  const handle = `gea_props_${sanitizeForCppIdentifier(record.value)}`
+  const recordText = operandText(ctx, record)
+  return {
+    before: [`auto ${handle} = ${recordText};`],
+    after: () => {
+      const node = nameOfValue(ctx, result.id)
+      return refreshed.flatMap(([key, value]) => {
+        const inCell = celled?.has(key) === true
+        // A carrier no cell can hold -- an array, a record -- is written
+        // plainly and its companion revision ticked, which is what the
+        // component's reads of it subscribe to. Its thunk is admitted
+        // whatever its carrier: asking `representationCanCell` of a record
+        // prop answered no, so `<Detail row={store.row}/>` was never written
+        // at all and the component kept the row it was built with.
+        const plan = reactiveThunkPlan(ctx, node, value, inCell ? representationCanCell : () => true)
+        if (plan === null) return []
+        const field = cppRecordFieldName(key)
+        const tick = inCell ? '' : ` ${handle}->${cppReactiveRevisionFieldName(key)}.notify();`
+        // Deferred behind the turn's rebuilds (`propsRefreshApply`): the
+        // thunk is valid only while the arm that built this component is
+        // still up, and the conditional that may take it down is itself
+        // deferred.
+        return reactiveApplyBlock(
+          `gea::jsx::detail::propsRefreshApply(${node}, [${handle}, gea_thunk = ${plan.thunk}]() mutable { ${handle}->${field} = gea_thunk.call();${tick} })`,
+          plan.subscriptions
+        )
+      })
+    }
+  }
+}
+
+/** Whether a call builds a node: a component invocation, the one call `componentPropsRefresh` and `componentArmReset` look at. */
+export const isComponentCall = (operation: CallOperation): boolean =>
+  operation.result !== null && isNodeChild(operation.result.representation)
+
+/**
+ * A component invocation's props record, split by how each field reaches the mounted component: `refreshed` is
+ * written into the record in place, `rebuilt` arrives only by the component being built again -- a field no cell
+ * holds, or one the component reads outside its slots (`ReactiveRecordBindings.mounted`).
+ */
+const componentPropsOf = (
+  ctx: EmitContext,
+  operation: CallOperation
+): {
+  readonly record: IrOperand
+  readonly celled: ReadonlySet<string> | undefined
+  readonly refreshed: readonly (readonly [string, IrOperand])[]
+  readonly rebuilt: readonly (readonly [string, IrOperand])[]
+} | null => {
+  if (!isComponentCall(operation)) return null
   for (const argument of operation.arguments) {
     let record: IrOperand | undefined = argument
     while (record !== undefined && !ctx.recordFieldSources.has(record.value)) record = ctx.conversionSources.get(record.value)
@@ -586,41 +640,40 @@ export const componentPropsRefresh = (
     if (struct === null) continue
     const celled = ctx.hosts.reactive.celled.get(struct)
     const revised = ctx.hosts.reactive.revisions.get(struct)
-    const fields = [...(ctx.recordFieldSources.get(record.value) ?? new Map<string, IrOperand>())].filter(
-      ([key]) => celled?.has(key) === true || revised?.has(key) === true
-    )
-    if (fields.length === 0) continue
-    const handle = `gea_props_${sanitizeForCppIdentifier(record.value)}`
-    const recordText = operandText(ctx, record)
-    return {
-      before: [`auto ${handle} = ${recordText};`],
-      after: () => {
-        const node = nameOfValue(ctx, result.id)
-        return fields.flatMap(([key, value]) => {
-          const inCell = celled?.has(key) === true
-          // A carrier no cell can hold -- an array, a record -- is written
-          // plainly and its companion revision ticked, which is what the
-          // component's reads of it subscribe to. Its thunk is admitted
-          // whatever its carrier: asking `representationCanCell` of a record
-          // prop answered no, so `<Detail row={store.row}/>` was never written
-          // at all and the component kept the row it was built with.
-          const plan = reactiveThunkPlan(ctx, node, value, inCell ? representationCanCell : () => true)
-          if (plan === null) return []
-          const field = cppRecordFieldName(key)
-          const tick = inCell ? '' : ` ${handle}->${cppReactiveRevisionFieldName(key)}.notify();`
-          // Deferred behind the turn's rebuilds (`propsRefreshApply`): the
-          // thunk is valid only while the arm that built this component is
-          // still up, and the conditional that may take it down is itself
-          // deferred.
-          return reactiveApplyBlock(
-            `gea::jsx::detail::propsRefreshApply(${node}, [${handle}, gea_thunk = ${plan.thunk}]() mutable { ${handle}->${field} = gea_thunk.call();${tick} })`,
-            plan.subscriptions
-          )
-        })
-      }
-    }
+    const mounted = ctx.hosts.reactive.mountedProps?.get(struct)
+    const sources = [...(ctx.recordFieldSources.get(record.value) ?? new Map<string, IrOperand>())]
+    const inPlace = (key: string): boolean => mounted?.has(key) !== true && (celled?.has(key) === true || revised?.has(key) === true)
+    return { record, celled, refreshed: sources.filter(([key]) => inPlace(key)), rebuilt: sources.filter(([key]) => !inPlace(key)) }
   }
   return null
+}
+
+/**
+ * A keyed conditional arm storing a component whose prop no cell delivers: `{sel ? <Detail row={store.row}/> :
+ * null}` where `Detail` branches on `props.row` in its body.
+ *
+ * The arm's thunk hands back the node it built while its condition picks the same arm
+ * (`plugins/gea/reactive-slots.ts`'s `ArmKeyedConditional`), so a new `store.row` re-running it would change
+ * nothing, and the component would keep deciding from the row it was built with. Resetting the cache's key when one
+ * of those props changes makes that same run build the component again. The reset runs as the notification arrives;
+ * the arm's own rebuild is deferred behind it, so the order of the two subscriptions does not matter. Registered
+ * against the component's node, it goes with the arm that built it.
+ */
+export const componentArmReset = (ctx: EmitContext, operation: SetOperation): readonly string[] => {
+  if (ctx.staticKeyTexts.get(operation.key.value) !== armCacheFields.node) return []
+  const receiver = operation.receiver.representation
+  if (receiver.kind !== 'record') return []
+  let stored: IrOperand | undefined = operation.value
+  let call: CallOperation | undefined
+  while (stored !== undefined && (call = ctx.componentCalls.get(stored.value)) === undefined)
+    stored = ctx.conversionSources.get(stored.value)
+  const props = call === undefined ? null : componentPropsOf(ctx, call)
+  if (call?.result == null || props === null) return []
+  const node = nameOfValue(ctx, call.result.id)
+  const resets = props.rebuilt.flatMap(([, value]) => reactiveThunkPlan(ctx, node, value, () => true)?.subscriptions ?? [])
+  if (resets.length === 0) return []
+  const field = `${memberAccessOperator(receiver.ownership)}${cppRecordFieldName(armCacheFields.key)}`
+  return reactiveApplyBlock(`[gea_arm = ${operandText(ctx, operation.receiver)}]() mutable { gea_arm${field} = -1; }`, resets)
 }
 
 // Every initialized local belongs inside the block: control-flow labels outside

@@ -34,16 +34,21 @@ function Body() {
 }
 `)
   assertParses(out)
-  assert.ok(out.includes('const __geaArm0: { key: number; node: JSX.Element | null } = { key: -1, node: null }; return <div>'), out)
   assert.ok(
     out.includes(
-      'if (!store.loading && store.notes.length === 0) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<span>empty</span>); } } ' +
-        'else if (__geaArm0.key !== 0) { __geaArm0.key = 0; __geaArm0.node = (<List />); }'
+      'const __geaArm0: { geaArmKey: number; geaArmNode: JSX.Element | null } = { geaArmKey: -1, geaArmNode: null }; return <div>'
+    ),
+    out
+  )
+  assert.ok(
+    out.includes(
+      'if (!store.loading && store.notes.length === 0) { if (__geaArm0.geaArmKey !== 1) { __geaArm0.geaArmKey = 1; __geaArm0.geaArmNode = (<span>empty</span>); } } ' +
+        'else if (__geaArm0.geaArmKey !== 0) { __geaArm0.geaArmKey = 0; __geaArm0.geaArmNode = (<List />); }'
     ),
     out
   )
   // Both arms are nodes, so the slot stays a node rather than becoming an optional one.
-  assert.ok(out.includes('return __geaArm0.node!; })()'), out)
+  assert.ok(out.includes('return __geaArm0.geaArmNode!; })()'), out)
 })
 
 test('a null arm and a plainly boolean && keep their arm too, and the slot may be empty', () => {
@@ -59,13 +64,18 @@ function Body() {
 }
 `)
   assertParses(out)
-  assert.ok(out.includes('if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<List />); } }'), out)
-  assert.ok(out.includes('else if (__geaArm0.key !== 0) { __geaArm0.key = 0; __geaArm0.node = null; }'), out)
   assert.ok(
-    out.includes('if (store.count > 0) { if (__geaArm1.key !== 1) { __geaArm1.key = 1; __geaArm1.node = (<b>{title}</b>); } }'),
+    out.includes('if (store.open) { if (__geaArm0.geaArmKey !== 1) { __geaArm0.geaArmKey = 1; __geaArm0.geaArmNode = (<List />); } }'),
     out
   )
-  assert.ok(out.includes('return __geaArm1.node; })()'), out)
+  assert.ok(out.includes('else if (__geaArm0.geaArmKey !== 0) { __geaArm0.geaArmKey = 0; __geaArm0.geaArmNode = null; }'), out)
+  assert.ok(
+    out.includes(
+      'if (store.count > 0) { if (__geaArm1.geaArmKey !== 1) { __geaArm1.geaArmKey = 1; __geaArm1.geaArmNode = (<b>{title}</b>); } }'
+    ),
+    out
+  )
+  assert.ok(out.includes('return __geaArm1.geaArmNode; })()'), out)
   // Both caches are declared before the statement the JSX is in, after the locals it reads.
   assert.ok(out.indexOf("const title = 'x'") < out.indexOf('const __geaArm0'), out)
 })
@@ -79,7 +89,10 @@ function Body() {
   assertParses(out)
   assert.ok(out.includes(`class={(() => (store.loading ? 'dim' : 'on'))()}`), out)
   assert.ok(out.includes('{(() => (store.selected.toUpperCase()))()}'), out)
-  assert.ok(out.includes('if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<p class='), out)
+  assert.ok(
+    out.includes('if (store.open) { if (__geaArm0.geaArmKey !== 1) { __geaArm0.geaArmKey = 1; __geaArm0.geaArmNode = (<p class='),
+    out
+  )
 })
 
 // A component arm stays mounted too: its state-reading prop is a thunk of its own, which the invocation writes into
@@ -93,7 +106,7 @@ function Body() {
   assertParses(out)
   assert.ok(
     out.includes(
-      'if (store.open) { if (__geaArm0.key !== 1) { __geaArm0.key = 1; __geaArm0.node = (<Detail note={(() => (store.selected))()} />); } }'
+      'if (store.open) { if (__geaArm0.geaArmKey !== 1) { __geaArm0.geaArmKey = 1; __geaArm0.geaArmNode = (<Detail note={(() => (store.selected))()} />); } }'
     ),
     out
   )

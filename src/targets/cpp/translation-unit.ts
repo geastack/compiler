@@ -2551,11 +2551,12 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     runtimeInclude,
     ...hostIncludesOf(emissionRepresentations, input.hosts)
   ].join('\n')
-  const reactiveCensus = reactiveDependenciesOfBodies(input.bodies, input.classes, reactive, input.placements)
+  const mountedReactive = { ...reactive, mountedProps: recordBindings.mounted }
+  const reactiveCensus = reactiveDependenciesOfBodies(input.bodies, input.classes, mountedReactive, input.placements)
   const hosts: HostSpellings = {
     ...input.hosts,
     reactive: {
-      ...reactive,
+      ...mountedReactive,
       dependencies: reactiveCensus.all,
       nodeDependencies: reactiveCensus.node,
       projections: reactiveCensus.projections,

@@ -834,6 +834,11 @@ export interface EmitBodyFacts {
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /** See `EmitContext.recordFieldSources`. */
   readonly recordFieldSources: ReadonlyMap<IrValueId, ReadonlyMap<string, IrOperand>>
+  /**
+   * The calls of this body that build a node -- component invocations -- by result, so a keyed arm storing one
+   * finds the props it was built from (`componentArmReset` in `emit-jsx.ts`).
+   */
+  readonly componentCalls: ReadonlyMap<IrValueId, CallOperation>
   /** See `EmitContext.thunkValues`. */
   readonly thunkValues: ReadonlyMap<IrValueId, FunctionId>
   /** See `EmitContext.freshReceiverStores`. */
@@ -1047,6 +1052,8 @@ export interface EmitContext {
    * the value before it reached the yield (the runtime's `Core::resume` job).
    */
   readonly deliveredReturnValues: Set<IrValueId>
+  /** The component invocations of this body, by result -- see `EmitBodyFacts.componentCalls`. */
+  readonly componentCalls: ReadonlyMap<IrValueId, CallOperation>
   /** Settled from `EmitBodyFacts.ownedDyingValues` -- see that type's own doc. */
   readonly ownedDyingValues: ReadonlySet<IrValueId>
   /**
@@ -2302,6 +2309,7 @@ export const createEmitContext = (
     valueNames: new Map(),
     ownedValues: new Set<IrValueId>(),
     deliveredReturnValues: new Set(),
+    componentCalls: bodyFacts.componentCalls,
     ownedDyingValues: bodyFacts.ownedDyingValues,
     transferDyingValues: bodyFacts.transferDyingValues,
     receiverRenames: bodyFacts.receiverRenames,
