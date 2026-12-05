@@ -366,6 +366,88 @@ const throughCall = (
   }
 }
 
+/** Which closures run while the body allocating them runs, as `closureRunsOf` reports it. */
+export interface ClosureRuns {
+  /** The body that allocates each closure. */
+  readonly allocatorOf: ReadonlyMap<FunctionId, FunctionId | RegionId>
+  /** The closures whose allocating body runs them on the spot, or may. */
+  readonly onTheSpot: ReadonlySet<FunctionId>
+  /** The body whose parameter each binding holds. */
+  readonly parameterOwners: ReadonlyMap<DeclarationId, FunctionId | RegionId>
+}
+
+/**
+ * A closure's allocating body runs it on the spot -- an array method's callback, a helper's argument, a function
+ * called where it is made -- unless all it does with it is store it: a handler on an element, a callback prop, an
+ * object's member, which run later and read what they capture as it is then. Any other use, a call's argument above
+ * all, is taken to run now. When it does not (`setTimeout`), the cost is that what it reads rebuilds where a refresh
+ * would have done; the opposite guess leaves what it decided showing the value it was built with.
+ */
+export const closureRunsOf = (bodies: readonly IrBody[]): ClosureRuns => {
+  type Use = { readonly value: IrValueId; readonly users: ReadonlyMap<IrValueId, readonly IrOperation[]> }
+  const parameterOwners = new Map<DeclarationId, FunctionId | RegionId>()
+  const allocatorOf = new Map<FunctionId, FunctionId | RegionId>()
+  const allocations = new Map<FunctionId, Use>()
+  const readsOf = new Map<DeclarationId, Use[]>()
+  for (const body of bodies) {
+    const byResult = operationsByResult(body)
+    const users = new Map<IrValueId, IrOperation[]>()
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        for (const operand of operandsOfIrOperation(operation)) {
+          const list = users.get(operand.value) ?? []
+          list.push(operation)
+          users.set(operand.value, list)
+        }
+      }
+    }
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        if (operation.kind === 'allocate-callable') {
+          allocatorOf.set(operation.functionId, body.sourceOwner)
+          allocations.set(operation.functionId, { value: operation.result.id, users })
+        } else if (operation.kind === 'binding-read') {
+          const reads = readsOf.get(operation.declaration) ?? []
+          reads.push({ value: operation.result.id, users })
+          readsOf.set(operation.declaration, reads)
+        } else if (operation.kind === 'binding-write') {
+          let source = byResult.get(operation.value.value)
+          while (source?.kind === 'convert') source = byResult.get(source.source.value)
+          if (source?.kind === 'parameter') parameterOwners.set(operation.declaration, body.sourceOwner)
+        }
+      }
+    }
+  }
+  const runsNow = (
+    value: IrValueId,
+    users: ReadonlyMap<IrValueId, readonly IrOperation[]>,
+    seen: Set<IrValueId | DeclarationId>
+  ): boolean => {
+    if (seen.has(value)) return false
+    seen.add(value)
+    for (const user of users.get(value) ?? []) {
+      if (user.kind === 'element-prop') continue
+      if (user.kind === 'allocate-record') continue
+      if ((user.kind === 'set' || user.kind === 'define-own-property') && user.value.value === value) continue
+      if (user.kind === 'convert') {
+        if (runsNow(user.result.id, users, seen)) return true
+        continue
+      }
+      if (user.kind === 'binding-write') {
+        if (seen.has(user.declaration)) continue
+        seen.add(user.declaration)
+        for (const read of readsOf.get(user.declaration) ?? []) if (runsNow(read.value, read.users, seen)) return true
+        continue
+      }
+      return true
+    }
+    return false
+  }
+  const onTheSpot = new Set<FunctionId>()
+  for (const [closure, allocation] of allocations) if (runsNow(allocation.value, allocation.users, new Set())) onTheSpot.add(closure)
+  return { allocatorOf, onTheSpot, parameterOwners }
+}
+
 /**
  * Every body this one enters with a receiver it names, as (callee, receiver)
  * edges for the closure below.
@@ -379,7 +461,11 @@ const throughCall = (
  * takes. The resolution asked here is `classMemberOf`, the same authority that
  * emitter uses, rather than a second reading of the layout.
  */
-const receiverEdgesOf = (body: IrBody, classes: ReadonlyMap<DeclarationId, ClassLayout>): readonly CallEdge[] => {
+const receiverEdgesOf = (
+  body: IrBody,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  onTheSpot: ReadonlySet<FunctionId>
+): readonly CallEdge[] => {
   const edges: CallEdge[] = []
   const byResult = operationsByResult(body)
   const influenced = branchInfluencedValues(body)
@@ -437,6 +523,17 @@ const receiverEdgesOf = (body: IrBody, classes: ReadonlyMap<DeclarationId, Class
         prop: null,
         selectsBranch: influenced.has(operation.result.id)
       })
+    }
+  }
+  // A closure this body runs without calling it itself -- `legs.filter((leg) => leg.mode === props.mode)` -- reads
+  // what it captures while this body runs, so its reads are this body's: a slot showing the count re-runs when
+  // `mode` does. One it calls itself is an edge above already.
+  const called = new Set(edges.map((edge) => edge.callee))
+  for (const block of body.blocks.values()) {
+    for (const operation of block.operations) {
+      if (operation.kind !== 'allocate-callable' || !onTheSpot.has(operation.functionId) || called.has(operation.functionId)) continue
+      called.add(operation.functionId)
+      edges.push({ callee: operation.functionId, receiver: null, arguments: [], selectsBranch: false, lifted: false, prop: null })
     }
   }
   return edges
@@ -716,6 +813,7 @@ export const reactiveDependenciesOfBodies = (
   const calls = new Map<FunctionId | RegionId, readonly CallEdge[]>()
   const results = new Map<FunctionId | RegionId, BodyReading>()
   const writeCounts = writeCountsOf(bodies)
+  const { onTheSpot } = closureRunsOf(bodies)
   const callers = new Map<FunctionId, Set<FunctionId | RegionId>>()
   for (const body of bodies) {
     const owner = body.sourceOwner
@@ -734,7 +832,7 @@ export const reactiveDependenciesOfBodies = (
       found.filter((entry) => entry.structural).map((entry) => entry.dependency)
     )
     results.set(owner, reading)
-    const bodyCalls = receiverEdgesOf(body, classes)
+    const bodyCalls = receiverEdgesOf(body, classes, onTheSpot)
     calls.set(owner, bodyCalls)
     for (const call of bodyCalls) {
       const existing = callers.get(call.callee)
@@ -866,8 +964,9 @@ export interface ReactiveRecordBindings {
    * when the component is built, so writing a new value into the props record leaves it stale: a component
    * that reads a prop this way gets it only by being built again. `props` leaves these out, the node census
    * keeps their reads on the node that builds the component, and a keyed conditional arm resets its key when
-   * one changes (`componentArmReset` in `emit-jsx.ts`). A handler's or a slot's read is not one of them: those
-   * run in their own bodies and read the record as it is when they run.
+   * one changes (`componentArmReset` in `emit-jsx.ts`). A read in a closure the body runs on the spot -- a filter's
+   * callback -- is one (`closureRunsOf`). A handler's or a slot's read is not: those run in their own bodies and
+   * read the record as it is when they run.
    */
   readonly mounted: ReadonlyMap<string, ReadonlySet<string>>
 }
@@ -886,6 +985,9 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
   const props = new Map<string, Set<string>>()
   const mounted = new Map<string, Set<string>>()
   const thunks = new Set<FunctionId | RegionId>()
+  const closureRuns = closureRunsOf(bodies)
+  // The closures the sweep took in because a swept body runs them on the spot, not because a slot calls them.
+  const runBySwept = new Set<FunctionId | RegionId>()
 
   const indexedReceiver = (value: IrValueId, byResult: ReadonlyMap<IrValueId, IrOperation>, seen = new Set<IrValueId>()): boolean => {
     if (seen.has(value)) return false
@@ -1030,6 +1132,57 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     }
   }
 
+  // A closure a body runs while it runs reads what it captures off that body's parameter at mount, exactly as the
+  // body does (`closureRunsOf`): `props.legs.filter((leg) => leg.mode === props.mode)` decides the list once, so
+  // `mode` is a mount read even when a slot shows it too. A slot's thunk is the exception -- it re-runs.
+  const noteClosureMountedReads = (): void => {
+    const { allocatorOf, onTheSpot, parameterOwners } = closureRuns
+    const immediate = new Map<FunctionId | RegionId, boolean>()
+    const runsImmediately = (closure: FunctionId | RegionId): boolean => {
+      const known = immediate.get(closure)
+      if (known !== undefined) return known
+      // A slot's thunk re-runs, and so does what it runs; a swept component body runs its closures once.
+      const verdict = onTheSpot.has(closure as FunctionId) && (!thunks.has(closure) || runBySwept.has(closure))
+      immediate.set(closure, verdict)
+      return verdict
+    }
+    // Every closure from the reading one out to the body that owns the parameter has to run on the spot: a filter's
+    // callback inside a click handler reads the record when the click comes.
+    const runsWhile = (closure: FunctionId | RegionId, owner: FunctionId | RegionId): boolean => {
+      const visited = new Set<FunctionId | RegionId>()
+      let current: FunctionId | RegionId | undefined = closure
+      while (current !== undefined && current !== owner) {
+        if (visited.has(current) || !runsImmediately(current)) return false
+        visited.add(current)
+        current = allocatorOf.get(current as FunctionId)
+      }
+      return current === owner
+    }
+    for (const body of bodies) {
+      if (!allocatorOf.has(body.sourceOwner as FunctionId)) continue
+      const byResult = operationsByResult(body)
+      for (const block of body.blocks.values()) {
+        for (const operation of block.operations) {
+          if (operation.kind !== 'get') continue
+          let receiver = byResult.get(operation.receiver.value)
+          while (receiver?.kind === 'convert') receiver = byResult.get(receiver.source.value)
+          if (receiver?.kind !== 'binding-read') continue
+          const owner = parameterOwners.get(receiver.declaration)
+          if (owner === undefined || owner === body.sourceOwner || !runsWhile(body.sourceOwner, owner)) continue
+          let representation = operation.receiver.representation
+          while (representation.kind === 'optional') representation = representation.payload
+          if (representation.kind !== 'record' && representation.kind !== 'native-record-ref') continue
+          const struct = structNameOfReceiver(representation)
+          const key = byResult.get(operation.key.value)
+          if (struct === null || key?.kind !== 'constant') continue
+          const keys = mounted.get(struct) ?? new Set<string>()
+          keys.add(key.text)
+          mounted.set(struct, keys)
+        }
+      }
+    }
+  }
+
   // Pass one: what each body binds DIRECTLY into a JSX slot, and which thunks
   // those slots call.
   for (const body of bodies) {
@@ -1063,6 +1216,15 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
           for (const operation of block.operations) {
             noteRead(operation, byResult, forced)
             noteThunk(operation, byResult, pending)
+            // A closure the thunk runs on the spot -- a filter's callback -- re-runs with it, so its reads are the slot's.
+            if (
+              operation.kind === 'allocate-callable' &&
+              closureRuns.onTheSpot.has(operation.functionId) &&
+              !pending.has(operation.functionId)
+            ) {
+              pending.add(operation.functionId)
+              runBySwept.add(operation.functionId)
+            }
           }
         }
       }
@@ -1070,6 +1232,7 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     }
   }
   sweep(thunks, new Set())
+  noteClosureMountedReads()
 
   // Pass three: a COMPONENT element is a props record and a call
   // (`plugins/gea/lower.ts`), not a JSX slot of this body. `<Row
