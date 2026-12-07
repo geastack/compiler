@@ -786,6 +786,7 @@ jsx-reactive-style-slot.tsx.cpp 8bceb3568396
 jsx-shared-store-drawing-math.tsx.cpp c852701f92c2
 jsx-shared-store-forty-methods.tsx.cpp e84fe2d5e3e7
 jsx-stateless-component.tsx.cpp 7150790eaa7d
+jsx-text-reads-store-through-helper-call.tsx.cpp 60dabc7b4a26
 jump-threading.ts.cpp e91fd0d24489
 key-order-cases.ts.cpp 961f34c2a391
 key-order-unobserved-record-copies-values-and-observed-chain-keeps-order.runtime.ts.cpp 24157490278a
