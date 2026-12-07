@@ -1,4 +1,4 @@
-//! expect-refusal: no runtime narrowing is installed from optional(tagged-union
+//! expect-refusal: no runtime conversion is installed from optional(tagged-union
 // The sibling of `class-arm-into-declared-interface-slot.ts`: the class arm
 // cannot be viewed as the interface (its `param` field is another class the
 // view has no plan for), so the store has NO sound answer -- selecting the

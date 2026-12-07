@@ -33,7 +33,7 @@ control.ts.cpp 52ca47906ab4
 counted-push-fill-loop.ts.cpp f1339423be3a
 declaration-constant-rival.js.cpp 6d2ff867a266
 declaration-constant-values.js.cpp 6d2ff867a266
-declared-dictionary.ts.cpp c8880234f55f
+declared-dictionary.ts.cpp 36d0d2d16ebf
 default-parameter-patterns.ts.cpp bf451e39599e
 destructure-array-param.ts.cpp dcc02af96285
 destructure-param.ts.cpp 0af6b8777196
@@ -86,8 +86,8 @@ keyed-collection-member-argument.ts.cpp 7dfa9dd579ff
 language.ts.cpp 7f13764b63eb
 literal-receiver-properties.ts.cpp a4497e0fc3e6
 logical-guard-optional-instance.ts.cpp 89a513dfff49
-logical-merge-boolean-left.ts.cpp 1f92efe0175a
-logical-merge-nullable-reference.ts.cpp 48c37b06312a
+logical-merge-boolean-left.ts.cpp 975d85bde670
+logical-merge-nullable-reference.ts.cpp 74368e2826a4
 logical-merge-truthiness.ts.cpp 9eb777b71c1f
 logical.ts.cpp f9b3a5edd223
 loop-iteration-helper-repro.ts.cpp 8adf36b2bd22
@@ -114,7 +114,7 @@ object-spread-key-order.ts.cpp faa2f4d6a6bc
 object-union-literal-layout.ts.cpp 2bac3071db9a
 object.ts.cpp d16aa6231ae5
 optional-call-sequence.ts.cpp e2b86a30c18e
-optional-call.ts.cpp 25e140362a19
+optional-call.ts.cpp 5807cb27e376
 optional-callable-prefix.ts.cpp 9a424f7d08a5
 optional-chain-as-guard.ts.cpp b778d788a012
 optional-chain-boundaries.ts.cpp 44463decb179
@@ -129,7 +129,7 @@ physical-class-ancestry-declared.ts.cpp 793e0c02132b
 printer-drift.txt bbdd9917900c
 property-access-unresolved-repro.ts.cpp 212b3bf28bfa
 record-into-named-layout.ts.cpp fb701366540a
-record-round-trip-through-box.ts.cpp 85d187253cb6
+record-round-trip-through-box.ts.cpp 9a118fce4526
 record-structural-return.ts.cpp f9c869793bf8
 recursive-native-list.ts.cpp 1ee1b7e48cc8
 recursive-native-map.ts.cpp 90575fab70d6
@@ -160,7 +160,7 @@ typed-array-intersection-carrier.ts.cpp 2d2576723158
 typed-array-pcm-map.ts.cpp 6be973175056
 typeof-narrowed-union-field-store.js.cpp d6d1bc7773b9
 typeof-narrowed-union-field-store.ts.cpp eb4a9368fa4c
-uncertified.txt 0adda55fb5c5
+uncertified.txt a2bcb4c9ba8e
 uniform-value-union.ts.cpp cce6c2abc309
 uninhabited-intersection-branch.ts.cpp 0eb4281ae240
 uninstantiated-generic.ts.cpp 1621e1aebca3

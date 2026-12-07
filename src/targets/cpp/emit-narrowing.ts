@@ -125,6 +125,7 @@ import type { PromiseAdoptionRecipe } from '../../conversion/promise-adoption.js
 import { dynamicWrapperPlanMatches, type DynamicWrapperPlan } from '../../conversion/dynamic-wrapper.js'
 import { nativeArrayViewText } from './emit-array-view.js'
 import { nativeFieldPolicyType } from './records.js'
+import { nullableHandle } from '../../representation/optional.js'
 
 /**
  * `native-record-ref` (the String WRAPPER OBJECT, `new String(x)`) -> `string`,
@@ -766,8 +767,9 @@ export const narrowedLoadText = (held: Representation, read: Representation, tex
   // narrow") for this pair and would let the caller emit the whole
   // `gea::Optional<T>` where a `std::nullptr_t` is declared.
   if (held.kind === 'optional' && read.kind === held.absence) return read.kind === 'null' ? 'nullptr' : cppUndefinedValue
-  // A shared class reference carries its own absence (a null handle): the same proof, the same constant.
-  if (held.kind === 'class-ref' && held.ownership === 'shared-refcount' && read.kind === 'null') return 'nullptr'
+  // A shared class or record reference carries its own absence (a null handle,
+  // `nullableHandle`): the same proof, the same constant.
+  if (nullableHandle(held) && read.kind === 'null') return 'nullptr'
   // Reading a cell as `dynamic` is not a narrowing at all -- it is the box, and
   // the box accepts every carrier. Answered by the widening this file already
   // owns rather than by searching the arms for a `dynamic` one, which no union
@@ -1412,10 +1414,11 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
   if (held.kind === 'optional') return widenedStoreText(held.payload, written, text) ?? emptyOptionalText(held, written)
   if (held.kind === 'native-handle') return emptyHandleText(held, written)
   // The same store once more, for the program's own refcounted instances:
-  // `optional.ts` collapses `TreeNode | null` onto `gea::Ref<TreeNode>`, whose
+  // `optional.ts` collapses `TreeNode | null` (a class, or a record:
+  // `nullableHandle`) onto `gea::Ref<TreeNode>`, whose
   // default construction IS that `null`. Without this the literal assigns as it
   // stands and renders `left = nullptr`, which `Ref` does not accept.
-  if (held.kind === 'class-ref' && held.ownership === 'shared-refcount' && written.kind === 'null') return `${cppTypeOf(held)}()`
+  if (nullableHandle(held) && written.kind === 'null') return `${cppTypeOf(held)}()`
   // A dynamic value returned where `Promise<T>` is declared may itself be a
   // promise -- an async method returning an `any`-typed call that yields one
   // -- and an async function's return adopts it (ECMA-262 27.2.1.3.2) rather
