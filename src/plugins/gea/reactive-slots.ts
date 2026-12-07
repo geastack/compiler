@@ -40,9 +40,10 @@ import { armCacheFields, type PluginSourceFile } from '../model.js'
  *   (`emit-jsx.ts`'s `reactiveMemberPointer`) -- strictly better than a thunk,
  *   since it needs no call at all. Wrapping it would take that away.
  * - **A literal.** Nothing to recompute.
- * - **Anything with no property access anywhere inside it.** A reactive field
- *   is reached through a receiver, so an expression that reads no property of
- *   anything cannot depend on one. This is a syntactic screen, not a semantic
+ * - **Anything with no property access and no call anywhere inside it.** A
+ *   reactive field is reached through a receiver, directly or inside a function
+ *   the expression calls, so an expression that does neither cannot depend on
+ *   one. This is a syntactic screen, not a semantic
  *   one -- it is allowed to over-approximate (a wrapped expression that turns
  *   out to read nothing reactive simply keeps its once-only behaviour, at the
  *   cost of one call), and it must never under-approximate, which is why it
@@ -73,8 +74,12 @@ import { armCacheFields, type PluginSourceFile } from '../model.js'
  *   exact app: `no viable conversion from ... Ref<gea::Dictionary<...>> to
  *   ... Ref<gea_record_type_4000>`.
  */
+// A call counts as a read: `{clockText()}` reads `system.clock` inside a
+// helper, with no property access in the slot itself, and the census follows
+// the call into the callee (`reactive-dependencies.ts`). Declining it left the
+// GeaOS status bar's clock frozen at the minute it mounted.
 const containsPropertyAccess = (node: ts.Node): boolean => {
-  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return true
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)) return true
   let found = false
   ts.forEachChild(node, (child) => {
     if (!found && containsPropertyAccess(child)) found = true
