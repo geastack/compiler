@@ -1,4 +1,5 @@
 import type { Representation } from '../representation/model.js'
+import { nullableHandle } from '../representation/optional.js'
 import { absenceCarrier, abiKey, representationKey } from '../representation/model.js'
 import {
   nativeRecordBaseUpcastPlan,
@@ -73,8 +74,8 @@ const disjoint = (source: Representation, target: Representation, sourcePresent 
       !target.ancestors.includes(source.declaration)
     )
   // A shared class handle can carry the collapsed class|null representation.
-  if (source.kind === 'class-ref' && target.kind === 'null') return sourcePresent
-  if (source.kind === 'null' && target.kind === 'class-ref') return false
+  if ((source.kind === 'class-ref' || nullableHandle(source)) && target.kind === 'null') return sourcePresent
+  if (source.kind === 'null' && (target.kind === 'class-ref' || nullableHandle(target))) return false
   const from = categoryOf(source)
   const to = categoryOf(target)
   return from !== null && to !== null && from !== to
@@ -111,11 +112,17 @@ const select = (source: Representation, target: Representation): Selection => {
       return { kind: 'reference-null', absent: { kind: 'null' } }
     }
   }
-  if (source.kind === 'null' && target.kind === 'class-ref' && target.ownership === 'shared-refcount') return { kind: 'null' }
-  if (source.kind === 'class-ref' && source.ownership === 'shared-refcount') {
+  if (source.kind === 'null' && nullableHandle(target)) return { kind: 'null' }
+  if (nullableHandle(source)) {
     if (target.kind === 'null') return { kind: 'reference-null', absent: { kind: 'null' } }
-    const absent = nativeSumPlan(nullCarrier, target)
-    const undefinedHome = nativeSumPlan(undefinedCarrier, target)
+    // Only a SUM target gives the handle's null a home beside its live value.
+    // A bare handle of another type (a record also carries `null`,
+    // `nullableHandle`) is not one: a live instance never selects into it, and
+    // treating its null home as this handle's would install a "selection" that
+    // shadows the record view converting the instance.
+    const sum = target.kind === 'optional' || target.kind === 'tagged-union'
+    const absent = sum ? nativeSumPlan(nullCarrier, target) : null
+    const undefinedHome = sum ? nativeSumPlan(undefinedCarrier, target) : null
     if ((absent || undefinedHome) && disjoint(source, target, true)) {
       return {
         kind: 'reference-null',
@@ -277,7 +284,10 @@ const totalSelectionMayExist = (source: Representation, target: Representation):
   if (target.kind === 'optional' || target.kind === 'tagged-union') return nativeSumHousesLeaves(source, target)
   const targetKey = representationKey(target)
   return nativeSumLeavesOf(source).every(
-    (leaf) => representationKey(leaf) === targetKey || (target.kind === 'class-ref' && (leaf.kind === 'class-ref' || leaf.kind === 'null'))
+    (leaf) =>
+      representationKey(leaf) === targetKey ||
+      (target.kind === 'class-ref' && leaf.kind === 'class-ref') ||
+      (nullableHandle(target) && leaf.kind === 'null')
   )
 }
 

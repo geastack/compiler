@@ -321,7 +321,11 @@ test('a recursive native field is a live document view whose self-referential fi
   const target: Representation = { kind: 'optional', payload: native, absence: 'undefined' }
   const payload = census.nodeFor(dynamic, native)
   assert.ok(payload.capability.kind === 'static')
-  const view = payload.capability.materializer.documentRecordView
+  const record = payload.capability.materializer.documentRecordView
+  // A shared record handle's empty state is `null` (`nullableHandle`): the
+  // box's `null` is tested before the Document is viewed.
+  assert.ok(record?.step.kind === 'dynamic-optional' && record.step.absence === 'null')
+  const view = { step: record.step.present }
   assert.ok(view && view.step.kind === 'document' && view.step.payload.kind === 'view')
   const parent = view.step.payload.view.fields.find((field) => field.key === 'parent')
   assert.ok(parent, 'the self-referential field stays in the view')

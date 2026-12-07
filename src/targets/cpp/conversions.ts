@@ -116,6 +116,7 @@ import { ITERATOR_OBJECT_VIEW, iteratorObjectViewPlanFor } from './emit-iterator
 import { CONSTRUCTOR_DISPATCH_FAMILY, CONSTRUCTOR_IDENTITY_FAMILY } from './emit-constructor-identity-family.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { samePhysicalCarrier } from '../../representation/physical-carrier.js'
+import { nullableHandle } from '../../representation/optional.js'
 import { constructorDispatchFamilyPlan, constructorIdentityFamilyPlan } from '../../conversion/constructor-identity-family.js'
 
 /** Called only after the native converting-constructor predicate has selected this pair. */
@@ -1229,11 +1230,12 @@ const cppConversionTables = (
         }
       }
       // The same absent read of a cell whose own carrier encodes absence: a
-      // shared class reference IS `C | null` (a null `shared_ptr`), so `let x:
+      // shared class or record reference IS `C | null` (a null `Ref`,
+      // `nullableHandle`), so `let x:
       // C | null = null` read where the guard proved it holds nothing -- the
       // flow type is `null` -- answers the constant, exactly as the optional
       // pair above does.
-      if (source.kind === 'class-ref' && source.ownership === 'shared-refcount' && target.kind === 'null') {
+      if (nullableHandle(source) && target.kind === 'null') {
         return {
           classifier: { id: 'gea::Optional::has_value', domain: 'absent-class-ref:null' },
           materializer: { id: 'gea::constant', domain: 'absent-class-ref:null', allocates: false, nativeFieldProtocol: 'unused' }
@@ -1793,13 +1795,11 @@ const cppConversionTables = (
         }
       }
       // widenedStoreText already renders null as the empty state of a native
-      // handle or refcounted class. Neither admits undefined without a flag.
+      // handle or refcounted class or record (`nullableHandle`). Neither admits
+      // undefined without a flag.
       // The render is the default-constructed handle (`Ref<T>()`): no payload is
       // read or built, which is the payload-transport statement below.
-      if (
-        source.kind === 'null' &&
-        (target.kind === 'native-handle' || (target.kind === 'class-ref' && target.ownership === 'shared-refcount'))
-      ) {
+      if (source.kind === 'null' && (target.kind === 'native-handle' || nullableHandle(target))) {
         return {
           classifier: { id: 'empty-reference', domain: 'absence:null' },
           materializer: {
@@ -2916,6 +2916,22 @@ const cppConversionTables = (
         conversionRecipeOf(from, to)?.id === 'narrowed-load' && (from.kind === 'optional' || from.kind === 'tagged-union')
           ? nativeNarrowing(from, to).nativeFieldProtocol === 'unused'
           : heldPairUnusedOf(nativeWrappedPayload)(from, to)
+      // A sum whose arm reaches a record target only through the structural
+      // view is the census's `dispatch` (`conversion/record-view.ts`) wherever
+      // that view certifies: the chain's `narrowed-load` reads one arm and
+      // trusts that flow excluded the rest, so a live class arm the view would
+      // convert is read as the record's bytes (`emit-narrowing.ts`'s
+      // `narrowedLoadText`). The same test the `narrowing` table applies before
+      // it declines this pair. The load stays the fallback for a view that does
+      // not certify -- a `typeof value === 'object'` read whose excluded arms
+      // have no record home (`typeof-runtime-string.ts`).
+      const viewDispatches = (): boolean => {
+        const selected = source.kind === 'optional' && target.kind === 'optional' ? target.payload : target
+        const union = source.kind === 'optional' ? source.payload : source
+        if (union.kind !== 'tagged-union' || !isRecordViewTarget(selected) || !laysOutItself(selected)) return false
+        const view = viewPlanFor(layouts, source, target)
+        return view !== null && recordViewDispatchesArms(view)
+      }
       if (recipe !== null && recipe.renders) {
         // `unreachable-value` spells either `unreachableValue<T>()` (a throw that
         // reads nothing) or a discard into `undefined`: no field is read and no
@@ -2955,6 +2971,7 @@ const cppConversionTables = (
           domain: `static:${recipe.id}`,
           allocates: allocatingRecipes.has(recipe.id),
           ...(recipe.id === 'narrowed-load' ? { armSelection: 'guarded-load' as const } : {}),
+          ...(recipe.id === 'narrowed-load' && viewDispatches() ? { staticRecipeFallback: true as const } : {}),
           ...native,
           ...(recipe.id === 'unreachable-value' && source.kind === 'undefined' ? { normalCompletion: 'never' as const } : {})
         }
