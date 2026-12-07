@@ -3,6 +3,28 @@ import type { Representation } from './model.js'
 const unresolved = (reason: string): Representation => ({ kind: 'unresolved', reason })
 
 /**
+ * A carrier whose empty handle IS `null`: a refcounted class instance, or a
+ * refcounted record this compiler lays out itself. Both are `gea::Ref<T>`,
+ * which default-constructs to `nullptr` and converts to `bool` over exactly
+ * that (`carriesAbsence` in `targets/cpp/types.ts` lists both), so `T | null`
+ * and `T` are one physical type and `optionalOf` below adds no second flag.
+ * The conversions into and out of `null` (`conversion/native-selection.ts`,
+ * `conversion/native-sum.ts`) read this same predicate, so the carrier and the
+ * conversions that store and test its null can never disagree about it.
+ *
+ * A host-stated native layout (`native-record-ref` with a `native` name --
+ * `gea::runtime::Error`, a RegExp result) and a recursive container wrapper are
+ * not: the runtime spells no null for them, so `T | null` keeps its wrapper.
+ */
+export const nullableHandle = (representation: Representation): boolean => {
+  if (representation.kind === 'class-ref') return representation.ownership === 'shared-refcount'
+  if (representation.kind === 'record' || representation.kind === 'record-with-index') return representation.ownership === 'shared-refcount'
+  if (representation.kind === 'native-record-ref')
+    return representation.ownership === 'shared-refcount' && representation.native === null && representation.recursive === undefined
+  return false
+}
+
+/**
  * Wrap a payload in an absence tag without stacking two of them.
  *
  * Stacking is only ever a collapse: one flag cannot say which of two absent
@@ -62,7 +84,17 @@ export const optionalOf = (payload: Representation, absence: 'null' | 'undefined
   // is not a handle to a heap object -- there is no null state to stand for the
   // absence -- and `undefined` is a JavaScript state the pointer cannot spell,
   // exactly as for a host handle.
-  if (payload.kind === 'class-ref' && payload.ownership === 'shared-refcount' && absence === 'null') return payload
+  //
+  // A shared record is the same `gea::Ref<T>` as a shared class instance --
+  // `carriesAbsence` in `targets/cpp/types.ts` lists both -- so `Volume | null`
+  // over an interface is one physical type with `Volume` too. Wrapping it gave
+  // the record a second absence flag the class never had, and every consumer
+  // that names the owner of a reactive field met an `Optional<Ref<T>>` where it
+  // expected the handle: a slot reading `target.label` inside `target !== null
+  // ? ... : null` emitted `subscribeSignal(node, Optional<Ref<T>>, ...)`, which
+  // has no overload, and the program did not compile.
+  // (`nullableHandle` says which records.)
+  if (nullableHandle(payload) && absence === 'null') return payload
   // The box is the other carrier that already holds its own absence, and it
   // holds BOTH of them: `gea::Value`'s tag has a `Null` state and an
   // `Undefined` state (gea_runtime.h), and a default-constructed box IS

@@ -50,7 +50,11 @@ test('plain records retain checked live Document field reads instead of borrowin
   })
   assert.ok('materializer' in node.capability)
   assert.equal(node.capability.materializer.nativeAccessorPayload, undefined)
-  const plan = node.capability.materializer.documentRecordView
+  const record = node.capability.materializer.documentRecordView
+  // A shared record handle's empty state is `null` (`nullableHandle`): the
+  // box's `null` is tested before the Document is viewed.
+  assert.ok(record?.step.kind === 'dynamic-optional' && record.step.absence === 'null')
+  const plan = { step: record.step.present }
   assert.ok(plan?.step.kind === 'document' && plan.step.payload.kind === 'view')
   assert.equal(plan.step.conversion, conversions.nodeFor(dynamic, plan.step.payload.view.source))
   const field = plan.step.payload.view.fields[0]!

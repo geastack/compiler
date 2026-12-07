@@ -1353,28 +1353,30 @@ export const buildConversionGraph = (
       const installed = registry.narrowing(representation, target)
       // The same order `conversion/nodes.ts`'s `capabilityOf` asks in: an
       // installed narrowing, else an installed widening or recast, else the
-      // registry's static recipe, else never. A `never` minted here is what
-      // `nodeFor` hands back for the pair, so a pair the static recipe
-      // answers must be answered here too or the eager graph would refuse
-      // what a late question would allow -- and an installed recast must win
+      // registry's static recipe. A node minted here is what `nodeFor` hands
+      // back for the pair, so a pair the static recipe answers must be
+      // answered here too or the eager graph would disagree with a late
+      // question -- and an installed recast must win
       // here as it does there: `never[]` into a class array is the identity
       // `gea::emptyArraySentinel`, not the element-wise copy the static chain
       // would mint for it, which the array rule then refuses.
       const recast = installed ? null : (registry.widening(representation, target) ?? registry.recasting(representation, target))
       const recipe = installed || recast ? null : registry.staticRecipe(representation, target)
-      nodes.putPair(
-        sourceKey,
-        targetKey,
-        representation,
-        target,
-        installed
-          ? narrowingCapabilityFor(representation, target, installed)
-          : recast
-            ? { kind: 'atom', classifier: recast.classifier, materializer: recast.materializer }
-            : recipe
-              ? { kind: 'static', materializer: recipe }
-              : { kind: 'never', reason: `no runtime narrowing is installed from ${sourceKey} to ${targetKey}` }
-      )
+      // When none of these answers, the pair belongs to `nodeFor`'s late
+      // question, which goes on to the structural view (`capabilityOf`'s
+      // `structuralRecipe`) this pass cannot ask -- it needs the node graph it
+      // is still building. A `never` minted here would be handed back as the
+      // answer and shadow that view; a fallback-marked recipe is not, because
+      // `nodeFor` re-derives those.
+      const capability: ConversionCapability | null = installed
+        ? narrowingCapabilityFor(representation, target, installed)
+        : recast
+          ? { kind: 'atom', classifier: recast.classifier, materializer: recast.materializer }
+          : recipe
+            ? { kind: 'static', materializer: recipe }
+            : null
+      if (capability === null) continue
+      nodes.putPair(sourceKey, targetKey, representation, target, capability)
     }
   }
 

@@ -1,4 +1,5 @@
 import type { Representation } from '../representation/model.js'
+import { nullableHandle } from '../representation/optional.js'
 import { absenceCarrier, representationKey } from '../representation/model.js'
 import { numberStorageTarget, type NumberScalar } from './number-storage.js'
 import type { ConversionCapability } from './algebra.js'
@@ -11,7 +12,7 @@ export type NativeSumPlan =
   | { readonly kind: 'identity' }
   | { readonly kind: 'number-storage'; readonly target: NumberScalar }
   | { readonly kind: 'class-upcast'; readonly target: Extract<Representation, { kind: 'class-ref' } | { kind: 'native-record-ref' }> }
-  | { readonly kind: 'null-reference'; readonly target: Extract<Representation, { kind: 'class-ref' }> }
+  | { readonly kind: 'null-reference'; readonly target: Representation }
   | { readonly kind: 'empty'; readonly target: Sum }
   | { readonly kind: 'wrap'; readonly target: Sum; readonly payload: NativeSumPlan; readonly index: number | null }
   | {
@@ -100,10 +101,9 @@ const plan = (source: Representation, target: Representation, sourcePresent = fa
     return { kind: 'class-upcast', target }
   }
   // The same Ref<T> carrier used for T|null represents null by its empty
-  // handle. This stores the null value; it neither constructs T nor changes
+  // handle (`nullableHandle`). This stores the null value; it neither constructs T nor changes
   // null into the enclosing optional's (possibly undefined) absence.
-  if (source.kind === 'null' && target.kind === 'class-ref' && target.ownership === 'shared-refcount')
-    return { kind: 'null-reference', target }
+  if (source.kind === 'null' && nullableHandle(target)) return { kind: 'null-reference', target }
   if (target.kind === 'optional') {
     if (source.kind === target.absence) return { kind: 'empty', target }
     const payload = plan(source, target.payload, sourcePresent)

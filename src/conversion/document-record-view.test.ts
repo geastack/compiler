@@ -74,9 +74,13 @@ test('a genuine dynamic object enters the same live document view through its ex
   const node = census.nodeFor(dynamic, target)
   assert.ok('materializer' in node.capability)
   const plan = node.capability.materializer.documentRecordView
-  assert.ok(plan?.step.kind === 'dynamic-optional')
-  assert.ok(plan.step.present.kind === 'document')
-  assert.equal(plan.step.present.conversion, census.nodeFor(dynamic, document))
+  assert.ok(plan?.step.kind === 'dynamic-optional' && plan.step.absence === 'undefined')
+  // The payload is a shared record handle, whose empty state is `null`
+  // (`nullableHandle`): a boxed `null` is tested before the Document is viewed.
+  const present = plan.step.present
+  assert.ok(present.kind === 'dynamic-optional' && present.absence === 'null')
+  assert.ok(present.present.kind === 'document')
+  assert.equal(present.present.conversion, census.nodeFor(dynamic, document))
   const source = recipeText(siteOf(census), node, 'value')
   assert.match(source!, /Value::Tag::Undefined/)
   assert.match(source!, /unboxDynamicDictionary/)
@@ -324,12 +328,16 @@ test('a nominal Document view consumes its admitted indexed layout rather than t
   const node = census.nodeFor(dynamic, target)
   assert.ok('materializer' in node.capability && node.capability.materializer.documentRecordView)
   const plan = node.capability.materializer.documentRecordView
-  assert.ok(plan.step.kind === 'document' && plan.step.payload.kind === 'view')
+  // A shared record handle's empty state is `null` (`nullableHandle`): the
+  // box's `null` is tested before the Document is viewed.
+  assert.ok(plan.step.kind === 'dynamic-optional' && plan.step.absence === 'null')
+  const viewed = plan.step.present
+  assert.ok(viewed.kind === 'document' && viewed.payload.kind === 'view')
   assert.deepEqual(
-    plan.step.payload.view.fields.map((field) => field.key),
+    viewed.payload.view.fields.map((field) => field.key),
     ['shown']
   )
-  assert.equal(plan.step.payload.view.fields[0]!.read, census.dictionaryReadFor(dynamic, text))
+  assert.equal(viewed.payload.view.fields[0]!.read, census.dictionaryReadFor(dynamic, text))
   assert.equal(nativeDocumentEntryViewOf(node, census.nodeById), dynamic)
 })
 
