@@ -49566,6 +49566,14 @@ SignalReader<Owner, Declaring, T> signalReader(const gea::Ref<Owner>& owner, gea
   return {nativeSignalOwner(owner), member};
 }
 
+// A nullable owner: a binding a conditional arm narrowed (`target !== null ?
+// <text>{target.label}</text> : null`) is still held in its nullable carrier,
+// and the slot names that carrier. An absent value reads as the null handle.
+template <typename Owner, typename Declaring, typename T>
+SignalReader<Owner, Declaring, T> signalReader(const gea::Optional<gea::Ref<Owner>>& owner, gea::embedded::ui::Signal<T> Declaring::*member) {
+  return signalReader(*owner, member);
+}
+
 template <typename Node, typename Thunk>
 std::function<void()> reactiveLeafTextApply(Node& node, Thunk thunk) {
   detail::setTextNodeText(node, reactiveText(thunk.call()));
@@ -50596,6 +50604,18 @@ void subscribeSignal(
   auto* binding = new Binding{std::move(apply), cellOwner, member};
   ((*cellOwner).*member).subscribe(&Binding::run, binding);
   detail::recordNodeSubscription(node.id(), detail::NodeRelease{&Binding::release, binding});
+}
+
+// A nullable owner (see `signalReader` above): an absent value is the null
+// handle, which has no cell to subscribe to; a present one subscribes to it.
+template <typename Node, typename Owner, typename Declaring, typename T>
+void subscribeSignal(
+  const Node& node,
+  const gea::Optional<gea::Ref<Owner>>& owner,
+  gea::embedded::ui::Signal<T> Declaring::*member,
+  std::function<void()> apply
+) {
+  subscribeSignal(node, *owner, member, std::move(apply));
 }
 
 #endif  /* GEA_HOST_DECLARED */

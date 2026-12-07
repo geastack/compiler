@@ -8,6 +8,7 @@ import { absenceCarrier, isOpenDocument, representationKey, type Representation 
 import type { RecordLayoutPolicy } from '../representation/policies.js'
 import { canonicalIndexLiteral } from '../representation/array-index.js'
 import { nativeEntryWriterOf, type NativeEntryStoreOptions, type NativeEntryWriter } from './native-entry-writer.js'
+import { nullableHandle } from '../representation/optional.js'
 
 export type DocumentFieldWriter = { readonly kind: 'conversion'; readonly conversion: ConversionNode } | NativeEntryWriter
 
@@ -258,7 +259,7 @@ export const composedDocumentRecordViewPlanOf = (
     return null
   const fields: NativeFieldViewPlan[] = []
   const dependencies = new Map<string, ConversionNode>()
-  const build = (from: Representation, into: Representation): DocumentRecordViewStep | null => {
+  const build = (from: Representation, into: Representation, nullTested = false): DocumentRecordViewStep | null => {
     if (from.kind === 'dynamic' || (fieldlessObject(from) && into.kind !== 'optional' && !fieldlessObject(into))) {
       if (into.kind === 'optional') {
         const present = build(from, into.payload)
@@ -266,6 +267,16 @@ export const composedDocumentRecordViewPlanOf = (
         if (!present || !absent || !recipeIsMaterializableWithoutPriorSourceGuard(absent, resolve)) return null
         dependencies.set(absent.id, absent)
         return { kind: 'dynamic-optional', absence: into.absence, present, absent }
+      }
+      // A record whose handle carries `null` (`nullableHandle`) is `T | null`
+      // without a wrapper, so the box's `null` is tested here exactly as the
+      // optional's above: it is the empty handle, never a document to view.
+      if (from.kind === 'dynamic' && !nullTested && nullableHandle(into)) {
+        const present = build(from, into, true)
+        const absent = accepted(absenceCarrier('null'), into)
+        if (!present || !absent || !recipeIsMaterializableWithoutPriorSourceGuard(absent, resolve)) return null
+        dependencies.set(absent.id, absent)
+        return { kind: 'dynamic-optional', absence: 'null', present, absent }
       }
       if (into.kind !== 'record' && into.kind !== 'record-with-index' && into.kind !== 'native-record-ref') return null
       const document: Representation = {

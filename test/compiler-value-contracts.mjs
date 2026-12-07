@@ -990,7 +990,12 @@ test('dynamic shared records require a cited live native field plan instead of a
   const conversion = conversions.nodeFor({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }, target)
   assert.equal(conversion.capability.kind, 'static')
   const plan = conversion.capability.materializer.documentRecordView
-  assert.ok(plan?.step.kind === 'document' && plan.step.payload.kind === 'view')
+  // A shared record's handle carries `null` (`nullableHandle`), so the box's
+  // `null` is tested first and becomes the empty handle; any other value is
+  // viewed as a document.
+  assert.ok(plan?.step.kind === 'dynamic-optional' && plan.step.absence === 'null')
+  const viewed = plan.step.present
+  assert.ok(viewed.kind === 'document' && viewed.payload.kind === 'view')
   const closure = recipeClosureOf([conversion], conversions.nodeById)
   const site = {
     conversions,
@@ -1009,7 +1014,7 @@ test('dynamic shared records require a cited live native field plan instead of a
   assert.match(emitted ?? '', /readDocumentField/)
   assert.match(emitted ?? '', /writeDocumentField/)
   assert.doesNotMatch(emitted ?? '', /adoptProduct|dynamicRecordField|unboxValue<gea::Ref/)
-  const readers = plan.step.payload.view.fields.map((field) => recipeText(site, field.read, 'futureEntry'))
+  const readers = viewed.payload.view.fields.map((field) => recipeText(site, field.read, 'futureEntry'))
   assert.match(readers[0] ?? '', /checkedPayloadEntry<double>/)
   assert.match(readers[1] ?? '', /checkedPayloadEntry<std::string>/)
   assert.ok(plan.dependencies.every((child) => closure.get(child.id) === child))
