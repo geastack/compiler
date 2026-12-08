@@ -28267,6 +28267,15 @@ class NativeExpandoMap {
     slot->first = tombstone();
     --live_;
   }
+  /** Erases every entry whose object `gone(address)` says is going away. */
+  template <typename Gone>
+  void eraseIf(Gone&& gone) {
+    // Keys first: releasing an entry may insert, and so rehash, mid-walk.
+    std::vector<const void*> keys;
+    for (const Slot& slot : slots_)
+      if (slot.first != nullptr && slot.first != tombstone() && gone(slot.first)) keys.push_back(slot.first);
+    for (const void* key : keys) erase(find(key));
+  }
 
  private:
   static const void* tombstone() { return reinterpret_cast<const void*>(std::uintptr_t{1}); }
@@ -28435,6 +28444,13 @@ struct PendingNativeKeyOrders {
     out = *slot;
     *slot = PendingNativeKeyOrder{tombstone(), nullptr, 0, nullptr, nullptr};
     return true;
+  }
+  /** Drops every pend whose object `gone(address)` says is going away. */
+  template <typename Gone>
+  void dropIf(Gone&& gone) {
+    for (PendingNativeKeyOrder& slot : slots)
+      if (slot.address != nullptr && slot.address != tombstone() && gone(slot.address))
+        slot = PendingNativeKeyOrder{tombstone(), nullptr, 0, nullptr, nullptr};
   }
 };
 
@@ -49984,6 +50000,10 @@ extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() { gea::c
  * block pinned, since returning it would call into the image being unloaded.
  * What they held stays allocated.
  */
+// A host that unloads programs (an installed app's loader) answers whether
+// `address` is in memory the outgoing program is about to give back: its
+// image, or heap blocks its code allocated. Absent everywhere else.
+extern "C" bool gea_program_memory_retiring(const void* address) __attribute__((weak));
 extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   using namespace gea::jsx::detail;
   clearMicrotasks();
@@ -50006,6 +50026,24 @@ extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   }
   retiredSubscriptions.clear();
 #endif
+  // Recycled key-order logs: the pool outlives programs, and a log the
+  // program's code allocated is freed with its image (a loaded app's heap
+  // blocks are reclaimed when it unloads) while the pool still points at it.
+  // Deleted here, while every one is still allocated.
+  {
+    std::vector<gea::detail::NativeOwnKeyOrder*> retiredOrders;
+    retiredOrders.swap(gea::detail::nativeOwnKeyOrderPool());
+    for (gea::detail::NativeOwnKeyOrder* order : retiredOrders) delete order;
+  }
+  // Side tables keyed by object address outlive programs too. An object the
+  // program never destroyed is freed with its memory, without the destroy
+  // path that drops its entries, and a later object at that address would
+  // find them: entries for the program's memory go now, while it is intact.
+  if (gea_program_memory_retiring) {
+    const auto gone = [](const void* address) { return gea_program_memory_retiring(address); };
+    gea::detail::nativeExpandos().eraseIf(gone);
+    gea::detail::pendingNativeKeyOrders().dropIf(gone);
+  }
   auto& state = gea::detail::cycleState();
   if (state.collecting) return;
   gea::detail::flushDipCache(state);
