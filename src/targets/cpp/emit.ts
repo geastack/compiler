@@ -384,12 +384,19 @@ const numericBinaryOperators: ReadonlyMap<string, CppOperatorSpelling> = new Map
 /** The relational operators `mixedRelationalText` answers -- IsLessThan's own four spellings, never `===`/`==` (a different rule, `emit-equality.ts`). */
 const relationalOperators = new Set(['<', '>', '<=', '>='])
 
+/**
+ * `std::string`'s `<` orders UTF-8 bytes, which is code point order; ECMA-262
+ * 7.2.13 orders strings by UTF-16 code unit, and the two disagree where a
+ * character from U+E000..U+FFFF meets one past U+FFFF. The relational
+ * operators therefore call the runtime's IsLessThan, the same one a default
+ * `sort()` and a dynamic comparison use.
+ */
 const stringBinaryOperators: ReadonlyMap<string, CppOperatorSpelling> = new Map([
   ['+', { kind: 'infix', text: '+' }],
-  ['<', { kind: 'infix', text: '<' }],
-  ['>', { kind: 'infix', text: '>' }],
-  ['<=', { kind: 'infix', text: '<=' }],
-  ['>=', { kind: 'infix', text: '>=' }],
+  ['<', { kind: 'call', text: 'gea::runtime::string::isLessThan' }],
+  ['>', { kind: 'call', text: 'gea::runtime::string::isGreaterThan' }],
+  ['<=', { kind: 'call', text: 'gea::runtime::string::isLessThanOrEqual' }],
+  ['>=', { kind: 'call', text: 'gea::runtime::string::isGreaterThanOrEqual' }],
   ['===', { kind: 'infix', text: '==' }],
   ['!==', { kind: 'infix', text: '!=' }],
   ['==', { kind: 'infix', text: '==' }],
@@ -569,6 +576,29 @@ const dynamicUnaryText = (ctx: EmitContext, operation: ComputeOperation, operand
   if (result.kind === 'scalar' && result.domain === 'number') return applied
   if (result.kind === 'dynamic') return `gea::Value::box(gea::Value::Tag::Number, ${applied})`
   return alignedValueText(ctx, 'emit.ts:dynamic-unary', { kind: 'scalar', domain: 'number' }, result, applied)
+}
+
+/**
+ * A string compared with a constant whose code units are all below 0xD000
+ * keeps `std::string`'s own operator, as two strings did before `isLessThan`.
+ * UTF-8 byte order and code unit order disagree only where both first
+ * differing bytes are ED or above, and such a constant has no byte that high.
+ * The operator compares against the literal with one `memcmp`, which
+ * `isLessThan`'s search for the differing byte does not match: 3M comparisons
+ * with a 47-byte literal took 11.0 ms through `isLessThan` and 7.0 through
+ * the operator (-O2, Mac arm64).
+ */
+const byteOrderedStringComparison = (
+  ctx: EmitContext,
+  operator: string,
+  first: IrOperand,
+  second: IrOperand
+): CppOperatorSpelling | null => {
+  if (!relationalOperators.has(operator) || first.representation.kind !== 'string' || second.representation.kind !== 'string') return null
+  const constant = ctx.constantTexts.get(first.value) ?? ctx.constantTexts.get(second.value)
+  if (constant === undefined) return null
+  for (let index = 0; index < constant.length; index++) if (constant.charCodeAt(index) >= 0xd000) return null
+  return { kind: 'infix', text: operator }
 }
 
 const binaryOperatorFor = (operator: string, carrier: Representation): CppOperatorSpelling | null => {
@@ -1278,7 +1308,8 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
     lines.push(`${defineValue(ctx, operation.result)} = ${dynamicArithmetic};`)
     return
   }
-  const spelling = binaryOperatorFor(operation.operator, first.representation)
+  const spelling =
+    byteOrderedStringComparison(ctx, operation.operator, first, second) ?? binaryOperatorFor(operation.operator, first.representation)
   if (!spelling) {
     throw createCppEmitBlockedError(
       `runtime-helper:computation:binary:${operation.operator}:${first.representation.kind}`,
