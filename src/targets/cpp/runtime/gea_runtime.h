@@ -277,10 +277,32 @@ inline std::size_t allocateRuntimeRealmSlot() {
 
 template <typename Tag, typename T, int Lifetime = 0, typename Factory>
 T& realmSlot(Factory factory) {
+  // The root realm's value is this specialization's own static, bound the way
+  // every runtime singleton is. A specialization the host program shares with
+  // code it loads (the collector, the pools) stays one instance. One private
+  // to a loaded program -- a per-program registry the host does not share, a
+  // module namespace keyed by the program's own loader -- is the program's
+  // and is destroyed by its static destructors when it unloads, as the
+  // single-realm spelling's plain static is. A slot in the shared root table
+  // was neither: each load took a fresh index (its index static is private
+  // too), grew the table for good, and left it pointing at a value freed with
+  // the program's heap and at a destructor in its unmapped image, while the
+  // nodes the host's container code had allocated for that value leaked.
+  // Lifetime 2 (state that must outlive static destruction) is never
+  // destroyed at the root, as a root slot never was.
+  if (activeRuntimeRealm == nullptr) {
+    if constexpr (Lifetime >= 2) {
+      static T* const root = factory();
+      return *root;
+    } else {
+      static const std::unique_ptr<T> root(factory());
+      return *root;
+    }
+  }
   // Allocate one index per specialization across all realms. Hot lookups
   // read the current realm's table without hashing, locking, or allocating.
   static const std::size_t index = allocateRuntimeRealmSlot();
-  return currentRuntimeRealm().slot<T>(index, factory, Lifetime);
+  return activeRuntimeRealm->slot<T>(index, factory, Lifetime);
 }
 
 template <typename Tag, typename T, int Lifetime = 0>
@@ -304,7 +326,9 @@ T& realmSlot() { return realmSlot<Tag, T, Lifetime>([] { return new T{}; }); }
  * as live.
  */
 #if defined(GEA_RUNTIME_REALMS) && GEA_RUNTIME_REALMS
-#define GEA_REALM_IMMORTAL_LOCAL(Type, Name, ...) GEA_REALM_LOCAL(Type, Name, __VA_ARGS__)
+#define GEA_REALM_IMMORTAL_LOCAL(Type, Name, ...) \
+  struct Name##RealmTag {}; \
+  auto& Name = ::gea::detail::realmSlot<Name##RealmTag, Type, 2>([&] { return new Type __VA_ARGS__; })
 #else
 #define GEA_REALM_IMMORTAL_LOCAL(Type, Name, ...) static Type& Name = *new Type __VA_ARGS__
 #endif
@@ -28128,9 +28152,20 @@ struct NativeOwnKeyOrderRecycler {
   void operator()(NativeOwnKeyOrder* order) const noexcept;
 };
 using NativeOwnKeyOrderPtr = std::unique_ptr<NativeOwnKeyOrder, NativeOwnKeyOrderRecycler>;
+// The pool owns the logs it holds. A worker's realm destroys its pool when
+// the worker ends; a plain vector of pointers dropped every pooled log with
+// it (one per worker an installed app started per session, never reused).
+struct NativeOwnKeyOrderPool : std::vector<NativeOwnKeyOrder*> {
+  NativeOwnKeyOrderPool() = default;
+  NativeOwnKeyOrderPool(const NativeOwnKeyOrderPool&) = delete;
+  NativeOwnKeyOrderPool& operator=(const NativeOwnKeyOrderPool&) = delete;
+  ~NativeOwnKeyOrderPool() {
+    for (NativeOwnKeyOrder* order : *this) delete order;
+  }
+};
 inline std::vector<NativeOwnKeyOrder*>& nativeOwnKeyOrderPool() {
   // Immortal: logs die during static destruction too.
-  GEA_REALM_IMMORTAL_LOCAL(std::vector<NativeOwnKeyOrder*>, poolStorage, {});
+  GEA_REALM_IMMORTAL_LOCAL(NativeOwnKeyOrderPool, poolStorage, {});
   auto* pool = &poolStorage;
   return *pool;
 }

@@ -385,6 +385,11 @@ export interface CppTranslationUnitInput {
    */
   readonly entrySymbol: string | null
   /**
+   * The C++ name of a function that resets every module cell to its default,
+   * or absent/`null` to emit none (`releaseGlobalsDefinitionOf`).
+   */
+  readonly releaseGlobalsSymbol?: string | null
+  /**
    * Whether this unit is one of several a single binary links, so everything
    * it defines except the names the caller states must be private to it.
    *
@@ -453,15 +458,18 @@ export interface CppTranslationUnitInput {
 interface StorageSpelling {
   readonly declaration: string
   readonly definition: string
+  /** How code at global scope after the unit's namespace names the cell. */
+  readonly reference: string
 }
 
 const storageSpelling = (type: string, name: string, realm = false): StorageSpelling =>
   realm
     ? {
         declaration: `${type}& ${name}();`,
-        definition: `${type}& ${name}() { struct RealmTag {}; return gea::detail::realmSlot<RealmTag, ${type}>(); }`
+        definition: `${type}& ${name}() { struct RealmTag {}; return gea::detail::realmSlot<RealmTag, ${type}>(); }`,
+        reference: `${name}()`
       }
-    : { declaration: `extern ${type} ${name};`, definition: `${type} ${name};` }
+    : { declaration: `extern ${type} ${name};`, definition: `${type} ${name};`, reference: name }
 
 /**
  * File-scope variables for the cells a run-once region owns.
@@ -1597,6 +1605,28 @@ const entryDefinitionOf = (
   calls.push('gea::detail::drainPromiseJobs();')
   return { text: [`void ${entrySymbol}() {`, ...calls, '}'].join('\n') }
 }
+
+/**
+ * A function that drops what the program's module cells hold, last-defined
+ * first, leaving each cell default-constructed.
+ *
+ * A host that unloads a program while it keeps running (a `.geapp` on the
+ * ESP32 Home firmware) calls it before the program's static destructors: the
+ * object graphs the cells anchored become garbage while every object they
+ * reach is still intact, so the cycle collector can trace and free them. After
+ * the static destructors run, the same graphs can reach objects a destructor
+ * already tore down, and tracing them is not safe -- so a cycle a cell held
+ * (a function declaration and its own `prototype`, whose `constructor` points
+ * back at it) outlived every unload and leaked.
+ */
+const releaseGlobalsDefinitionOf = (symbol: string, globals: readonly StorageSpelling[]): string =>
+  [
+    `extern "C" void ${symbol}() {`,
+    ...[...globals]
+      .reverse()
+      .map((spelling) => `{ auto& cell = ${spelling.reference}; cell = std::remove_reference_t<decltype(cell)>{}; }`),
+    '}'
+  ].join('\n')
 
 /**
  * One record accessor per checker-resolved CommonJS target.  The record is
@@ -3063,6 +3093,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     if ('refusal' in rendered) refused.push(rendered.refusal)
     else entry = rendered.text
   }
+  const releaseGlobalsSymbol = input.releaseGlobalsSymbol ?? null
+  const releaseGlobals = releaseGlobalsSymbol === null ? null : releaseGlobalsDefinitionOf(releaseGlobalsSymbol, globals)
 
   if (refused.length > 0) return refuse(refused)
 
@@ -3273,6 +3305,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     if (isolate) builder.append(plain(namespaceClose))
     for (const definition of runtimeDefinitions) builder.append(plain(definition))
     if (entry !== null) builder.append(plain(entry))
+    if (releaseGlobals !== null) builder.append(plain(releaseGlobals))
     const source = spliceUnionAliases(render(builder.seal()))
     return {
       source,
@@ -3360,6 +3393,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     if (isolate) program.append(plain(namespaceClose))
     for (const definition of runtimeDefinitions) program.append(plain(definition))
     if (entry !== null) program.append(plain(entry))
+    if (releaseGlobals !== null) program.append(plain(releaseGlobals))
     return render(program.seal())
   }
   // Record field tables belong to no source file, so a program with many

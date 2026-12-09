@@ -187,6 +187,13 @@ export interface CompilationRequest {
    */
   readonly entrySymbol?: string | null
   /**
+   * The C++ name of a function that resets every module cell, or absent for
+   * none. A host that unloads a program while it keeps running (the ESP32
+   * `.geapp` Home) calls it before the program's static destructors so what
+   * the cells held can be collected while it is still intact.
+   */
+  readonly releaseGlobalsSymbol?: string | null
+  /**
    * Legacy explicit JavaScript admission. JavaScript dependencies are now admitted automatically.
    *
    * The gea build pipeline hands its compiler a vite bundle, not the app's
@@ -1942,6 +1949,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           ],
           moduleOrder: frontend.moduleOrder,
           entrySymbol: request.entrySymbol === undefined ? defaultEntrySymbol : request.entrySymbol,
+          releaseGlobalsSymbol: request.releaseGlobalsSymbol ?? null,
           // `'preferred'` rather than `false`: a unit that is the whole program
           // has nothing to collide with, but internal linkage is still what
           // lets the C++ compiler see a function is never called from
