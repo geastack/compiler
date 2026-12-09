@@ -43,6 +43,7 @@ interface EmitRequest {
   readonly input: string
   readonly outDir: string
   readonly entrySymbol: string | null
+  readonly releaseGlobalsSymbol: string | null
   readonly target: string
   readonly entry: string | null
   readonly stage: string
@@ -95,6 +96,7 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
   const unhonored: string[] = []
   let outDir: string | null = null
   let entrySymbol: string | null = null
+  let releaseGlobalsSymbol: string | null = null
   let target = 'cpp'
   let entry: string | null = null
   let stage = 'hybrid'
@@ -123,6 +125,9 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
       index += 1
     } else if (argument === '--entry-symbol') {
       entrySymbol = argv[index + 1] ?? null
+      index += 1
+    } else if (argument === '--release-globals-symbol') {
+      releaseGlobalsSymbol = argv[index + 1] ?? null
       index += 1
     } else if (argument === '--target') {
       target = argv[index + 1] ?? target
@@ -186,6 +191,7 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
     input,
     outDir,
     entrySymbol,
+    releaseGlobalsSymbol,
     target,
     entry,
     stage,
@@ -271,7 +277,8 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
     unitBaseName: unitStemOf(parsed.input),
     // A build: nothing past the point emission became impossible is read.
     stopWhenUnemittable: true,
-    ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol })
+    ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol }),
+    ...(parsed.releaseGlobalsSymbol === null ? {} : { releaseGlobalsSymbol: parsed.releaseGlobalsSymbol })
   })
 
   return report(result, parsed.outDir)
@@ -308,7 +315,8 @@ const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[])
     translationUnits: parsed.translationUnits,
     unitBaseName: unitStemOf(graph.entry),
     stopWhenUnemittable: true,
-    ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol })
+    ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol }),
+    ...(parsed.releaseGlobalsSymbol === null ? {} : { releaseGlobalsSymbol: parsed.releaseGlobalsSymbol })
   })
   return report(result, parsed.outDir)
 }
