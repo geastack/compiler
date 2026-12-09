@@ -47,6 +47,8 @@ array-from-typed-array-local-carrier.runtime.js.cpp b7630e62e73d
 array-from-typed-array-union.runtime.ts.cpp 4baaa19bf903
 array-includes-across-carriers.ts.cpp d065a1c24fca
 array-includes-optional-search.ts.cpp 12f088033e28
+array-includes-refuses-a-hole-in-a-number-array.runtime.ts.cpp deded7efa74b
+array-includes-refuses-an-undefined-in-a-string-array.runtime.ts.cpp 3d804070cb7d
 array-index-absence.ts.cpp c2282c9b3953
 array-into-iterable-unknown-parameter.runtime.ts.cpp ee3edb5920b1
 array-is-array-narrowed-readonly-tuple-index-is-its-element.runtime.ts.cpp f5cc62ff0074
@@ -66,6 +68,7 @@ array-pattern-over-regexp-exec.ts.cpp b0e05e16067a
 array-read-compared-with-undefined-before-fill.runtime.js.cpp dd1db8013d29
 array-read-keyed-by-a-dynamic-index.ts.cpp b89cbb210a34
 array-rest-target-reassigned-dynamic.runtime.js.cpp e5b010b616e5
+array-search-dense-and-holey.runtime.ts.cpp d528510e42b2
 array-sort-comparator-with-dynamic-parameters-over-class-elements.runtime.js.cpp 9c5516f58bd5
 array-sort-merges-runs-stably.runtime.ts.cpp e731cd619c7c
 array-spread-into-fixed-formals.runtime.ts.cpp e5fb8094331a
@@ -1217,7 +1220,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 1a5dbc482084
+printer-drift.txt 5c3ad4688079
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
