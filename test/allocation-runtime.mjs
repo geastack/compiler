@@ -35,6 +35,8 @@ const units = [
   'allocation-hot-paths',
   'host-array-snapshot',
   'host-numeric-argument',
+  'string-relational-literal-operand',
+  'string-relational-board-build',
   'jsx-numeric-style',
   'native-view-json',
   'dictionary-read-snapshot',
