@@ -16,7 +16,7 @@ annotated-generic-function-alias.ts.cpp 0ba96f2c1d37
 any-argument-guard-copy-beside-typed-callers.runtime.ts.cpp 8d5df77525dd
 any-argument-outside-a-guard-parameter-domain.runtime.ts.cpp c97b2d1d2d98
 any-array-callbacks-read-fields-of-the-native-records-they-are-handed.runtime.js.cpp e2ec5fa82c83
-any-array-element-tested-for-presence-keeps-its-absence.runtime.js.cpp b3c74c70c3ab
+any-array-element-tested-for-presence-keeps-its-absence.runtime.js.cpp ed2c409cc57f
 any-asserted-to-promise-then-dispatches-on-the-box.runtime.ts.cpp d029a930797e
 any-cast-this-member-call-dispatches-over-the-receiver-classes.runtime.ts.cpp 972bdbcad5ef
 any-copy-stores-a-dynamic-value-under-a-key-the-copy-may-hold.runtime.ts.cpp 718dda8c8db9
@@ -507,6 +507,7 @@ for-of-literal-pattern-head.ts.cpp 1e9e6ab633f3
 for-of-over-string-or-class-array-sum.runtime.ts.cpp 3661d3095eeb
 for-of-union-of-distinct-arrays-refused.ts.cpp 1006f14a5679
 for-of-union-of-node-arrays.ts.cpp 3d93ae7f7de4
+for-without-update-with-continue-scans-its-string-once.runtime.ts.cpp a21af92b6fca
 format-sort-spec-through-type-guards.runtime.ts.cpp b15af4bb27d2
 forwarded-session-typed-as-bytes-on-one-source-reads-absent.runtime.ts.cpp 96b70e13973b
 forwarded-write-on-an-empty-literal-viewed-beside-a-class-read-as-empty.runtime.ts.cpp 176dd3b9ad23
@@ -1529,6 +1530,8 @@ view-union-slot-into-tagged-view-union-parameter.runtime.ts.cpp c49ab3909237
 virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp fac15d1d9601
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
+while-with-continue-rereads-what-its-continue-path-writes.runtime.ts.cpp 101b13bb7482
+while-with-continue-scans-its-string-once.runtime.ts.cpp 8fcd7ac78576
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1
 wide-offset-rounds-past-two-to-the-53.runtime.ts.cpp 8b23e0b0834d
 wide-optional-options-spread-prefix-keys.runtime.ts.cpp 96032cf4c479

@@ -1,5 +1,5 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
-import { controlFlowGraphOf, cyclicBlocksOf, dominatorTreeOf, naturalLoopsOf, type DominatorTree } from './dominance.js'
+import { controlFlowGraphOf, cyclicBlocksOf, dominatorTreeOf, loopsByHeaderOf, naturalLoopsOf, type DominatorTree } from './dominance.js'
 import { borrowSafeOperationsOf } from './borrow-effects.js'
 import { codeFreeGetOf } from './plain-field-read.js'
 import type { GetOperation, IrBlockId, IrBody, IrNonTerminatorOperation, IrOperand, SetOperation } from './model.js'
@@ -185,7 +185,7 @@ export const loopInvariantHoistsOf = (
 
   const graph = controlFlowGraphOf(body)
   const dominance = dominatorTreeOf(body)
-  const loops = naturalLoopsOf(graph, dominance)
+  const loops = loopsByHeaderOf(graph, dominance)
   if (loops.length === 0) return emptyHoistPlan
 
   const constants = new Map<IrValueId, number>()
