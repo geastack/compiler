@@ -1,6 +1,6 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
 import { representationKey } from '../representation/model.js'
-import { controlFlowGraphOf, dominatorTreeOf, naturalLoopsOf } from './dominance.js'
+import { controlFlowGraphOf, dominatorTreeOf, loopsByHeaderOf } from './dominance.js'
 import { allOperationsOf, type IrBlockId, type IrBody } from './model.js'
 import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 
@@ -69,18 +69,10 @@ export const borrowedWindowCellsOf = (
     }
   }
   const dominance = dominatorTreeOf(body)
-  // Every back edge to one header is one loop here: a `continue` in a `while`
-  // gives a header two latches, and each natural loop alone misses the blocks
-  // only the other path runs in the same turn.
-  const loopBlocks = new Map<IrBlockId, Set<IrBlockId>>()
-  for (const loop of naturalLoopsOf(controlFlowGraphOf(body), dominance)) {
-    const blocks = loopBlocks.get(loop.header) ?? new Set<IrBlockId>()
-    for (const block of loop.blocks) blocks.add(block)
-    loopBlocks.set(loop.header, blocks)
-  }
+  const loops = loopsByHeaderOf(controlFlowGraphOf(body), dominance)
   const innermostLoopOf = (block: IrBlockId): ReadonlySet<IrBlockId> | null => {
     let found: ReadonlySet<IrBlockId> | null = null
-    for (const blocks of loopBlocks.values()) if (blocks.has(block) && (found === null || blocks.size < found.size)) found = blocks
+    for (const { blocks } of loops) if (blocks.has(block) && (found === null || blocks.size < found.size)) found = blocks
     return found
   }
   const neutral = new Map<ReadonlySet<IrBlockId>, boolean>()
