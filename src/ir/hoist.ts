@@ -379,13 +379,44 @@ export const loopInvariantHoistsOf = (
     return mutated
   }
 
+  let neutralCalls: ReadonlySet<IrNonTerminatorOperation> | null = null
+
+  /**
+   * Whether this loop can change a typed view's length. The runtime refuses
+   * resizable and growable buffers, so only a detach moves one, and only
+   * program code can detach a buffer. The question is whether the loop runs
+   * any, not whether it stores: saxpy stores into the view it walks, and
+   * counting that store, as `mutatesArrayStorage` does, re-read `y.length` on
+   * every turn, which kept its bound out of the preheader and the loop out of
+   * a window. Element loads still answer to `mutatesArrayStorage`, because two
+   * views can share one buffer.
+   */
+  const typedLengthMoved = new Map<IrBlockId, boolean>()
+  const typedLengthMovedBy = (loop: { readonly header: IrBlockId; readonly blocks: ReadonlySet<IrBlockId> }): boolean => {
+    const known = typedLengthMoved.get(loop.header)
+    if (known !== undefined) return known
+    const native = (neutralCalls ??= borrowSafeOperationsOf(body))
+    const runsCode = (operation: IrNonTerminatorOperation): boolean => {
+      if (native.has(operation)) return false
+      if (operation.kind === 'get') return !codeFreeGet(operation)
+      if (operation.kind === 'set') return !codeFreeStore(operation)
+      return true
+    }
+    const moved = [...loop.blocks].some((blockId) => body.blocks.get(blockId)?.operations.some(runsCode) ?? false)
+    typedLengthMoved.set(loop.header, moved)
+    return moved
+  }
+  const typedLengthRead = (operation: IrNonTerminatorOperation): boolean =>
+    operation.kind === 'get' &&
+    operation.receiver.representation.kind === 'typed-array' &&
+    constantTexts.get(operation.key.value) === 'length'
+
   /**
    * The field keys a loop stores through, or `null` when it may store any:
    * a computed key, a call that is not a pure native one, a read that can run
    * a getter. An element store into an Array or a typed view writes no field.
    */
   const storedKeys = new WeakMap<ReadonlySet<IrBlockId>, ReadonlySet<string> | null>()
-  let neutralCalls: ReadonlySet<IrNonTerminatorOperation> | null = null
   const fieldKeysStoredBy = (blocks: ReadonlySet<IrBlockId>): ReadonlySet<string> | null => {
     if (storedKeys.has(blocks)) return storedKeys.get(blocks) ?? null
     const keys = new Set<string>()
@@ -481,7 +512,10 @@ export const loopInvariantHoistsOf = (
       // reach an accessor, which is a call, and a call is not something this
       // may run an extra time or in a different order.
       return (
-        operation.receiver.representation.kind === 'array-object' || immutableStringRead(operation) || settledFieldRead(operation, blocks)
+        operation.receiver.representation.kind === 'array-object' ||
+        typedLengthRead(operation) ||
+        immutableStringRead(operation) ||
+        settledFieldRead(operation, blocks)
       )
     }
     return false
@@ -531,7 +565,7 @@ export const loopInvariantHoistsOf = (
             operation.kind === 'get' &&
             !immutableStringRead(operation) &&
             !settledFieldRead(operation, loop.blocks) &&
-            storageMutatedBy(loop)
+            (typedLengthRead(operation) ? typedLengthMovedBy(loop) : storageMutatedBy(loop))
           )
             continue
           // A cell read moved ahead of the loop has to name a cell something
