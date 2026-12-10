@@ -335,6 +335,8 @@ dead-event-emission-relay.runtime.ts.cpp cdfc6f69f66e
 dead-helper-obligations.runtime.js.cpp 2cb43ef9a086
 dead-values.ts.cpp 89d0e65569ef
 declared-float32-bindings-compute-in-single-precision.runtime.ts.cpp ad22aee9c395
+declared-float32-bindings.runtime.ts.cpp 356e9a594416
+declared-float32-fields-and-returns.runtime.ts.cpp 9c7b6ca66a6a
 declared-float32-scales-an-integer-typed-element.runtime.ts.cpp 31e7a07e03d4
 declared-integer-bindings-hold-their-width.runtime.ts.cpp 913ab0adb521
 decode-uri-component-malformed-throws-uri-error.runtime.ts.cpp 8b62a2d3e2db

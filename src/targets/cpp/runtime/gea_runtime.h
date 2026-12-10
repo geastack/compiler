@@ -7084,6 +7084,10 @@ inline double remainderBy(double dividend, const Divisor& divisor) {
   return std::fmod(dividend, divisor.source);
 }
 
+// An `int32_t` dividend (an `i32`, or an integer the census bounded to 32 bits)
+// converts equally well to `long long` and `double`; the integer path is the one.
+inline double remainderBy(std::int32_t dividend, const Divisor& divisor) { return remainderBy(static_cast<long long>(dividend), divisor); }
+
 /**
  * `x % y` where the census proved both sides integer-valued but could not read
  * the divisor -- `i % ring.length` and every ring buffer written that way.
@@ -51428,6 +51432,18 @@ std::function<void()> reactiveStyleApply(Node& node, const std::string& key, con
   };
 }
 
+// View bindings run once per frame, at the engine's flush, when the engine
+// provides the queue (`ui/signal.h` defines GEA_UI_DEFERRED_SUBSCRIBERS): a
+// field written N times in one handler then writes its node once, with the
+// final value. An engine without the queue keeps the binding synchronous. A
+// build may force either with -DGEA_DEFERRED_VIEW_BINDINGS=0/1.
+#ifndef GEA_DEFERRED_VIEW_BINDINGS
+#if defined(GEA_UI_DEFERRED_SUBSCRIBERS)
+#define GEA_DEFERRED_VIEW_BINDINGS 1
+#else
+#define GEA_DEFERRED_VIEW_BINDINGS 0
+#endif
+#endif
 namespace detail {
 /** One `subscribeSignal` registration: the apply, and the cell it is registered on. */
 template <typename CellOwner, typename Declaring, typename T>
@@ -51435,11 +51451,31 @@ struct SignalBinding {
   std::function<void()> apply;
   CellOwner owner;
   gea::embedded::ui::Signal<T> Declaring::*member;
+#if defined(GEA_DEFERRED_VIEW_BINDINGS) && GEA_DEFERRED_VIEW_BINDINGS
+  // A view binding only re-reads its cell and writes its node, so it runs once
+  // per frame (at the engine's flush) however many times the cell was written.
+  bool queued = false;
+  static void flushRun(void* self) {
+    auto* binding = static_cast<SignalBinding*>(self);
+    binding->queued = false;
+    binding->apply();
+  }
+  static void run(void* self) {
+    auto* binding = static_cast<SignalBinding*>(self);
+    if (binding->queued) return;
+    binding->queued = true;
+    gea::embedded::ui::detail::deferRun(&SignalBinding::flushRun, binding);
+  }
+#else
   static void run(void* self) { static_cast<SignalBinding*>(self)->apply(); }
+#endif
   /** The node release: unsubscribe and free, whether the release runs or is retired unrun. */
   static void release(void* self, bool) {
     auto* binding = static_cast<SignalBinding*>(self);
     ((*binding->owner).*(binding->member)).unsubscribe(&SignalBinding::run, binding);
+#if defined(GEA_DEFERRED_VIEW_BINDINGS) && GEA_DEFERRED_VIEW_BINDINGS
+    if (binding->queued) gea::embedded::ui::detail::cancelDeferred(binding);
+#endif
     delete binding;
   }
 };
