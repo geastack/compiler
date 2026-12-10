@@ -227,6 +227,7 @@ class-static-evaluation-own-fields.runtime.ts.cpp 80cc366e5605
 class-symbol-cache-typed-store-through-interface-view.ts.cpp 9485492c5016
 class-symbol-iterator-generator-overload.ts.cpp f15946e8d010
 class-to-async-iterable-interface.ts.cpp 80e7806f927d
+class-to-primitive-hint-string-reads-to-string.runtime.ts.cpp 107a55a14b2f
 class-trace-leaf-cyclic-not-leaf.runtime.ts.cpp 998f3e2ea8a2
 class-trace-leaf-hierarchy.runtime.ts.cpp 49affe733599
 class-trace-leaf-repeated-evaluation.runtime.ts.cpp 3c0183201ba4
@@ -385,7 +386,7 @@ document-viewed-as-typed-options.runtime.ts.cpp e185b46bef60
 document-views-array-and-map-frames.runtime.ts.cpp 1d26a828400a
 double-asserted-record-result-into-union-without-its-arm.runtime.ts.cpp 254b497d9621
 downcast-method-read-absent-on-other-arm.ts.cpp 9db8adb41515
-drift.txt 63f745a5bdc6
+drift.txt ec73c2cf6a7d
 dynamic-array-absent-element.ts.cpp 8e609a6e13c0
 dynamic-array-literal-gather.runtime.js.cpp 60a83cabf76e
 dynamic-array-projection.ts.cpp 1eae2374ff84
@@ -1471,7 +1472,7 @@ unbound-native-method-absence-transport.runtime.ts.cpp d11107879fc8
 unbound-native-method-receiver-observations.runtime.ts.cpp d087ffd7b6c1
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 17003891e1f7
-uncertified.txt 08141dde5898
+uncertified.txt 2c35db215c55
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp f104099042fd
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 3235423deee5
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec

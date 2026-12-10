@@ -959,7 +959,10 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (operation.form === 'template') {
     const rendered = templateText(ctx, operation)
     if ('refused' in rendered)
-      throw createCppEmitBlockedError('runtime-helper:computation:template', toStringRefusal(rendered.refused, ctx.classes, ctx.deriver))
+      throw createCppEmitBlockedError(
+        'runtime-helper:computation:template',
+        toStringRefusal(rendered.refused, ctx.classes, ctx.deriver, rendered.hint)
+      )
     const name = defineValue(ctx, operation.result)
     // A deferrable value is reclaimed from its `name = text;` statement, so only storage that stays is built in place.
     const assigned = `${name} = ${rendered.text};`
@@ -1079,7 +1082,10 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (operation.operator === '+' && operation.result.representation.kind === 'string') {
     const rendered = templateText(ctx, operation)
     if ('refused' in rendered)
-      throw createCppEmitBlockedError('runtime-helper:computation:template', toStringRefusal(rendered.refused, ctx.classes, ctx.deriver))
+      throw createCppEmitBlockedError(
+        'runtime-helper:computation:template',
+        toStringRefusal(rendered.refused, ctx.classes, ctx.deriver, rendered.hint)
+      )
     const name = defineValue(ctx, operation.result)
     // A deferrable value is reclaimed from its `name = text;` statement, so only storage that stays is built in place.
     const assigned = `${name} = ${rendered.text};`

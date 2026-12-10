@@ -3,7 +3,7 @@ import { toStringOnlyObjectKinds } from '../../projection/coercions.js'
 import type { Representation } from '../../representation/model.js'
 import type { RecordLayoutPolicy } from '../../representation/policies.js'
 import { toNumberText } from './emit-tonumber.js'
-import { toStringTextOver } from './emit-tostring.js'
+import { toPrimitiveBlockOf, toStringTextOver } from './emit-tostring.js'
 import { isDateCarrier } from './prototype/emit-prototype-date.js'
 
 /**
@@ -21,12 +21,17 @@ import { isDateCarrier } from './prototype/emit-prototype-date.js'
  *
  * `ToNumber` is `emit-tonumber.ts`'s table for every primitive carrier, and
  * for an object it is ECMA-262 7.1.4 step 1: ToNumber(ToPrimitive(obj,
- * number)). Every object this compiler carries except a Date has no own
- * `valueOf`, so OrdinaryToPrimitive falls through to its `toString` and the
- * number is ToNumber of that string (`1 - {}` is `NaN` through
- * `"[object Object]"`). A Date's own `@@toPrimitive` answers the timestamp
- * for hint "number", which no table here computes, so it is refused rather
- * than read through its printable string -- the wrong primitive.
+ * number)). An object with no own `valueOf` falls through
+ * OrdinaryToPrimitive to its `toString`, and the number is ToNumber of that
+ * string (`1 - {}` is `NaN` through `"[object Object]"`). A Date's own
+ * `@@toPrimitive` answers the timestamp for hint "number", which no table here
+ * computes, so it is refused rather than read through its printable string --
+ * the wrong primitive.
+ *
+ * Every coercion node is an operator's ToPrimitive (`+`, a relational
+ * operator, unary `+`/`-`), whose hint is "default" or "number", so a class
+ * whose `valueOf` or `@@toPrimitive` would run first is refused for BOTH
+ * operations (`classToPrimitiveBlocker`) rather than read through `toString`.
  */
 export const coercionText = (
   operation: CoercionOperation,
@@ -34,6 +39,7 @@ export const coercionText = (
   source: Representation,
   layouts: RecordLayoutPolicy
 ): string | null => {
+  if (toPrimitiveBlockOf(source, layouts.classToPrimitiveBlockerFor, 'number') !== null) return null
   if (operation === 'ToString') {
     const converted = toStringTextOver(text, source, layouts)
     return converted === null ? null : `std::string(${converted})`
