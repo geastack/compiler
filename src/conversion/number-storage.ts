@@ -8,6 +8,6 @@ export const numberStorageTarget = (source: Representation, target: Representati
   source.domain === 'number' &&
   target.kind === 'scalar' &&
   target.domain === 'number' &&
-  source.integerWidth !== target.integerWidth
+  (source.integerWidth !== target.integerWidth || source.floatWidth !== target.floatWidth)
     ? (target as NumberScalar)
     : null

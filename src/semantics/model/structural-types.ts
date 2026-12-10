@@ -23,6 +23,7 @@ export const primitiveShapes = [
   'number',
   'int32',
   'int64',
+  'float32',
   'bigint',
   'string',
   'symbol',

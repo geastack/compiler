@@ -181,10 +181,20 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
   // them: `cond ? a - b : room` with `a - b` a `number` and `room` an `int` is
   // a `number`. Kept as separate arms, it became a tagged union of two number
   // carriers that no arithmetic accepts.
+  //
+  // `f32` is a Number of another kind: no integer width holds every float32
+  // and float32 holds no integer width past 2^24, so it joins only into a
+  // `number` member (which holds every value of each) and otherwise keeps its
+  // own arm.
   const numberWidths: readonly string[] = ['int32', 'int64', 'number']
   const joinedNumberWidths = (members: readonly StructuralTypeId[]): readonly StructuralTypeId[] => {
+    const hasNumber = members.some((id) => {
+      const member = byId.get(id)
+      return member?.kind === 'primitive' && member.primitive === 'number'
+    })
     const widthOf = (id: StructuralTypeId): number => {
       const member = byId.get(id)
+      if (member?.kind === 'primitive' && member.primitive === 'float32') return hasNumber ? 0 : -1
       return member?.kind === 'primitive' ? numberWidths.indexOf(member.primitive) : -1
     }
     const widest = Math.max(...members.map(widthOf))

@@ -9,6 +9,8 @@ import type { Representation } from '../../representation/model.js'
 // carrier by content (`cppTypeOf`/`representationKey`), so the copy spells
 // identically.
 export const numberStorageText = (target: NumberScalar, text: string, spell: (target: Representation) => string): string =>
-  target.integerWidth === undefined
-    ? `static_cast<double>(${text})`
-    : `gea::toDeclaredInteger<${spell({ kind: 'scalar', domain: target.domain, integerWidth: target.integerWidth })}>(${text})`
+  target.floatWidth === 'float32'
+    ? `static_cast<float>(${text})`
+    : target.integerWidth === undefined
+      ? `static_cast<double>(${text})`
+      : `gea::toDeclaredInteger<${spell({ kind: 'scalar', domain: target.domain, integerWidth: target.integerWidth })}>(${text})`

@@ -1,4 +1,5 @@
 import { mergeNativeIterableProviders } from './plugins/native-iterable-providers.js'
+import { programLiteralCellsOf } from './ir/literal-cells.js'
 import { keepUnchangedBodies } from './ir/body-identity.js'
 import type { NativeDebugInfo } from './targets/cpp/native-debug-source.js'
 import { progress } from './semantics/frontend-timing.js'
@@ -1956,8 +1957,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           // elsewhere. See `CppSymbolIsolation`.
           isolateSymbols: request.isolateSymbols === true ? 'required' : 'preferred',
           realmStorage: request.realmStorage === true,
+          literalCells: programLiteralCellsOf(frontend.graph, [...certifiedBodies!.values()]),
           ...(parallelRegionEntries.size > 0 ? { parallelRegions: true } : {}),
           ...(frontend.declaredIntegers.size > 0 ? { declaredIntegers: frontend.declaredIntegers } : {}),
+          ...(frontend.declaredFloats.size > 0 ? { declaredFloats: frontend.declaredFloats } : {}),
           nativeCallbackParameters: frontend.nativeFunctionSignatures.callbackParameters,
           layout: request.translationUnits ?? 'single',
           unitBaseName: request.unitBaseName ?? 'unit',

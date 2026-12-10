@@ -741,7 +741,7 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
               a.domain === 'number' &&
               b?.kind === 'scalar' &&
               b.domain === 'number' &&
-              a.integerWidth !== b.integerWidth
+              (a.integerWidth !== b.integerWidth || a.floatWidth !== b.floatWidth)
             )
               return coerce('ToNumber')
             return raw('compute-operand')

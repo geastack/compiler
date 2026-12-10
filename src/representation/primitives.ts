@@ -69,6 +69,8 @@ export const primitiveCarrier = (primitive: string): Representation | null => {
     case 'int32':
     case 'int64':
       return { kind: 'scalar', domain: 'number', integerWidth: primitive }
+    case 'float32':
+      return { kind: 'scalar', domain: 'number', floatWidth: 'float32' }
     case 'bigint':
       return { kind: 'scalar', domain: 'bigint' }
     case 'string':

@@ -720,7 +720,57 @@ export interface PcmFillLoop {
   readonly targetOffset: string
 }
 
-export type FillLoop = AppendFillLoop | PcmFillLoop
+/** `acc = acc + a[ia + i] * b[ib + i]` over two Int8Arrays (`ir/dot-loops.ts`), every operand a name the header can read. */
+export interface DotFillLoop {
+  readonly kind: 'dot'
+  readonly exit: IrBlockId
+  readonly counter: string
+  readonly accumulator: string
+  readonly bound: IrOperand
+  readonly left: string
+  readonly right: string
+  readonly leftOffset: string
+  readonly rightOffset: string
+}
+
+/** An int8 matrix-vector loop nest answered by `gea::denseGemvInt8` (`ir/gemv-loops.ts`). */
+export interface GemvFillLoop {
+  readonly kind: 'gemv'
+  readonly exit: IrBlockId
+  /**
+   * The one block entering the nest from outside, which asks the guard instead
+   * of the header when there is one: ahead of the outer loop's own dense
+   * windows, which only the fallback reads. A convolution calls the nest once
+   * per pixel, so the windows' setup was paid per call for nothing.
+   */
+  readonly preheader: IrBlockId | null
+  readonly counter: string
+  readonly bound: string
+  readonly width: string
+  readonly input: string
+  readonly inputOffset: string
+  readonly weights: string
+  readonly weightOffset: string
+  readonly stride: string
+  readonly accumulators: string
+  readonly accumulatorOffset: string
+}
+
+/** A typed-array run copied element by element, answered by `gea::denseCopyGuarded` (`ir/copy-loops.ts`). */
+export interface CopyFillLoop {
+  readonly kind: 'copy'
+  readonly exit: IrBlockId
+  /** As `GemvFillLoop.preheader`: a short run is copied once per outer turn. */
+  readonly preheader: IrBlockId | null
+  readonly counter: string
+  readonly bound: string
+  readonly to: string
+  readonly toOffset: string
+  readonly from: string
+  readonly fromOffset: string
+}
+
+export type FillLoop = AppendFillLoop | PcmFillLoop | DotFillLoop | GemvFillLoop | CopyFillLoop
 
 /**
  * Every per-body fact `emitBody` settles before it renders a single line,
@@ -899,6 +949,8 @@ export interface EmitBodyFacts {
   readonly directCallableValues: ReadonlyMap<IrValueId, FunctionId>
   /** See `EmitContext.integerWidenings`, settled by `integerWideningsOf`. */
   readonly integerWidenings: ReadonlyMap<IrValueId, IrOperand>
+  /** See `EmitContext.float32Widenings`, settled by `float32WideningsOf`. */
+  readonly float32Widenings: ReadonlyMap<IrValueId, IrOperand>
   /** See `EmitContext.lazySplits`, settled by `lazySplitsOf`. */
   readonly lazySplits: ReadonlyMap<IrValueId, LazySplit>
 }
@@ -1241,6 +1293,12 @@ export interface EmitContext {
    * (`emit-integers.ts`'s `integerConstantComparison`).
    */
   readonly integerWidenings: ReadonlyMap<IrValueId, IrOperand>
+  /**
+   * The Number view of a `float` carrier (an `f32` binding read as a Number),
+   * keyed by the widened value, to the `float` it widened: a comparison of two
+   * float32 values asks the floats, since widening changes neither.
+   */
+  readonly float32Widenings: ReadonlyMap<IrValueId, IrOperand>
   /**
    * The arrays a `split` call would build for one local `for`-`of` and
    * nothing else (`ir/lazy-splits.ts`), keyed by the array value: the call
@@ -2170,6 +2228,22 @@ export const directCallableValuesOf = (
   return values
 }
 
+/** See `EmitContext.float32Widenings`. */
+export const float32WideningsOf = (body: IrBody): ReadonlyMap<IrValueId, IrOperand> => {
+  const widenings = new Map<IrValueId, IrOperand>()
+  for (const block of body.blocks.values())
+    for (const operation of block.operations) {
+      if (operation.kind !== 'convert') continue
+      const source = operation.source.representation
+      const target = operation.result.representation
+      if (source.kind !== 'scalar' || source.domain !== 'number' || source.floatWidth !== 'float32') continue
+      if (target.kind !== 'scalar' || target.domain !== 'number' || target.floatWidth !== undefined || target.integerWidth !== undefined)
+        continue
+      widenings.set(operation.result.id, operation.source)
+    }
+  return widenings
+}
+
 /** See `EmitContext.integerWidenings`. */
 export const integerWideningsOf = (body: IrBody): ReadonlyMap<IrValueId, IrOperand> => {
   const widenings = new Map<IrValueId, IrOperand>()
@@ -2328,6 +2402,7 @@ export const createEmitContext = (
     directCalleeAbis: bodyFacts.directCalleeAbis,
     directCallableValues: bodyFacts.directCallableValues,
     integerWidenings: bodyFacts.integerWidenings,
+    float32Widenings: bodyFacts.float32Widenings,
     lazySplits: bodyFacts.lazySplits,
     virtualCallees,
     virtualCalleesUsed: new Set(),

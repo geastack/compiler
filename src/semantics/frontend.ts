@@ -25,7 +25,7 @@ import { createStructuralTypeTable } from './model/structural-type-table.js'
 import { censusProgram } from './normalize/census.js'
 import type { FamilyProducer } from './normalize/contribution.js'
 import { createIdentityTable, rootSpecialization, walkOrdinals, type IdentityTable } from './normalize/identities.js'
-import { censusDeclaredIntegers, type DeclaredIntegerWidth } from './declared-integers.js'
+import { censusDeclaredFloats, censusDeclaredIntegers, type DeclaredIntegerWidth } from './declared-integers.js'
 import { gatingEdges } from './normalize/gating.js'
 import { normalizeProgram } from './normalize/normalize.js'
 import type { ProducerContext } from './normalize/producer-context.js'
@@ -378,6 +378,8 @@ export interface FrontendResult {
   readonly deadTypeofGuards: DeadTypeofGuardCensus
   /** Bindings annotated `int`/`i32`: see `declared-integers.ts`. */
   readonly declaredIntegers: ReadonlyMap<DeclarationId, DeclaredIntegerWidth>
+  /** Bindings annotated `f32`/`float32`: see `declared-integers.ts`'s `isDeclaredFloat32`. */
+  readonly declaredFloats: ReadonlySet<DeclarationId>
   readonly nativeFunctionSignatures: NativeFunctionSignatureCensus
   /**
    * Where a node identity is in the source, or `null` for one this program
@@ -1533,6 +1535,7 @@ export const runFrontend = (input: FrontendInput): FrontendResult => {
   const deadTypeofGuards = censusDeadTypeofGuards(compiled.sourceFiles, absent, identities)
   progress('structural @1489 declaredIntegers')
   const declaredIntegers = censusDeclaredIntegers(compiled.checker, compiled.sourceFiles, identities)
+  const declaredFloats = censusDeclaredFloats(compiled.checker, compiled.sourceFiles, identities)
   progress('structural @1490 nativeFunctionSignatures')
   const nativeFunctionSignatures = censusNativeFunctionSignatures(
     compiled.checker,
@@ -2475,6 +2478,7 @@ export const runFrontend = (input: FrontendInput): FrontendResult => {
     absentBindings: absentBindingIds(absent, identities),
     deadTypeofGuards,
     declaredIntegers,
+    declaredFloats,
     nativeFunctionSignatures,
     locationOfNode,
     locationOfDeclaration,
