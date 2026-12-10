@@ -1,6 +1,7 @@
 import ts from '#typescript'
 import type { DeclarationId } from '../../identity/ids.js'
 import type { ClassCopyAncestor } from '../class-heritage.js'
+import { isDecorated } from './applied-decorators.js'
 import type { IdentityTable, SpecializationPath } from './identities.js'
 import type { SpecializationCensus } from './specialization.js'
 
@@ -58,8 +59,6 @@ export const noDeadMethodCopies: DeadMethodCopies = { bodyIsDeadIn: () => false 
 
 const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((modifier) => modifier.kind === kind) ?? false)
-
-const hasDecorators = (node: ts.Node): boolean => ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0
 
 const memberNameText = (name: ts.PropertyName | undefined): string | null => {
   if (!name) return null
@@ -212,8 +211,7 @@ export const deadMethodCopiesOf = (
         if (base.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.isTypeAssignableTo(ownerInstance, base))
           return every('opaque heritage admits the owner')
       }
-      if (!hasModifier(owner, ts.SyntaxKind.AbstractKeyword) || hasDecorators(owner) || hasDecorators(method))
-        return every('owner not abstract or decorated')
+      if (!hasModifier(owner, ts.SyntaxKind.AbstractKeyword) || isDecorated(owner)) return every('owner not abstract or decorated')
       if (hasModifier(method, ts.SyntaxKind.StaticKeyword) || method.body === undefined || insideGeneric(owner))
         return every('static, bodiless or nested')
       if (!specializations.isGeneric(owner) || specializations.isGeneric(method)) return every('not a copy')

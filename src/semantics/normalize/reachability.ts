@@ -1,6 +1,7 @@
 import ts from '#typescript'
 import { typeOnlyModuleUse } from '../module-resolution.js'
 import { uncachedJsDocTags } from '../uncached-jsdoc-tags.js'
+import { isDecorated } from './applied-decorators.js'
 import { namespaceMembersUnderClosedKeyOf } from './flow/targets.js'
 
 /**
@@ -319,10 +320,9 @@ const heritageIsInert = (checker: ts.TypeChecker, node: ts.ClassLikeDeclaration)
 
 /** Whether a class's *definition* evaluates anything beyond binding its own name. */
 const classDefinitionIsInert = (checker: ts.TypeChecker, node: ts.ClassLikeDeclaration): boolean => {
-  if (ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0) return false
+  if (isDecorated(node)) return false
   if (!heritageIsInert(checker, node)) return false
   return node.members.every((member) => {
-    if (ts.canHaveDecorators(member) && (ts.getDecorators(member)?.length ?? 0) > 0) return false
     // A static block is a body that runs at definition time, and a computed key
     // is an expression evaluated there -- for an instance field as much as a
     // static one, because the key is captured when the class is defined.
@@ -364,7 +364,7 @@ const memberIsDeferrable = (member: ts.Node): member is ts.MethodDeclaration | t
   // `object-literal-accessors.ts`, both of which lost their certificate), which
   // is the failure mode a static modifier used to rule out by accident.
   if (!member.parent || !ts.isClassLike(member.parent)) return false
-  if (ts.getDecorators(member)?.length) return false
+  if (isDecorated(member)) return false
   return !ts.isComputedPropertyName(member.name)
 }
 
