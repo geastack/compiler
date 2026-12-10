@@ -95,6 +95,32 @@ function Body() {
   )
 })
 
+// The CoreP4X launcher: `{shell.app >= 0 ? <div>{shell.app === FRACTAL ? <Fractal/> : null}</div> : null}`. Both
+// caches live in the frame that builds the tree, so the inner one outlived the outer arm: closing the app tore the
+// div down, and reopening built a new div whose inner thunk still held key 1 and returned the dead node -- an empty
+// div on every reopen. Building an arm now forgets what the conditionals inside it built.
+test('building an arm resets the caches of the conditionals nested in it', () => {
+  const out = rewrite(`${store}
+function Body() {
+  return <div>{store.count >= 0 ? <p>{store.count === 1 ? <List /> : null}</p> : null}</div>
+}
+`)
+  assertParses(out)
+  assert.ok(
+    out.includes(
+      'if (store.count >= 0) { if (__geaArm0.geaArmKey !== 1) { __geaArm0.geaArmKey = 1; __geaArm1.geaArmKey = -1; __geaArm0.geaArmNode = (<p>'
+    ),
+    out
+  )
+  // The inner arm resets nothing: it has no conditional inside it.
+  assert.ok(
+    out.includes(
+      'if (store.count === 1) { if (__geaArm1.geaArmKey !== 1) { __geaArm1.geaArmKey = 1; __geaArm1.geaArmNode = (<List />); } }'
+    ),
+    out
+  )
+})
+
 // A component arm stays mounted too: its state-reading prop is a thunk of its own, which the invocation writes into
 // the props cell in place.
 test('an arm that is a component reading state in its props keeps its arm, and the prop is its own thunk', () => {

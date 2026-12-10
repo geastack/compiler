@@ -773,11 +773,23 @@ const rewriteClaims = (
       const whenFalse = part(arm.whenFalse)
       while (next < claims.length && claims[next]!.start < claim.end) next += 1
       const cache = arm.name
+      // A conditional inside an arm keeps its cache in the frame that builds the whole tree, beside this one, so it
+      // outlives the arm: when this arm is torn down and built again, the inner cache still names the arm it built
+      // the first time and hands back that node, which left the tree with the old arm. `{shell.app >= 0 ? <div>
+      // {shell.app === FRACTAL ? <Fractal/> : null}</div> : null}` mounted an empty div on every reopen. Building
+      // an arm therefore forgets what the conditionals inside it built.
+      const resets = (range: Range | null): string =>
+        range
+          ? claims
+              .filter((inner) => inner.arm && inner !== claim && inner.start >= range[0] && inner.end <= range[1])
+              .map((inner) => `${inner.arm!.name}.${armKey} = -1; `)
+              .join('')
+          : ''
       // Each arm is built under the condition itself, not under a flag computed from it: the rewritten file is
       // typechecked, and `x !== null ? <b>{x.label}</b> : null` only narrows `x` inside a branch of that test.
       const thunk =
-        `(() => { if (${condition.text}) { if (${cache}.${armKey} !== 1) { ${cache}.${armKey} = 1; ${cache}.${armNode} = ${whenTrue}; } } ` +
-        `else if (${cache}.${armKey} !== 0) { ${cache}.${armKey} = 0; ${cache}.${armNode} = ${whenFalse}; } ` +
+        `(() => { if (${condition.text}) { if (${cache}.${armKey} !== 1) { ${cache}.${armKey} = 1; ${resets(arm.whenTrue)}${cache}.${armNode} = ${whenTrue}; } } ` +
+        `else if (${cache}.${armKey} !== 0) { ${cache}.${armKey} = 0; ${resets(arm.whenFalse)}${cache}.${armNode} = ${whenFalse}; } ` +
         // Both arms JSX: the slot always holds a node, as the expression's own type said, so the thunk keeps
         // returning a node rather than widening the slot to an optional one.
         `return ${cache}.${armNode}${arm.whenTrue && arm.whenFalse ? '!' : ''}; })()`

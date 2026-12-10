@@ -92,11 +92,20 @@ export const narrowableFloatsOf = (
 ): Float32Narrowing => {
   const stringKeys = new Map<IrValueId, string>()
   const float32Constants = new Set<IrValueId>()
+  // Every number literal float32 can represent at all. In arithmetic an `f32`
+  // binding reaches, an untyped literal takes the binding's precision, as it
+  // does in Rust: `vx * 0.016` over an `f32` is a single-precision product, not
+  // a double one because `0.016` is not exactly a float32. A Number variable
+  // operand still promotes the operation to double.
+  const literalConstants = new Set<IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of block.operations) {
       if (operation.kind !== 'constant') continue
       if (operation.literal === 'string') stringKeys.set(operation.result.id, operation.text)
-      else if (operation.literal === 'number' && isFloat32Literal(operation.text)) float32Constants.add(operation.result.id)
+      else if (operation.literal === 'number') {
+        if (isFloat32Literal(operation.text)) float32Constants.add(operation.result.id)
+        if (Number.isFinite(Math.fround(Number(operation.text)))) literalConstants.add(operation.result.id)
+      }
     }
   }
 
@@ -345,7 +354,7 @@ export const narrowableFloatsOf = (
               ? exact(definition.operand)
               : definition.kind === 'arithmetic'
                 ? derived.has(value)
-                  ? definition.operands.every((operand) => exact(operand) || int32Operands.has(operand))
+                  ? definition.operands.every((operand) => exact(operand) || int32Operands.has(operand) || literalConstants.has(operand))
                   : definition.operands.every(exact) && roundedUses.get(value) === true
                 : definition.kind === 'phi'
                   ? definition.incoming.every(exact)
