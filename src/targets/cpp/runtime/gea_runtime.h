@@ -18353,15 +18353,17 @@ class LocalDictionaryCursor {
  * The sibling of `appendSetRange`/`appendCodePointRange`/`appendMapRange` for
  * a source that is ALREADY a cursor: a generator (or any value this compiler
  * carries as `gea::Iterator<E>`) has no storage to range-copy, so the copy IS
- * the walk. Taken by value because walking a cursor consumes it, and a spread
- * of a generator is specified to consume it (ECMA-262 13.2.4.1 drains the
- * iterator); the caller's own cursor is therefore left untouched, which is the
+ * the walk. A spread never reads the completion value and never resumes with
+ * one, so the cursor's TReturn and TNext carriers are left open. Taken by
+ * value because walking a cursor consumes it, and a spread of a generator is
+ * specified to consume it (ECMA-262 13.2.4.1 drains the iterator); the
+ * caller's own cursor is therefore left untouched, which is the
  * behaviour a copy gives for a storage-backed source and the SHARED coroutine
  * frame correctly does not give for a generator -- `[...g]` after `g.next()`
  * resumes where the generator actually is, as the language says.
  */
-template <typename E>
-inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E, TReturn, TNext> source) {
   for (;;) {
     E step = source.arrayNext();
     if (source.done()) return;
@@ -42016,8 +42018,8 @@ gea::Ref<ArrayObject<E>> fromArray(const gea::Ref<ArrayObject<E>>& source) {
   return result;
 }
 
-template <typename E>
-gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E, TReturn, TNext> source) {
   auto result = gea::makeRef<ArrayObject<E>>();
   while (true) {
     E value = source.arrayNext();
@@ -42027,8 +42029,8 @@ gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
   return result;
 }
 
-template <typename E, typename Callable>
-auto fromIterator(gea::Iterator<E> source, const Callable& fn) {
+template <typename E, typename TReturn, typename TNext, typename Callable>
+auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn) {
   using Produced = decltype(fromCall(fn, std::declval<const E&>(), 0.0));
   using Mapped = stored_element_t<Produced>;
   auto result = gea::makeRef<ArrayObject<Mapped>>();

@@ -1320,6 +1320,7 @@ spread-excess-keys-into-narrower-record-keep-source-order.runtime.ts.cpp c0bae5f
 spread-index-signature-document-return.ts.cpp 0d538741ff23
 spread-narrowed-unknown-into-literal-in-option-table.runtime.ts.cpp ccebb76f6de0
 spread-narrowed-unknown-record-cast-any-into-options.runtime.ts.cpp e57d94687b2a
+spread-of-a-generator-with-a-completion-value.runtime.ts.cpp 5ee3bd72e588
 spread-of-an-options-view-into-a-frozen-pool-options-literal.runtime.ts.cpp c98e00110fd1
 spread-of-null-class-reference-copies-nothing.runtime.ts.cpp 9af9c0d25e95
 spread-of-unreflected-record-keeps-creation-order.runtime.ts.cpp 458647004b0b
