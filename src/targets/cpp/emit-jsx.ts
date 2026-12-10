@@ -153,7 +153,7 @@ export const emitElementProp = (ctx: EmitContext, lines: string[], operation: El
         const source = sources.get(field.key)
         if (!source) continue
         const property = cppStringLiteral(cssPropertyName(field.key))
-        const computed = reactiveThunkPlan(ctx, node, source)
+        const computed = reactiveThunkPlan(ctx, node, source, styleMemberCanCell)
         if (computed) {
           lines.push(
             ...reactiveApplyBlock(`gea::jsx::reactiveStyleApply(${node}, ${key}, ${property}, ${computed.thunk})`, computed.subscriptions)
@@ -178,7 +178,7 @@ export const emitElementProp = (ctx: EmitContext, lines: string[], operation: El
     for (const field of styleFields) {
       const property = cppStringLiteral(cssPropertyName(field.key))
       const source = sources?.get(field.key)
-      const computed = source ? reactiveThunkPlan(ctx, node, source) : null
+      const computed = source ? reactiveThunkPlan(ctx, node, source, styleMemberCanCell) : null
       if (computed) {
         lines.push(
           ...reactiveApplyBlock(`gea::jsx::reactiveStyleApply(${node}, ${key}, ${property}, ${computed.thunk})`, computed.subscriptions)
@@ -428,6 +428,16 @@ const reactiveMemberPointer = (
   if (!read || !representationCanCell(operand.representation)) return null
   return { receiver: operandText(ctx, read.receiver), member: `&${read.struct}::${cppRecordFieldName(read.key)}` }
 }
+
+/**
+ * What a style member's thunk may return. A cell's carriers, plus an optional
+ * of one: `width: store.bars[i]` under `noUncheckedIndexedAccess` is
+ * `number | undefined`, and `styleProperty` already gives an absent value its
+ * meaning (write nothing) on the first render. Refused here, the member fell
+ * to that once-only write and the bar never moved again.
+ */
+const styleMemberCanCell = (representation: Representation): boolean =>
+  representationCanCell(representation) || (representation.kind === 'optional' && representationCanCell(representation.payload))
 
 /**
  * The subscription block a JSX position wired to an EXPRESSION renders, or

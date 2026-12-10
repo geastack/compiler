@@ -192,6 +192,12 @@ export interface IntegerStorageFacts {
    * waiting for a bound this census could never prove.
    */
   readonly declaredCells?: ReadonlyMap<DeclarationId, DeclaredIntegerWidth>
+  /**
+   * Bindings annotated `f32`/`float32`. Never integer storage, whatever is
+   * written: the annotation says the cell holds a float32, fractions included,
+   * and `ir/floats.ts` holds it.
+   */
+  readonly declaredFloatCells?: ReadonlySet<DeclarationId>
 }
 
 /** The machine integer an `int`/`i32` annotation opts a binding into. */
@@ -624,7 +630,7 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
   const integral = new Set<IrValueId>()
   const integralCells = new Set<DeclarationId>()
   for (const value of valueRepresentations.keys()) if (isNumberScalarValue(value)) integral.add(value)
-  for (const [cell, scalar] of cellScalar) if (scalar) integralCells.add(cell)
+  for (const [cell, scalar] of cellScalar) if (scalar && storage.declaredFloatCells?.has(cell) !== true) integralCells.add(cell)
   const declaredCells = storage.declaredCells ?? new Map<DeclarationId, DeclaredIntegerWidth>()
   // A store into a declared cell truncates, so the cell is an integer whatever is written.
   for (const cell of cellScalar.keys()) if (declaredCells.has(cell)) integralCells.add(cell)
@@ -707,7 +713,14 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
     }
     for (const cell of [...integralCells]) {
       if (declaredCells.has(cell)) continue
-      if ((cellWrites.get(cell) ?? []).every((write) => integral.has(write.value.value))) continue
+      // A cell this body never writes holds whatever the rest of the program
+      // wrote, which no write here can vouch for: only the program-wide census
+      // can (`magnitudeOfCell` asks it the same way). Without this a module
+      // `let step = 0.5` read here was an integer, and `k * step` with `k: i32`
+      // became a wrapping integer product that truncated `step` to 0.
+      const written = cellWrites.get(cell) ?? []
+      if (written.length === 0 ? storage.cellIntegers?.has(cell) === true : written.every((write) => integral.has(write.value.value)))
+        continue
       integralCells.delete(cell)
       settling = true
     }

@@ -736,6 +736,23 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
    * `typeOfSymbolAt` asks the location-free question instead. See
    * `structural.ts`'s declarationless-object branch.
    */
+  // A boolean literal written into a mutable object-literal property is a
+  // value of that slot, not its type: the checker keeps `shown: false` as the
+  // literal `false` whenever the context is a `boolean` (the union `true |
+  // false`), so `cards: Card[] = apps.map(() => ({ shown: false, ... }))`
+  // interned the literal as a record of its own beside `Card`. Every element
+  // was then converted through a live view, which cannot own the reactive
+  // cells `Card` holds for the template, and the first subscription threw.
+  // Numbers and strings never needed this -- the checker widens those itself.
+  const widenedMutableBooleanLiteral = (checker: ts.TypeChecker, declaration: ts.Node | null, type: ts.Type): ts.Type => {
+    if ((type.flags & ts.TypeFlags.BooleanLiteral) === 0 || declaration === null) return type
+    if (!ts.isPropertyAssignment(declaration) && !ts.isShorthandPropertyAssignment(declaration)) return type
+    let literal: ts.Node = declaration.parent
+    while (ts.isParenthesizedExpression(literal.parent)) literal = literal.parent
+    const holder = literal.parent
+    if ((ts.isAsExpression(holder) || ts.isTypeAssertionExpression(holder)) && ts.isConstTypeReference(holder.type)) return type
+    return checker.getBaseTypeOfLiteralType(type)
+  }
   const memberOf = (symbol: ts.Symbol, location: ts.Node | null): StructuralMember | null => {
     if (memberDebug === symbol.name) process.stderr.write(`\n[MEMBER-ENTER] ${symbol.name}\n`)
     const key = keyOfSymbol(symbol)
@@ -904,7 +921,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // union -- which is every optional member without
     // `exactOptionalPropertyTypes`, and every one whose payload cannot
     // absorb an absence -- so this adds a state only where one was missing.
-    const stated = physical ?? declared
+    const stated = widenedMutableBooleanLiteral(checker, declaration, physical ?? declared)
     const statedMemberType =
       inferredBag ?? arraySlot ?? inferredCollection ?? typeOf(optional ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated)
     const storage = input.mutableFieldStorageTypeOf?.(symbol, statedMemberType) ?? statedMemberType

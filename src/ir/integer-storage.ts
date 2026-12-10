@@ -139,6 +139,8 @@ export interface IntegerStorageQuestion {
   readonly integerCellEligible?: (cell: DeclarationId) => boolean
   /** Bindings annotated `int`/`i32` (`semantics/declared-integers.ts`), handed to every body's facts. */
   readonly declaredCells?: ReadonlyMap<DeclarationId, DeclaredIntegerWidth>
+  /** Bindings annotated `f32`/`float32`, handed to every body's facts; never integer storage. */
+  readonly declaredFloatCells?: ReadonlySet<DeclarationId>
   /** Authenticated native callback writes, keyed by host declaration and argument ordinal.
    * A null parameter bound represents an unproved/nonintegral host write.
    * Only these argument transfers are accounted; every other callable escape remains opaque.
@@ -1054,13 +1056,21 @@ export const integerStorageCensusOf = (question: IntegerStorageQuestion): Intege
   // Program-wide single-literal cells ride on every facts object handed out,
   // so a body that only READS a module constant still sees its value.
   const cellConstants = programCellConstantsOf(question.bodies)
-  const cellIntegers = programCellIntegersOf(question.bodies, question.integerCellEligible ?? (() => false), cellConstants)
+  const declaredFloatCells = question.declaredFloatCells
+  // A float32 cell holds fractions by declaration: never a program integer cell.
+  const eligible = question.integerCellEligible ?? (() => false)
+  const cellIntegers = programCellIntegersOf(
+    question.bodies,
+    declaredFloatCells === undefined ? eligible : (cell) => !declaredFloatCells.has(cell) && eligible(cell),
+    cellConstants
+  )
   const declaredCells = question.declaredCells
   const withCells = (facts: IntegerStorageFacts): IntegerStorageFacts => ({
     ...facts,
     ...(cellConstants.size > 0 ? { cellConstants } : {}),
     ...(cellIntegers.size > 0 ? { cellIntegers } : {}),
-    ...(declaredCells !== undefined && declaredCells.size > 0 ? { declaredCells } : {})
+    ...(declaredCells !== undefined && declaredCells.size > 0 ? { declaredCells } : {}),
+    ...(declaredFloatCells !== undefined && declaredFloatCells.size > 0 ? { declaredFloatCells } : {})
   })
 
   // A box whose payload this census cannot name may hold ANY struct -- a

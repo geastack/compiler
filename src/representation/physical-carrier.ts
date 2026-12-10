@@ -74,15 +74,17 @@ const carrierKey = (representation: Representation, ownership: Ownership | null)
     case 'void':
       throw new NoPhysicalCarrier()
     case 'scalar':
-      return representation.integerWidth === 'int64'
-        ? 'int64'
-        : representation.integerWidth === 'int32' || representation.domain === 'int32'
-          ? 'int32'
-          : representation.domain === 'uint32'
-            ? 'uint32'
-            : representation.domain === 'float64'
-              ? 'number'
-              : representation.domain
+      return representation.floatWidth === 'float32'
+        ? 'float32'
+        : representation.integerWidth === 'int64'
+          ? 'int64'
+          : representation.integerWidth === 'int32' || representation.domain === 'int32'
+            ? 'int32'
+            : representation.domain === 'uint32'
+              ? 'uint32'
+              : representation.domain === 'float64'
+                ? 'number'
+                : representation.domain
     case 'string':
     case 'symbol':
     case 'null':

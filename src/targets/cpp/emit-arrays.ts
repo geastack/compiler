@@ -1,4 +1,7 @@
 import { pcmMapOfLoop } from '../../ir/pcm-loops.js'
+import { typedCopyOfLoop } from '../../ir/copy-loops.js'
+import { int8DotOfLoop } from '../../ir/dot-loops.js'
+import { int8GemvOfLoop } from '../../ir/gemv-loops.js'
 import { realmBindingName } from './realm-storage.js'
 import { regexpRoleOf } from './prototype/emit-prototype-regexp.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
@@ -40,6 +43,9 @@ import {
   type FillLoop,
   type AppendFillLoop,
   type PcmFillLoop,
+  type DotFillLoop,
+  GemvFillLoop,
+  type CopyFillLoop,
   storageTypeOf,
   type EmitBodyPrepassFacts
 } from './emit-context.js'
@@ -588,6 +594,7 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
   const pushLookups = new Map<IrValueId, IrOperand>()
   const arrayPacks = new Map<IrValueId, AllocateArrayObjectOperation>()
   const useBlocks = new Map<IrValueId, Set<IrBlockId>>()
+  const converts = new Map<IrValueId, IrValueId>()
   for (const blockId of body.blockOrder) {
     const block = body.blocks.get(blockId)
     if (!block) continue
@@ -607,6 +614,7 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
         if (operation.literal === 'number') numericConstants.set(operation.result.id, operation.text)
       }
       if (operation.kind === 'compute') computes.set(operation.result.id, operation)
+      if (operation.kind === 'convert') converts.set(operation.result.id, operation.source.value)
       // `arr.push` is a `get` the emitter renders as nothing -- and one the
       // hoister is free to lift OUT of the loop that calls it, since the
       // receiver cell never changes. So the lookup is indexed body-wide and a
@@ -698,7 +706,10 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
     const bound = test.operands[1]
     if (!bound || bound.representation.kind !== 'scalar' || bound.representation.domain !== 'number') continue
     const tested = test.operands[0]
-    const counter = tested === undefined ? undefined : bindingReads.get(tested.value)
+    // `i < 24` with an int32 `i` compares the counter widened to Number: the
+    // counter is the cell behind the conversion.
+    const counter =
+      tested === undefined ? undefined : (bindingReads.get(tested.value) ?? bindingReads.get(converts.get(tested.value) ?? tested.value))
 
     /**
      * How many turns the loop runs, as far as a hint needs to know. A counter
@@ -759,7 +770,12 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
       arrayPacks
     })
     if (fill !== null) prepass.fillLoops.set(loop.header, fill)
-    else if (test.operator === '<' && invariantInLoop(bound, loop, { bindingReads, bindingWrites, definitionBlocks })) {
+    // A literal bound is invariant wherever its constant sits: an inner loop's
+    // header re-materializes it on every turn.
+    else if (
+      test.operator === '<' &&
+      (numericConstants.has(bound.value) || invariantInLoop(bound, loop, { bindingReads, bindingWrites, definitionBlocks }))
+    ) {
       if (
         [...loop.blocks].some((id) =>
           body.blocks.get(id)?.operations.some((op) => op.kind === 'binding-write' && denseCellName(ctx, op.declaration) === null)
@@ -769,7 +785,6 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
       const roundCallees = new Set(
         [...ctx.hostMemberReads].filter(([, member]) => member.protocol === 'Math' && member.member === 'round').map(([id]) => id)
       )
-      const pcm = pcmMapOfLoop(body, loop, counter, roundCallees)
       const reference = (operand: IrOperand | null): string | null => {
         if (operand === null) return '0'
         const cell = bindingReads.get(operand.value)
@@ -778,6 +793,145 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           ? operandText(ctx, operand)
           : null
       }
+      const integralOperand = (operand: IrOperand | null): boolean => {
+        if (operand === null) return true
+        const cell = bindingReads.get(operand.value)
+        return cell !== undefined ? ctx.integerBindings.has(cell) : ctx.integerValues.has(operand.value)
+      }
+      // An int32 literal names itself: its constant operation is withheld by the
+      // deferral census, so it has no variable to read (`capacityAt`); and a
+      // module constant the emitter folds to its literal (`const RUN = 24`) is
+      // that literal, with no cell of its own to name.
+      const literal = (operand: IrOperand | null): string | null => {
+        if (operand === null) return null
+        const text = numericConstants.get(operand.value)
+        if (text === undefined || text.trim() !== text || text === '') return null
+        const value = Number(text)
+        return Number.isInteger(value) && Math.abs(value) < 2 ** 31 && String(value) === text ? text : null
+      }
+      // A block of sixteen outputs written inline (`for (o = 0; o < 16; o++)`,
+      // rows `t * 16` apart) spells its width and stride as literals.
+      const name = (operand: IrOperand | null): string | null => literal(operand) ?? reference(operand)
+      const gemv =
+        ctx.integerBindings.has(counter) && ctx.integerValues.has(bound.value) ? int8GemvOfLoop(body, loop, counter, bound, loops) : null
+      if (gemv !== null) {
+        const counterCell = denseCellName(ctx, counter)
+        const texts = [
+          name(gemv.bound),
+          name(gemv.width),
+          reference(gemv.input),
+          name(gemv.inputOffset),
+          reference(gemv.weights),
+          name(gemv.weightOffset),
+          gemv.stride === 1 ? '1' : name(gemv.stride),
+          reference(gemv.accumulators),
+          name(gemv.accumulatorOffset)
+        ]
+        const integral = [
+          gemv.bound,
+          gemv.width,
+          gemv.inputOffset,
+          gemv.weightOffset,
+          gemv.stride === 1 ? null : gemv.stride,
+          gemv.accumulatorOffset
+        ]
+        if (
+          counterCell &&
+          texts.every((text) => text !== null) &&
+          integral.every((operand) => (operand !== null && literal(operand) !== null) || integralOperand(operand))
+        ) {
+          const [boundText, width, input, inputOffset, weights, weightOffset, stride, accumulators, accumulatorOffset] = texts as string[]
+          const entries = (graph.predecessors.get(loop.header) ?? []).filter((block) => !loop.blocks.has(block))
+          const fill: GemvFillLoop = {
+            kind: 'gemv',
+            exit,
+            preheader: entries.length === 1 ? entries[0]! : null,
+            counter: counterCell,
+            bound: boundText!,
+            width: width!,
+            input: input!,
+            inputOffset: inputOffset!,
+            weights: weights!,
+            weightOffset: weightOffset!,
+            stride: stride!,
+            accumulators: accumulators!,
+            accumulatorOffset: accumulatorOffset!
+          }
+          prepass.fillLoops.set(loop.header, fill)
+          continue
+        }
+      }
+      const copy =
+        ctx.integerBindings.has(counter) && (ctx.integerValues.has(bound.value) || literal(bound) !== null)
+          ? typedCopyOfLoop(body, loop, counter, bound)
+          : null
+      if (copy !== null) {
+        const counterCell = denseCellName(ctx, counter)
+        const texts = [name(copy.bound), reference(copy.to), name(copy.toOffset), reference(copy.from), name(copy.fromOffset)]
+        if (
+          counterCell &&
+          texts.every((text) => text !== null) &&
+          [copy.bound, copy.toOffset, copy.fromOffset].every((operand) => literal(operand) !== null || integralOperand(operand))
+        ) {
+          const [boundText, to, toOffset, from, fromOffset] = texts as string[]
+          const entries = (graph.predecessors.get(loop.header) ?? []).filter((block) => !loop.blocks.has(block))
+          prepass.fillLoops.set(loop.header, {
+            kind: 'copy',
+            exit,
+            preheader: entries.length === 1 ? entries[0]! : null,
+            counter: counterCell,
+            bound: boundText!,
+            to: to!,
+            toOffset: toOffset!,
+            from: from!,
+            fromOffset: fromOffset!
+          })
+          continue
+        }
+      }
+      const dot = int8DotOfLoop(body, loop, counter, bound)
+      if (dot !== null && ctx.integerBindings.has(counter) && ctx.integerValues.has(bound.value)) {
+        const held = ctx.placements.get(dot.accumulator)?.representation
+        const accumulator = denseCellName(ctx, dot.accumulator)
+        const counterCell = denseCellName(ctx, counter)
+        const left = reference(dot.left)
+        const right = reference(dot.right)
+        const leftOffset = reference(dot.leftOffset)
+        const rightOffset = reference(dot.rightOffset)
+        // The rewrite's exactness is the int32 wrap (`ir/dot-loops.ts`): a
+        // Number accumulator rounds per turn past 2^53, and one sum does not.
+        const integral = (operand: IrOperand | null): boolean => {
+          if (operand === null) return true
+          const cell = bindingReads.get(operand.value)
+          return cell !== undefined ? ctx.integerBindings.has(cell) : ctx.integerValues.has(operand.value)
+        }
+        if (
+          held?.kind === 'scalar' &&
+          held.integerWidth === 'int32' &&
+          integral(dot.leftOffset) &&
+          integral(dot.rightOffset) &&
+          accumulator &&
+          counterCell &&
+          left &&
+          right &&
+          leftOffset &&
+          rightOffset
+        ) {
+          prepass.fillLoops.set(loop.header, {
+            kind: 'dot',
+            exit,
+            counter: counterCell,
+            accumulator,
+            bound,
+            left,
+            right,
+            leftOffset,
+            rightOffset
+          })
+          continue
+        }
+      }
+      const pcm = pcmMapOfLoop(body, loop, counter, roundCallees)
       const source = pcm && reference(pcm.source)
       const target = pcm && reference(pcm.target)
       const sourceOffset = pcm && reference(pcm.sourceOffset)
@@ -953,6 +1107,14 @@ const appendedElementText = (ctx: EmitContext, fill: AppendFillLoop): string => 
 export const emitFillLoop = (ctx: EmitContext, lines: string[], fill: FillLoop, exitLabel: string): void => {
   if (fill.kind === 'pcm') {
     emitPcmLoop(ctx, lines, fill, exitLabel)
+    return
+  }
+  if (fill.kind === 'dot') {
+    emitDotLoop(ctx, lines, fill, exitLabel)
+    return
+  }
+  if (fill.kind === 'gemv' || fill.kind === 'copy') {
+    if (fill.preheader === null) emitPreheaderGuard(lines, fill, exitLabel)
     return
   }
   const count = `gea_fill_${ctx.declarations.length}`
@@ -1131,6 +1293,29 @@ const denseHolderOf = (ctx: EmitContext, lines: string[], reference: DenseRefere
  * the highest: the loop's test admits `bound` (or `bound - 1`), and one turn of
  * the body may advance the counter once more before it reads.
  */
+/** The guard of a matrix-vector nest or copy loop this block enters (`GemvFillLoop.preheader`), asked before its windows are set up. */
+export const emitGemvEntries = (ctx: EmitContext, lines: string[], blockId: IrBlockId, labels: ReadonlyMap<IrBlockId, string>): void => {
+  for (const fill of ctx.fillLoops.values())
+    if ((fill.kind === 'gemv' || fill.kind === 'copy') && fill.preheader === blockId) {
+      const exit = labels.get(fill.exit)
+      if (exit === undefined) throw new Error(`${fill.kind} loop exit ${fill.exit} has no label`)
+      emitPreheaderGuard(lines, fill, exit)
+    }
+}
+
+const emitPreheaderGuard = (lines: string[], fill: GemvFillLoop | CopyFillLoop, exitLabel: string): void => {
+  if (fill.kind === 'gemv') {
+    emitGemvLoop(lines, fill, exitLabel)
+    return
+  }
+  lines.push(
+    `if (gea::denseCopyGuarded(*${fill.to}, *${fill.from}, ${fill.counter}, ${fill.bound}, ${fill.toOffset}, ${fill.fromOffset})) {
+    ${fill.counter} = ${fill.bound};
+    goto ${exitLabel};
+  }`
+  )
+}
+
 export const emitDenseSetup = (ctx: EmitContext, lines: string[], blockId: IrBlockId): void => {
   const groups = [...ctx.denseGroups.values()].filter((group) => group.preheader === blockId)
   const rows = ctx.denseArrays.filter((array) => array.rows !== undefined && array.preheader === blockId)
@@ -1277,11 +1462,13 @@ const denseWindowChecks = (ctx: EmitContext, array: DenseArray, size: string): r
   const step = array.step === null ? '1' : operandText(ctx, array.step)
   return array.bases.map((offset) => {
     const base =
-      offset === null
+      offset === null || offset.terms.length === 0
         ? '0'
         : offset.terms.length === 1 && !offset.terms[0]!.negated
           ? operandText(ctx, offset.terms[0]!.operand)
           : `(${offset.terms.map((term, at) => `${term.negated ? '-' : at === 0 ? '' : '+'} (${operandText(ctx, term.operand)})`).join(' ')})`
+    if (offset?.scale !== undefined)
+      return `gea::denseScaledIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}, ${offset.scale})`
     return `gea::denseIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened})`
   })
 }
@@ -1335,6 +1522,47 @@ export const recastedRecordToArrayText = (ctx: ConversionSite, plan: RecordToArr
     pushes.push(`gea_arr->push(${converted});`)
   }
   return `[](const ${cppTypeOf(source)}& gea_from) { auto gea_arr = gea::makeRef<gea::ArrayObject<${elementType}>>(); ${pushes.join(' ')} return gea_arr; }(${text})`
+}
+
+/**
+ * The whole window as one `denseDotInt8`, guarded like `emitPcmLoop`: both
+ * ranges integral and inside their views, and at least one turn -- a loop
+ * that runs none renders as itself and exits at once. The views may alias:
+ * the loop only reads them.
+ */
+// The whole nest's footprint is checked before it is bypassed
+// (`gea::denseGemvGuarded`): the input run, each weight row, the accumulators,
+// and that the accumulators share no byte with either int8 operand, the one way
+// the order of the products could be observed.
+const emitGemvLoop = (lines: string[], loop: GemvFillLoop, exitLabel: string): void => {
+  lines.push(
+    `if (gea::denseGemvGuarded(*${loop.input}, *${loop.weights}, *${loop.accumulators}, ${loop.counter}, ${loop.bound}, ${loop.width}, ${loop.stride}, ${loop.inputOffset}, ${loop.weightOffset}, ${loop.accumulatorOffset})) {
+    ${loop.counter} = ${loop.bound};
+    goto ${exitLabel};
+  }`
+  )
+}
+
+const emitDotLoop = (ctx: EmitContext, lines: string[], loop: DotFillLoop, exitLabel: string): void => {
+  const bound = operandText(ctx, loop.bound)
+  // Integers throughout (`collectCapacityHints` admitted only integral
+  // operands): a double guard is soft-float on a single-precision FPU and
+  // cost more than the vector loop it guards.
+  lines.push(`if ([&]() -> bool {
+    const std::int64_t begin = static_cast<std::int64_t>(${loop.counter});
+    const std::int64_t count = static_cast<std::int64_t>(${bound}) - begin;
+    const std::int64_t leftBegin = static_cast<std::int64_t>(${loop.leftOffset}) + begin;
+    const std::int64_t rightBegin = static_cast<std::int64_t>(${loop.rightOffset}) + begin;
+    if (count <= 0 || count >= 16777216 || leftBegin < 0 || rightBegin < 0 ||
+        count > static_cast<std::int64_t>(${loop.left}->size()) - leftBegin ||
+        count > static_cast<std::int64_t>(${loop.right}->size()) - rightBegin) return false;
+    const std::int64_t dot = gea::denseDotInt8(${loop.left}->data() + leftBegin, ${loop.right}->data() + rightBegin, static_cast<std::int32_t>(count));
+    ${loop.accumulator} = gea::wrappingAdd<std::int32_t>(${loop.accumulator}, static_cast<std::int32_t>(dot));
+    return true;
+  }()) {
+    ${loop.counter} = ${bound};
+    goto ${exitLabel};
+  }`)
 }
 
 /** Guard the entire window before bypassing any observable indexed operation. */

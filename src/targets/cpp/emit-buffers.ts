@@ -678,6 +678,7 @@ export const typedArrayCallText = (
         'host-member-call:TypedArray.fill',
         'TypedArray.prototype.fill needs a value argument and this call passes none'
       )
+    if (args.length === 1) return `(${receiver}->fillAll(${operandText(ctx, value)}), ${receiver})`
     return `(${receiver}->fill(${operandText(ctx, value)}, ${rangeStart(1)}, ${rangeEnd(2)}), ${receiver})`
   }
   // `set`'s template, and which sources it copies from, are stated once in

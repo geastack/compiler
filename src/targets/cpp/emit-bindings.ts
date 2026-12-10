@@ -23,7 +23,8 @@ import {
 } from './emit-context.js'
 import { alignedValueText, classFamilyLoadText, emptyArraySentinelText, movedValueText } from './emit-narrowing.js'
 import { stringAppendStatement, stringStoreText } from './emit-tostring.js'
-import { cppAbiParameterType, cppBoxedType, cppNarrowedFloatType, cppStringLiteral, cppTypeOf } from './types.js'
+import { cppAbiParameterType, cppBoxedType, cppConstantLiteral, cppNarrowedFloatType, cppStringLiteral, cppTypeOf } from './types.js'
+import { literalCellText } from './literal-cells.js'
 import { structuralRecordViewText } from './emit-record-view.js'
 import { owningConversionInputText } from './owning-conversion-input.js'
 
@@ -209,6 +210,29 @@ export const emitBindingRead = (ctx: EmitContext, lines: string[], operation: Bi
     // recorded in `ctx.hostNamespaceValues` by the same settled fixed point,
     // not here -- the value still renders, which is the whole difference
     // between it and a pure namespace.
+    return
+  }
+  // A file-scope `const` written once with a number literal is that literal
+  // (`ir/literal-cells.ts`): spelled inline like a constant, so arithmetic over
+  // it folds and no load -- or, under realm storage, no realm-table lookup --
+  // is left in the loop that reads it. A float32 cell keeps single precision:
+  // a bare literal is a C++ double and would promote the arithmetic around it.
+  const literal = literalCellText(ctx.placements, operation.declaration)
+  const literalHeld = placement?.representation
+  if (
+    literal !== undefined &&
+    literalHeld?.kind === 'scalar' &&
+    operation.result.representation.kind === 'scalar' &&
+    representationKey(literalHeld) === representationKey(operation.result.representation) &&
+    literalHeld.domain !== 'boolean' &&
+    literalHeld.domain !== 'bigint'
+  ) {
+    const text =
+      literalHeld.floatWidth === 'float32'
+        ? `static_cast<float>(${literal})`
+        : cppConstantLiteral(literal, 'number', operation.result.representation)
+    ctx.constantTexts.set(operation.result.id, literal)
+    ctx.deferredTexts.set(operation.result.id, `(${text})`)
     return
   }
   // The one read of a forwarded cell names the written value -- a withheld

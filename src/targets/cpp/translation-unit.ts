@@ -5,6 +5,7 @@ import { createNativeDebugSource, type NativeDebugInfo } from './native-debug-so
 import type { DiagnosticLocation } from '../../diagnostics/model.js'
 import type { IrValueId, SemanticResultId } from '../../identity/ids.js'
 import { publishRealmStorage } from './realm-storage.js'
+import { publishLiteralCells } from './literal-cells.js'
 import { nativeSelectionHelpers } from './native-selection-helpers.js'
 import { nativeViewTargetsOf } from './native-view-targets.js'
 import { asyncPromiseViewOf, isAsyncCoroutineBody } from './coroutine-bodies.js'
@@ -281,9 +282,17 @@ const hostPreamblesOf = (
     for (const [path, spelling] of hosts.namespaces.methods) if (path.startsWith(prefix)) spellings.add(hostCallName(spelling))
     for (const [path, emit] of hosts.namespaces.properties) if (path.startsWith(prefix)) spellings.add(emit)
   }
+  // A preamble of nothing but macro definitions configures the headers the
+  // others include (`@geastack/parallel`'s `GEA_RUNTIME_PARALLEL` decides what
+  // `gea_runtime.h` declares), and any host header may include the runtime, so
+  // those come first: in spelling order, `gea::embedded`'s include block was
+  // read before `gea::parallel`'s definition, and the runtime it pulled in
+  // never declared the region primitives the unit then called.
+  const ordered = [...spellings].sort().map((spelling) => hosts.preambles.get(spelling) ?? [])
+  const configures = (preamble: readonly string[]): boolean => preamble.length > 0 && preamble.every((line) => line.startsWith('#define '))
   const lines = new Set<string>()
-  for (const spelling of [...spellings].sort()) {
-    for (const line of hosts.preambles.get(spelling) ?? []) lines.add(line)
+  for (const preamble of [...ordered.filter(configures), ...ordered.filter((preamble) => !configures(preamble))]) {
+    for (const line of preamble) lines.add(line)
   }
   return [...lines]
 }
@@ -413,6 +422,8 @@ export interface CppTranslationUnitInput {
    */
   readonly isolateSymbols: CppSymbolIsolation
   readonly realmStorage?: boolean
+  /** File-scope `const` cells written once with a number literal (`ir/literal-cells.ts`): every read is spelled as the literal. */
+  readonly literalCells?: ReadonlyMap<DeclarationId, string>
   /**
    * The program runs parallel regions (`PluginCapabilities.parallelRegionEntries`),
    * so state the emitted code installs lazily on first use -- a class's static
@@ -422,6 +433,8 @@ export interface CppTranslationUnitInput {
   readonly parallelRegions?: boolean
   /** Bindings annotated `int`/`i32` (`semantics/declared-integers.ts`), held in that integer. */
   readonly declaredIntegers?: ReadonlyMap<DeclarationId, DeclaredIntegerWidth>
+  /** Bindings annotated `f32`/`float32`, held and computed in single precision (`ir/floats.ts`). */
+  readonly declaredFloats?: ReadonlySet<DeclarationId>
   readonly nativeCallbackParameters?: import('../../ir/integer-storage.js').IntegerStorageQuestion['nativeCallbackParameters']
   /**
    * How the program is laid out on disk -- see `CppTranslationUnitLayout`.
@@ -1990,6 +2003,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const debugSource = input.debugLocations === undefined ? undefined : createNativeDebugSource(input.debugLocations)
 
   publishRealmStorage(input.placements, input.realmStorage === true)
+  publishLiteralCells(input.placements, input.literalCells ?? new Map())
   const emissionRepresentations = input.emissionRepresentations ?? [...input.plan.selected.values()]
   // A retained event record can mention an opaque host identity without ever
   // invoking it (e.g. MessageEvent.source). NativeHandle needs that protocol's
@@ -2442,15 +2456,27 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     const abi = body.abi
     if (abi === null) continue
     abi.parameters.forEach((parameter, ordinal) => {
-      if (parameter.value.kind === 'scalar' && parameter.value.domain === 'number' && parameter.value.integerWidth !== 'int32') return
+      if (
+        parameter.value.kind === 'scalar' &&
+        parameter.value.domain === 'number' &&
+        parameter.value.integerWidth !== 'int32' &&
+        parameter.value.floatWidth === undefined
+      )
+        return
       excludedSignatureSlots.add(integerParameterSlot(body.sourceOwner, ordinal))
     })
-    if (abi.result.kind !== 'scalar' || abi.result.domain !== 'number' || abi.result.integerWidth !== undefined)
+    if (
+      abi.result.kind !== 'scalar' ||
+      abi.result.domain !== 'number' ||
+      abi.result.integerWidth !== undefined ||
+      abi.result.floatWidth !== undefined
+    )
       excludedSignatureSlots.add(integerResultSlot(body.sourceOwner))
   }
   const narrowedStorage = integerStorageCensusOf({
     bodies: input.bodies,
     ...(input.declaredIntegers === undefined ? {} : { declaredCells: input.declaredIntegers }),
+    ...(input.declaredFloats === undefined ? {} : { declaredFloatCells: input.declaredFloats }),
     ...(input.nativeCallbackParameters === undefined ? {} : { nativeCallbackParameters: input.nativeCallbackParameters }),
     integerCellEligible: (cell) => {
       const placement = input.placements.get(cell)

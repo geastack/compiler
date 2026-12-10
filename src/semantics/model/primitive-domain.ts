@@ -60,7 +60,10 @@ export const joinedPrimitiveDomainOf = (domains: ReadonlySet<string | null>): st
   if (domains.has(null) || domains.size === 0) return null
   const [only] = [...domains]
   if (domains.size === 1) return only ?? null
-  if (![...domains].every((domain) => domain === 'number' || (domain !== null && integerWidths.includes(domain)))) return null
-  if (domains.has('number')) return 'number'
+  if (![...domains].every((domain) => domain === 'number' || domain === 'float32' || (domain !== null && integerWidths.includes(domain))))
+    return null
+  // A float32 beside any other Number joins to `number`: no integer width
+  // holds every float32, and float32 holds no integer width past 2^24.
+  if (domains.has('number') || domains.has('float32')) return 'number'
   return domains.has('int64') ? 'int64' : 'int32'
 }

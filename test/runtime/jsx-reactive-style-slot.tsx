@@ -6,7 +6,7 @@
 //! emitted-has: ::top, gea_apply);
 //! emitted-lacks: , "left", v
 //! emitted-lacks: , "top", v
-//! emitted-has: , "width", (gea::Optional<double>{v
+//! emitted-has: ("style"), "width", (gea::Optional<double>{
 //! emitted-lacks: makeRef<gea_record
 
 // A static member is written from the value it was built from, and the style

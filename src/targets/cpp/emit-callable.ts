@@ -36,7 +36,7 @@ import {
   unboxedLoadText
 } from './emit-narrowing.js'
 import { SIBLING_CLASS_ARGUMENT } from '../../conversion/sibling-class.js'
-import { memberAccessOperator, reactiveRevisedFieldText, reactiveRevisionText } from './emit-carrier-members.js'
+import { isFloatHeldOperand, memberAccessOperator, reactiveRevisedFieldText, reactiveRevisionText } from './emit-carrier-members.js'
 import { frameHandleText, sharedGroupMemberText } from './emit-binding-reference.js'
 import { restPacks } from '../../conversion/record-view.js'
 import { abiOfCallee } from '../../projection/callee.js'
@@ -1173,14 +1173,26 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     const integerArgument = isIntegerStorageValue(ctx, argument.value)
     const integerResult = operation.result !== null && isIntegerStorageValue(ctx, operation.result.id)
     // `abs` of an integer argument is the integer one (`ir/integers.ts`);
-    // otherwise it is the double the host computes, NaN and -0 included.
+    // of a float32 argument it is the float `fabs` -- exact, since |x| of a
+    // float32 is a float32, and a core without a double FPU (ESP32-P4) does
+    // not pay a soft-float widen per call; otherwise it is the double the
+    // host computes, NaN and -0 included.
     // `clz32` is an integer whatever it is given, through ToUint32.
     const expression =
       unary === 'abs'
         ? integerResult && integerArgument
           ? `gea::integerAbs(static_cast<long long>(${text}))`
-          : `std::fabs(static_cast<double>(${text}))`
-        : `gea::integerClz32(${integerArgument ? `static_cast<std::uint32_t>(static_cast<long long>(${text}))` : `gea::toUint32(${text})`})`
+          : isFloatHeldOperand(ctx, argument)
+            ? `std::fabs(static_cast<float>(${text}))`
+            : `std::fabs(static_cast<double>(${text}))`
+        : `gea::integerClz32(${
+            integerArgument
+              ? `static_cast<std::uint32_t>(static_cast<long long>(${text}))`
+              : isFloatHeldOperand(ctx, argument)
+                ? // ToUint32 and ToInt32 share their low 32 bits; the float path stays on the FPU.
+                  `static_cast<std::uint32_t>(gea::toDeclaredInteger<std::int32_t>(static_cast<float>(${text})))`
+                : `gea::toUint32(${text})`
+          })`
     if (operation.result && !ctx.unreadValues.has(operation.result.id)) lines.push(`${defineValue(ctx, operation.result)} = ${expression};`)
     else lines.push(`${expression};`)
     return
