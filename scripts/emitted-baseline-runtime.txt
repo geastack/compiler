@@ -223,6 +223,7 @@ class-field-read-by-an-asserted-key-of-a-const-map.runtime.ts.cpp 0f8c6a75f542
 class-fields-holding-older-objects-are-untraced.runtime.ts.cpp 9546449997ec
 class-fixed-slot-reflection.ts.cpp 076d0074e3f3
 class-getters-viewed-as-an-optional-parent-record-among-other-parents.runtime.ts.cpp cf6b1bda25ef
+class-handed-to-a-registry-by-its-own-static-block.ts.cpp 11bafd5f2e1b
 class-index-sidecar-derived-override.ts.cpp 7d101e905710
 class-instance-equals-itself-held-in-an-empty-object-arm.runtime.ts.cpp da1971c76ce9
 class-instance-into-any-document-reads-prototype-getter.runtime.ts.cpp 151eb85da111
@@ -232,6 +233,7 @@ class-instance-returned-as-document-keeps-identity.runtime.ts.cpp c2acb3c8b7ac
 class-instance-viewed-as-interface-keeps-identity.ts.cpp 40e7b19d54a9
 class-into-never-rest-construct-slot.runtime.ts.cpp fb8d9744ee9e
 class-name-length-and-absent-default.runtime.js.cpp f3072b00ac29
+class-nothing-reads-constructed-by-its-own-static-block.ts.cpp b73a36baea79
 class-own-field-shadows-method-union.ts.cpp 48e38f29e7ed
 class-prototype-members-installed-from-key-list.ts.cpp 54419525487e
 class-prototype-reparented-onto-another-class.ts.cpp 002e3b77e502
@@ -249,6 +251,7 @@ class-trace-leaf-repeated-evaluation.runtime.ts.cpp 3c0183201ba4
 class-trace-leaf-root.runtime.ts.cpp 332a9d9ecc57
 class-uninitialized-symbol-field-declaration.ts.cpp 6261cd56c831
 class-union-slot-method-dispatch.ts.cpp 5bc75517d989
+class-whose-static-initializer-holds-a-class-expression.ts.cpp 1404eb5ce574
 class-with-getters-into-optional-interface-parameter.runtime.ts.cpp dac1e8048cb0
 class-with-getters-into-recursive-interface-parameter.runtime.ts.cpp 9be4fe69e718
 classref-control.ts.cpp 3327bc41e5e6
@@ -364,6 +367,8 @@ declared-float32-scales-an-integer-typed-element.runtime.ts.cpp c1bf5e373183
 declared-integer-bindings-hold-their-width.runtime.ts.cpp 913ab0adb521
 decode-uri-component-malformed-throws-uri-error.runtime.ts.cpp 8b62a2d3e2db
 decorate-decrypted-document-symbol-keys.runtime.ts.cpp e2073bc4b37b
+decorated-class-imported-only-as-type.ts.cpp 6596b5ddeb5b
+decorator-in-uncalled-function-of-static-block-of-uninstantiated-generic.ts.cpp 37ed0d48fee4
 defaulted-empty-literal-parameter-reads-caller-keys.runtime.js.cpp d959298d0a89
 define-aspects-over-constructor-family-union.runtime.ts.cpp e942c0a70e93
 define-property-accessor-on-object-and-class-instance.runtime.ts.cpp 9c9588d4c769
@@ -730,6 +735,7 @@ instance-reparented-onto-mixin-subclass.ts.cpp ccaa0b639ec1
 instanceof-a-generic-class.ts.cpp 3e0cd644c93b
 instanceof-arm-of-unconstructed-class-into-interface-view.runtime.ts.cpp 4683a5286822
 instanceof-chain-tests-the-unnarrowed-value.runtime.ts.cpp d81b3652af97
+instanceof-class-constructed-by-its-own-static-block.ts.cpp d51e86ca1e3f
 instanceof-class-record-string-union.ts.cpp 731641703e88
 instanceof-class-union-through-nested-record-views.runtime.ts.cpp 9179195b98f8
 instanceof-date-over-a-union-of-native-carriers.runtime.ts.cpp cc0ae2fcf6a6
@@ -743,6 +749,7 @@ instanceof-over-union-with-record-arm-after-an-empty-literal.runtime.ts.cpp 402f
 instanceof-over-union-with-record-arm-after-boxed-tuples.runtime.ts.cpp dd545f997a9e
 instanceof-regexp-and-arraybuffer-over-union.ts.cpp f2ceae0958f2
 instanceof-set-over-symbol-array-or-set-union.runtime.ts.cpp c3c69dec4bda
+instanceof-subclass-of-class-constructed-by-its-own-static-block.ts.cpp c17c2ccb4e77
 instanceof-through-structural-parameter.ts.cpp f7e8c853222a
 instanceof-typed-array-over-class-ref.ts.cpp 1d73f08a1229
 instanceof-typed-array-over-unrelated-class-is-dead.runtime.ts.cpp d096803bea5e
@@ -947,7 +954,7 @@ narrowed-integer-counter-to-string.runtime.ts.cpp c33cfdbc4da7
 narrowed-mutable-read-after-a-call-is-not-trusted.runtime.ts.cpp 2efd476c09cf
 narrowed-optional-let-into-callable-union-argument.runtime.ts.cpp a59c3a51e774
 narrowed-read-across-a-call-that-writes-nothing-still-folds.runtime.ts.cpp 16aedfa549ef
-native-absent-feature.js.cpp c6e83d3a8696
+native-absent-feature.js.cpp c1fbbf72faff
 native-accessor-descriptor-functions.runtime.ts.cpp ffa6a1d43d39
 native-accessor-field-flow.ts.cpp 2ed3f0f76b4d
 native-accessor-typed-descriptor-result.runtime.ts.cpp c620d540ebed
@@ -1064,7 +1071,7 @@ never-array-field-of-callback-record-is-fresh.runtime.ts.cpp d78859e7c13c
 never-array-fresh-map.ts.cpp 309db7ebfaf2
 never-array-fresh.ts.cpp b710bfffd5f3
 never-array-sentinel.ts.cpp 166bf4d7c214
-never-constructed-class-deletes-symbol-expando.ts.cpp 80bdf4c6a4a4
+never-constructed-class-deletes-symbol-expando.ts.cpp 664f638a6632
 never-result-read-by-a-consumer.ts.cpp 32b4c1df1412
 never-return-position.ts.cpp b5ec71eb4303
 never-typed-getter-override-returns-its-value.runtime.ts.cpp de807e1b5482
@@ -1221,6 +1228,7 @@ own-shadow-guarded-method-call.runtime.ts.cpp 54499ea963c4
 owned-formal.ts.cpp 674d36d59678
 owned-string-dynamic-transfer.ts.cpp 673b4a111ec4
 paired-property-store.runtime.js.cpp a320b0e9ee93
+parameter-decorated-class-imported-only-as-type.ts.cpp c6fe3348a802
 parameter-properties.ts.cpp 53628a090cd8
 partial-record-merge-and-intersection-spread.runtime.ts.cpp 326b74f66fe0
 pass-through-host-call-unboxes-a-dynamic-argument.runtime.ts.cpp d09c89dd3a96
@@ -1237,7 +1245,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 5486a8a9cd81
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 2e368a2a5b1d
+printer-drift.txt bbe425418948
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1574,15 +1582,29 @@ typed-shared-view-preserves-field-aliases.runtime.ts.cpp 5d95a37a7dd0
 typed-shared-view-preserves-getter-only-assignment.runtime.ts.cpp 39f27ebacce7
 typed-shared-view-preserves-numeric-field-writes.runtime.ts.cpp a0536b8de570
 typed-shared-view-preserves-primitive-sidecar-aliases.runtime.ts.cpp 194836e2622e
+typeof-base-of-class-constructed-by-its-own-static-block.ts.cpp 02a8b5bc6ea6
+typeof-class-constructed-by-a-static-getter-its-static-block-reads.ts.cpp 0019c84e668a
+typeof-class-constructed-by-a-static-getter-read-through-a-union-cast.ts.cpp 6941524d2bf6
+typeof-class-constructed-by-a-static-method-its-static-block-calls.ts.cpp 399c1d8c2c3b
+typeof-class-constructed-by-its-own-static-initializer.ts.cpp a81cd5c27727
+typeof-class-whose-field-initializer-holds-a-decorated-class.ts.cpp 463cc479928a
+typeof-class-whose-static-block-reads-an-instance-field.ts.cpp d7bb3984f613
+typeof-class-whose-static-block-reads-its-name.ts.cpp ecd41e8b6c15
+typeof-error-subclass-whose-static-block-reads-its-name.ts.cpp ca82aaa6e5a2
+typeof-grandchild-of-class-constructed-by-its-own-static-initializer.ts.cpp 8170e011c6db
+typeof-imported-class-constructed-by-its-own-static-block.ts.cpp 2c688bcb0543
+typeof-imported-subclass-of-class-constructed-by-its-own-static-block.ts.cpp f383f3cad3fd
 typeof-runtime-string.ts.cpp da9b50fcc2df
 typeof-self-guards-a-host-scope-handle.runtime.js.cpp 246f7e0b7178
+typeof-subclass-of-class-constructed-by-its-own-static-block.ts.cpp 1c3b779b68f9
 typeof-then-discriminates-a-union.ts.cpp 95b96f1f5dc0
+typeof-uninstantiated-generic-whose-field-initializer-holds-a-decorated-class.ts.cpp bf4d2b67b41a
 typescript-function-arguments-object.runtime.ts.cpp 443c3fe449a2
 unbound-native-method-absence-transport.runtime.ts.cpp cde8a1fbc971
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 26caea253a29
-uncertified.txt 7b817c3fa692
+uncertified.txt 7d5ab13c6833
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp 319fb9416fee
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 823ac35dae62
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec

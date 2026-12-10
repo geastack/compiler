@@ -1,7 +1,7 @@
 import ts from '#typescript'
 import { isClassSpelledSourceClass, type SourceClass, type ValueFlowIndex } from './model.js'
-import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
-import { isStrictContext } from '../producers/shared.js'
+import { isWriteTarget, outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
+import { isAssignmentOperatorKind, isStrictContext } from '../producers/shared.js'
 import { deferredIntrinsicProtocolLedgerOf } from '../deferred-intrinsic-protocols.js'
 import type { PrototypeKeyQuery } from '../host-mutation-keys.js'
 import { isVacuousOrigin } from './seeded-origins.js'
@@ -187,30 +187,6 @@ const literalKeyOf = (argument: ts.Expression): string | null => {
   if (ts.isStringLiteralLike(key)) return key.text
   if (ts.isNumericLiteral(key)) return canonicalNumber(key.text)
   return null
-}
-
-const isAssignmentOperator = (kind: ts.SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
-
-/** The access is written: an assignment target (directly or inside a destructuring pattern), `++`/`--`, or a loop head. */
-const isWriteTarget = (positioned: ts.Node): boolean => {
-  let current = positioned
-  let parent = current.parent
-  while (
-    (ts.isPropertyAssignment(parent) && parent.initializer === current) ||
-    (ts.isShorthandPropertyAssignment(parent) && parent.name === current) ||
-    ts.isSpreadAssignment(parent) ||
-    ts.isSpreadElement(parent) ||
-    ts.isObjectLiteralExpression(parent) ||
-    ts.isArrayLiteralExpression(parent) ||
-    ts.isParenthesizedExpression(parent)
-  ) {
-    current = parent
-    parent = current.parent
-  }
-  if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === current)
-    return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken
-  if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === current) return true
-  return ts.isBinaryExpression(parent) && parent.left === current && isAssignmentOperator(parent.operatorToken.kind)
 }
 
 /**
@@ -484,7 +460,7 @@ export const computedKeySetVerdictOf = (
         return valueUse(parent)
       }
       // The cell itself is the target: its previous value is replaced, not mutated.
-      if (parent.left === positioned && isAssignmentOperator(operator) && ts.isIdentifier(positioned)) return
+      if (parent.left === positioned && isAssignmentOperatorKind(operator) && ts.isIdentifier(positioned)) return
       return refuse('origin-operand', parent)
     }
     if (ts.isPropertyAccessExpression(parent) && parent.expression === positioned) return memberUse(parent, parent.name.text)

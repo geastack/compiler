@@ -1,7 +1,9 @@
 import ts from '#typescript'
 import { typeOnlyModuleUse } from '../module-resolution.js'
 import { uncachedJsDocTags } from '../uncached-jsdoc-tags.js'
+import { isDecorated } from './applied-decorators.js'
 import { namespaceMembersUnderClosedKeyOf } from './flow/targets.js'
+import { receiverMayEscape } from './structural-receiver.js'
 
 /**
  * What a program reaches from the files it was asked to compile.
@@ -139,6 +141,14 @@ export interface ProgramReachability {
   readonly memberIsPruned: (node: ts.Node) => boolean
   readonly classIsLayoutOnly: (node: ts.ClassDeclaration) => boolean
   readonly classConstructionIsReachable?: (node: ts.ClassDeclaration) => boolean
+  /**
+   * Whether this function's body never runs: it is declared in a block, by a
+   * function declaration or a `const`, `let` or `var` that binds it to a plain
+   * name, and no live code names that binding. Such a function can be called
+   * only through its binding, so its body is code the program never runs even
+   * though the block around it does.
+   */
+  readonly functionIsUncalled?: (node: ts.SignatureDeclaration) => boolean
 }
 
 /**
@@ -321,10 +331,9 @@ const heritageIsInert = (checker: ts.TypeChecker, node: ts.ClassLikeDeclaration)
 
 /** Whether a class's *definition* evaluates anything beyond binding its own name. */
 const classDefinitionIsInert = (checker: ts.TypeChecker, node: ts.ClassLikeDeclaration): boolean => {
-  if (ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0) return false
+  if (isDecorated(node)) return false
   if (!heritageIsInert(checker, node)) return false
   return node.members.every((member) => {
-    if (ts.canHaveDecorators(member) && (ts.getDecorators(member)?.length ?? 0) > 0) return false
     // A static block is a body that runs at definition time, and a computed key
     // is an expression evaluated there -- for an instance field as much as a
     // static one, because the key is captured when the class is defined.
@@ -355,7 +364,11 @@ const classDefinitionIsInert = (checker: ts.TypeChecker, node: ts.ClassLikeDecla
  * spelling of the name anywhere in live code opens every member that answers
  * it, on every class. See `memberKeyOf`.
  */
-const memberIsDeferrable = (member: ts.Node): member is ts.MethodDeclaration | ts.AccessorDeclaration => {
+const memberIsDeferrable = (member: ts.Node): member is ts.MethodDeclaration | ts.AccessorDeclaration =>
+  memberIsNamedMethod(member) && !isDecorated(member)
+
+/** A class method or accessor with a name a spelling can match, decorated or not. */
+const memberIsNamedMethod = (member: ts.Node): member is ts.MethodDeclaration | ts.AccessorDeclaration => {
   if (!ts.isMethodDeclaration(member) && !ts.isGetAccessorDeclaration(member) && !ts.isSetAccessorDeclaration(member)) return false
   // A CLASS member only. An object literal spells the same three node kinds --
   // `{ m() {}, get v() {} }` really is a `MethodDeclaration` and an accessor --
@@ -366,12 +379,102 @@ const memberIsDeferrable = (member: ts.Node): member is ts.MethodDeclaration | t
   // `object-literal-accessors.ts`, both of which lost their certificate), which
   // is the failure mode a static modifier used to rule out by accident.
   if (!member.parent || !ts.isClassLike(member.parent)) return false
-  if (ts.getDecorators(member)?.length) return false
   return !ts.isComputedPropertyName(member.name)
 }
 
 const memberIsStatic = (member: ts.Node): boolean =>
   ts.canHaveModifiers(member) && (ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) ?? false)
+
+/**
+ * Whether static code can construct its class through `this` or `super`.
+ *
+ * Static code that never lets the receiver escape reaches its class only by
+ * naming it, and that reference is weighed where it is written. A plain
+ * property read such as `registry.push(this.name)` constructs nothing, but an
+ * accessor runs user code with the class as its receiver, and `prototype`
+ * hands the class back through `prototype.constructor`. A property the checker
+ * cannot name or declare may be either, so it counts too.
+ *
+ * The name is looked up on the class and every base it extends, not on the
+ * type at the access: a cast such as `(this as A | B).made` makes the checker
+ * synthesise a property that hides the getter, and a `declare` field over a
+ * base getter adds no property, so that getter still runs. A base written as a
+ * cast, or one whose type is not a class declaration, such as
+ * `extends (Base as Ctor)`, may hide a getter the same way, so any name read
+ * through it counts. A host constructor the base names directly, such as
+ * `Error`, is the exception: the default library declares its static type.
+ */
+const isDefaultLibraryDeclaration = (declaration: ts.Node): boolean => declaration.getSourceFile().hasNoDefaultLib
+
+const staticCodeMayConstruct = (checker: ts.TypeChecker, node: ts.ClassDeclaration): boolean => {
+  const classSymbol = node.name && checker.getSymbolAtLocation(node.name)
+  const hostBases = new Set<ts.Type>()
+  const baseOf = (type: ts.Type): ts.Type | null => {
+    const declaration = type.symbol?.valueDeclaration
+    const heritage =
+      declaration && ts.isClassLike(declaration)
+        ? declaration.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]
+        : undefined
+    if (!heritage) return null
+    let expression: ts.Expression = heritage.expression
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression
+    // A cast states a type the value need not have, so it may hide a getter.
+    if (ts.isAssertionExpression(expression)) return checker.getAnyType()
+    const base = checker.getTypeAtLocation(expression)
+    // A host constructor named directly, such as `Error`, has the static type
+    // the default library declares for it.
+    const declarations = ts.isIdentifier(expression) ? checker.getSymbolAtLocation(expression)?.declarations : undefined
+    if (declarations?.length && declarations.every(isDefaultLibraryDeclaration)) hostBases.add(base)
+    return base
+  }
+  const nameRunsCode = (name: string, viaSuper: boolean): boolean => {
+    if (name === 'prototype' || !classSymbol) return true
+    const seen = new Set<ts.Type>()
+    let type: ts.Type | null = checker.getTypeOfSymbol(classSymbol)
+    if (viaSuper) type = baseOf(type)
+    let found = false
+    for (; type && !seen.has(type); type = baseOf(type)) {
+      seen.add(type)
+      // A base the checker cannot see into, or one that is neither a class
+      // declaration nor a host constructor (a variable holding a cast, a mixin
+      // call), may define the name as anything.
+      const declaration = type.symbol?.valueDeclaration
+      const host = hostBases.has(type)
+      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || (!host && (!declaration || !ts.isClassLike(declaration)))) return true
+      const property = checker.getPropertyOfType(type, name)
+      if (!property) continue
+      found = true
+      if (
+        !property.declarations?.length ||
+        property.declarations.some(
+          (declaration) =>
+            ts.isGetAccessorDeclaration(declaration) ||
+            ts.isSetAccessorDeclaration(declaration) ||
+            ts.isAutoAccessorPropertyDeclaration(declaration) ||
+            // A program's own augmentation of a host type states no getter.
+            (host && !isDefaultLibraryDeclaration(declaration))
+        )
+      )
+        return true
+    }
+    return !found
+  }
+  const accessRunsCode = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression, viaSuper: boolean): boolean => {
+    if (ts.isPropertyAccessExpression(access)) return nameRunsCode(access.name.text, viaSuper)
+    const key = access.argumentExpression
+    // A computed key names no property this lookup can resolve.
+    return ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? nameRunsCode(key.text, viaSuper) : true
+  }
+  return node.members.some((member) => {
+    if (ts.isClassStaticBlockDeclaration(member)) return receiverMayEscape(member.body, accessRunsCode)
+    return (
+      ts.isPropertyDeclaration(member) &&
+      member.initializer !== undefined &&
+      memberIsStatic(member) &&
+      receiverMayEscape(member.initializer, accessRunsCode)
+    )
+  })
+}
 
 /**
  * The name an instance member is dispatched under, or `null` when it has none
@@ -884,6 +987,8 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
   // constructor. A later value reference can promote the same class to runtime.
   const layoutClasses = new Set<ts.ClassDeclaration>()
   const constructedClasses = new Set<ts.ClassDeclaration>()
+  // Every declaration live code names, its own name excepted.
+  const namedDeclarations = new Set<ts.Declaration>()
   const exposedNamespaceFiles = new Set<ts.SourceFile>()
   // Every deferrable member the walk has SEEN, and the subset something has
   // NAMED. A member in the first and not the second is dead: the class it
@@ -1087,9 +1192,10 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
       if (value?.kind !== 'missing') markSymbol(value?.kind === 'binding' ? value.symbol : exported)
     }
   }
-  const markSymbol = (symbol: ts.Symbol | undefined, constructionUse = true): void => {
+  const markSymbol = (symbol: ts.Symbol | undefined, constructionUse = true, named = true): void => {
     if (!symbol) return
     for (const declaration of declarationsOf(input.checker, symbol)) {
+      if (named) namedDeclarations.add(declaration)
       if (ts.isImportSpecifier(declaration) || ts.isImportClause(declaration) || ts.isNamespaceImport(declaration)) {
         let imported: ts.Node | undefined = declaration.parent
         while (imported && !ts.isSourceFile(imported) && !ts.isImportDeclaration(imported)) imported = imported.parent
@@ -1150,7 +1256,17 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     const parent = reference.parent
     const declarationName = ts.isClassDeclaration(parent) && parent.name === reference
     const simpleHeritage = ts.isExpressionWithTypeArguments(parent) && parent.expression === reference && ts.isHeritageClause(parent.parent)
-    markSymbol(input.checker.getSymbolAtLocation(reference), !declarationName && !simpleHeritage)
+    let read: ts.Node = reference
+    while (ts.isParenthesizedExpression(read.parent)) read = read.parent
+    const user = read.parent
+    const symbol = input.checker.getSymbolAtLocation(reference)
+    // `typeof C` calls no code, so it keeps C defined without constructing it.
+    // Any other read, `x instanceof C` too, may reach code that constructs C:
+    // InstanceofOperator (13.10.2) first calls a C[@@hasInstance] hook.
+    const inspected = ts.isTypeOfExpression(user) && user.expression === read
+    // A declaration spelling its own name does not name the binding for a call.
+    const ownName = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === reference
+    markSymbol(symbol, !declarationName && !simpleHeritage && !inspected, !ownName)
   }
 
   /**
@@ -1284,6 +1400,12 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
   }
 
   const markReferences = (node: ts.Node): void => {
+    // A layout-only class is never defined, so none of its decorators is
+    // evaluated. Defining the class later walks it again.
+    if (ts.isDecorator(node)) {
+      const owner = ts.findAncestor(node, ts.isClassDeclaration)
+      if (owner && layoutClasses.has(owner)) return
+    }
     markJsDocNamedClasses(node)
     if (ts.isClassDeclaration(node) && layoutClasses.has(node)) {
       for (const heritage of node.heritageClauses ?? []) {
@@ -1304,7 +1426,8 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
           if (ts.isComputedPropertyName(member.name)) markReferences(member.name)
           continue
         }
-        if (memberIsDeferrable(member) && !liveMembers.has(member)) {
+        // A layout-only class is never defined, so no decorator on it applies.
+        if (memberIsNamedMethod(member) && !liveMembers.has(member)) {
           // A type-only class is not a possible runtime override merely
           // because unrelated live code spells the same method name. Direct
           // member references still open its body through markSymbol. Runtime
@@ -1316,6 +1439,10 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
       }
       return
     }
+    // A static block or static initializer runs at definition with `this` bound
+    // to the class, so it can construct the class without any reference naming
+    // it, whatever else reads the class or none does.
+    if (ts.isClassDeclaration(node) && staticCodeMayConstruct(input.checker, node)) markConstructed(node)
     // Class expressions retain their existing conservative constructor bodies
     // and construct recipes. Their implicit or explicit super frame therefore
     // still requires the base construction convention, even though evaluating
@@ -1435,6 +1562,10 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
         for (const parameter of node.parameters) markReferences(parameter)
         return
       }
+    } else if (deferredMembers.has(node)) {
+      // Held back while its class was layout-only, and defining the class
+      // applies its decorator, so it is live now.
+      liveMembers.add(node)
     }
     ts.forEachChild(node, markReferences)
   }
@@ -1498,6 +1629,19 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
   return {
     classIsLayoutOnly: (node) => layoutClasses.has(node),
     classConstructionIsReachable: (node) => constructedClasses.has(node),
+    functionIsUncalled: (node) => {
+      const binding =
+        ts.isFunctionDeclaration(node) && ts.isBlock(node.parent)
+          ? node
+          : (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+              ts.isVariableDeclaration(node.parent) &&
+              node.parent.initializer === node &&
+              ts.isIdentifier(node.parent.name) &&
+              ts.isBlock(node.parent.parent.parent.parent)
+            ? node.parent
+            : null
+      return binding !== null && !namedDeclarations.has(binding)
+    },
     memberIsPruned: (node) => {
       if (deferredMembers.has(node) && !liveMembers.has(node)) return true
       const parent = node.parent
