@@ -1023,6 +1023,27 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
     const bound = valueMagnitudes.get(source.value)
     if ((bound?.kind === 'bounded' && bound.limit <= exactIntegerLimit) || declared.values.has(value)) exactNumericConversions.add(value)
   }
+  // Opt-in (GEA_AUTO_INT32=1): a narrowed value or cell whose PROVEN
+  // magnitude fits a signed 32-bit integer takes the `i32` storage an
+  // annotation would give it. On a 32-bit core a `long long` add is a carry
+  // chain, a compare two branches and a `%` a libgcc call; `int32_t` is one
+  // instruction each. The bound is the census's own, so the 32-bit wrap the
+  // `i32` spelling permits never happens and the answer is unchanged.
+  const declaredWidths = new Map<IrValueId, DeclaredIntegerWidth>(declared.widths)
+  if (autoInt32Enabled) {
+    for (const value of values) {
+      if (declaredWidths.has(value) || roundingArithmetic.has(value)) continue
+      // A constant (and `-k`) folds into whatever reads it -- a constant table's
+      // braced `double` initializer among them -- so a width buys nothing there.
+      const compute = computes.get(value)
+      if (constants.has(value) || (compute?.form === 'unary' && compute.operator === '-')) continue
+      if (fitsInt32(valueMagnitudes.get(value))) declaredWidths.set(value, 'int32')
+    }
+    for (const cell of bindings) {
+      if (declaredBindings.has(cell)) continue
+      if (fitsInt32(magnitudeOfCell(cell))) declaredBindings.set(cell, 'int32')
+    }
+  }
   return {
     values,
     bindings,
@@ -1033,11 +1054,16 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
     roundingArithmetic,
     integerDivisions: declared.divisions,
     nonZeroDivisors,
-    declaredWidths: declared.widths,
+    declaredWidths,
     exactNumericConversions,
     declaredBindings
   }
 }
+
+const autoInt32Enabled = typeof process !== 'undefined' && process.env['GEA_AUTO_INT32'] === '1'
+
+const fitsInt32 = (magnitude: Magnitude | null | undefined): boolean =>
+  magnitude !== null && magnitude !== undefined && magnitude.kind === 'bounded' && magnitude.limit <= 2 ** 31 - 2
 
 /**
  * The values a body computes from `int`/`i32` bindings, held in the integer
