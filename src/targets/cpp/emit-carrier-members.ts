@@ -12,6 +12,7 @@ import {
   type ReactiveRevisionOrigin,
   type EmitContext,
   type PrototypeMethodRead,
+  isFloatStorageValue,
   isIntegerKeyValue,
   wellKnownSymbolMemberOf
 } from './emit-context.js'
@@ -454,6 +455,17 @@ export const integerTypedArrayElements: ReadonlySet<TypedArrayElementDomain> = n
   'uint32'
 ])
 
+/** A float32 element read whose result the float32 census holds in a `float`: read as the `float` it is. */
+const floatElementRead = (ctx: EmitContext, receiver: IrOperand, result: IrResult | null): boolean =>
+  receiver.representation.kind === 'typed-array' &&
+  receiver.representation.element === 'float32' &&
+  result !== null &&
+  ctx.float32.values.has(result.id)
+
+/** A value whose rendered text is a `float` (a float32 census value, or an `f32` carrier): stored into a float32 view as one. */
+export const isFloatHeldOperand = (ctx: EmitContext, operand: IrOperand): boolean =>
+  isFloatStorageValue(ctx, operand.value) || (operand.representation.kind === 'scalar' && operand.representation.floatWidth === 'float32')
+
 export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrResult | null): string | null => {
   if (receiver.representation.kind !== 'typed-array') return null
   const receiverText = operandText(ctx, receiver)
@@ -461,6 +473,7 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   if (staticKey === 'length') return `${receiverText}->length()`
   if (staticKey !== undefined) {
     const index = canonicalIndexLiteral(staticKey)
+    if (index !== null && floatElementRead(ctx, receiver, result)) return `${receiverText}->elementFloatAtIndex(${index})`
     if (index !== null)
       return (
         absentCapableNumericElementText(receiverText, index, result, 'hasElementAtIndex', 'elementAtIndex') ??
@@ -523,6 +536,7 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   // A key the integer census narrowed indexes as the integer it is, the same
   // choice the Array reader makes above.
   const integerKey = isIntegerKeyValue(ctx, key)
+  if (integerKey && floatElementRead(ctx, receiver, result)) return `${receiverText}->elementFloatAtIndex(${operandText(ctx, key)})`
   const reader = integerKey ? 'elementAtIndex' : 'elementAt'
   const keyText = operandText(ctx, key)
   const absentCapable = absentCapableNumericElementText(

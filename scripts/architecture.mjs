@@ -713,7 +713,11 @@ const scanForBuilds = (directory, depth = 0) => {
     if (entry.name === 'compiler-legacy') continue
     const candidate = path.join(directory, entry.name)
     if (existsSync(path.join(candidate, 'compiler.js')) && existsSync(path.join(candidate, 'representation'))) {
-      if (path.resolve(candidate) !== path.resolve(projectRoot, 'dist'))
+      // Another checkout's own `dist/` (the main tree, seen from a worktree
+      // beside it) is that checkout's one compiler, not a copy of this one.
+      const otherCheckout =
+        entry.name === 'dist' && existsSync(path.join(directory, '.git')) && existsSync(path.join(directory, 'scripts', 'architecture.mjs'))
+      if (path.resolve(candidate) !== path.resolve(projectRoot, 'dist') && !otherCheckout)
         privateCompilerBuilds.push(path.relative(path.join(projectRoot, '..'), candidate))
       continue
     }

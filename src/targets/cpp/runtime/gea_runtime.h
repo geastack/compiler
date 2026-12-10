@@ -32,6 +32,10 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#if defined(ESP_PLATFORM) && __has_include("sdkconfig.h")
+// `denseDotInt8` picks the ESP32-P4 vector path from the chip's own config.
+#include "sdkconfig.h"
+#endif
 #include <cstdio>
 #include <exception>
 #include <cstdlib>
@@ -81,6 +85,14 @@ inline void gea_profile_print_backtrace(void* const* frames, int count) { ::back
 #endif
 #if defined(GEA_RUNTIME_PARALLEL) && GEA_RUNTIME_PARALLEL
 #include <thread>
+#if defined(ESP_PLATFORM)
+#include "esp_pthread.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#ifndef GEA_PARALLEL_HELPER_STACK_BYTES
+#define GEA_PARALLEL_HELPER_STACK_BYTES 16384
+#endif
+#endif
 #if defined(__linux__)
 #include <malloc.h>
 #endif
@@ -139,6 +151,30 @@ extern "C" __declspec(dllimport) unsigned __int64 __stdcall SetThreadAffinityMas
 #define GEA_PARALLEL_SIDE_TABLE ::gea::detail::parallel::SideTableGuard gea_side_table_guard;
 #else
 #define GEA_PARALLEL_SIDE_TABLE
+#endif
+
+/**
+ * A function-local per-thread `name` of `Type`: `GEA_THREAD_LOCAL`, except
+ * under `GEA_RUNTIME_ONE_MUTATOR` (see there), where the mutator's tasks share
+ * one copy and each region helper has its own.
+ */
+/**
+ * The helper's copy is a pointer, allocated the first time a helper reaches
+ * it: FreeRTOS carves every task's thread-local block out of the top of its
+ * stack, idle tasks' 1.5 KB included, and a copy of each state (one per record
+ * type for some) with its guard grew that block to 1.3 KB -- the core 1 idle
+ * task overflowed at boot. A pointer is four bytes and needs no guard; a helper
+ * never exits, so its copies are never freed.
+ */
+#if defined(GEA_RUNTIME_PARALLEL) && GEA_RUNTIME_PARALLEL && defined(GEA_RUNTIME_SINGLE_THREADED) && GEA_RUNTIME_SINGLE_THREADED
+#define GEA_PER_THREAD_STATE(Type, name, ...)                                                                   \
+  static Type name##_mutator{__VA_ARGS__};                                                                      \
+  static thread_local Type* name##_helper = nullptr;                                                            \
+  Type& name = !::gea::detail::parallel::regionHelperThread ? name##_mutator                                    \
+               : name##_helper != nullptr                   ? *name##_helper                                    \
+                                                            : *(name##_helper = new Type{__VA_ARGS__})
+#else
+#define GEA_PER_THREAD_STATE(Type, name, ...) static GEA_THREAD_LOCAL Type name{__VA_ARGS__}
 #endif
 
 namespace gea {
@@ -552,6 +588,467 @@ inline bool denseIndexWindow(std::size_t size, double seed, double base, double 
 #endif
   return low >= 0 && high >= low && high <= static_cast<std::int64_t>(limit) &&
          static_cast<std::uint64_t>(high) <= size;
+}
+
+// Every operand already an integer -- an `i32` counter, base and bound: no
+// Number to validate, so the window is plain int64 arithmetic. The double
+// overload above is soft-float on a single-precision FPU, and a short inner
+// loop entered once per output (a conv's per-channel dot) paid it every entry.
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>)
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened) {
+  const auto step64 = static_cast<std::int64_t>(step);
+  if (step64 < 0) return false;
+  const auto low = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(seed);
+  const auto high = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(bound) + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  return low >= 0 && high >= low && static_cast<std::uint64_t>(high) <= size;
+}
+
+// `denseIndexWindow` for an index `base + counter * scale` (`DenseOffset.scale`):
+// the highest counter the loop reaches times the slope, plus one element.
+// Every operand must be a whole Number inside +-2^53; a scale is at most 2^16,
+// so the products stay inside int64.
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale) {
+  const auto whole = [](auto value, std::int64_t& out) __attribute__((always_inline)) {
+    if constexpr (std::is_floating_point_v<decltype(value)>) {
+      if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
+      out = static_cast<std::int64_t>(value);
+      return static_cast<decltype(value)>(out) == value;
+    } else {
+      out = static_cast<std::int64_t>(value);
+      return out >= -9007199254740991LL && out <= 9007199254740991LL;
+    }
+  };
+  std::int64_t seed64, base64, bound64, step64;
+  if (!whole(seed, seed64) || !whole(base, base64) || !whole(bound, bound64) || !whole(step, step64) || step64 < 0)
+    return false;
+  const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  if (last < seed64) return false;
+  const auto low = base64 + seed64 * scale;
+  const auto high = base64 + last * scale + 1;
+  return low >= 0 && static_cast<std::uint64_t>(high) <= size;
+}
+
+// The sum of a[i] * b[i] over n int8 pairs, exact: a dense loop the compiler
+// recognised as `acc += a[ia + i] * b[ib + i]` hands its whole window here
+// (`ir/dot-loops.ts`). The ESP32-P4's PIE multiplies sixteen pairs
+// an instruction into its 40-bit accumulator; any n below 2^24 cannot leave
+// it. Neither pointer need be aligned: each 16-byte step is two aligned
+// loads joined at the pointer's offset (`esp.ld.128.usar` + `esp.src.q`), and
+// a step's second load is skipped when the pointer is aligned, so no load
+// reaches past the 16-byte block holding the window's last element.
+[[gnu::hot]] inline std::int64_t denseDotInt8(const std::int8_t* a, const std::int8_t* b, std::int32_t n) {
+  std::int64_t sum = 0;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+  // PIE address operands are compressed-register fields (x8-x15): "cr".
+  if (n >= 16 && n < (1 << 24)) {
+    const std::int32_t blocks = n >> 4;
+    const bool aAligned = (reinterpret_cast<std::uintptr_t>(a) & 15u) == 0;
+    const bool bAligned = (reinterpret_cast<std::uintptr_t>(b) & 15u) == 0;
+    const std::int8_t* pa = a;
+    const std::int8_t* pb = b;
+    asm volatile(
+        "esp.zero.xacc\n"
+        "esp.ld.128.usar.ip q0, %[pa], 16\n"
+        "esp.ld.128.usar.ip q3, %[pb], 16\n"
+        : [pa] "+cr"(pa), [pb] "+cr"(pb)
+        :
+        : "memory");
+    // Every step but the last: its next block still holds window bytes.
+    for (std::int32_t step = 1; step < blocks; ++step) {
+      asm volatile(
+          "esp.ld.128.usar.ip q1, %[pa], 16\n"
+          "esp.src.q.qup q2, q0, q1\n"
+          "esp.ld.128.usar.ip q4, %[pb], 16\n"
+          "esp.src.q.qup q5, q3, q4\n"
+          "esp.vmulas.s8.xacc q2, q5\n"
+          : [pa] "+cr"(pa), [pb] "+cr"(pb)
+          :
+          : "memory");
+    }
+    if (aAligned) asm volatile("esp.orq q2, q0, q0\n");
+    else asm volatile("esp.ld.128.usar.ip q1, %[pa], 16\nesp.src.q q2, q0, q1\n" : [pa] "+cr"(pa) : : "memory");
+    if (bAligned) asm volatile("esp.orq q5, q3, q3\n");
+    else asm volatile("esp.ld.128.usar.ip q4, %[pb], 16\nesp.src.q q5, q3, q4\n" : [pb] "+cr"(pb) : : "memory");
+    std::uint32_t low;
+    std::uint32_t high;
+    asm volatile(
+        "esp.vmulas.s8.xacc q2, q5\n"
+        "esp.movx.r.xacc.l %[low]\n"
+        "esp.movx.r.xacc.h %[high]\n"
+        : [low] "=r"(low), [high] "=r"(high)
+        :
+        : "memory");
+    sum = static_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::int8_t>(high)) << 32) | low);
+    const std::int32_t done = blocks << 4;
+    a += done;
+    b += done;
+    n -= done;
+  }
+#endif
+  for (std::int32_t i = 0; i < n; ++i) sum += static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
+  return sum;
+}
+
+// Clears `count` bytes. On the ESP32-P4 a run of whole 16-byte blocks is
+// stored from a zeroed vector register: newlib's `memset` stored a word a
+// cycle (about 1 GB/s, measured), a fifth of what the vector store does.
+inline void denseZeroBytes(void* target, std::size_t count) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+  if (count >= 64) {
+    auto* p = static_cast<std::uint8_t*>(target);
+    const std::size_t head = (16u - (reinterpret_cast<std::uintptr_t>(p) & 15u)) & 15u;
+    std::memset(p, 0, head);
+    p += head;
+    count -= head;
+    asm volatile("esp.zero.q q0\n" ::: "memory");
+    for (; count >= 64; count -= 64)
+      asm volatile(
+          "esp.vst.128.ip q0, %[p], 16\nesp.vst.128.ip q0, %[p], 16\nesp.vst.128.ip q0, %[p], 16\nesp.vst.128.ip q0, %[p], 16\n"
+          : [p] "+cr"(p)
+          :
+          : "memory");
+    for (; count >= 16; count -= 16) asm volatile("esp.vst.128.ip q0, %[p], 16\n" : [p] "+cr"(p) : : "memory");
+    std::memset(p, 0, count);
+    return;
+  }
+#endif
+  std::memset(target, 0, count);
+}
+
+// Copies `count` bytes forward, front to back: `into` is not inside
+// (from, from + count), so each byte is read before any store reaches it. On
+// the ESP32-P4 the destination is aligned and each 16-byte block of the source
+// is two aligned loads funnel-shifted (`esp.src.q`): the second load ends in
+// the aligned block holding the run's last byte, so no load leaves the source.
+// newlib's `memmove` copied a misaligned source at about 2 cycles a byte.
+inline void denseCopyForward(void* into, const void* from, std::size_t count) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+  if (count >= 64) {
+    auto* d = static_cast<std::uint8_t*>(into);
+    const auto* f = static_cast<const std::uint8_t*>(from);
+    const std::size_t head = (16u - (reinterpret_cast<std::uintptr_t>(d) & 15u)) & 15u;
+    for (std::size_t index = 0; index < head; ++index) d[index] = f[index];
+    d += head;
+    f += head;
+    count -= head;
+    for (; count >= 16; count -= 16)
+      asm volatile(
+          "esp.ld.128.usar.ip q1, %[f], 16\n"
+          "esp.ld.128.usar.ip q2, %[f], 0\n"
+          "esp.src.q q0, q1, q2\n"
+          "esp.vst.128.ip q0, %[d], 16\n"
+          : [f] "+cr"(f), [d] "+cr"(d)
+          :
+          : "memory");
+    for (std::size_t index = 0; index < count; ++index) d[index] = f[index];
+    return;
+  }
+#endif
+  std::memmove(into, from, count);
+}
+
+// acc[o] += sum over t of x[t] * w[t * stride + o], for o < n, wrapping each
+// accumulator like the int32 store it replaces: a dense loop nest the compiler
+// recognised as an int8 matrix-vector product (`ir/gemv-loops.ts`), the
+// output-channel-parallel form of a convolution. The ESP32-P4's PIE keeps
+// sixteen accumulators in QACC across the taps, the way ESP-DL's own int8
+// convolution does: sixteen input bytes are loaded once and each multiplies a
+// sixteen-byte weight row, lane by lane (`vsmulas`), two instructions a tap.
+//
+// QACC's lanes are drained into `acc` every GEA_GEMV_DRAIN_TAPS taps, with a
+// wrapping add: the int32 sum is the same modulo 2^32 however it is split.
+#ifndef GEA_GEMV_DRAIN_TAPS
+#define GEA_GEMV_DRAIN_TAPS 4096
+#endif
+// Inlined into its one caller, the guard, so a call costs one prologue: as a
+// separate function each convolution pixel paid two.
+[[gnu::hot, gnu::always_inline]] inline void denseGemvInt8(const std::int8_t* x, const std::int8_t* w, std::int32_t stride, std::int32_t taps,
+                                       std::int32_t* acc, std::int32_t n) {
+  std::int32_t o = 0;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+  if (taps > 0 && n >= 16) {
+    alignas(16) std::int32_t lanes[16];
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(w) | static_cast<std::uint32_t>(stride)) & 15u) == 0;
+    const std::int32_t one = 1;
+    const std::int32_t back = stride - 16;
+    for (; o + 16 <= n; o += 16) {
+      const std::int8_t* px = x;
+      const std::int8_t* pw = w + o;
+      for (std::int32_t done = 0; done < taps;) {
+        const std::int32_t chunk = taps - done < GEA_GEMV_DRAIN_TAPS ? taps - done : GEA_GEMV_DRAIN_TAPS;
+        done += chunk;
+        std::int32_t* out = acc + o;
+        // QACC and the vector adds saturate where an int32 store wraps
+        // (measured on the chip), so QACC starts from zero -- a chunk of 4096
+        // taps cannot reach 2^31 -- and its sums are added to the accumulators
+        // with the scalar wrapping add the store performs.
+        asm volatile("esp.zero.qacc\n" ::: "memory");
+        std::int32_t t = 0;
+        // Rows packed sixteen bytes apart (weights blocked per sixteen outputs,
+        // as ESP-DL lays them out): each multiply-accumulate also loads the row
+        // four taps ahead (`vsmulas...ld.incp`), one instruction a tap instead
+        // of two. q1..q4 rotate, so a load lands three instructions before its
+        // use (two ahead stalled on the load latency: 1.75 cycles a tap,
+        // measured); a chunk's last four products load nothing, so no load
+        // passes the chunk's final row.
+        if (aligned && stride == 16 && chunk >= 16) {
+          asm volatile(
+              "esp.vld.128.ip q1, %[pw], 16\nesp.vld.128.ip q2, %[pw], 16\nesp.vld.128.ip q3, %[pw], 16\nesp.vld.128.ip q4, %[pw], 16\n"
+              : [pw] "+cr"(pw)
+              :
+              : "memory");
+          bool ahead = true;
+          for (; t + 16 <= chunk; t += 16) {
+            if ((reinterpret_cast<std::uintptr_t>(px) & 15u) == 0)
+              asm volatile("esp.vld.128.ip q0, %[px], 16\n" : [px] "+cr"(px) : : "memory");
+            else
+              asm volatile(
+                  "esp.ld.128.usar.ip q5, %[px], 16\n"
+                  "esp.ld.128.usar.ip q6, %[px], 0\n"
+                  "esp.src.q q0, q5, q6\n"
+                  : [px] "+cr"(px)
+                  :
+                  : "memory");
+            asm volatile(
+                "esp.vsmulas.s8.qacc.ld.incp q1, %[pw], q1, q0, 0\n"
+                "esp.vsmulas.s8.qacc.ld.incp q2, %[pw], q2, q0, 1\n"
+                "esp.vsmulas.s8.qacc.ld.incp q3, %[pw], q3, q0, 2\n"
+                "esp.vsmulas.s8.qacc.ld.incp q4, %[pw], q4, q0, 3\n"
+                "esp.vsmulas.s8.qacc.ld.incp q1, %[pw], q1, q0, 4\n"
+                "esp.vsmulas.s8.qacc.ld.incp q2, %[pw], q2, q0, 5\n"
+                "esp.vsmulas.s8.qacc.ld.incp q3, %[pw], q3, q0, 6\n"
+                "esp.vsmulas.s8.qacc.ld.incp q4, %[pw], q4, q0, 7\n"
+                "esp.vsmulas.s8.qacc.ld.incp q1, %[pw], q1, q0, 8\n"
+                "esp.vsmulas.s8.qacc.ld.incp q2, %[pw], q2, q0, 9\n"
+                "esp.vsmulas.s8.qacc.ld.incp q3, %[pw], q3, q0, 10\n"
+                "esp.vsmulas.s8.qacc.ld.incp q4, %[pw], q4, q0, 11\n"
+                : [pw] "+cr"(pw)
+                :
+                : "memory");
+            if (t + 20 <= chunk) {
+              asm volatile(
+                "esp.vsmulas.s8.qacc.ld.incp q1, %[pw], q1, q0, 12\n"
+                "esp.vsmulas.s8.qacc.ld.incp q2, %[pw], q2, q0, 13\n"
+                "esp.vsmulas.s8.qacc.ld.incp q3, %[pw], q3, q0, 14\n"
+                "esp.vsmulas.s8.qacc.ld.incp q4, %[pw], q4, q0, 15\n"
+                  : [pw] "+cr"(pw)
+                  :
+                  : "memory");
+            } else {
+              asm volatile(
+                "esp.vsmulas.s8.qacc q1, q0, 12\n"
+                "esp.vsmulas.s8.qacc q2, q0, 13\n"
+                "esp.vsmulas.s8.qacc q3, q0, 14\n"
+                "esp.vsmulas.s8.qacc q4, q0, 15\n"
+                  ::: "memory");
+              ahead = false;
+            }
+          }
+          // Four rows loaded for a group that never came: the single-tap tail
+          // starts from the first of them.
+          if (ahead) pw -= 64;
+        }
+        for (; t + 16 <= chunk; t += 16) {
+          // Sixteen input bytes into q0. An unaligned run is two aligned loads
+          // funnel-shifted; the second block holds the run's last byte, so
+          // neither load leaves the array.
+          if ((reinterpret_cast<std::uintptr_t>(px) & 15u) == 0)
+            asm volatile("esp.vld.128.ip q0, %[px], 16\n" : [px] "+cr"(px) : : "memory");
+          else
+            asm volatile(
+                "esp.ld.128.usar.ip q4, %[px], 16\n"
+                "esp.ld.128.usar.ip q5, %[px], 0\n"
+                "esp.src.q q0, q4, q5\n"
+                : [px] "+cr"(px)
+                :
+                : "memory");
+          // Each weight row is loaded three products ahead of its use (four
+          // registers in rotation): two ahead stalled on the load latency.
+          if (aligned)
+            asm volatile(
+                "esp.vld.128.xp q1, %[pw], %[stride]\n"
+                "esp.vld.128.xp q2, %[pw], %[stride]\n"
+                "esp.vld.128.xp q3, %[pw], %[stride]\n"
+                "esp.vld.128.xp q4, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q1, q0, 0\n"
+                "esp.vld.128.xp q1, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q2, q0, 1\n"
+                "esp.vld.128.xp q2, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q3, q0, 2\n"
+                "esp.vld.128.xp q3, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q4, q0, 3\n"
+                "esp.vld.128.xp q4, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q1, q0, 4\n"
+                "esp.vld.128.xp q1, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q2, q0, 5\n"
+                "esp.vld.128.xp q2, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q3, q0, 6\n"
+                "esp.vld.128.xp q3, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q4, q0, 7\n"
+                "esp.vld.128.xp q4, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q1, q0, 8\n"
+                "esp.vld.128.xp q1, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q2, q0, 9\n"
+                "esp.vld.128.xp q2, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q3, q0, 10\n"
+                "esp.vld.128.xp q3, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q4, q0, 11\n"
+                "esp.vld.128.xp q4, %[pw], %[stride]\n"
+                "esp.vsmulas.s8.qacc q1, q0, 12\n"
+                "esp.vsmulas.s8.qacc q2, q0, 13\n"
+                "esp.vsmulas.s8.qacc q3, q0, 14\n"
+                "esp.vsmulas.s8.qacc q4, q0, 15\n"
+                : [pw] "+cr"(pw)
+                : [stride] "cr"(stride)
+                : "memory");
+          else
+            asm volatile(
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 0\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 1\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 2\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 3\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 4\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 5\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 6\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 7\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 8\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 9\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 10\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 11\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 12\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 13\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 14\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vsmulas.s8.qacc q3, q0, 15\n"
+                : [pw] "+cr"(pw)
+                : [back] "cr"(back)
+                : "memory");
+        }
+        for (; t < chunk; ++t) {
+          if (aligned)
+            asm volatile(
+                "esp.vldbc.8.xp q0, %[px], %[one]\n"
+                "esp.vld.128.xp q1, %[pw], %[stride]\n"
+                "esp.vmulas.s8.qacc q1, q0\n"
+                : [px] "+cr"(px), [pw] "+cr"(pw)
+                : [one] "cr"(one), [stride] "cr"(stride)
+                : "memory");
+          else
+            asm volatile(
+                "esp.vldbc.8.xp q0, %[px], %[one]\n"
+                "esp.ld.128.usar.ip q1, %[pw], 16\n"
+                "esp.ld.128.usar.xp q2, %[pw], %[back]\n"
+                "esp.src.q q3, q1, q2\n"
+                "esp.vmulas.s8.qacc q3, q0\n"
+                : [px] "+cr"(px), [pw] "+cr"(pw)
+                : [one] "cr"(one), [back] "cr"(back)
+                : "memory");
+        }
+        // Accumulators still zero -- a convolution clears them before its
+        // products -- take QACC's lanes as they are: four stores instead of
+        // sixteen loads, adds and stores. Found with four vector loads; any
+        // nonzero lane takes the wrapping add.
+        if ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0) {
+          const std::int32_t* po = out;
+          std::int32_t* pl = lanes;
+          asm volatile(
+              "esp.vld.128.ip q4, %[po], 16\n"
+              "esp.vld.128.ip q5, %[po], 16\n"
+              "esp.vld.128.ip q6, %[po], 16\n"
+              "esp.vld.128.ip q7, %[po], 16\n"
+              "esp.orq q4, q4, q5\n"
+              "esp.orq q6, q6, q7\n"
+              "esp.orq q4, q4, q6\n"
+              "esp.vst.128.ip q4, %[pl], 0\n"
+              : [po] "+cr"(po), [pl] "+cr"(pl)
+              :
+              : "memory");
+          if ((lanes[0] | lanes[1] | lanes[2] | lanes[3]) == 0) {
+            std::int32_t* ps = out;
+            asm volatile(
+                "esp.st.qacc.l.l.128.ip %[ps], 16\n"
+                "esp.st.qacc.l.h.128.ip %[ps], 16\n"
+                "esp.st.qacc.h.l.128.ip %[ps], 16\n"
+                "esp.st.qacc.h.h.128.ip %[ps], 16\n"
+                : [ps] "+cr"(ps)
+                :
+                : "memory");
+            continue;
+          }
+        }
+        std::int32_t* pl = lanes;
+        asm volatile(
+            "esp.st.qacc.l.l.128.ip %[pl], 16\n"
+            "esp.st.qacc.l.h.128.ip %[pl], 16\n"
+            "esp.st.qacc.h.l.128.ip %[pl], 16\n"
+            "esp.st.qacc.h.h.128.ip %[pl], 16\n"
+            : [pl] "+cr"(pl)
+            :
+            : "memory");
+#pragma GCC unroll 16
+        for (int k = 0; k < 16; ++k)
+          out[k] = static_cast<std::int32_t>(static_cast<std::uint32_t>(out[k]) + static_cast<std::uint32_t>(lanes[k]));
+      }
+    }
+  }
+#endif
+  for (; o < n; ++o) {
+    std::uint32_t sum = static_cast<std::uint32_t>(acc[o]);
+    for (std::int32_t t = 0; t < taps; ++t)
+      sum += static_cast<std::uint32_t>(static_cast<std::int32_t>(x[t]) * static_cast<std::int32_t>(w[static_cast<std::int64_t>(t) * stride + o]));
+    acc[o] = static_cast<std::int32_t>(sum);
+  }
 }
 namespace bigint_detail {
 // Defined beside Value, so native errors use the same thrown carrier as JS.
@@ -1953,12 +2450,24 @@ inline std::size_t& poolTraceBytes() {
 #endif
 
 #if defined(GEA_RUNTIME_PARALLEL) && GEA_RUNTIME_PARALLEL
+/**
+ * `GEA_RUNTIME_SINGLE_THREADED` with regions: one MUTATOR, whichever OS thread
+ * runs it, plus the region pool's helpers. An ESP32 build is single-threaded
+ * in that sense -- boot, the frame loop and the internal-stack task take
+ * turns at one heap -- so its per-thread state is one shared copy, and a
+ * thread_local one would strand what one task buffered when another takes
+ * over. A region helper is a thread of its own that runs region code at the
+ * same time as the mutator, so it alone gets private copies
+ * (`GEA_PER_THREAD_STATE`).
+ */
 #if defined(GEA_RUNTIME_SINGLE_THREADED) && GEA_RUNTIME_SINGLE_THREADED
-#error "GEA_RUNTIME_PARALLEL runs compiled code on several threads; GEA_RUNTIME_SINGLE_THREADED removes the per-thread state that needs"
+#define GEA_RUNTIME_ONE_MUTATOR 1
 #endif
-#if defined(GEA_RUNTIME_REALMS) && GEA_RUNTIME_REALMS
-#error "parallel regions keep their state per thread; a realm build keeps it per realm, which several region threads would share"
-#endif
+// A realm build keeps per-thread state per realm instead (`realmSlot`), and a
+// helper running a task from the mutator's realm would share the mutator's
+// pools. Each helper therefore binds a realm of its own for its whole life
+// (`RegionPool::serve`): its realm slots are its private copies, exactly what
+// `GEA_PER_THREAD_STATE` gives a helper in a build without realms.
 #if defined(GEA_RUNTIME_COMPACT_ALLOCATION)
 #error "parallel regions allocate from tagged region chunks, which the compact allocator does not have"
 #endif
@@ -1993,13 +2502,30 @@ inline std::size_t& poolTraceBytes() {
  */
 namespace parallel {
 
+/** Set on the region pool's own threads: under `GEA_RUNTIME_ONE_MUTATOR` they keep private per-thread state. */
+inline thread_local bool regionHelperThread = false;
+
 inline constexpr unsigned granuleShift = 16;
 inline constexpr std::size_t granuleBytes = std::size_t{1} << granuleShift;
+// A board refills a region a quarter of the desktop's at a time: each helper
+// keeps one refill, and on a 32 MB device two 1 MiB refills are real memory.
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+inline constexpr std::size_t regionChunkBytes = std::size_t{1} << 18;
+#else
 inline constexpr std::size_t regionChunkBytes = std::size_t{1} << 20;
+#endif
 
-/** Region-tag of each 64 KiB granule of the address space, two levels over 48-bit user addresses. */
+/**
+ * Region-tag of each 64 KiB granule of the address space, two levels over 48-bit user addresses.
+ * A 32-bit address space is one leaf: its granule index alone covers all of it.
+ */
+inline constexpr std::size_t ownershipLeaves = sizeof(std::uintptr_t) > 4 ? std::size_t{1} << 16 : 1;
+[[gnu::always_inline]] inline std::size_t ownershipLeafOf(std::uintptr_t bits) {
+  if constexpr (sizeof(std::uintptr_t) > 4) return static_cast<std::size_t>((static_cast<std::uint64_t>(bits) >> 32) & 0xFFFF);
+  else return 0;
+}
 struct OwnershipMap {
-  std::atomic<std::atomic<std::uint64_t>*> leaves[std::size_t{1} << 16];
+  std::atomic<std::atomic<std::uint64_t>*> leaves[ownershipLeaves];
 };
 inline OwnershipMap& ownershipMap() {
   static OwnershipMap map{};
@@ -2007,14 +2533,14 @@ inline OwnershipMap& ownershipMap() {
 }
 inline std::uint64_t ownerOf(const void* address) {
   const auto bits = reinterpret_cast<std::uintptr_t>(address);
-  std::atomic<std::uint64_t>* leaf = ownershipMap().leaves[(bits >> 32) & 0xFFFF].load(std::memory_order_acquire);
+  std::atomic<std::uint64_t>* leaf = ownershipMap().leaves[ownershipLeafOf(bits)].load(std::memory_order_acquire);
   return leaf == nullptr ? 0 : leaf[(bits >> granuleShift) & 0xFFFF].load(std::memory_order_relaxed);
 }
 inline void tagGranules(const void* start, std::size_t bytes, std::uint64_t tag) {
   auto bits = reinterpret_cast<std::uintptr_t>(start);
   const auto end = bits + bytes;
   for (; bits < end; bits += granuleBytes) {
-    auto& slot = ownershipMap().leaves[(bits >> 32) & 0xFFFF];
+    auto& slot = ownershipMap().leaves[ownershipLeafOf(bits)];
     std::atomic<std::uint64_t>* leaf = slot.load(std::memory_order_acquire);
     if (leaf == nullptr) {
       auto* fresh = static_cast<std::atomic<std::uint64_t>*>(std::calloc(std::size_t{1} << 16, sizeof(std::atomic<std::uint64_t>)));
@@ -2531,7 +3057,7 @@ struct AllocationPool {
 #if defined(GEA_RUNTIME_REALMS) && GEA_RUNTIME_REALMS
     return realmSlot<AllocationPool, State, 2>();
 #else
-    static GEA_THREAD_LOCAL State value;
+    GEA_PER_THREAD_STATE(State, value);
     return value;
 #endif
   }
@@ -2642,8 +3168,18 @@ struct AllocationPool {
     Cell* strayTail = nullptr;
   };
   static RegionCells& regionCells() {
+#if defined(GEA_RUNTIME_SINGLE_THREADED) && GEA_RUNTIME_SINGLE_THREADED
+    // A pointer, for the reason `GEA_PER_THREAD_STATE` gives: FreeRTOS takes
+    // every task's thread-local block from its stack, and one list per size
+    // class was 24 bytes each of a 1.5 KB idle task's stack. A task that runs
+    // a region keeps its lists for its life.
+    static thread_local RegionCells* cells = nullptr;
+    if (cells == nullptr) [[unlikely]] cells = new RegionCells;
+    return *cells;
+#else
     static thread_local RegionCells cells;
     return cells;
+#endif
   }
   static RegionCells& regionCellsFor(parallel::ThreadRegion& region) {
     auto& cells = regionCells();
@@ -3286,8 +3822,15 @@ struct CycleState {
 inline CycleState& cycleState();
 inline DipCache& dipCache() { return cycleState().dipCache; }
 #else
+#if defined(GEA_RUNTIME_ONE_MUTATOR) && GEA_RUNTIME_ONE_MUTATOR
+inline DipCache& dipCache() {
+  GEA_PER_THREAD_STATE(DipCache, cell);
+  return cell;
+}
+#else
 inline GEA_THREAD_LOCAL DipCache dipCacheCell;
 inline DipCache& dipCache() { return dipCacheCell; }
+#endif
 #endif
 
 /**
@@ -3332,6 +3875,21 @@ inline CycleState& cycleState() {
   return realmSlot<CycleStateRealmTag, CycleState, 2>();
 }
 #else
+#if defined(GEA_RUNTIME_ONE_MUTATOR) && GEA_RUNTIME_ONE_MUTATOR
+inline CycleState*& cycleStateCellRef() {
+  GEA_PER_THREAD_STATE(CycleState*, cell, nullptr);
+  return cell;
+}
+[[gnu::noinline]] inline CycleState& createCycleState() {
+  cycleStateCellRef() = new CycleState;
+  return *cycleStateCellRef();
+}
+inline CycleState& cycleState() {
+  CycleState* state = cycleStateCellRef();
+  if (state != nullptr) [[likely]] return *state;
+  return createCycleState();
+}
+#else
 inline GEA_THREAD_LOCAL CycleState* cycleStateCell = nullptr;
 [[gnu::noinline]] inline CycleState& createCycleState() {
   cycleStateCell = new CycleState;
@@ -3342,6 +3900,7 @@ inline CycleState& cycleState() {
   if (state != nullptr) [[likely]] return *state;
   return createCycleState();
 }
+#endif
 #endif
 
 // Out of line, deliberately: `Ref::release` is `always_inline` and calls this
@@ -3371,7 +3930,7 @@ inline bool& cycleSafepointArmed() {
   struct CycleSafepointRealmTag {};
   return realmSlot<CycleSafepointRealmTag, bool, 2>();
 #else
-  static GEA_THREAD_LOCAL bool value = false;
+  GEA_PER_THREAD_STATE(bool, value, false);
   return value;
 #endif
 }
@@ -4133,7 +4692,7 @@ GEA_EH_NOINLINE inline void collectReferenceCycles(bool full = false) {
   struct GraphRealmTag {};
   auto& graph = realmSlot<GraphRealmTag, Graph, 2>();
 #else
-  static GEA_THREAD_LOCAL Graph* storage = new Graph;
+  GEA_PER_THREAD_STATE(Graph*, storage, new Graph);
   auto& graph = *storage;
 #endif
   graph.full = full;
@@ -5687,9 +6246,14 @@ class RegionPool {
     }
   }
 
+
  private:
   RegionPool() {
+#if defined(ESP_PLATFORM)
+    std::size_t count = portNUM_PROCESSORS;
+#else
     std::size_t count = std::thread::hardware_concurrency();
+#endif
     if (const char* text = std::getenv("GEA_PARALLEL_THREADS")) {
       const long requested = std::atol(text);
       if (requested > 0) count = static_cast<std::size_t>(requested);
@@ -5698,10 +6262,29 @@ class RegionPool {
     if (count > 255) count = 255;
     regions_ = std::vector<ThreadRegion>(count);
     const std::uint64_t affinity = workerAffinity();
+#if defined(ESP_PLATFORM)
+    // ESP-IDF's std::thread is a pthread with a 3 KB stack, unpinned, at a
+    // fixed priority: a region body is compiled program code and needs the
+    // mutator's kind of stack, and an unpinned helper woken from the
+    // mutator's core preempts the mutator there instead of taking the idle
+    // core. Each helper goes to the next core over, at the mutator's priority.
+    esp_pthread_cfg_t helperConfig = esp_pthread_get_default_config();
+    helperConfig.stack_size = GEA_PARALLEL_HELPER_STACK_BYTES;
+    helperConfig.prio = static_cast<std::size_t>(uxTaskPriorityGet(nullptr));
+    helperConfig.thread_name = "gea_region";
+#endif
     for (std::size_t slot = 1; slot < count; ++slot) {
+#if defined(ESP_PLATFORM)
+      helperConfig.pin_to_core = static_cast<int>((xPortGetCoreID() + slot) % portNUM_PROCESSORS);
+      esp_pthread_set_cfg(&helperConfig);
+#endif
       workers_.emplace_back([this, slot] { serve(slot); });
       if (affinity != 0) pin(workers_.back(), affinity);
     }
+#if defined(ESP_PLATFORM)
+    const esp_pthread_cfg_t restored = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&restored);
+#endif
     for (auto& worker : workers_) worker.detach();
     regions_[0].prepare();
   }
@@ -5756,6 +6339,11 @@ class RegionPool {
   // The epoch and its helper count travel in ONE word: read separately, a
   // worker could pair one region's epoch with the next region's count.
   void serve(std::size_t slot) {
+    regionHelperThread = true;
+#if defined(GEA_RUNTIME_REALMS) && GEA_RUNTIME_REALMS
+    // A helper never exits, so its realm is never cleared.
+    RuntimeRealmScope realm(*new RuntimeRealm);
+#endif
     regions_[slot].prepare();
     cycleState();
     std::uint64_t seen = 0;
@@ -10772,6 +11360,93 @@ template <typename A, typename B>
   return a + firstCount * sizeof(A) <= b || b + secondCount * sizeof(B) <= a;
 }
 
+// A matrix-vector extent (`denseGemvGuarded`) as an int32 when it is a whole
+// number in [0, 2^24): free for an int32 operand, checked for a wider integer
+// or a Number.
+template <typename T>
+[[gnu::always_inline]] inline bool denseGemvExtent(T value, std::int32_t& out) {
+  if constexpr (std::is_integral_v<T>) {
+    if constexpr (std::is_signed_v<T>)
+      if (value < 0) return false;
+    if (static_cast<std::make_unsigned_t<T>>(value) >= (1u << 24)) return false;
+    out = static_cast<std::int32_t>(value);
+    return true;
+  } else {
+    if (!(value >= 0 && value < 16777216.0)) return false;
+    out = static_cast<std::int32_t>(value);
+    return static_cast<T>(out) == value;
+  }
+}
+
+// The guard of a recognised int8 matrix-vector nest (`ir/gemv-loops.ts`): the
+// input run, every weight row and the accumulators inside their views, the
+// accumulators sharing no byte with either int8 operand (the one way the
+// order of the products could be observed), then the product. A convolution
+// runs one per pixel and output block, so it is integer arithmetic on 32-bit
+// extents -- below 2^24 each -- with one 64-bit product for the weights'
+// reach: as int64 throughout on RV32 it doubled every compare and the
+// register pressure made the caller save thirteen registers a call.
+template <typename Input, typename Weights, typename Accumulators, typename Begin, typename Bound, typename Width, typename Stride,
+          typename InputOffset, typename WeightOffset, typename AccumulatorOffset>
+[[gnu::always_inline]] inline bool denseGemvGuarded(Input& input, Weights& weights, Accumulators& accumulators, Begin begin64, Bound bound64,
+                                                    Width width64, Stride stride64, InputOffset inputOffset64, WeightOffset weightOffset64,
+                                                    AccumulatorOffset accumulatorOffset64) {
+  std::int32_t begin, bound, width, stride, inputOffset, weightOffset, accumulatorOffset;
+  if (!denseGemvExtent(begin64, begin) || !denseGemvExtent(bound64, bound) || !denseGemvExtent(width64, width) ||
+      !denseGemvExtent(stride64, stride) || !denseGemvExtent(inputOffset64, inputOffset) || !denseGemvExtent(weightOffset64, weightOffset) ||
+      !denseGemvExtent(accumulatorOffset64, accumulatorOffset) || bound <= begin || width == 0)
+    return false;
+  const std::uint32_t count = static_cast<std::uint32_t>(bound - begin);
+  const std::uint32_t inputBegin = static_cast<std::uint32_t>(inputOffset + begin);
+  const std::size_t inputSize = input.size();
+  const std::size_t weightSize = weights.size();
+  const std::size_t accumulatorSize = accumulators.size();
+  const std::uint64_t weightEnd = static_cast<std::uint64_t>(static_cast<std::uint32_t>(bound - 1)) * static_cast<std::uint32_t>(stride) +
+                                  static_cast<std::uint32_t>(weightOffset) + static_cast<std::uint32_t>(width);
+  if (inputBegin + count > inputSize || static_cast<std::uint32_t>(accumulatorOffset + width) > accumulatorSize || weightEnd > weightSize)
+    return false;
+  // Each size is nonzero here (count and width are positive), so each view is attached.
+  const std::int8_t* inputData = input.attachedData();
+  const std::int8_t* weightData = weights.attachedData();
+  std::int32_t* accumulatorData = accumulators.attachedData();
+  if (!denseBytesDisjoint(accumulatorData, accumulatorSize, inputData, inputSize) ||
+      !denseBytesDisjoint(accumulatorData, accumulatorSize, weightData, weightSize))
+    return false;
+  // Below `weightEnd`, so inside 32 bits.
+  const std::uint32_t weightBegin = static_cast<std::uint32_t>(weightOffset) + static_cast<std::uint32_t>(begin) * static_cast<std::uint32_t>(stride);
+  denseGemvInt8(inputData + inputBegin, weightData + weightBegin, stride, static_cast<std::int32_t>(count), accumulatorData + accumulatorOffset,
+                width);
+  return true;
+}
+
+// The guard of a recognised typed-array copy loop (`ir/copy-loops.ts`): the
+// run inside both views, and not overlapping with the destination after the
+// source -- the one placement where copying forward, as the loop does, differs
+// from memmove. The loop's int32 indexes cannot have wrapped inside the run:
+// every one lies in [0, size) with size below 2^31.
+template <typename To, typename From, typename Begin, typename Bound, typename ToOffset, typename FromOffset>
+[[gnu::always_inline]] inline bool denseCopyGuarded(To& to, From& from, Begin begin64, Bound bound64, ToOffset toOffset64,
+                                                    FromOffset fromOffset64) {
+  const std::int64_t begin = static_cast<std::int64_t>(begin64);
+  const std::int64_t count = static_cast<std::int64_t>(bound64) - begin;
+  if (count <= 0) return false;
+  const std::int64_t toBegin = static_cast<std::int64_t>(toOffset64) + begin;
+  const std::int64_t fromBegin = static_cast<std::int64_t>(fromOffset64) + begin;
+  if (toBegin < 0 || fromBegin < 0 || toBegin + count > static_cast<std::int64_t>(to.size()) ||
+      fromBegin + count > static_cast<std::int64_t>(from.size()))
+    return false;
+  // Both sizes are nonzero here, so both views are attached.
+  auto* target = to.attachedData() + toBegin;
+  const auto* source = from.attachedData() + fromBegin;
+  static_assert(sizeof(*target) == sizeof(*source), "a copy loop is between one element type");
+  const std::uintptr_t into = reinterpret_cast<std::uintptr_t>(target);
+  const std::uintptr_t out = reinterpret_cast<std::uintptr_t>(source);
+  if (into > out && into < out + static_cast<std::uintptr_t>(count) * sizeof(*source)) return false;
+  denseCopyForward(target, source, static_cast<std::size_t>(count) * sizeof(*target));
+  return true;
+}
+
+
 template <typename T>
 [[gnu::always_inline]] inline T* denseObject(const gea::Ref<T>& ref) { return ref.get(); }
 template <typename T>
@@ -11196,9 +11871,14 @@ class ArrayBuffer {
       data_ = inline_;
       if (byteLength != 0) std::memset(inline_, fill, byteLength);
     } else {
-      heap_.assign(byteLength, fill);
+      // A fresh view's bytes start on a 16-byte boundary, whatever the heap's
+      // own alignment: a vector unit loads and stores 16 aligned bytes (the
+      // ESP32-P4's QACC block of accumulators, a 128-bit row of weights), so an
+      // aligned `Int32Array`/`Int8Array` takes its single-instruction path.
+      heap_.assign(byteLength + kAlignment - 1, fill);
       usingHeap_ = true;
-      data_ = heap_.data();
+      lead_ = static_cast<std::uint8_t>((kAlignment - (reinterpret_cast<std::uintptr_t>(heap_.data()) & (kAlignment - 1))) & (kAlignment - 1));
+      data_ = heap_.data() + lead_;
     }
     size_ = byteLength;
   }
@@ -11252,6 +11932,7 @@ class ArrayBuffer {
   std::vector<std::uint8_t> detachBytes() {
     requireAttached();
     std::vector<std::uint8_t> result;
+    unalign();
     if (usingHeap_) result = std::move(heap_);
     else result.assign(data_, data_ + size_);
     size_ = 0;
@@ -11275,6 +11956,7 @@ class ArrayBuffer {
     requireAttached();
     if (!usingHeap_ && data_ == inline_ && requested <= kInlineCapacity) return;
     migrateToHeap();
+    unalign();
     heap_.reserve(requested);
     data_ = heap_.data();
   }
@@ -11292,6 +11974,7 @@ class ArrayBuffer {
       return;
     }
     migrateToHeap();
+    unalign();
     heap_.insert(heap_.begin() + static_cast<std::ptrdiff_t>(offset), first, last);
     data_ = heap_.data();
     size_ = heap_.size();
@@ -11311,12 +11994,26 @@ class ArrayBuffer {
     usingHeap_ = true;
   }
 
+
+
+  static constexpr std::size_t kAlignment = 16;
+  // Back to a vector that holds exactly the bytes, from its first element,
+  // before anything that hands the vector out or lets it reallocate.
+  void unalign() {
+    if (!usingHeap_ || (lead_ == 0 && heap_.size() == size_)) return;
+    heap_.erase(heap_.begin(), heap_.begin() + lead_);
+    heap_.resize(size_);
+    lead_ = 0;
+    data_ = heap_.data();
+  }
+
   std::uint8_t inline_[kInlineCapacity];
   std::vector<std::uint8_t> heap_;
   std::uint8_t* data_ = nullptr;
   std::size_t size_ = 0;
   bool usingHeap_ = false;
   bool detached_ = false;
+  std::uint8_t lead_ = 0;
 };
 
 /**
@@ -11634,6 +12331,19 @@ template <typename Held, typename Value>
 [[gnu::always_inline]] inline Held toDeclaredInteger(Value value) {
   if constexpr (std::is_integral_v<Value>) {
     return static_cast<Held>(value);
+  } else if constexpr (std::is_same_v<Value, float>) {
+    // An `f32` value: truncation is ToInt32 / the 64-bit wrap wherever the
+    // float is strictly inside the held range, which a float comparison
+    // decides on the FPU. Widening to double first cost a P4 (no double FPU)
+    // a soft-float extend, compare, trunc and fmod per store -- in a fractal
+    // renderer, more than the iteration itself. NaN fails both tests.
+    constexpr float limit = sizeof(Held) <= 4 ? 2147483648.0f : 9223372036854775808.0f;
+    if (value > -limit && value < limit) {
+      if constexpr (sizeof(Held) <= 4) return static_cast<Held>(static_cast<int32_t>(value));
+      else return static_cast<Held>(static_cast<long long>(value));
+    }
+    if constexpr (sizeof(Held) <= 4) return static_cast<Held>(toInt32(static_cast<double>(value)));
+    else return static_cast<Held>(toInt64Wrapping(static_cast<double>(value)));
   } else if constexpr (sizeof(Held) <= 4) {
     return static_cast<Held>(toInt32(static_cast<double>(value)));
   } else {
@@ -11901,6 +12611,10 @@ class TypedArray {
   [[gnu::always_inline]] std::size_t size() const { return bytes_->detached() ? 0 : length_; }
   const T* data() const { bytes_->requireAttached(); return reinterpret_cast<const T*>(base_); }
   T* data() { bytes_->requireAttached(); return reinterpret_cast<T*>(base_); }
+  // For a caller that has already read a nonzero size(), which a detached view
+  // never reports: data() without its out-of-line attachment check.
+  [[gnu::always_inline]] const T* attachedData() const { return reinterpret_cast<const T*>(base_); }
+  [[gnu::always_inline]] T* attachedData() { return reinterpret_cast<T*>(base_); }
 
   // The caller owns an admitted NON-SHARED dense window. Shared views are
   // excluded before emission because only instance access can enter their
@@ -11936,6 +12650,30 @@ class TypedArray {
   [[gnu::always_inline]] static T readInBounds(const T* base, std::size_t index) { return loadElement(base, index); }
   [[gnu::always_inline]] static void writeInBounds(T* base, std::size_t index, double value) {
     storeElement(base, index, detail::typedArrayElement<T>(value));
+  }
+  /**
+   * `writeInBounds` of a float32 view for a value already held as a `float`
+   * (an `f32` binding, a float32 census value): no round trip through
+   * `double`, a software routine on a single-precision FPU.
+   */
+  [[gnu::always_inline]] static void writeFloatInBounds(T* base, std::size_t index, float value)
+    requires(std::is_same_v<T, float>)
+  {
+    storeElement(base, index, value);
+  }
+  /**
+   * `writeInBounds` of an integer view for a value held as a `float`: ToIntN
+   * is truncation then the modular wrap, and inside the int32 range the FPU's
+   * own truncation is that truncation -- no soft-float double conversion and
+   * modulo per element. NaN and the rest take the general rule.
+   */
+  [[gnu::always_inline]] static void writeFloatAsIntegerInBounds(T* base, std::size_t index, float value)
+    requires(std::is_integral_v<T>)
+  {
+    if (value > -2147483648.0f && value < 2147483648.0f) [[likely]]
+      storeElement(base, index, static_cast<T>(static_cast<std::int32_t>(value)));
+    else
+      storeElement(base, index, detail::typedArrayElement<T>(static_cast<double>(value)));
   }
   /** `writeInBounds` for a value the integer census holds as an integer (`detail::typedArrayIntegerElement`). */
   [[gnu::always_inline]] static void writeIntegerInBounds(T* base, std::size_t index, long long value) {
@@ -11998,10 +12736,33 @@ class TypedArray {
     if (static_cast<unsigned long long>(key) >= size()) return;
     writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayElement<T>(value));
   }
+  /** `elementAtIndex` of a float32 view, read as the `float` a float32 result is held in. */
+  [[gnu::always_inline]] float elementFloatAtIndex(long long key) const
+    requires(std::is_same_v<T, float>)
+  {
+    return readUnchecked(requireIndexAt(key));
+  }
+  /** `setElementAtIndex` of a float32 view for a value already held as a `float`. */
+  [[gnu::always_inline]] void setElementFloatAtIndex(long long key, float value)
+    requires(std::is_same_v<T, float>)
+  {
+    if (static_cast<unsigned long long>(key) >= size()) return;
+    writeUnchecked(static_cast<std::size_t>(key), value);
+  }
   /** `setElementAtIndex` for an integer value (`detail::typedArrayIntegerElement`). */
   [[gnu::always_inline]] void setElementIntegerAtIndex(long long key, long long value) {
     if (static_cast<unsigned long long>(key) >= size()) return;
     writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayIntegerElement<T>(value));
+  }
+  /** `setElementAtIndex` of an integer view for a `float` value (`writeFloatAsIntegerInBounds`'s rule). */
+  [[gnu::always_inline]] void setElementFloatAsIntegerAtIndex(long long key, float value)
+    requires(std::is_integral_v<T>)
+  {
+    if (static_cast<unsigned long long>(key) >= size()) return;
+    if (value > -2147483648.0f && value < 2147483648.0f) [[likely]]
+      writeUnchecked(static_cast<std::size_t>(key), static_cast<T>(static_cast<std::int32_t>(value)));
+    else
+      writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayElement<T>(static_cast<double>(value)));
   }
 
   /**
@@ -12210,6 +12971,44 @@ class TypedArray {
     const std::size_t last = relativeIndex(end);
     const T element = detail::typedArrayElement<T>(value);
     for (std::size_t index = first; index < last; ++index) writeUnchecked(index, element);
+  }
+
+  // `fill(value)` over the whole view, the per-frame reset of a scratch
+  // buffer. An integer value into an integer element is the modular ToIntN
+  // conversion a cast already is; nothing here is a double, which a
+  // single-precision FPU would otherwise emulate for the bounds and the value.
+  template <typename V>
+  void fillAll(V value) {
+    bytes_->requireAttached();
+    T element;
+    if constexpr (std::is_integral_v<V> && std::is_integral_v<T>)
+      element = static_cast<T>(static_cast<std::int64_t>(value));
+    else
+      element = detail::typedArrayElement<T>(static_cast<double>(value));
+    if (!sharedBuffer_) [[likely]] {
+      T* first = reinterpret_cast<T*>(base_);
+      // An element whose bytes are all equal -- zero, the overwhelmingly common
+      // fill -- is a `memset`, which stores whole words: the element loop
+      // stored a byte (or one element) an iteration, and no optimization
+      // level turned it into one (measured on an ESP32-P4: 5 cycles a byte
+      // for an `Int8Array`).
+      if constexpr (std::is_trivially_copyable_v<T>) {
+        unsigned char bytes[sizeof(T)];
+        std::memcpy(bytes, &element, sizeof(T));
+        bool uniform = true;
+        for (std::size_t index = 1; index < sizeof(T); ++index) uniform = uniform && bytes[index] == bytes[0];
+        if (uniform) {
+          if (bytes[0] == 0)
+            denseZeroBytes(first, length_ * sizeof(T));
+          else
+            std::memset(first, bytes[0], length_ * sizeof(T));
+          return;
+        }
+      }
+      for (std::size_t index = 0; index < length_; ++index) first[index] = element;
+      return;
+    }
+    for (std::size_t index = 0; index < length_; ++index) writeSharedUnchecked(index, element);
   }
 
  private:
@@ -13379,7 +14178,7 @@ class Optional<Ref<Pointee>> {
     return *value;
   }
   static Handle& absentScratch() {
-    static GEA_THREAD_LOCAL Handle scratch;
+    GEA_PER_THREAD_STATE(Handle, scratch);
     return scratch;
   }
 

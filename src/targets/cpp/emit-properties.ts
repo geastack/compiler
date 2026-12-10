@@ -30,6 +30,7 @@ import {
   type ReactiveRevisionOrigin,
   isIntegerKeyValue,
   isIntegerStorageValue,
+  isFloatStorageValue,
   storageTypeOf,
   storedEnvironmentText
 } from './emit-context.js'
@@ -153,6 +154,8 @@ const recordOwnershipOf = (operand: IrOperand, contextDescription: string): Owne
 }
 
 /** The static field name a `get`/`set`/`define-own-property` key resolves to. A key with no recorded constant text is a dynamic key. */
+const integerViewElements: ReadonlySet<string> = new Set(['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32'])
+
 export const staticKeyTextOf = (ctx: EmitContext, key: IrOperand, contextDescription: string): string => {
   const text = ctx.staticKeyTexts.get(key.value)
   if (text !== undefined) return text
@@ -180,6 +183,7 @@ import {
   scalarMemberText,
   stringMemberText,
   symbolMemberText,
+  isFloatHeldOperand,
   typedArrayAccessText,
   integerTypedArrayElements,
   declareDenseWindow
@@ -2265,6 +2269,8 @@ const emitFieldStoreLines = (
   }
   if (operation.receiver.representation.kind === 'typed-array') {
     const typedArrayReceiver = operandText(ctx, operation.receiver)
+    // A `float` value into a float32 view is stored as the `float` it is.
+    const floatStore = operation.receiver.representation.element === 'float32' && isFloatHeldOperand(ctx, operation.value)
     // A store's result threads the receiver onward, for the same reason the
     // Array branch above does.
     const finishTypedArrayStore = (): void => {
@@ -2291,7 +2297,11 @@ const emitFieldStoreLines = (
           `writing the typed array property "${key}" is an ordinary property, and typed arrays have no ordinary-property table`
         )
       }
-      lines.push(`${typedArrayReceiver}->setElementAtIndex(${index}, ${operandText(ctx, operation.value)});`)
+      lines.push(
+        floatStore
+          ? `${typedArrayReceiver}->setElementFloatAtIndex(${index}, static_cast<float>(${operandText(ctx, operation.value)}));`
+          : `${typedArrayReceiver}->setElementAtIndex(${index}, ${operandText(ctx, operation.value)});`
+      )
       finishTypedArrayStore()
       return
     }
@@ -2307,12 +2317,43 @@ const emitFieldStoreLines = (
     // An integer value stores its low bits (or itself, rounded once, into a
     // float view) without the `double` modulo `setElementAtIndex` performs.
     const integerValue = isIntegerStorageValue(ctx, operation.value.value)
-    const writer = integerKey ? (integerValue ? 'setElementIntegerAtIndex' : 'setElementAtIndex') : 'setElement'
-    const general = `${typedArrayReceiver}->${writer}(${operandText(ctx, operation.key)}, ${value});`
+    const floatValue = floatStore && integerKey && !integerValue
+    const written = floatValue ? `static_cast<float>(${value})` : value
+    const writer = integerKey
+      ? integerValue
+        ? 'setElementIntegerAtIndex'
+        : floatValue
+          ? 'setElementFloatAtIndex'
+          : 'setElementAtIndex'
+      : 'setElement'
+    const general = `${typedArrayReceiver}->${writer}(${operandText(ctx, operation.key)}, ${written});`
+    // A `float` into an integer view truncates on the FPU (`writeFloatAsIntegerInBounds`).
+    const floatIntoInteger =
+      !integerValue &&
+      !floatStore &&
+      integerViewElements.has(operation.receiver.representation.element) &&
+      isFloatStorageValue(ctx, operation.value.value)
+    const inBounds = integerValue
+      ? 'writeIntegerInBounds'
+      : floatValue
+        ? 'writeFloatInBounds'
+        : floatIntoInteger
+          ? 'writeFloatAsIntegerInBounds'
+          : 'writeInBounds'
+    // The Number view of a float carrier is read through to the float itself:
+    // passed widened, the store overloads on `double` and truncates in soft float.
+    const widenedFrom = floatIntoInteger ? ctx.float32Widenings.get(operation.value.value) : undefined
+    const floatText = widenedFrom === undefined ? value : `static_cast<float>(${operandText(ctx, widenedFrom)})`
+    const generalWritten = floatIntoInteger ? `static_cast<double>(${value})` : written
+    const generalStore = !floatIntoInteger
+      ? general
+      : integerKey
+        ? `${typedArrayReceiver}->setElementFloatAsIntegerAtIndex(${operandText(ctx, operation.key)}, ${floatText});`
+        : `${typedArrayReceiver}->${writer}(${operandText(ctx, operation.key)}, ${generalWritten});`
     lines.push(
       dense === null
-        ? general
-        : `if (${dense.flag}) gea::TypedArray<${cppScalarType(operation.receiver.representation.element)}>::${integerValue ? 'writeIntegerInBounds' : 'writeInBounds'}(${dense.pointer}, ${dense.index}, ${value}); else ${general}`
+        ? generalStore
+        : `if (${dense.flag}) gea::TypedArray<${cppScalarType(operation.receiver.representation.element)}>::${inBounds}(${dense.pointer}, ${dense.index}, ${floatIntoInteger ? floatText : written}); else ${generalStore}`
     )
     finishTypedArrayStore()
     return

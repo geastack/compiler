@@ -201,6 +201,18 @@ export type IrBodyCensusBeforeHoists = Pick<
   | 'numericCallOnly'
 >
 
+// The values an `i32` annotation holds in an `int32_t`: declared-width values,
+// and every read of a cell declared `i32` (`let m: i32` updated in a loop), the
+// int operands of a single-precision product (`ir/floats.ts`).
+const int32DeclaredValuesOf = (body: IrBody, narrowed: IntegerNarrowing): ReadonlySet<IrValueId> => {
+  const values = new Set([...narrowed.declaredWidths].filter(([, width]) => width === 'int32').map(([value]) => value))
+  for (const block of body.blocks.values())
+    for (const operation of block.operations)
+      if (operation.kind === 'binding-read' && narrowed.declaredBindings.get(operation.declaration) === 'int32')
+        values.add(operation.result.id)
+  return values
+}
+
 export const irBodyCensusOf = (body: IrBody, policy: IrBodyCensusPolicy): IrBodyCensus => {
   const localIterators = localIteratorValuesOf(body)
 
@@ -251,7 +263,14 @@ export const irBodyCensusOf = (body: IrBody, policy: IrBodyCensusPolicy): IrBody
     typeQueryComparisons: typeQueries.comparisons,
     integerValues: narrowed.values,
     integerBindings: narrowed.bindings,
-    float32: narrowableFloatsOf(body, policy.float32Cell, narrowed.values, float32ExactIntegersOf(narrowed)),
+    float32: narrowableFloatsOf(
+      body,
+      policy.float32Cell,
+      narrowed.values,
+      float32ExactIntegersOf(narrowed),
+      policy.integerStorage?.declaredFloatCells,
+      int32DeclaredValuesOf(body, narrowed)
+    ),
     remainderForms,
     roundingArithmetic: narrowed.roundingArithmetic,
     integerDivisions: narrowed.integerDivisions,

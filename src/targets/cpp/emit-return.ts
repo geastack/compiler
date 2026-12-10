@@ -450,5 +450,26 @@ export const emitReturn = (ctx: EmitContext, lines: string[], terminator: Extrac
     lines.push(`return ${cppTypeOf(declaredResult)}(${converted ?? text});`)
     return
   }
-  lines.push(`return ${returnedCellText(ctx, converted ?? text)};`)
+  lines.push(`return ${returnedCellText(ctx, unmovedLocalReturn(converted ?? text, terminator.value.representation, abiResult))};`)
+}
+
+/**
+ * `return std::move(local)` of a local already of the result's C++ type: two
+ * representations can spell one type (a record and its plain native-ref), and
+ * the conversion between them renders as a move. A returned local is moved
+ * implicitly, so the explicit move only blocks copy elision -- gcc's
+ * -Wpessimizing-move, an error under the boards' -Werror.
+ */
+const unmovedLocalReturn = (text: string, held: Representation, result: Representation | null): string => {
+  if (result === null || cppTypeOf(held) !== cppTypeOf(result)) return text
+  let inner = text
+  while (inner.startsWith('(') && inner.endsWith(')')) inner = inner.slice(1, -1)
+  if (!inner.startsWith('std::move(') || !inner.endsWith(')')) return text
+  const name = inner.slice('std::move('.length, -1)
+  const identifier = (character: string, first: boolean): boolean =>
+    character === '_' ||
+    (character >= 'a' && character <= 'z') ||
+    (character >= 'A' && character <= 'Z') ||
+    (!first && character >= '0' && character <= '9')
+  return name.length > 0 && [...name].every((character, index) => identifier(character, index === 0)) ? name : text
 }

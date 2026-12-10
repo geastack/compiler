@@ -87,6 +87,7 @@ import {
   directCalleesOf,
   directCallableValuesOf,
   integerWideningsOf,
+  float32WideningsOf,
   emptyCaptureIndex,
   isFloatStorageValue,
   isIntegerStorageValue,
@@ -146,6 +147,7 @@ import {
   emitAllocateArrayObject,
   emitDenseSetup,
   emitFillLoop,
+  emitGemvEntries,
   isConstantExpression
 } from './emit-arrays.js'
 import type { IntegerMagnitude, IntegerStorageFacts } from '../../ir/integers.js'
@@ -1292,10 +1294,15 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
     // A narrowed integer operand is one `ir/floats.ts` bounded by 2^24, so it
     // fits an int32: converting from that is one instruction, from a
     // `long long` a library call on a 32-bit core.
-    const single = (operand: IrOperand): string =>
-      isIntegerStorageValue(ctx, operand.value)
+    // An `i32` widened to a Number (`ir/floats.ts`'s int32 operands) converts
+    // from its int32_t, not from the double the widening spells.
+    const single = (operand: IrOperand): string => {
+      const widened = ctx.integerWidenings.get(operand.value)
+      if (widened !== undefined) return `static_cast<float>(static_cast<std::int32_t>(${operandText(ctx, widened)}))`
+      return isIntegerStorageValue(ctx, operand.value)
         ? `static_cast<float>(static_cast<std::int32_t>(${operandText(ctx, operand)}))`
         : `static_cast<float>(${operandText(ctx, operand)})`
+    }
     const computed = `(${single(first)} ${spelling.text} ${single(second)})`
     // A product is the half of a multiply-add GCC would fuse (`float32Product`).
     lines.push(`${name} = ${spelling.text === '*' ? `gea::float32Product${computed}` : computed};`)
@@ -1303,6 +1310,30 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   }
   const promotedText = (operand: IrOperand): string =>
     isFloatStorageValue(ctx, operand.value) ? `static_cast<double>(${operandText(ctx, operand)})` : operandText(ctx, operand)
+  // A comparison between float32 values -- `float` storage, or a literal that
+  // is its own float32 rounding -- is the same comparison in single precision:
+  // promoting both sides to double changes neither value, so it cannot change
+  // the answer, NaN included. Promoted, it is two software conversions and a
+  // software compare on a core whose FPU is single precision only, once per
+  // turn of every loop whose bound is a float (`while (zr2 + zi2 < 4)`).
+  if (spelling.kind === 'infix' && float32ComparisonOperators.has(operation.operator)) {
+    const float32Literal = (operand: IrOperand): boolean => {
+      const text = ctx.constantTexts.get(operand.value)
+      const value = text === undefined ? Number.NaN : Number(text)
+      return Number.isFinite(value) && Math.fround(value) === value
+    }
+    const widened = (operand: IrOperand): IrOperand | undefined => ctx.float32Widenings.get(operand.value)
+    const held = (operand: IrOperand): boolean => isFloatStorageValue(ctx, operand.value) || widened(operand) !== undefined
+    if ((held(first) && (held(second) || float32Literal(second))) || (held(second) && float32Literal(first))) {
+      const single = (operand: IrOperand): string => {
+        const source = widened(operand)
+        if (source !== undefined) return operandText(ctx, source)
+        return held(operand) ? operandText(ctx, operand) : `static_cast<float>(${operandText(ctx, operand)})`
+      }
+      lines.push(`${name} = (${single(first)} ${spelling.text} ${single(second)});`)
+      return
+    }
+  }
   const integral = ctx.integerValues.has(first.value) && ctx.integerValues.has(second.value)
   // `/` is the one arithmetic operator whose C++ meaning CHANGES when both
   // operands are integers: `7 / 2` would become 3 rather than 3.5, so two
@@ -2359,6 +2390,29 @@ const classTableLines = (ctx: EmitContext, lines: string[], value: IrValueId): s
   return opened
 }
 
+// Replaces each occurrence of an operand's pasted text with its name. A parenthesised text can
+// match across a call's own parenthesis (`f((0))` holds `((0))` when the argument text is
+// `(0)`), and a bare name there would fuse with the callee (`fv7`); after an identifier, a
+// template's `>` or a closing bracket the name stays parenthesised, so that call stays a call.
+const fusesWithName = (previous: string): boolean =>
+  previous === '>' ||
+  previous === ')' ||
+  previous === ']' ||
+  previous === '_' ||
+  (previous >= '0' && previous <= '9') ||
+  (previous >= 'a' && previous <= 'z') ||
+  (previous >= 'A' && previous <= 'Z')
+const substitutePasted = (line: string, text: string, name: string): string => {
+  if (!text.startsWith('(')) return line.split(text).join(name)
+  let out = ''
+  let from = 0
+  for (let at = line.indexOf(text); at >= 0; at = line.indexOf(text, at + text.length)) {
+    out += line.slice(from, at) + (at > 0 && fusesWithName(line.charAt(at - 1)) ? `(${name})` : name)
+    from = at + text.length
+  }
+  return out + line.slice(from)
+}
+
 /**
  * A withheld operand evaluated once, however many times its consumer's
  * statements name it.
@@ -2403,7 +2457,7 @@ const bindPastedOperandsOnce = (ctx: EmitContext, lines: string[], lineMark: num
     if (text === undefined || name === undefined) continue
     if (!namesMoreThanOnce(lines.slice(lineMark).join('\n'), text)) continue
     bound.add(operand.value)
-    for (let index = lineMark; index < lines.length; index += 1) lines[index] = lines[index]!.split(text).join(name)
+    for (let index = lineMark; index < lines.length; index += 1) lines[index] = substitutePasted(lines[index]!, text, name)
     lines.splice(lineMark, 0, `{ auto&& ${name} = ${text};`)
     lines.push('}')
   }
@@ -2450,9 +2504,15 @@ const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTermin
     const statement = lines[lineMark] ?? ''
     const prefix = `${name} = `
     if (!statement.startsWith(prefix) || !statement.endsWith(';')) return
-    ctx.declarations.pop()
+    const held = ctx.declarations.pop()
     lines.pop()
-    ctx.deferredTexts.set(result.id, `(${statement.slice(prefix.length, statement.length - 1)})`)
+    const text = statement.slice(prefix.length, statement.length - 1)
+    // A double product pasted into its consumer sits in the same expression as the sum it feeds,
+    // and a compiler that contracts within an expression (Clang's default on an FMA host) fuses
+    // the pair into one rounding where ECMA-262 rounds twice: `-2.2 + x * 0.1` came out a last
+    // bit off. Its own statement never offered the pair; the pin keeps it apart once pasted.
+    const product = operation.kind === 'compute' && operation.operator === '*' && held?.type === 'double'
+    ctx.deferredTexts.set(result.id, product ? `(gea::float64Product(${text}))` : `(${text})`)
   } catch (error) {
     if (isCppEmitBlockedError(error)) {
       if (operation.lineage !== null) error.lineage ??= operation.lineage
@@ -3046,6 +3106,8 @@ const isOrdinaryDenseKey = (ctx: EmitContext, value: IrValueId): boolean => {
   return false
 }
 
+const float32ComparisonOperators: ReadonlySet<string> = new Set(['<', '<=', '>', '>=', '===', '!==', '==', '!='])
+
 export const emitBody = (
   body: IrBody,
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
@@ -3313,6 +3375,7 @@ export const emitBody = (
     directCalleeAbis: directCalleeFacts.directCalleeAbis,
     directCallableValues: directCallableValuesOf(body, (callable) => captures.of(callable).kind === 'none'),
     integerWidenings: integerWideningsOf(body),
+    float32Widenings: float32WideningsOf(body),
     lazySplits: lazySplitsOf(body)
   }
   const { ctx: baseCtx, prepass } = createEmitContext(
@@ -3855,6 +3918,7 @@ export const emitBody = (
           for (const operation of hoists.into.get(partBlock) ?? []) emitOperation(partCtx, partLines, operation)
         },
         emitBlockTail: (partCtx, partLines, partBlock, partLabels) => {
+          emitGemvEntries(partCtx, partLines, partBlock, partLabels)
           emitDenseSetup(partCtx, partLines, partBlock)
           const partFill = partCtx.fillLoops.get(partBlock)
           if (!partFill) return false
@@ -3924,6 +3988,14 @@ export const emitBody = (
           lines.push(`${write.name} = ${pointer};`)
           continue
         }
+        // A `float` merge (the float32 census's) takes a widened `f32` input as
+        // the float it was: written through `double`, `v > 0 ? v : 0` paid a
+        // soft-float widening and narrowing per element on a single-precision FPU.
+        const narrowed = ctx.float32.values.has(write.merge) ? ctx.float32Widenings.get(write.value.value) : undefined
+        if (narrowed !== undefined) {
+          lines.push(`${write.name} = ${operandText(ctx, narrowed)};`)
+          continue
+        }
         const raw = operandText(ctx, write.value)
         const converted = alignedValueText(ctx, 'emit.ts:2111', write.value.representation, write.target, raw)
         if (converted === null) {
@@ -3944,11 +4016,12 @@ export const emitBody = (
       }
       // Last of all, so every value a window's condition names -- a hoisted read,
       // a merge -- is already assigned in this block.
+      emitGemvEntries(ctx, lines, blockId, labels)
       emitDenseSetup(ctx, lines, blockId)
       // A counted `push` loop's header does not branch: it appends (`emit-arrays.ts`).
       const fill = ctx.fillLoops.get(blockId)
       if (fill) emitFillLoop(ctx, lines, fill, requireBlockLabel(labels, fill.exit))
-      if (!fill || fill.kind === 'pcm')
+      if (!fill || fill.kind !== 'append')
         emitTerminator(ctx, lines, labels, isSingleBlock, block.terminator, layout.nextLabel.get(blockId) ?? null)
 
       const artifact: CppArtifact = {

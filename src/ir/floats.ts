@@ -1,7 +1,8 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
-import type { CallOperation, IrBody, IrOperand } from './model.js'
+import type { CallOperation, IrBody, IrOperand, IrResult } from './model.js'
 import { allOperationsOf } from './model.js'
 import { operandsOfIrOperation } from './queries.js'
+import { canonicalIndexLiteral } from '../representation/array-index.js'
 
 /**
  * Which `number` values one body may hold in a C++ `float`, and which of its
@@ -42,9 +43,14 @@ export interface Float32Narrowing {
 export const emptyFloat32Narrowing: Float32Narrowing = { values: new Set(), bindings: new Set(), arithmetic: new Set() }
 
 const roundedOperators: ReadonlySet<string> = new Set(['+', '-', '*', '/'])
+const int32ResultOperators: ReadonlySet<string> = new Set(['<<', '>>', '|', '&', '^'])
 
 const isNumberScalar = (operand: { readonly representation: { readonly kind: string; readonly domain?: string } }): boolean =>
   operand.representation.kind === 'scalar' && operand.representation.domain === 'number'
+
+/** A Number the program declared `f32`: its carrier is already a `float`. */
+const isFloat32Carrier = (operand: { readonly representation: { readonly kind: string; readonly floatWidth?: string } }): boolean =>
+  operand.representation.kind === 'scalar' && operand.representation.floatWidth === 'float32'
 
 /** A number literal that is its own float32 rounding: storing it in a `float` loses nothing. */
 const isFloat32Literal = (text: string): boolean => {
@@ -58,12 +64,31 @@ const isFloat32Literal = (text: string): boolean => {
  *   double its carrier spells.
  * @param excluded values another census already gave a storage of its own
  *   (the integer census's `long long`s).
+ * @param declared bindings annotated `f32`/`float32`
+ *   (`semantics/declared-integers.ts`). The annotation is the program
+ *   accepting single precision for them, as `int` accepts wrapping: a store
+ *   into one rounds to float32 whatever is written, a read of one is a float32
+ *   value, and `+ - * /` DERIVED from one -- every operand a float32 value,
+ *   at least one reached from a declared read -- computes in single precision
+ *   even where its result is not rounded straight away. That is the contract
+ *   that lets `zi = 2 * zr * zi + ci` run on a single-precision FPU without a
+ *   `Math.fround` around every operator. Undeclared values keep the exact
+ *   double-rounding rule above.
+ * @param int32Values values an `i32` annotation holds in an `int32_t`. In
+ *   arithmetic derived from a declared float32 they are float32 operands, as an
+ *   `int` is a `float` operand in C: `x0 + x * step` with `x: i32` and
+ *   `step: f32` is a single-precision multiply-add, where the exact rule would
+ *   leave it a double product because `x` is not provably below 2^24.
  */
+const integerElements: ReadonlySet<string> = new Set(['int8', 'uint8', 'uint8-clamped', 'int16', 'uint16', 'int32'])
+
 export const narrowableFloatsOf = (
   body: IrBody,
   admitsCell: (declaration: DeclarationId) => boolean,
   excluded: ReadonlySet<IrValueId>,
-  exactIntegers: ReadonlySet<IrValueId> = new Set<IrValueId>()
+  exactIntegers: ReadonlySet<IrValueId> = new Set<IrValueId>(),
+  declared: ReadonlySet<DeclarationId> = new Set<DeclarationId>(),
+  int32Values: ReadonlySet<IrValueId> = new Set<IrValueId>()
 ): Float32Narrowing => {
   const stringKeys = new Map<IrValueId, string>()
   const float32Constants = new Set<IrValueId>()
@@ -78,17 +103,15 @@ export const narrowableFloatsOf = (
   // `Math.fround` authenticated by its native protocol, as `numericIntrinsicsOf`
   // authenticates `Math.imul`: a user object named Math has no such protocol.
   const froundCallees = new Set<IrValueId>()
+  const absCallees = new Set<IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of block.operations) {
       if (operation.kind !== 'get') continue
       const receiver = operation.receiver.representation
-      if (
-        receiver.kind === 'native-handle' &&
-        receiver.native === null &&
-        receiver.protocol === 'Math' &&
-        stringKeys.get(operation.key.value) === 'fround'
-      )
-        froundCallees.add(operation.result.id)
+      if (receiver.kind !== 'native-handle' || receiver.native !== null || receiver.protocol !== 'Math') continue
+      const key = stringKeys.get(operation.key.value)
+      if (key === 'fround') froundCallees.add(operation.result.id)
+      else if (key === 'abs') absCallees.add(operation.result.id)
     }
   }
   const isFroundCall = (operation: CallOperation): boolean =>
@@ -98,6 +121,13 @@ export const narrowableFloatsOf = (
     operation.result !== null &&
     isNumberScalar(operation.result)
 
+  // An element key: a computed one, or a literal that is a canonical index
+  // (`view[0]` arrives as the string key "0"). Any other string names a
+  // property (`length`, `buffer`), not an element.
+  const isElementKey = (key: IrValueId): boolean => {
+    const text = stringKeys.get(key)
+    return text === undefined || canonicalIndexLiteral(text) !== null
+  }
   type Definition =
     | { readonly kind: 'source' }
     | { readonly kind: 'negate'; readonly operand: IrValueId }
@@ -105,6 +135,15 @@ export const narrowableFloatsOf = (
     | { readonly kind: 'phi'; readonly incoming: readonly IrValueId[] }
     | { readonly kind: 'cell'; readonly declaration: DeclarationId }
   const definitions = new Map<IrValueId, Definition>()
+  const declaredSources = new Set<IrValueId>()
+  // The Number view of an `i32` (`acc * k` reads `acc` through a widening
+  // convert) is the same int32 operand: `targets/cpp` converts the int32_t
+  // source to `float` directly (`integerWidenings`).
+  const int32Operands = new Set<IrValueId>(int32Values)
+  const optionalFloat32Reads = new Set<IrValueId>()
+  // Values whose carrier is already `float` (an `f32` parameter, field, return,
+  // or the Number view of one): exact float32 values the census need not prove.
+  const carriers = new Set<IrValueId>()
   const cellWrites = new Map<DeclarationId, IrValueId[]>()
   /** Values every use of which rounds to float32; struck by any other use. */
   const roundedUses = new Map<IrValueId, boolean>()
@@ -114,6 +153,76 @@ export const narrowableFloatsOf = (
 
   for (const block of body.blocks.values()) {
     for (const operation of allOperationsOf(block)) {
+      for (const operand of operandsOfIrOperation(operation) as readonly IrOperand[])
+        if (isFloat32Carrier(operand)) carriers.add(operand.value)
+      const produced = (operation as { readonly result?: IrResult | null }).result
+      if (produced && isFloat32Carrier(produced)) carriers.add(produced.id)
+      if (operation.kind === 'convert' && isNumberScalar(operation.result) && isFloat32Carrier(operation.source)) {
+        definitions.set(operation.result.id, { kind: 'source' })
+        declaredSources.add(operation.result.id)
+        continue
+      }
+      if (operation.kind === 'convert' && isNumberScalar(operation.result) && optionalFloat32Reads.has(operation.source.value)) {
+        definitions.set(operation.result.id, { kind: 'source' })
+        use(operation.source.value, false)
+        continue
+      }
+      if (operation.kind === 'convert' && isFloat32Carrier(operation.result) && isNumberScalar(operation.source)) {
+        use(operation.source.value, true)
+        continue
+      }
+      if (operation.kind === 'convert') {
+        const source = operation.source.representation
+        if (
+          isNumberScalar(operation.result) &&
+          source.kind === 'scalar' &&
+          source.domain === 'number' &&
+          (source.integerWidth === 'int32' || int32Values.has(operation.source.value))
+        )
+          int32Operands.add(operation.result.id)
+        // `acc[o]!`: the element read's presence assertion is the same value.
+        else if (isNumberScalar(operation.result) && int32Operands.has(operation.source.value)) int32Operands.add(operation.result.id)
+      }
+      // An element of an integer typed array is an integer no wider than an
+      // int32, the operand an `i32` is: `acc[o] * scale` over an
+      // `Int32Array` of sums and an `f32` scale is a single-precision product,
+      // as `int * float` is in C, rather than a double one.
+      if (
+        operation.kind === 'get' &&
+        operation.receiver.representation.kind === 'typed-array' &&
+        integerElements.has(operation.receiver.representation.element) &&
+        isElementKey(operation.key.value) &&
+        (isNumberScalar(operation.result) ||
+          (operation.result.representation.kind === 'optional' &&
+            isNumberScalar({ representation: operation.result.representation.payload })))
+      )
+        int32Operands.add(operation.result.id)
+      // `<<`, `>>`, `|`, `&` and `^` produce a ToInt32 result by definition
+      // (ECMA-262 6.1.6.1.9-.11, .17-.19): an int32 operand like an `i32`'s,
+      // so `v / (1 << e)` derived from an `f32` divides in single precision.
+      if (
+        operation.kind === 'compute' &&
+        operation.form === 'binary' &&
+        int32ResultOperators.has(operation.operator) &&
+        excluded.has(operation.result.id)
+      )
+        int32Operands.add(operation.result.id)
+      // `Math.abs` clears the sign and nothing else: a float32 operand gives a
+      // float32 result, exactly as unary `-` does (`Math.abs(zr - pr)` in a
+      // periodicity test stays in single precision).
+      if (
+        operation.kind === 'call' &&
+        absCallees.has(operation.callee.value) &&
+        operation.arguments.length === 1 &&
+        isNumberScalar(operation.arguments[0]!) &&
+        operation.result !== null &&
+        isNumberScalar(operation.result)
+      ) {
+        definitions.set(operation.result.id, { kind: 'negate', operand: operation.arguments[0]!.value })
+        use(operation.arguments[0]!.value, false)
+        use(operation.callee.value, false)
+        continue
+      }
       if (operation.kind === 'call' && isFroundCall(operation)) {
         definitions.set(operation.result!.id, { kind: 'source' })
         use(operation.arguments[0]!.value, true)
@@ -121,18 +230,25 @@ export const narrowableFloatsOf = (
         continue
       }
       if (operation.kind === 'set' && operation.receiver.representation.kind === 'typed-array') {
-        const keyText = stringKeys.get(operation.key.value)
         const elementStore =
-          operation.receiver.representation.element === 'float32' && keyText === undefined && isNumberScalar(operation.value)
+          operation.receiver.representation.element === 'float32' && isElementKey(operation.key.value) && isNumberScalar(operation.value)
         use(operation.value.value, elementStore)
         use(operation.receiver.value, false)
         use(operation.key.value, false)
         continue
       }
       if (operation.kind === 'get' && operation.receiver.representation.kind === 'typed-array') {
-        const keyText = stringKeys.get(operation.key.value)
-        if (operation.receiver.representation.element === 'float32' && keyText === undefined && isNumberScalar(operation.result))
-          definitions.set(operation.result.id, { kind: 'source' })
+        if (operation.receiver.representation.element === 'float32' && isElementKey(operation.key.value)) {
+          if (isNumberScalar(operation.result)) definitions.set(operation.result.id, { kind: 'source' })
+          // Under `noUncheckedIndexedAccess` the read is `T | undefined` and
+          // its `!` converts it: that Number is the element or NaN, a float32
+          // either way (`optionalFloat32Reads` below).
+          else if (
+            operation.result.representation.kind === 'optional' &&
+            isNumberScalar({ representation: operation.result.representation.payload })
+          )
+            optionalFloat32Reads.add(operation.result.id)
+        }
       } else if (operation.kind === 'compute' && isNumberScalar(operation.result)) {
         const operands = operation.operands
         if (operation.form === 'unary' && operation.operator === '-' && operands.length === 1 && isNumberScalar(operands[0]!))
@@ -147,16 +263,35 @@ export const narrowableFloatsOf = (
       } else if (operation.kind === 'phi' && isNumberScalar(operation.result)) {
         definitions.set(operation.result.id, { kind: 'phi', incoming: operation.incoming.map((incoming) => incoming.value.value) })
       } else if (operation.kind === 'binding-read' && isNumberScalar(operation.result)) {
-        definitions.set(operation.result.id, { kind: 'cell', declaration: operation.declaration })
+        // A declared cell this body cannot store as a `float` (a module
+        // global, a captured cell) still reads as a float32: the read rounds
+        // what the double holds, which is what the store would have.
+        if (declared.has(operation.declaration) && !admitsCell(operation.declaration))
+          (definitions.set(operation.result.id, { kind: 'source' }), declaredSources.add(operation.result.id))
+        else definitions.set(operation.result.id, { kind: 'cell', declaration: operation.declaration })
       } else if (operation.kind === 'binding-write') {
         const writes = cellWrites.get(operation.declaration) ?? []
         writes.push(operation.value.value)
         cellWrites.set(operation.declaration, writes)
         // A cell write is not a rounding: the cell is read back as a Number.
-        use(operation.value.value, false)
+        // A declared cell's is: the annotation rounds every store.
+        use(operation.value.value, declared.has(operation.declaration))
         continue
       }
       for (const operand of operandsOfIrOperation(operation) as readonly IrOperand[]) use(operand.value, false)
+    }
+  }
+
+  // A phi joining int32 operands is one (`let m: i32` raised to a maximum
+  // across branches): least fixpoint, so a loop-carried phi needs every
+  // incoming value to be one.
+  for (let growing = true; growing;) {
+    growing = false
+    for (const [value, definition] of definitions) {
+      if (definition.kind !== 'phi' || int32Operands.has(value)) continue
+      if (!definition.incoming.every((incoming) => int32Operands.has(incoming))) continue
+      int32Operands.add(value)
+      growing = true
     }
   }
 
@@ -166,14 +301,38 @@ export const narrowableFloatsOf = (
   const arithmetic = new Set<IrValueId>()
   const cells = new Set<DeclarationId>()
   for (const [declaration, writes] of cellWrites) if (admitsCell(declaration) && writes.length > 0) cells.add(declaration)
-  const exact = (value: IrValueId): boolean => values.has(value) || float32Constants.has(value) || exactIntegers.has(value)
+  for (const declaration of declared) if (admitsCell(declaration)) cells.add(declaration)
+  const exact = (value: IrValueId): boolean =>
+    values.has(value) || carriers.has(value) || float32Constants.has(value) || exactIntegers.has(value)
+  // Reached forward from a declared read, through the operations that keep a
+  // float32 a float32. Asked of the definitions alone: whether an operand is
+  // still a float32 value is `exact`'s question, settled by `strike`.
+  const derived = new Set<IrValueId>([...declaredSources, ...carriers])
+  for (const [value, definition] of definitions) if (definition.kind === 'cell' && declared.has(definition.declaration)) derived.add(value)
+  for (let growing = true; growing;) {
+    growing = false
+    for (const [value, definition] of definitions) {
+      if (derived.has(value)) continue
+      const operands =
+        definition.kind === 'negate'
+          ? [definition.operand]
+          : definition.kind === 'arithmetic'
+            ? definition.operands
+            : definition.kind === 'phi'
+              ? definition.incoming
+              : []
+      if (!operands.some((operand) => derived.has(operand))) continue
+      derived.add(value)
+      growing = true
+    }
+  }
   const strike = (): boolean => {
     let struck = false
     let changed = true
     while (changed) {
       changed = false
       for (const declaration of [...cells]) {
-        if ((cellWrites.get(declaration) ?? []).every(exact)) continue
+        if (declared.has(declaration) || (cellWrites.get(declaration) ?? []).every(exact)) continue
         cells.delete(declaration)
         changed = struck = true
       }
@@ -185,7 +344,9 @@ export const narrowableFloatsOf = (
             : definition.kind === 'negate'
               ? exact(definition.operand)
               : definition.kind === 'arithmetic'
-                ? definition.operands.every(exact) && roundedUses.get(value) === true
+                ? derived.has(value)
+                  ? definition.operands.every((operand) => exact(operand) || int32Operands.has(operand))
+                  : definition.operands.every(exact) && roundedUses.get(value) === true
                 : definition.kind === 'phi'
                   ? definition.incoming.every(exact)
                   : cells.has(definition.declaration)
@@ -203,7 +364,7 @@ export const narrowableFloatsOf = (
   // fixpoint from `fround` results and `Float32Array` reads.
   const ground = (): boolean => {
     const grounded = new Set<IrValueId>()
-    const groundedCells = new Set<DeclarationId>()
+    const groundedCells = new Set<DeclarationId>([...cells].filter((declaration) => declared.has(declaration)))
     let changed = true
     while (changed) {
       changed = false
@@ -235,6 +396,7 @@ export const narrowableFloatsOf = (
   }
   strike()
   while (ground() && strike());
+
   for (const value of values) if (definitions.get(value)?.kind === 'arithmetic') arithmetic.add(value)
   return { values, bindings: cells, arithmetic }
 }

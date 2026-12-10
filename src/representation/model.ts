@@ -365,7 +365,13 @@ export type Representation =
    * is byte-identical.
    */
   | { readonly kind: 'void'; readonly bottom?: true }
-  | { readonly kind: 'scalar'; readonly domain: ScalarDomain; readonly integerWidth?: 'int32' | 'int64' }
+  | {
+      readonly kind: 'scalar'
+      readonly domain: ScalarDomain
+      readonly integerWidth?: 'int32' | 'int64'
+      /** A Number the program declared `f32`: stored single precision, every store rounds. */
+      readonly floatWidth?: 'float32'
+    }
   | { readonly kind: 'string' }
   /**
    * A symbol: a value the language mints, compares only by identity, and uses
@@ -1164,7 +1170,7 @@ const buildRepresentationKey = (representation: Representation): string => {
     case 'undefined':
       return representation.kind
     case 'scalar':
-      return `scalar(${representation.domain}${representation.integerWidth === undefined ? '' : `,${representation.integerWidth}`})`
+      return `scalar(${representation.domain}${representation.integerWidth === undefined ? '' : `,${representation.integerWidth}`}${representation.floatWidth === undefined ? '' : `,${representation.floatWidth}`})`
     case 'class-ref':
       return `class-ref(${representation.declaration},${representation.ownership})`
     case 'native-handle':

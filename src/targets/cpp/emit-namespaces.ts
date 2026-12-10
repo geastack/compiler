@@ -1,5 +1,6 @@
 import type { DefineOwnPropertyOperation, IrBlockId, IrBody, IrOperand, IrResult, SetOperation } from '../../ir/model.js'
 import type { Representation } from '../../representation/model.js'
+import type { IrValueId } from '../../identity/ids.js'
 import { createCppEmitBlockedError, operandText, type EmitContext } from './emit-context.js'
 
 /**
@@ -26,8 +27,14 @@ export const mergeWritesOf = (
   ctx: EmitContext,
   body: IrBody,
   mint: (result: IrResult) => string
-): ReadonlyMap<IrBlockId, readonly { readonly name: string; readonly value: IrOperand; readonly target: Representation }[]> => {
-  const writes = new Map<IrBlockId, { readonly name: string; readonly value: IrOperand; readonly target: Representation }[]>()
+): ReadonlyMap<
+  IrBlockId,
+  readonly { readonly name: string; readonly value: IrOperand; readonly target: Representation; readonly merge: IrValueId }[]
+> => {
+  const writes = new Map<
+    IrBlockId,
+    { readonly name: string; readonly value: IrOperand; readonly target: Representation; readonly merge: IrValueId }[]
+  >()
   for (const blockId of body.blockOrder) {
     for (const operation of body.blocks.get(blockId)?.operations ?? []) {
       if (operation.kind !== 'phi') continue
@@ -39,7 +46,7 @@ export const mergeWritesOf = (
       for (const incoming of operation.incoming) {
         writes.set(incoming.block, [
           ...(writes.get(incoming.block) ?? []),
-          { name, value: incoming.value, target: operation.result.representation }
+          { name, value: incoming.value, target: operation.result.representation, merge: operation.result.id }
         ])
       }
     }

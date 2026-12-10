@@ -786,6 +786,19 @@ export const structuralRecordViewPlan = (
   members?: FamilyMemberKeys
 ): RecordViewPlan | null => {
   if (standInRefuses(source, target)) return null
+  // A record's own handle under its plain native-ref spelling is the same
+  // native object (`ownedRecordMaterializationPlan`'s identity): a store
+  // field `Card[]` filled by `items.map(() => ({ ... }))` holds the literal's
+  // record when the two unify, and a live view of a record over itself had no
+  // cell owner, so the first template subscription to an element threw.
+  if (
+    source.kind === 'record' &&
+    target.kind === 'native-record-ref' &&
+    target.native === null &&
+    source.shapeId === target.shapeId &&
+    source.ownership === target.ownership
+  )
+    return { kind: 'owned', plan: { kind: 'identity', target } }
   if (source.kind === 'record' && target.kind === 'tagged-union') {
     const plan = ownedRecordMaterializationPlan(source, target, layouts)
     if (plan !== null) return { kind: 'owned', plan }

@@ -1216,11 +1216,13 @@ export const cppTypeOf = (representation: Representation, ownership: Ownership |
     case 'void':
       throw new Error('void is not a value carrier and has no physical C++ type')
     case 'scalar':
-      return representation.integerWidth === 'int64'
-        ? 'long long'
-        : representation.integerWidth === 'int32'
-          ? 'int32_t'
-          : cppScalarType(representation.domain)
+      return representation.floatWidth === 'float32'
+        ? 'float'
+        : representation.integerWidth === 'int64'
+          ? 'long long'
+          : representation.integerWidth === 'int32'
+            ? 'int32_t'
+            : cppScalarType(representation.domain)
     case 'string':
       return 'std::string'
     case 'symbol':

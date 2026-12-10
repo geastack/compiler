@@ -155,7 +155,9 @@ export const provenResultTruthiness = (
           ? new Set<string>()
           : ['void', 'unknown', 'any'].includes(shape.primitive)
             ? null
-            : new Set([shape.primitive === 'int32' || shape.primitive === 'int64' ? 'number' : shape.primitive])
+            : new Set([
+                shape.primitive === 'int32' || shape.primitive === 'int64' || shape.primitive === 'float32' ? 'number' : shape.primitive
+              ])
     else if (shape?.kind === 'literal') tags = new Set([shape.primitive])
     else if (shape?.kind === 'unique-symbol') tags = new Set(['symbol'])
     // Only shapes no primitive can satisfy: TypeScript's object and class

@@ -233,7 +233,17 @@ export interface DenseRegion {
  * one of those is the counter plus a number the preheader can add up and
  * check like any other base.
  */
-export type DenseOffset = { readonly terms: readonly { readonly operand: IrOperand; readonly negated: boolean }[] } | null
+export type DenseOffset = {
+  readonly terms: readonly { readonly operand: IrOperand; readonly negated: boolean }[]
+  /**
+   * A positive integer literal the counter is multiplied by, absent for 1.
+   * `col[d + x * 9]` gathers an im2col window and `img[(y * w + x) * 4 + c]`
+   * walks one channel of a packed pixel buffer: the counter's reach is still a
+   * straight line, just a steeper one, so the preheader checks it the same way
+   * with the slope folded in (`gea::denseScaledIndexWindow`).
+   */
+  readonly scale?: number
+} | null
 
 export type DenseReference =
   | {
@@ -633,12 +643,16 @@ export const denseLoopsOf = (
   // itself: invariant, but defined in the loop, so every offset Bloom's
   // stencil adds to its counter (`c + up`) looked like an unbounded index.
   // The preheader names what the phi always holds.
+  // A literal is the same value wherever it is written: `x < 28` puts the
+  // constant in the loop's own header, and taking that for loop-defined left
+  // every fixed-size loop -- a 28-pixel row, a 3x3 kernel -- without a window.
   const invariantOperand = (operand: IrOperand, blocks: ReadonlySet<IrBlockId>): IrOperand | null => {
     const seen = new Set<IrValueId>()
     let current = operand
     while (!definedOutside(current.value, blocks)) {
       if (seen.has(current.value)) return null
       seen.add(current.value)
+      if (operationOf.get(current.value)?.kind === 'constant') return current
       const phi = operationOf.get(current.value)
       if (phi?.kind !== 'phi') return null
       const sources = phi.incoming.map((incoming) => incoming.value).filter((value) => !seen.has(value.value))
@@ -920,7 +934,7 @@ const foldedWindowsOf = (
         if (operand === null) return null
         terms.push({ operand, negated: term.negated })
       }
-      bases.push({ terms })
+      bases.push(base.scale === undefined ? { terms } : { terms, scale: base.scale })
     }
     const reference = candidate.reference
     let placed: { readonly reference: DenseReference; readonly rows: boolean } | null = null
@@ -1083,7 +1097,7 @@ const loopWindowsOf = (
   if (test.operator !== '<' && test.operator !== '<=') return null
   const [left, right] = test.operands
   if (!left || !right) return null
-  const counter = context.readsCell.get(left.value)
+  const counter = cellReadThroughWidening(left, context)
   if (counter === undefined) return null
   const invariantBound = context.invariantOperand(right, loop.blocks)
   // A bound read from a cell this body never writes -- a closure capture, a
@@ -1432,7 +1446,8 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
         const same = (known: DenseOffset): boolean =>
           known === null || base === null
             ? known === base
-            : known.terms.length === base.terms.length &&
+            : known.scale === base.scale &&
+              known.terms.length === base.terms.length &&
               known.terms.every(
                 (term, at) => term.operand.value === base.terms[at]?.operand.value && term.negated === base.terms[at]?.negated
               )
@@ -1592,6 +1607,30 @@ const remainderBehind = (
 }
 
 /**
+ * The cell a value reads, seeing through a widening of the read: an `i32`
+ * counter compared with a Number literal (`x < 28`) or scaled by one
+ * (`x * 9`) reaches the operation as a Number view of the counter's read, and
+ * that view holds the counter's own value.
+ */
+const cellReadThroughWidening = (
+  operand: IrOperand,
+  context: Pick<WindowContext, 'readsCell' | 'operationOf'>
+): DeclarationId | undefined => {
+  const direct = context.readsCell.get(operand.value)
+  if (direct !== undefined) return direct
+  const widened = context.operationOf.get(operand.value)
+  if (
+    widened?.kind !== 'convert' ||
+    widened.source.representation.kind !== 'scalar' ||
+    widened.source.representation.domain !== 'number' ||
+    operand.representation.kind !== 'scalar' ||
+    operand.representation.domain !== 'number'
+  )
+    return undefined
+  return context.readsCell.get(widened.source.value)
+}
+
+/**
  * The loop-invariant addend an index carries, `null` for the bare counter, and
  * `undefined` for an index this cannot bound.
  */
@@ -1600,10 +1639,22 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
   const parallel = parallelCounterBaseOf(key, context, blocks)
   if (parallel !== undefined) return { terms: [{ operand: parallel, negated: false }] }
   const terms: { readonly operand: IrOperand; readonly negated: boolean }[] = []
-  // Exactly one positive counter leaf; every other leaf invariant. Depth is
-  // bounded by the expression the program wrote, a handful of terms.
+  let scale: number | undefined
+  // A positive whole literal small enough that no reachable index it scales
+  // leaves the int64 arithmetic the preheader checks in.
+  const slopeOf = (operand: IrOperand): number | undefined => {
+    const constant = context.operationOf.get(operand.value)
+    if (constant?.kind !== 'constant' || constant.literal !== 'number' || !/^[0-9]+$/.test(constant.text)) return undefined
+    const value = Number(constant.text)
+    return value >= 1 && value <= 65536 ? value : undefined
+  }
+  // Exactly one positive counter leaf, possibly times a literal slope; every
+  // other leaf invariant. Depth is bounded by the expression the program
+  // wrote, a handful of terms.
   const walk = (operand: IrOperand, negated: boolean, depth: number): number | undefined => {
-    if (context.readsCell.get(operand.value) === context.counter) return negated ? undefined : 1
+    // Through the widening an int32 counter takes into a Number sum
+    // (`acc[2 * n + o]` with `o: i32`): the same value.
+    if (cellReadThroughWidening(operand, context) === context.counter) return negated ? undefined : 1
     const invariant = context.invariantOperand(operand, blocks)
     if (invariant !== null) {
       terms.push({ operand: invariant, negated })
@@ -1611,6 +1662,15 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
     }
     const compute = context.operationOf.get(operand.value)
     if (depth > 4 || compute?.kind !== 'compute' || compute.form !== 'binary') return undefined
+    if (compute.operator === '*' && !negated && scale === undefined) {
+      const [left, right] = compute.operands
+      if (!left || !right) return undefined
+      const counted = (side: IrOperand): boolean => cellReadThroughWidening(side, context) === context.counter
+      const slope = counted(left) ? slopeOf(right) : counted(right) ? slopeOf(left) : undefined
+      if (slope === undefined) return undefined
+      scale = slope
+      return 1
+    }
     if (compute.operator !== '+' && compute.operator !== '-') return undefined
     const [left, right] = compute.operands
     if (!left || !right) return undefined
@@ -1619,7 +1679,8 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
     const more = walk(right, compute.operator === '-' ? !negated : negated, depth + 1)
     return more === undefined ? undefined : counted + more
   }
-  return walk(key, false, 0) === 1 ? { terms } : undefined
+  if (walk(key, false, 0) !== 1) return undefined
+  return scale === undefined || scale === 1 ? { terms } : { terms, scale }
 }
 
 /** Two counters advanced together by one differ by their initial offset.
