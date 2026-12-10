@@ -213,6 +213,7 @@ class-instance-equals-itself-held-in-an-empty-object-arm.runtime.ts.cpp 391437d1
 class-instance-into-any-document-reads-prototype-getter.runtime.ts.cpp 151eb85da111
 class-instance-into-data-record-parameter-keeps-identity.ts.cpp 798fd0ab018d
 class-instance-literal-reads-through-prototype-hooks.runtime.ts.cpp 8624bfe2841c
+class-instance-pasted-into-to-number-and-template.runtime.ts.cpp 8cbec2a4ed51
 class-instance-returned-as-document-keeps-identity.runtime.ts.cpp c2acb3c8b7ac
 class-instance-viewed-as-interface-keeps-identity.ts.cpp 40e7b19d54a9
 class-name-length-and-absent-default.runtime.js.cpp f3072b00ac29
