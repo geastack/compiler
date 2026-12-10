@@ -16522,9 +16522,10 @@ struct FlatPositionIndex {
     while (slots_[slot] != kEmpty) slot = (slot + 1) & mask;
     slots_[slot] = static_cast<std::uint32_t>(position);
   }
-  /** Indexes positions [0, count). */
+  /** Indexes positions [from, to). */
   template <typename KeyAt>
-  void rebuild(std::size_t count, KeyAt&& keyAt) {
+  void rebuild(std::size_t from, std::size_t to, KeyAt&& keyAt) {
+    const std::size_t count = to - from;
     std::size_t size = 16;
     unsigned shift = 60;
     while (size < count * 2) {
@@ -16534,27 +16535,23 @@ struct FlatPositionIndex {
     slots_.assign(size, kEmpty);
     shift_ = shift;
     count_ = count;
-    for (std::size_t position = 0; position < count; ++position) place(position, keyAt);
+    for (std::size_t position = from; position < to; ++position) place(position, keyAt);
   }
-  /** `position` was just appended (positions below it are indexed). */
+  /** `position` was just appended (the `count_` positions below it are indexed). */
   template <typename KeyAt>
   void append(std::size_t position, KeyAt&& keyAt) {
     if ((count_ + 1) * 2 > slots_.size()) {
-      rebuild(position + 1, keyAt);
+      rebuild(position - count_, position + 1, keyAt);
       return;
     }
     place(position, keyAt);
     ++count_;
   }
-  /**
-   * Drops `key` (at `position`) while the storage is still unshifted, then
-   * renumbers every later position down one, as the erase about to happen
-   * will shift them. Backward-shift deletion keeps probe runs unbroken.
-   */
+  /** Drops `key`, every other position staying put. Backward-shift deletion keeps probe runs unbroken. */
   template <typename K, typename KeyAt>
-  void erase(const K& key, std::size_t position, KeyAt&& keyAt) {
+  bool drop(const K& key, KeyAt&& keyAt) {
     std::size_t hole = slotOf(key, keyAt);
-    if (hole == npos) return;
+    if (hole == npos) return false;
     const std::size_t mask = slots_.size() - 1;
     slots_[hole] = kEmpty;
     --count_;
@@ -16568,11 +16565,21 @@ struct FlatPositionIndex {
         hole = next;
       }
     }
+    return true;
+  }
+  /**
+   * Drops `key` (at `position`) while the storage is still unshifted, then
+   * renumbers the later positions, up to `end`, down one, as the erase about
+   * to happen will shift them.
+   */
+  template <typename K, typename KeyAt>
+  void erase(const K& key, std::size_t position, std::size_t end, KeyAt&& keyAt) {
+    if (!drop(key, keyAt)) return;
     // Few later positions (a worklist popping its newest member: none) are
     // found by key; many are cheaper to renumber in one pass over the table.
-    const std::size_t later = count_ - position;
+    const std::size_t later = end - 1 - position;
     if (later * 4 < slots_.size()) {
-      for (std::size_t at = position + 1; at <= count_; ++at) slots_[slotOf(keyAt(at), keyAt)] = static_cast<std::uint32_t>(at - 1);
+      for (std::size_t at = position + 1; at < end; ++at) slots_[slotOf(keyAt(at), keyAt)] = static_cast<std::uint32_t>(at - 1);
       return;
     }
     for (std::uint32_t& slot : slots_)
@@ -16725,12 +16732,33 @@ class Map {
     }
     const std::size_t index = positionOf(key);
     if (index == notFound) return false;
+    if (index == head_ && entries_.size() >= frontDeleteFrom) {
+      // The oldest entry leaves its slot behind rather than shifting every
+      // later entry down one: a queue drained from the front, or a cache
+      // evicting its oldest key, paid that shift on every delete. The slot
+      // gives up what it holds now, as an erase would, and the dead slots are
+      // dropped together once they are half the storage.
+      if constexpr (indexable) {
+        if (!index_.empty()) index_.drop(entries_[index].first, [this](std::size_t at) -> const K& { return entries_[at].first; });
+      }
+      if constexpr (directable) {
+        std::uint32_t slot = 0;
+        if (directOk_ && directSlotOf(entries_[index].first, slot)) direct_[slot] = 0;
+      }
+      [[maybe_unused]] const std::pair<K, V> released = std::move(entries_[index]);
+      if (++head_ * 2 >= entries_.size()) dropDeadHead();
+      return true;
+    }
     if constexpr (indexable) {
-      if (!index_.empty()) index_.erase(entries_[index].first, index, [this](std::size_t at) -> const K& { return entries_[at].first; });
+      if (!index_.empty()) index_.erase(entries_[index].first, index, entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
     entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(index));
     serials_.erase(serials_.begin() + static_cast<std::ptrdiff_t>(index));
     indexRemoved(index);
+    // A delete after the head shrinks the live entries too, so it also drops
+    // the dead slots once they are half the storage; otherwise they could
+    // outnumber the live entries until the next front delete.
+    if (head_ != 0 && head_ * 2 >= entries_.size()) dropDeadHead();
     return true;
   }
 
@@ -16741,6 +16769,7 @@ class Map {
     }
     entries_.clear();
     serials_.clear();
+    head_ = 0;
     if constexpr (indexable) index_.clear();
     if constexpr (directable) {
       direct_.clear();
@@ -16754,8 +16783,9 @@ class Map {
    *
    * The specification's entry List never shrinks: `delete` leaves an EMPTY
    * slot in place, so an iterator's index still names the next entry after a
-   * deletion. This storage erases instead, and a walk by position then skips
-   * the entry that slid into the erased slot -- a
+   * deletion. This storage erases instead (the oldest entry's slot is erased
+   * later, with the other dead slots before `head_`), and a walk by position
+   * then skips the entry that slid into the erased slot -- a
    * `for (const key of map.keys()) { map.delete(key); ... }` loop deleted
    * every other key. Each entry carries the serial of its insertion, strictly
    * increasing in storage order, so "the entry after the last one yielded" is
@@ -16764,7 +16794,9 @@ class Map {
    */
   const std::pair<K, V>* entryAfter(std::uint64_t& serial) const {
     if (view_) [[unlikely]] return view_->entryAfter(serial);
-    const auto next = std::upper_bound(serials_.begin(), serials_.end(), serial);
+    // From the head: a dead slot keeps its serial, so a fresh cursor would
+    // land on it.
+    const auto next = std::upper_bound(serials_.begin() + static_cast<std::ptrdiff_t>(head_), serials_.end(), serial);
     if (next == serials_.end()) return nullptr;
     serial = *next;
     return &entries_[static_cast<std::size_t>(next - serials_.begin())];
@@ -16772,12 +16804,12 @@ class Map {
   /** `double`, not `size_t`: `Map.prototype.size` is a JS number, and `cppScalarType`'s `'number'` domain is `double`. */
   double size() const {
     if (view_) [[unlikely]] return view_->size();
-    return static_cast<double>(entries_.size());
+    return static_cast<double>(entries_.size() - head_);
   }
 
-  const std::vector<std::pair<K, V>>& entries() const {
+  std::span<const std::pair<K, V>> entries() const {
     if (view_) [[unlikely]] return view_->entries();
-    return entries_;
+    return std::span<const std::pair<K, V>>(entries_).subspan(head_);
   }
 
  private:
@@ -16831,6 +16863,13 @@ class Map {
     }
   }
   static constexpr std::size_t indexFrom = 8;
+  /**
+   * The storage size from which a front delete leaves a dead slot. The dead
+   * slots let the storage grow to twice the live entries before they are
+   * dropped, and below this size shifting the few later entries costs less
+   * than that heap.
+   */
+  static constexpr std::size_t frontDeleteFrom = 32;
   static constexpr std::size_t notFound = static_cast<std::size_t>(-1);
   using Index = std::conditional_t<indexable, detail::FlatPositionIndex, detail::NoMapIndex>;
 
@@ -16847,7 +16886,9 @@ class Map {
     if constexpr (indexable) {
       if (!index_.empty()) return index_.find(key, [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
-    for (std::size_t index = 0; index < entries_.size(); ++index) {
+    // From the head: a dead slot still holds its key when the key type has
+    // nothing to give up (a moved-from Number is that Number).
+    for (std::size_t index = head_; index < entries_.size(); ++index) {
       if (sameValueZero(entries_[index].first, key)) return index;
     }
     return notFound;
@@ -16855,8 +16896,8 @@ class Map {
   void rebuildIndex() {
     if constexpr (indexable) {
       index_.clear();
-      if (entries_.size() < indexFrom) return;
-      index_.rebuild(entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
+      if (entries_.size() - head_ < indexFrom) return;
+      index_.rebuild(head_, entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
   }
   void indexAppended() {
@@ -16864,7 +16905,9 @@ class Map {
       if (directOk_) {
         std::uint32_t slot = 0;
         const std::size_t count = entries_.size();
-        if (directSlotOf(entries_.back().first, slot) && slot < directSlotLimit && slot < 64 + 16 * count) {
+        // The bound counts live entries: dead slots before `head_` would let
+        // the table grow past its constant factor.
+        if (directSlotOf(entries_.back().first, slot) && slot < directSlotLimit && slot < 64 + 16 * (count - head_)) {
           if (slot >= direct_.size()) direct_.resize(static_cast<std::size_t>(slot) + 1, 0);
           direct_[slot] = static_cast<std::uint32_t>(count);
           return;
@@ -16893,7 +16936,7 @@ class Map {
       if (directOk_) {
         // Erasing shifted every later entry down one position: renumber.
         std::fill(direct_.begin(), direct_.end(), 0u);
-        for (std::size_t index = 0; index < entries_.size(); ++index) {
+        for (std::size_t index = head_; index < entries_.size(); ++index) {
           std::uint32_t slot = 0;
           directSlotOf(entries_[index].first, slot);
           direct_[slot] = static_cast<std::uint32_t>(index + 1);
@@ -16903,9 +16946,28 @@ class Map {
     }
     (void)from;
   }
+  /** Drops the dead slots before `head_` in one shift, renumbering the position caches once for all of them. */
+  void dropDeadHead() {
+    entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(head_));
+    serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    head_ = 0;
+    if constexpr (directable) {
+      if (directOk_) {
+        for (std::size_t index = 0; index < entries_.size(); ++index) {
+          std::uint32_t slot = 0;
+          directSlotOf(entries_[index].first, slot);
+          direct_[slot] = static_cast<std::uint32_t>(index + 1);
+        }
+        return;
+      }
+    }
+    rebuildIndex();
+  }
 
   std::vector<std::pair<K, V>> entries_;
   std::vector<std::uint64_t> serials_;
+  /** Storage positions before this one are dead slots the oldest entries left (`remove`). */
+  std::size_t head_ = 0;
   std::uint64_t nextSerial_ = 1;
   std::shared_ptr<const detail::MapViewSource<K, V>> view_;
   Index index_;
@@ -17077,12 +17139,23 @@ class Set {
     }
     const std::size_t index = positionOf(key);
     if (index == notFound) return false;
+    if (index == head_ && items_.size() >= frontDeleteFrom) {
+      // `Map::remove`'s front delete, for the same reason.
+      if constexpr (indexable) {
+        if (!index_.empty()) index_.drop(items_[index], [this](std::size_t at) -> const K& { return items_[at]; });
+      }
+      [[maybe_unused]] const K released = std::move(items_[index]);
+      if (++head_ * 2 >= items_.size()) dropDeadHead();
+      return true;
+    }
     if constexpr (indexable) {
       // Renumbers the later members too, which the erase below shifts down one.
-      if (!index_.empty()) index_.erase(items_[index], index, [this](std::size_t at) -> const K& { return items_[at]; });
+      if (!index_.empty()) index_.erase(items_[index], index, items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
     }
     items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(index));
     serials_.erase(serials_.begin() + static_cast<std::ptrdiff_t>(index));
+    // As `Map::remove` does after a delete after the head.
+    if (head_ != 0 && head_ * 2 >= items_.size()) dropDeadHead();
     return true;
   }
 
@@ -17093,22 +17166,23 @@ class Set {
     }
     items_.clear();
     serials_.clear();
+    head_ = 0;
     if constexpr (indexable) index_.clear();
   }
   double size() const {
     if (view_) [[unlikely]] return view_->size();
-    return static_cast<double>(items_.size());
+    return static_cast<double>(items_.size() - head_);
   }
 
-  const std::vector<K>& items() const {
+  std::span<const K> items() const {
     if (view_) [[unlikely]] return view_->items();
-    return items_;
+    return std::span<const K>(items_).subspan(head_);
   }
 
   /** `Map::entryAfter`'s twin for the Set Iterator (ECMA-262 24.2.5.1), for the same reason. */
   const K* itemAfter(std::uint64_t& serial) const {
     if (view_) [[unlikely]] return view_->itemAfter(serial);
-    const auto next = std::upper_bound(serials_.begin(), serials_.end(), serial);
+    const auto next = std::upper_bound(serials_.begin() + static_cast<std::ptrdiff_t>(head_), serials_.end(), serial);
     if (next == serials_.end()) return nullptr;
     serial = *next;
     return &items_[static_cast<std::size_t>(next - serials_.begin())];
@@ -17122,6 +17196,8 @@ class Set {
 
   static constexpr bool indexable = detail::MapKeyIndexable<K>::value;
   static constexpr std::size_t indexFrom = 8;
+  /** `Map::frontDeleteFrom`'s twin. */
+  static constexpr std::size_t frontDeleteFrom = 32;
   static constexpr std::size_t notFound = static_cast<std::size_t>(-1);
   using Index = std::conditional_t<indexable, detail::FlatPositionIndex, detail::NoMapIndex>;
 
@@ -17129,7 +17205,8 @@ class Set {
     if constexpr (indexable) {
       if (!index_.empty()) return index_.find(key, [this](std::size_t at) -> const K& { return items_[at]; });
     }
-    for (std::size_t index = 0; index < items_.size(); ++index) {
+    // From the head, as `Map::positionOf` scans.
+    for (std::size_t index = head_; index < items_.size(); ++index) {
       if (sameValueZero(items_[index], key)) return index;
     }
     return notFound;
@@ -17137,13 +17214,21 @@ class Set {
   void rebuildIndex() {
     if constexpr (indexable) {
       index_.clear();
-      if (items_.size() < indexFrom) return;
-      index_.rebuild(items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
+      if (items_.size() - head_ < indexFrom) return;
+      index_.rebuild(head_, items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
     }
+  }
+  void dropDeadHead() {
+    items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(head_));
+    serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    head_ = 0;
+    rebuildIndex();
   }
 
   std::vector<K> items_;
   std::vector<std::uint64_t> serials_;
+  /** `Map::head_`'s twin. */
+  std::size_t head_ = 0;
   std::uint64_t nextSerial_ = 1;
   std::shared_ptr<const detail::SetViewSource<K>> view_;
   Index index_;

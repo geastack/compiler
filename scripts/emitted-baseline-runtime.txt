@@ -829,6 +829,7 @@ loop-invariant-ref-argument.ts.cpp 13b32e0863b3
 loop-move-single-use.ts.cpp 4128284ffa12
 loop-reads-a-settled-field-once.runtime.ts.cpp 7c872d65b0d4
 loop-view-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp 8cc29c1f809f
+map-and-set-drained-from-the-front-keep-order-and-lookups.runtime.ts.cpp 3f9aac370865
 map-callback-any-tuple-rebuilt-into-a-stated-position.runtime.ts.cpp 68948f3d9073
 map-entries-into-iterable-iterator-frame-field.runtime.ts.cpp 8ded9ea959e3
 map-entry-step-value-beside-a-byte-chunk-iterator-result.runtime.ts.cpp de022971433b
@@ -1158,7 +1159,7 @@ plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5
 populated-record-late-fields.js.cpp 2a67d2df0367
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 4f4f1828ba2d
+printer-drift.txt a2b04a34a856
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
