@@ -861,6 +861,7 @@ loop-invariant-ref-argument.ts.cpp 13b32e0863b3
 loop-move-single-use.ts.cpp 4128284ffa12
 loop-reads-a-settled-field-once.runtime.ts.cpp 7c872d65b0d4
 loop-view-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp e6c44bdb59c6
+map-and-set-drained-from-the-front-keep-order-and-lookups.runtime.ts.cpp 3f9aac370865
 map-callback-any-tuple-rebuilt-into-a-stated-position.runtime.ts.cpp 68948f3d9073
 map-entries-into-iterable-iterator-frame-field.runtime.ts.cpp 92328a340d4a
 map-entry-step-value-beside-a-byte-chunk-iterator-result.runtime.ts.cpp de022971433b
