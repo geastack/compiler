@@ -88,6 +88,7 @@ async-fused-await-ordering.runtime.ts.cpp 184bba90cbf7
 async-generator-awaits-timer-between-yields.runtime.ts.cpp c4060edce32a
 async-generator-queued-requests-settle-in-order.runtime.ts.cpp e195706c6d70
 async-generator-return-through-suspending-finally.runtime.ts.cpp 435c6b120051
+async-generator-valueless-return-fills-an-optional-completion.runtime.ts.cpp 6d592689f7c1
 async-integer-result.ts.cpp 64bf260d786b
 async-method-into-promiselike-slot.runtime.ts.cpp 2b43ac4a7d85
 async-return-promise-undefined-into-void.ts.cpp 2bfedc5d2cae
@@ -539,6 +540,7 @@ generator-resume-value.ts.cpp 9740d5a5b341
 generator-return-runs-finally.ts.cpp d381bee3ffd7
 generator-throw-caught.ts.cpp 8644126a3c98
 generator-throws-before-first-yield.ts.cpp 03a1dc572b9b
+generator-valueless-return-fills-an-optional-completion.runtime.ts.cpp 7df2338d6384
 generator-valueless-yield-read.ts.cpp b90d9416a303
 generator-with-default-parameter-keeps-its-cells.runtime.ts.cpp a618685efeb9
 generator-with-nested-loop-yields-pushes-every-anchored-range.runtime.ts.cpp b60e3e3ae1f5
@@ -1158,7 +1160,7 @@ plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5
 populated-record-late-fields.js.cpp 2a67d2df0367
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 4f4f1828ba2d
+printer-drift.txt 28b4147d09f1
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107

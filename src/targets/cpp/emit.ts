@@ -2353,7 +2353,9 @@ const emitTerminator = (
       // that throws AT THE CALL rather than on the first `next()`. The
       // unreachable `co_return` after the throw is what keeps the frame a
       // coroutine, so the throw surfaces where the language says it does.
-      if (ctx.generatorBody) lines.push('co_return;')
+      // It is a valueless return, spelled as one: a non-void completion
+      // channel takes no bare `co_return;`.
+      if (ctx.generatorBody) emitReturn(ctx, lines, { kind: 'return', lineage: terminator.lineage, value: null })
       return
     case 'switch':
       throw createCppEmitBlockedError(
