@@ -4579,6 +4579,8 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
   // the narrowing claimed refuses by name instead of reinterpreting bytes.
   // That is what makes reading an object out of a box safe here at all: the
   // tag alone says only "some object".
+  if (target.kind === 'scalar' && target.floatWidth === 'float32')
+    return `static_cast<float>(gea::detail::unboxValue<double>(${text}, gea::Value::Tag::Number, ${cppStringLiteral(assertionSite(target))}))`
   if (target.kind === 'scalar' && target.integerWidth !== undefined) {
     const numeric = `gea::detail::unboxValue<double>(${text}, gea::Value::Tag::Number, ${cppStringLiteral(assertionSite(target))})`
     return `gea::toDeclaredInteger<${cppTypeOf(target)}>(${numeric})`

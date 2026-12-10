@@ -4,7 +4,7 @@ import type { NativeHostFunctionDeclaration } from '../plugins/model.js'
 import { inspectNativeFunctionSignature, type InspectedNativeSignature, type NativeSignatureType } from '../native-signatures.js'
 import type { IdentityTable } from './normalize/identities.js'
 import { hasExactHostDeclaration } from './host-declaration-provenance.js'
-import { declaredIntegerWidthOf } from './declared-integers.js'
+import { declaredIntegerWidthOf, isDeclaredFloat32 } from './declared-integers.js'
 
 export interface NativeFunctionSignatureCensus {
   readonly callbackParameters: ReadonlyMap<
@@ -23,6 +23,7 @@ const acceptsNativeScalar = (checker: ts.TypeChecker, declared: ts.Type, native:
     const bits = integerWidth === 'int64' ? 64 : 32
     return native.kind === 'integer' && native.bits - (native.signed ? 1 : 0) <= bits - 1
   }
+  if (isDeclaredFloat32(declared)) return native.kind === 'floating'
   if (native.kind === 'integer' || native.kind === 'floating') return (declared.flags & ts.TypeFlags.Number) !== 0
   if (native.kind === 'boolean') return (declared.flags & ts.TypeFlags.Boolean) !== 0
   if (native.kind === 'void') return (declared.flags & ts.TypeFlags.Void) !== 0

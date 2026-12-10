@@ -2,7 +2,7 @@
 //! expect: viewed=6,7,dyn=7
 //! expect: keys=value,label
 //! expect: table=4,9,b
-//! emitted-has: gea::record::writeLiveField
+//! emitted-lacks: gea::record::writeLiveField
 // A record type that some dynamic writer may store a view into is a
 // program-wide view target: three's uniform `{ value }` records are, because
 // a fully reflected uniforms table can be assigned from untyped code. A store
@@ -11,6 +11,11 @@
 // is no view target does, instead of the string-keyed own-field protocol.
 // Both answers must stay the language's: the plain records, a viewed record
 // written through its view, and the original the view reads.
+//
+// The untyped writer's records have `Uniform`'s own shape, so they convert to
+// it by identity (`conversion/record-view.ts`) and no view is ever stored:
+// `Uniform` is no view target at all now, and every store is the plain member
+// store this fixture was written to reach -- hence `emitted-lacks`.
 
 interface Uniform {
   value: number

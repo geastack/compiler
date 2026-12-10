@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import { declaredIntegerWidthOf } from '../declared-integers.js'
+import { declaredIntegerWidthOf, isDeclaredFloat32 } from '../declared-integers.js'
 import { isAmbientDeclaration } from '../ambient.js'
 import { transparentClassAliasDeclarationTarget, transparentConstClassAliasTarget } from '../class-alias.js'
 import {
@@ -4181,6 +4181,7 @@ class StructuralView extends StructuralViewInputs {
     if (type.isIntersection()) {
       const integerWidth = declaredIntegerWidthOf(type)
       if (integerWidth !== null) return this.remember(type, this.table.intern({ kind: 'primitive', primitive: integerWidth }))
+      if (isDeclaredFloat32(type)) return this.remember(type, this.table.intern({ kind: 'primitive', primitive: 'float32' }))
       // The alias's own anchor, recorded beside the members rather than instead
       // of them: a branded alias (`type Rgb565 = number & { readonly
       // __geaRgb565: unique symbol }`) erases to its substantive member, and

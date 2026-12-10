@@ -570,7 +570,18 @@ const containsCall = (node: ts.Node): boolean => {
 }
 
 /**
- * The expression a bare identifier in a slot position stands for, or `null`.
+ * A slot expression with every local `const` it reads replaced by what that
+ * `const` stands for, or `null` when it reads none (or the result fails the
+ * screen below).
+ *
+ * Not only a bare identifier. A render that names its reads first and then
+ * composes them -- `const top = store.best === index` followed by
+ * `class={top ? 'a' : 'b'}`, or `const h = store.bars[i]` followed by
+ * `top: 46 - h` -- is the same dependency spelled in two statements, and the
+ * slot that composes them reads no field of its own: screened as written it
+ * was "constant" and rendered once. The handwriting demo's probability bars
+ * stood still for exactly this. The same holds for a style member, which is
+ * claimed one level down and never reached the bare-identifier rule.
  *
  * The screen a slot expression gets, plus two rules this position needs that a
  * slot the author wrote in place does not:
@@ -585,11 +596,20 @@ const containsCall = (node: ts.Node): boolean => {
  * - **A named member somewhere.** See `readsANamedMember`.
  */
 const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): string | null => {
-  if (!ts.isIdentifier(expression) || !isValueRead(expression)) return null
-  const initializer = enclosingLocalConstInitializer(expression)
-  if (!initializer) return null
-  if (isHandlerLike(initializer) || containsJsx(initializer)) return null
-  const text = inlinedTextOf(file, initializer, new Set([initializer]))
+  let text: string
+  if (ts.isIdentifier(expression)) {
+    if (!isValueRead(expression)) return null
+    const initializer = enclosingLocalConstInitializer(expression)
+    if (!initializer) return null
+    if (isHandlerLike(initializer) || containsJsx(initializer)) return null
+    text = inlinedTextOf(file, initializer, new Set([initializer]))
+  } else {
+    if (isHandlerLike(expression) || containsJsx(expression)) return null
+    text = inlinedTextOf(file, expression, new Set([expression]))
+    // Nothing substituted: an expression the author wrote in place, which the
+    // ordinary screen in `claimedExpressionsOf` already decides.
+    if (text === expression.getText(file)) return null
+  }
   // Asked of the SUBSTITUTED text, not of the initializer: a chain whose last
   // link is the field read is what decides this, and only the substitution
   // knows what the chain resolved to. Re-parsed rather than re-walked because
@@ -657,16 +677,19 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       if (positioned && ts.isJsxAttribute(parent) && ts.isObjectLiteralExpression(expression)) {
         for (const property of expression.properties) {
           const value = ts.isPropertyAssignment(property) ? property.initializer : null
-          if (value && !isHandlerLike(value) && containsPropertyAccess(value)) claim(value, false)
+          const inlined = value && !isHandlerLike(value) ? localConstSlotText(file, value) : null
+          if (value && inlined !== null) claim(value, false, inlined)
+          else if (value && !isHandlerLike(value) && containsPropertyAccess(value)) claim(value, false)
           else visit(property)
         }
         return
       }
-      // A bare identifier naming a local `const`, claimed as what it stands
-      // for. Written before the whole-expression test below, which
-      // `isDirectOrConstant` declines every identifier at -- see
-      // `enclosingLocalConstInitializer` for why that reading is wrong here.
-      if (positioned) {
+      // A slot reading a local `const`, claimed as what it stands for. Written
+      // before the whole-expression test below, which `isDirectOrConstant`
+      // declines every identifier at and `containsPropertyAccess` declines a
+      // composition of locals at -- see `enclosingLocalConstInitializer` and
+      // `localConstSlotText` for why both readings are wrong here.
+      if (positioned && (ts.isIdentifier(expression) || !isRefAttribute(node))) {
         const inlined = localConstSlotText(file, expression)
         if (inlined !== null) {
           claim(expression, false, inlined)
