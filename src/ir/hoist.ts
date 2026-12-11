@@ -230,28 +230,16 @@ export const loopInvariantHoistsOf = (
     (operation) => operation.kind === 'allocate-callable' || operation.kind === 'allocate-constructor'
   )
 
-  /** The number this value always holds, through at most one single-assignment cell. */
-  const knownNumber = (value: IrValueId): number | null => {
-    const literal = constants.get(value)
-    if (literal !== undefined) return literal
-    const cell = readsCell.get(value)
-    if (cell === undefined) return null
-    const written = cellWrites.get(cell) ?? []
-    if (written.length === 0) return programConstants.get(cell) ?? null
-    const only = written.length === 1 ? written[0] : undefined
-    return only ? (constants.get(only.value.value) ?? null) : null
-  }
-
   /** A cell this body never writes and the whole program writes once: it holds the same value at every read here. */
   const isProgramConstant = (cell: DeclarationId): boolean => programConstants.has(cell) && !cellWrites.has(cell)
 
   /**
    * Whether this loop's first test is known to pass.
    *
-   * The counter's seed and the bound both have to be constants, and the seed
-   * has to satisfy the test. The seed is the preheader's last write to the
-   * counter. Anything less is a loop that might run zero times,
-   * and its preheader is not a place a load may be moved to. A passing test
+   * The counter and the bound both have to hold constants when the first test
+   * reads them (`firstRead`, `firstBound`), and those constants have to pass
+   * the test. Anything less is a loop that might run zero times, and its
+   * preheader is not a place a load may be moved to. A passing test
    * has to stay in the loop: in `do { if (i < 2) break; ... } while (...)` the
    * header's test is the `break`, and passing it leaves.
    */
@@ -267,39 +255,70 @@ export const loopInvariantHoistsOf = (
     if (!ascending && !descending) return false
     const [left, right] = test.operands
     if (!left || !right) return false
-    const bound = knownNumber(right.value)
+    const bound = firstBound(right.value, header, blocks)
     if (bound === null) return false
-    const counter = readsCell.get(left.value)
-    if (counter === undefined) return false
-    // The first test has to read the value the preheader last wrote. A write
-    // in the header ahead of the read, as in `while ((i = 5, i < 2))`, or a
-    // call that can write the cell, between that write and the read, changes
-    // it. The value an inner loop left behind also reaches its next entry, so
-    // an older write further up proves nothing.
-    const headerOperations = body.blocks.get(header)?.operations ?? []
-    const readAt = headerOperations.findIndex((operation) => operation.kind === 'binding-read' && operation.result.id === left.value)
-    if (readAt === -1 || !headerOperations.slice(0, readAt).every((operation) => keepsCell(operation, counter))) return false
-    const preheader = preheaderOf(header, blocks)
-    const entryOperations = preheader === null ? [] : (body.blocks.get(preheader)?.operations ?? [])
-    let seedAt = entryOperations.length - 1
-    while (seedAt >= 0 && !writesCell(entryOperations[seedAt], counter)) seedAt -= 1
-    const seed = entryOperations[seedAt]
-    if (seed?.kind !== 'binding-write' || !entryOperations.slice(seedAt + 1).every((operation) => keepsCell(operation, counter)))
-      return false
-    const start = constants.get(seed.value.value)
-    if (start === undefined) return false
+    const start = firstRead(left.value, header, blocks)
+    if (start === null) return false
     if (test.operator === '<') return start < bound
     if (test.operator === '<=') return start <= bound
     if (test.operator === '>') return start > bound
     return start >= bound
   }
 
-  const writesCell = (operation: IrNonTerminatorOperation | undefined, cell: DeclarationId): boolean =>
-    operation?.kind === 'binding-write' && operation.declaration === cell
+  /**
+   * The bound the first test compares against: a literal, a cell the whole
+   * program writes once, or a cell read the way the counter is. A cell this
+   * body writes once is not enough: the write can run after the first test,
+   * in the loop or after an inner loop, and a call between the write and the
+   * loop can write a module cell again.
+   */
+  const firstBound = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
+    const literal = constants.get(value)
+    if (literal !== undefined) return literal
+    const cell = readsCell.get(value)
+    if (cell === undefined) return null
+    if (isProgramConstant(cell)) return programConstants.get(cell) ?? null
+    return firstRead(value, header, blocks)
+  }
 
-  /** Whether this operation leaves the cell as it was: it does not write it and runs no other code that could. */
-  const keepsCell = (operation: IrNonTerminatorOperation, cell: DeclarationId): boolean =>
-    !writesCell(operation, cell) && runsNoOtherCodeAt(operation)
+  /**
+   * The constant a header's cell read sees on the loop's first test, or
+   * `null` when that is not known.
+   *
+   * It is the last write ahead of the read: one in the header, as in
+   * `while ((i = 5, i < 2))`, or else the preheader's last write. A call that
+   * can write the cell, between that write and the read, changes it. The
+   * value an inner loop left behind also reaches its next entry, so an older
+   * write further up proves nothing.
+   */
+  const firstRead = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
+    const cell = readsCell.get(value)
+    if (cell === undefined) return null
+    const headerOperations = body.blocks.get(header)?.operations ?? []
+    const readAt = headerOperations.findIndex((operation) => operation.kind === 'binding-read' && operation.result.id === value)
+    if (readAt === -1) return null
+    const inHeader = heldAfter(headerOperations, readAt, cell)
+    if (inHeader !== undefined) return inHeader
+    const preheader = preheaderOf(header, blocks)
+    const entryOperations = preheader === null ? [] : (body.blocks.get(preheader)?.operations ?? [])
+    return heldAfter(entryOperations, entryOperations.length, cell) ?? null
+  }
+
+  /**
+   * What a cell holds once the operations before `end` have run: the constant
+   * the last write stored, `undefined` when none of them writes it, and `null`
+   * when that write stores no constant or a later operation can run code that
+   * writes the cell.
+   */
+  const heldAfter = (operations: readonly IrNonTerminatorOperation[], end: number, cell: DeclarationId): number | null | undefined => {
+    for (let at = end - 1; at >= 0; at -= 1) {
+      const operation = operations[at]
+      if (operation === undefined) return null
+      if (operation.kind === 'binding-write' && operation.declaration === cell) return constants.get(operation.value.value) ?? null
+      if (!runsNoOtherCodeAt(operation)) return null
+    }
+    return undefined
+  }
 
   /** The single entry into this loop from outside it. */
   const preheaderOf = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): IrBlockId | null => {
@@ -374,12 +393,7 @@ export const loopInvariantHoistsOf = (
    */
   const mutatesArrayStorage = arrayStorageMutationOf(body, codeFreeStore, codeFreeGet)
 
-  /**
-   * Whether every operation in these blocks is one that cannot hand control to
-   * other code: no call or construction, no property access that could reach
-   * an accessor, no conversion that could reach `valueOf`. Element access to an
-   * array or a typed array, arithmetic and local cells only.
-   */
+  /** Whether this one operation cannot hand control to other code: see `runsNoOtherCode`. */
   const runsNoOtherCodeAt = (operation: IrNonTerminatorOperation): boolean => {
     if (operation.kind === 'constant' || operation.kind === 'phi') return true
     if (operation.kind === 'binding-read' || operation.kind === 'binding-write' || operation.kind === 'parameter') return true
@@ -391,6 +405,12 @@ export const loopInvariantHoistsOf = (
     return false
   }
 
+  /**
+   * Whether every operation in these blocks is one that cannot hand control to
+   * other code: no call or construction, no property access that could reach
+   * an accessor, no conversion that could reach `valueOf`. Element access to an
+   * array or a typed array, arithmetic and local cells only.
+   */
   const runsNoOtherCode = (blocks: ReadonlySet<IrBlockId>): boolean => {
     for (const blockId of blocks) {
       const block = body.blocks.get(blockId)

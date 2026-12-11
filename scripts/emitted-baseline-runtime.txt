@@ -826,6 +826,7 @@ logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp f7a509
 logical-native-merge.ts.cpp 0ef439c3eea9
 logical-object-union-falsy-absence.ts.cpp 5540183785bc
 loop-element-read-stays-behind-an-earlier-exit.runtime.ts.cpp 301ec1be8e6a
+loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp 84ecfbc19a9a
 loop-element-read-waits-for-the-counter-the-test-reads.runtime.ts.cpp 10ebda79517a
 loop-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp b84758b11870
 loop-invariant-ref-argument.ts.cpp 13b32e0863b3
