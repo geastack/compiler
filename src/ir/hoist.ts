@@ -27,7 +27,9 @@ import { representationKey } from '../representation/model.js'
  *     below a known constant bound is hoisted out of.
  *   - **The operation runs on every iteration.** Its block has to dominate
  *     every back edge, or the move turns a conditional load into an
- *     unconditional one -- the same fault, one level in. An immutable
+ *     unconditional one -- the same fault, one level in. A load also has to
+ *     dominate every block that leaves the loop past its test: an `if (stop)
+ *     break` ahead of it runs on the first turn too. An immutable
  *     string's length or method read can fault on nothing and is exempt.
  *
  * Only operations that read: arithmetic, a cell whose loop writes nothing, and
@@ -248,9 +250,13 @@ export const loopInvariantHoistsOf = (
    *
    * The counter's seed and the bound both have to be constants, and the seed
    * has to satisfy the test. Anything less is a loop that might run zero times,
-   * and its preheader is not a place a load may be moved to.
+   * and its preheader is not a place a load may be moved to. A passing test
+   * has to stay in the loop: in `do { if (i < 2) break; ... } while (...)` the
+   * header's test is the `break`, and passing it leaves.
    */
   const entersAtLeastOnce = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): boolean => {
+    const terminator = body.blocks.get(header)?.terminator
+    if (terminator?.kind !== 'branch' || !blocks.has(terminator.whenTrue) || blocks.has(terminator.whenFalse)) return false
     const condition = conditionOf.get(header)
     if (condition === undefined) return false
     const test = operationOf.get(condition)
@@ -287,6 +293,15 @@ export const loopInvariantHoistsOf = (
 
   const dominatesEveryLatch = (blockId: IrBlockId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>, tree: DominatorTree): boolean =>
     (graph.predecessors.get(header) ?? []).every((latch) => !blocks.has(latch) || tree.dominates(blockId, latch))
+
+  /**
+   * The blocks past the header that can leave the loop: a `break`, a `return`
+   * or a `throw`, or a later half of the test. The entry proof covers only the
+   * header's test, so a load that one of these can skip on the first turn
+   * would run in the preheader when the source never runs it.
+   */
+  const exitingBlocksOf = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): readonly IrBlockId[] =>
+    [...blocks].filter((blockId) => blockId !== header && (graph.successors.get(blockId) ?? []).some((next) => !blocks.has(next)))
 
   /**
    * Whether running this operation where it never would have run can fault.
@@ -500,9 +515,13 @@ export const loopInvariantHoistsOf = (
       const preheader = preheaderOf(loop.header, loop.blocks)
       if (preheader === null) continue
       const entered = entersAtLeastOnce(loop.header, loop.blocks)
+      const exiting = entered ? exitingBlocksOf(loop.header, loop.blocks) : []
       for (const blockId of body.blockOrder) {
         if (!loop.blocks.has(blockId)) continue
         const everyTurn = dominatesEveryLatch(blockId, loop.header, loop.blocks, dominance)
+        // A load that can fault moves only when the first turn is sure to reach
+        // it: the test passes, and no `break` or `return` can leave before it.
+        const firstTurnRuns = entered && everyTurn && exiting.every((exit) => dominance.dominates(blockId, exit))
         const block = body.blocks.get(blockId)
         if (!block) continue
         // Everything that renders here NOW: what the block owns, plus whatever
@@ -523,7 +542,7 @@ export const loopInvariantHoistsOf = (
           // stays, so code that names no string keeps its shape.
           if (!everyTurn && !immutableStringRead(operation) && !stringReadOperands.has(result.id)) continue
           if (!isPureRead(operation, loop.blocks)) continue
-          if (mayFault(operation) && !entered) continue
+          if (mayFault(operation) && !firstTurnRuns) continue
           // An element load and a `length` read both answer from storage this
           // loop may rewrite. `isPureRead` proved the handle invariant; this
           // proves the bytes behind it are too.

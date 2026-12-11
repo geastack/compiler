@@ -825,6 +825,7 @@ logical-and-over-an-assertion-out-of-a-box.runtime.ts.cpp f92e89abe968
 logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp f7a509091b46
 logical-native-merge.ts.cpp 0ef439c3eea9
 logical-object-union-falsy-absence.ts.cpp 5540183785bc
+loop-element-read-stays-behind-an-earlier-exit.runtime.ts.cpp 301ec1be8e6a
 loop-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp b84758b11870
 loop-invariant-ref-argument.ts.cpp 13b32e0863b3
 loop-move-single-use.ts.cpp 4128284ffa12
@@ -1530,6 +1531,7 @@ view-union-slot-into-tagged-view-union-parameter.runtime.ts.cpp c49ab3909237
 virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp fac15d1d9601
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
+while-with-continue-reads-no-element-before-its-break.runtime.ts.cpp 5c421cc1cbca
 while-with-continue-rereads-what-its-continue-path-writes.runtime.ts.cpp 101b13bb7482
 while-with-continue-scans-its-string-once.runtime.ts.cpp 8fcd7ac78576
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1
