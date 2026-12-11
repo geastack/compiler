@@ -249,7 +249,8 @@ export const loopInvariantHoistsOf = (
    * Whether this loop's first test is known to pass.
    *
    * The counter's seed and the bound both have to be constants, and the seed
-   * has to satisfy the test. Anything less is a loop that might run zero times,
+   * has to satisfy the test. The seed is the preheader's last write to the
+   * counter. Anything less is a loop that might run zero times,
    * and its preheader is not a place a load may be moved to. A passing test
    * has to stay in the loop: in `do { if (i < 2) break; ... } while (...)` the
    * header's test is the `break`, and passing it leaves.
@@ -270,20 +271,35 @@ export const loopInvariantHoistsOf = (
     if (bound === null) return false
     const counter = readsCell.get(left.value)
     if (counter === undefined) return false
-    // Every write outside the loop is a seed; each one has to be a constant
-    // that passes the test, because any of them could be the value the loop
-    // starts from.
-    const seeds = (cellWrites.get(counter) ?? []).filter((write) => !blocks.has(write.block))
-    if (seeds.length === 0) return false
-    return seeds.every((seed) => {
-      const start = constants.get(seed.value.value)
-      if (start === undefined) return false
-      if (test.operator === '<') return start < bound
-      if (test.operator === '<=') return start <= bound
-      if (test.operator === '>') return start > bound
-      return start >= bound
-    })
+    // The first test has to read the value the preheader last wrote. A write
+    // in the header ahead of the read, as in `while ((i = 5, i < 2))`, or a
+    // call that can write the cell, between that write and the read, changes
+    // it. The value an inner loop left behind also reaches its next entry, so
+    // an older write further up proves nothing.
+    const headerOperations = body.blocks.get(header)?.operations ?? []
+    const readAt = headerOperations.findIndex((operation) => operation.kind === 'binding-read' && operation.result.id === left.value)
+    if (readAt === -1 || !headerOperations.slice(0, readAt).every((operation) => keepsCell(operation, counter))) return false
+    const preheader = preheaderOf(header, blocks)
+    const entryOperations = preheader === null ? [] : (body.blocks.get(preheader)?.operations ?? [])
+    let seedAt = entryOperations.length - 1
+    while (seedAt >= 0 && !writesCell(entryOperations[seedAt], counter)) seedAt -= 1
+    const seed = entryOperations[seedAt]
+    if (seed?.kind !== 'binding-write' || !entryOperations.slice(seedAt + 1).every((operation) => keepsCell(operation, counter)))
+      return false
+    const start = constants.get(seed.value.value)
+    if (start === undefined) return false
+    if (test.operator === '<') return start < bound
+    if (test.operator === '<=') return start <= bound
+    if (test.operator === '>') return start > bound
+    return start >= bound
   }
+
+  const writesCell = (operation: IrNonTerminatorOperation | undefined, cell: DeclarationId): boolean =>
+    operation?.kind === 'binding-write' && operation.declaration === cell
+
+  /** Whether this operation leaves the cell as it was: it does not write it and runs no other code that could. */
+  const keepsCell = (operation: IrNonTerminatorOperation, cell: DeclarationId): boolean =>
+    !writesCell(operation, cell) && runsNoOtherCodeAt(operation)
 
   /** The single entry into this loop from outside it. */
   const preheaderOf = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): IrBlockId | null => {
@@ -364,23 +380,22 @@ export const loopInvariantHoistsOf = (
    * an accessor, no conversion that could reach `valueOf`. Element access to an
    * array or a typed array, arithmetic and local cells only.
    */
+  const runsNoOtherCodeAt = (operation: IrNonTerminatorOperation): boolean => {
+    if (operation.kind === 'constant' || operation.kind === 'phi') return true
+    if (operation.kind === 'binding-read' || operation.kind === 'binding-write' || operation.kind === 'parameter') return true
+    if (operation.kind === 'compute' && pureOperators.has(operation.operator))
+      return operation.operands.every((operand) => operand.representation.kind === 'scalar')
+    if (isNumberWidthConversion(operation)) return true
+    if ((operation.kind === 'get' || operation.kind === 'set') && elementStorageKinds.has(operation.receiver.representation.kind))
+      return operation.key.representation.kind === 'scalar' && operation.key.representation.domain === 'number'
+    return false
+  }
+
   const runsNoOtherCode = (blocks: ReadonlySet<IrBlockId>): boolean => {
     for (const blockId of blocks) {
       const block = body.blocks.get(blockId)
       if (!block) return false
-      for (const operation of block.operations) {
-        if (operation.kind === 'constant' || operation.kind === 'phi') continue
-        if (operation.kind === 'binding-read' || operation.kind === 'binding-write' || operation.kind === 'parameter') continue
-        if (operation.kind === 'compute' && pureOperators.has(operation.operator)) {
-          if (operation.operands.every((operand) => operand.representation.kind === 'scalar')) continue
-          return false
-        }
-        if (isNumberWidthConversion(operation)) continue
-        if ((operation.kind === 'get' || operation.kind === 'set') && elementStorageKinds.has(operation.receiver.representation.kind)) {
-          if (operation.key.representation.kind === 'scalar' && operation.key.representation.domain === 'number') continue
-        }
-        return false
-      }
+      for (const operation of block.operations) if (!runsNoOtherCodeAt(operation)) return false
     }
     return true
   }
