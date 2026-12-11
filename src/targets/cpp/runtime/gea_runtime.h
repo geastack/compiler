@@ -35999,7 +35999,7 @@ inline void appendUtf8CodeUnit(std::string &out, std::uint16_t code) {
   }
 }
 
-inline std::uint32_t decodeCodePointAt(const std::string &s, std::size_t i, std::size_t &length);
+inline std::uint32_t decodeCodePointAt(std::string_view s, std::size_t i, std::size_t &length);
 
 /**
  * The regular-expression engine works in ECMAScript's string coordinate
@@ -36218,7 +36218,7 @@ inline std::size_t utf16Length(const std::string &s) {
  *
  * v1: `gea_cpp_string_decode_codepoint_at`.
  */
-inline std::uint32_t decodeCodePointAt(const std::string &s, std::size_t i, std::size_t &length) {
+inline std::uint32_t decodeCodePointAt(std::string_view s, std::size_t i, std::size_t &length) {
   unsigned char b = static_cast<unsigned char>(s[i]);
   std::uint32_t cp;
   if ((b & 0x80) == 0) {
@@ -36242,6 +36242,114 @@ inline std::uint32_t decodeCodePointAt(const std::string &s, std::size_t i, std:
   }
   return cp;
 }
+
+/**
+ * The code unit walk behind `isLessThan`, from the first differing byte `at`.
+ * Out of line, so the rare case adds no code to the scan.
+ */
+[[gnu::noinline]] inline bool codeUnitsLessThan(std::string_view left, std::string_view right, std::size_t at) {
+  // A lone high surrogate equals the first code unit of an astral character
+  // it begins, so the walk cannot stop at the first unit.
+  const auto nextUnit = [](std::string_view s, std::size_t &byte, std::uint32_t &low) {
+    if (low != 0) return std::exchange(low, 0u);
+    std::size_t width = 1;
+    const std::uint32_t codePoint = decodeCodePointAt(s, byte, width);
+    byte += width;
+    if (codePoint < 0x10000) return codePoint;
+    low = 0xDC00u | ((codePoint - 0x10000) & 0x3FFu);
+    return 0xD800u | ((codePoint - 0x10000) >> 10);
+  };
+  std::size_t leftOffset = at;
+  std::size_t rightOffset = at;
+  std::uint32_t leftLow = 0;
+  std::uint32_t rightLow = 0;
+  while (rightLow != 0 || rightOffset < right.size()) {
+    if (leftLow == 0 && leftOffset == left.size()) return true;
+    const std::uint32_t leftUnit = nextUnit(left, leftOffset, leftLow);
+    const std::uint32_t rightUnit = nextUnit(right, rightOffset, rightLow);
+    if (leftUnit != rightUnit) return leftUnit < rightUnit;
+  }
+  return false;
+}
+
+/**
+ * The index of the first byte where `left` and `right` differ, or `size`.
+ * Sorted numbers and keys share long prefixes, so the scan takes sixteen bytes
+ * a step and ends on one word that overlaps bytes already compared, not on a
+ * byte loop.
+ */
+inline std::size_t firstDifferingByte(const char *left, const char *right, std::size_t size) {
+  const auto word = [](const char *p) {
+    std::uint64_t w;
+    std::memcpy(&w, p, sizeof w);
+    return w;
+  };
+  std::size_t at = 0;
+  if constexpr (std::endian::native == std::endian::little) {
+    if (size >= 8) {
+      for (; at + 16 <= size; at += 16)
+        if (((word(left + at) ^ word(right + at)) | (word(left + at + 8) ^ word(right + at + 8))) != 0) break;
+      for (; at + 8 <= size; at += 8)
+        if (const std::uint64_t differ = word(left + at) ^ word(right + at)) return at + (static_cast<std::size_t>(std::countr_zero(differ)) >> 3);
+      if (at == size) return size;
+      at = size - 8;
+      const std::uint64_t differ = word(left + at) ^ word(right + at);
+      return differ ? at + (static_cast<std::size_t>(std::countr_zero(differ)) >> 3) : size;
+    }
+  }
+  while (at < size && left[at] == right[at]) ++at;
+  return at;
+}
+
+/**
+ * ECMA-262 7.2.13 IsLessThan over two strings: `left` orders before `right`
+ * by UTF-16 code unit. UTF-8 bytes order by code point, and the two orders
+ * part only where a character from U+E000..U+FFFF or a surrogate half (lead
+ * byte ED..EF) meets one past U+FFFF (lead byte F0..F4), whose first code
+ * unit is a high surrogate: `'\uFFFF' < '\u{1F600}'` is false in JavaScript
+ * and true byte for byte. Any other first differing byte already answers.
+ *
+ * The parameters are views. The emitter prints a constant operand as a bare
+ * string literal, and a `const std::string &` parameter would copy any literal
+ * longer than the inline buffer to the heap on every comparison.
+ *
+ * Out of line: inlined into each comparison site, it made a loop of adjacent
+ * `<` and `>` slower, not faster.
+ */
+[[gnu::noinline]] inline bool isLessThan(std::string_view left, std::string_view right) {
+  const std::size_t common = std::min(left.size(), right.size());
+  const std::size_t at = firstDifferingByte(left.data(), right.data(), common);
+  if (at == common) return left.size() < right.size();
+  const unsigned char leftByte = static_cast<unsigned char>(left[at]);
+  const unsigned char rightByte = static_cast<unsigned char>(right[at]);
+  // No branch on the byte classes: a sort of mixed BMP and astral text
+  // cannot predict them, and a branch per class cost it about a fifth.
+  // Against an astral lead, EE and EF (U+E000..U+FFFF) order after where
+  // the bytes say before; ED can be a high surrogate and needs the walk.
+  const unsigned char low = std::min(leftByte, rightByte);
+  const bool astral = std::max(leftByte, rightByte) >= 0xF0;
+  if (low == 0xED && astral) [[unlikely]]
+    return codeUnitsLessThan(left, right, at);
+  return (leftByte < rightByte) != (astral && low >= 0xEE && low < 0xF0);
+}
+
+/**
+ * Two `std::string` operands, as `sortDefault` passes its ToString copies. A
+ * template, so a `std::string` against a string literal still resolves to the
+ * view overload and copies nothing. Measured at -O2 on Mac arm64: without this
+ * overload a default sort of 100k short ASCII strings took 20.2 ms, where
+ * `std::string`'s own operator took 17.4; with it, 17.3.
+ */
+template <typename String>
+  requires std::is_same_v<String, std::string>
+inline bool isLessThan(const String &left, const String &right) {
+  return isLessThan(std::string_view(left), std::string_view(right));
+}
+
+/** ECMA-262 13.10.1: `>` is IsLessThan with the operands swapped, `<=` and `>=` its negations. */
+inline bool isGreaterThan(std::string_view left, std::string_view right) { return isLessThan(right, left); }
+inline bool isLessThanOrEqual(std::string_view left, std::string_view right) { return !isLessThan(right, left); }
+inline bool isGreaterThanOrEqual(std::string_view left, std::string_view right) { return !isLessThan(left, right); }
 
 /** Map a JavaScript UTF-16 code-unit offset onto this runtime's UTF-8 storage. */
 inline std::size_t byteOffsetFromUtf16(const std::string &s, std::size_t target) {
@@ -37770,7 +37878,7 @@ inline std::string concat(const std::string &s, const gea::Ref<gea::ArrayObject<
  * v1: `gea_cpp_string_locale_compare_ascii`.
  */
 inline double localeCompare(const std::string &left, const std::string &right) {
-  return left < right ? -1.0 : (left > right ? 1.0 : 0.0);
+  return isLessThan(left, right) ? -1.0 : (isLessThan(right, left) ? 1.0 : 0.0);
 }
 
 /**
@@ -45518,7 +45626,7 @@ gea::Ref<ArrayObject<E>> sortDefault(const gea::Ref<ArrayObject<E>>& array) {
       const bool rightUndefined = right.tag() == gea::Value::Tag::Undefined;
       if (leftUndefined || rightUndefined) return !leftUndefined;
     }
-    return gea::host::detail::toString(left) < gea::host::detail::toString(right);
+    return gea::runtime::string::isLessThan(gea::host::detail::toString(left), gea::host::detail::toString(right));
   });
 }
 

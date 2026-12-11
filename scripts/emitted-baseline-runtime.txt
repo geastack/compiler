@@ -65,6 +65,7 @@ array-read-compared-with-undefined-before-fill.runtime.js.cpp 2dd2dc395fc7
 array-read-keyed-by-a-dynamic-index.ts.cpp b89cbb210a34
 array-rest-target-reassigned-dynamic.runtime.js.cpp e5b010b616e5
 array-sort-comparator-with-dynamic-parameters-over-class-elements.runtime.js.cpp 9c5516f58bd5
+array-sort-default-orders-strings-by-code-unit.runtime.ts.cpp 93de9dd52fb4
 array-sort-merges-runs-stably.runtime.ts.cpp f6b846c4d14a
 array-spread-into-fixed-formals.runtime.ts.cpp e5fb8094331a
 arrow-contextual-this.runtime.ts.cpp 5328d5acfb03
@@ -1372,6 +1373,7 @@ string-object-with-declared-fields.ts.cpp 8a8056fbe5ad
 string-of-boxed-error-subclass-overriding-tostring.runtime.ts.cpp 39b00686a9d1
 string-of-symbol.runtime.js.cpp 234cbfea9b0d
 string-raw-tagged-template-into-regexp.runtime.ts.cpp 6bc5e64749cd
+string-relational-orders-by-code-unit.runtime.ts.cpp f380a9114b1f
 string-shared-layout.ts.cpp 645b4b7ef4b6
 string-store-reads-its-own-target.runtime.js.cpp fcfbbc7843be
 subclass-default-options-view-reads-assigned-default.runtime.js.cpp 56057d1b8741

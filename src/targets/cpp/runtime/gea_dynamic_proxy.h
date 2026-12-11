@@ -230,7 +230,8 @@ inline int dynamicIsLessThan(const Value& x, const Value& y, bool leftFirst) {
     py = dynamicToPrimitive(y, ToPrimitiveHint::Number);
     px = dynamicToPrimitive(x, ToPrimitiveHint::Number);
   }
-  if (px.tag() == Value::Tag::String && py.tag() == Value::Tag::String) return px.as<std::string>() < py.as<std::string>() ? 1 : 0;
+  if (px.tag() == Value::Tag::String && py.tag() == Value::Tag::String)
+    return runtime::string::isLessThan(px.as<std::string>(), py.as<std::string>()) ? 1 : 0;
   if (px.tag() == Value::Tag::BigInt && py.tag() == Value::Tag::BigInt) return px.as<BigInt>() < py.as<BigInt>() ? 1 : 0;
   if (px.tag() == Value::Tag::BigInt || py.tag() == Value::Tag::BigInt)
     host::throwRuntimeError("TypeError", "comparing a BigInt with another type is not supported through dynamic values");
