@@ -10,7 +10,7 @@ import { collectionStoredValuesOf, collectionValueContinuationsOf } from './coll
 import { arrayIterationKeys, computedKeySetOf, type ComputedKeySetAuthority } from './computed-key-set.js'
 import { classConstructorKeepsInstanceOf } from './member-call-forwarding.js'
 import { nativeArrayProtocolPlanOf, type NativeCollectionProtocolPlan } from './native-collection-protocol.js'
-import type { OriginAuthority } from './origin-authority.js'
+import type { HeldAnswer, OriginAuthority } from './origin-authority.js'
 import { originAuthorityIdentity } from './origin-authority.js'
 import { isVacuousOrigin, seededOriginSolver, type SeededOriginNode, type SeededOriginVerdict } from './seeded-origins.js'
 import { sourceClassKeyReadPlanOf } from './source-class-data.js'
@@ -721,6 +721,8 @@ const fieldProofStateOf = (authority: OriginAuthority, flow: ValueFlowIndex): Fi
 
 /** Complete authority identity scopes every cached provenance answer. */
 const authorityFacts = new WeakMap<OriginAuthority, WeakMap<ValueFlowIndex, Map<FieldCell, FieldFacts | null>>>()
+/** Facts parked until an open proof settles, served meanwhile to the asks inside it. */
+const authorityHeldFacts = new WeakMap<OriginAuthority, WeakMap<ValueFlowIndex, Map<FieldCell, { facts: FieldFacts; held: HeldAnswer }>>>()
 const authorityInventories = new WeakMap<OriginAuthority, WeakMap<ValueFlowIndex, Map<OriginKey, ArrayInventory | null>>>()
 const scopedCache = <V>(
   caches: WeakMap<OriginAuthority, WeakMap<ValueFlowIndex, V>>,
@@ -760,6 +762,14 @@ const fieldFactsOf = (checker: ts.TypeChecker, flow: ValueFlowIndex, cell: Field
       return null
     return cached
   }
+  const heldFacts = scopedCache(authorityHeldFacts, authority, flow, () => new Map<FieldCell, { facts: FieldFacts; held: HeldAnswer }>())
+  const waiting = heldFacts.get(cell)
+  if (waiting) {
+    if (waiting.facts.requirements.length > 0 && deferredIntrinsicProtocolLedgerOf(flow)?.include(waiting.facts.requirements) !== true)
+      return null
+    authority.leanOn?.(waiting.held)
+    return waiting.facts
+  }
   if (proof.proving.has(cell)) {
     const hypothesis = proof.hypotheses.get(cell)
     if (!hypothesis) return null
@@ -784,7 +794,16 @@ const fieldFactsOf = (checker: ts.TypeChecker, flow: ValueFlowIndex, cell: Field
     const facts = result ? { ...result, requirements: captured?.requirements ?? [] } : null
     if (facts && facts.requirements.length > 0 && ledger?.include(facts.requirements) !== true) return null
     if (proof.provisional.has(cell)) proof.provisional.delete(cell)
-    else if (facts) authority.whenSettled(() => cache.set(cell, facts))
+    else if (facts) {
+      const held = authority.whenSettled(
+        () => {
+          heldFacts.delete(cell)
+          cache.set(cell, facts)
+        },
+        () => heldFacts.delete(cell)
+      )
+      if (held) heldFacts.set(cell, { facts, held })
+    }
     return facts
   } finally {
     proof.proving.delete(cell)
