@@ -737,6 +737,13 @@ export interface RecordLayoutPolicy {
     readonly absentParameters: readonly Representation[]
   } | null
   /**
+   * Why ToPrimitive of a value carried as this class's reference, run with
+   * `hint`, may not be the `toString` the class table resolves, or `null` when
+   * it is: `projection/coercions.ts`'s `classToPrimitiveBlocker` over the
+   * policy's class table.
+   */
+  readonly classToPrimitiveBlockerFor?: (declaration: DeclarationId, hint: ToPrimitiveHint) => string | null
+  /**
    * The carrier a class's GETTER publishes for this key, or `null` when the
    * key names no readable accessor on the class or its bases.
    *
@@ -774,6 +781,13 @@ export interface RecordLayoutPolicy {
     | readonly { readonly declaration: DeclarationId; readonly construct: CallableAbi | null; readonly instance: Representation | null }[]
     | null
 }
+
+/**
+ * The hint ToPrimitive runs with. OrdinaryToPrimitive treats "default" as
+ * "number" (ECMA-262 7.1.1 step 2), so `+`, the relational operators and
+ * ToNumber all ask for `number`; only ToString asks for `string`.
+ */
+export type ToPrimitiveHint = 'string' | 'number'
 
 export const defaultRecordLayoutPolicy: RecordLayoutPolicy = {
   forShape: () => null,

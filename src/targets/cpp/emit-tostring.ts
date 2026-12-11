@@ -14,7 +14,7 @@ import type { DeclarationId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import { recordShapeLayoutsOf } from '../../projection/fields.js'
-import type { RecordLayoutPolicy } from '../../representation/policies.js'
+import type { RecordLayoutPolicy, ToPrimitiveHint } from '../../representation/policies.js'
 import { cppBodyName, cppConstantLiteral, cppRecordFieldName, cppTypeOf } from './types.js'
 import { memberAccessOperator } from './emit-carrier-members.js'
 import { representationCanCell } from './records.js'
@@ -147,6 +147,31 @@ export interface ToStringLayouts extends RecordLayoutPolicy {
 const nullableClassReceiver = 'gea_to_string_receiver'
 
 /**
+ * The first class reference in `carrier` -- itself, an optional's payload or
+ * a union arm -- whose ToPrimitive with `hint` is not the `toString` this
+ * table renders, and why (`classToPrimitiveBlocker`). A policy with no class
+ * table to ask refuses every class.
+ */
+export const toPrimitiveBlockOf = (
+  carrier: Representation,
+  blockerOf: RecordLayoutPolicy['classToPrimitiveBlockerFor'],
+  hint: ToPrimitiveHint
+): { readonly carrier: Representation; readonly blocker: string } | null => {
+  if (carrier.kind === 'class-ref') {
+    const blocker = blockerOf === undefined ? 'has no class table to read its members from' : blockerOf(carrier.declaration, hint)
+    return blocker === null ? null : { carrier, blocker }
+  }
+  if (carrier.kind === 'optional') return toPrimitiveBlockOf(carrier.payload, blockerOf, hint)
+  if (carrier.kind === 'tagged-union') {
+    for (const arm of carrier.arms) {
+      const found = toPrimitiveBlockOf(arm.value, blockerOf, hint)
+      if (found !== null) return found
+    }
+  }
+  return null
+}
+
+/**
  * The same table over the one `RecordLayoutPolicy` every reader of record
  * shapes shares (`projection/fields.ts`). The conversion registry's `coercion`
  * entry (`conversions.ts`) decides whether a ToString is INSTALLED for a
@@ -176,7 +201,9 @@ export const toStringTextOver = (
    * converted. Node's console does not ToString its arguments, it inspects
    * them, and `util.inspect(-0)` is `-0` where ECMA-262 6.1.6.1.20
    * Number::toString answers `0`. Every other Number prints identically, so
-   * this changes only which runtime function renders a number-domain scalar.
+   * this changes which runtime function renders a number-domain scalar. For
+   * the same reason a class instance here is not a ToPrimitive, so its
+   * `valueOf` and `@@toPrimitive` do not refuse it.
    */
   inspectsNumbers = false
 ): string | null => {
@@ -336,6 +363,10 @@ export const toStringTextOver = (
     // from the intrinsic layout that implements it over the stored `name` and
     // `message`. A family that redeclares either with a non-constant accessor
     // (`nativeBaseOverridden`) has fields that need not agree, and refuses.
+    // Everything below reads ToPrimitive off the class table's `toString`;
+    // a member that runs instead of it (`classToPrimitiveBlocker`) is refused.
+    // The console inspects rather than converts, so it does not ask.
+    if (!inspectsNumbers && toPrimitiveBlockOf(carrier, layouts.classToPrimitiveBlockerFor, 'string') !== null) return null
     const ownToString = layouts.classMethodFor?.(carrier.declaration, 'toString') ?? false
     if (!ownToString && carrier.nativeBase?.kind === 'native-record-ref' && isNativeError(carrier.nativeBase)) {
       if (carrier.nativeBaseOverridden) return null
@@ -691,9 +722,17 @@ export const stringAppendStatement = (ctx: EmitContext, target: string, operands
  * `string` and pass through unchanged, which is why one rule covers both
  * kinds of piece.
  */
-export const templateText = (ctx: EmitContext, operation: ComputeOperation): { text: string } | { refused: Representation } => {
+export const templateText = (
+  ctx: EmitContext,
+  operation: ComputeOperation
+): { text: string } | { refused: Representation; hint?: ToPrimitiveHint } => {
   const leaves: IrOperand[] = []
-  const collect = (operand: IrOperand): void => {
+  // A `+` operand's ToPrimitive runs with hint "default", which a class
+  // instance answers as "number" (ECMA-262 13.15.3, 7.1.1.1): `valueOf`
+  // before `toString`. A substitution runs ToString, hint "string".
+  const blockerOf = ctx.layouts.classToPrimitiveBlockerFor
+  let refused: Representation | null = null
+  const collect = (operand: IrOperand, added: boolean): void => {
     const origin = ctx.computeOrigins.get(operand.value)
     if (
       operand.representation.kind === 'string' &&
@@ -706,11 +745,16 @@ export const templateText = (ctx: EmitContext, operation: ComputeOperation): { t
       // operands' ToStrings, in order, so `'item-' + i + ','` is three pieces of
       // one allocation, not a temporary per `+`. Numeric additions (a number
       // result) and already-materialized string snapshots stay leaves.
-      for (const part of origin.operands) collect(part)
-    } else leaves.push(operand)
+      for (const part of origin.operands) collect(part, true)
+    } else {
+      if (added && refused === null && toPrimitiveBlockOf(operand.representation, blockerOf, 'number') !== null)
+        refused = operand.representation
+      leaves.push(operand)
+    }
   }
-  for (const operand of operation.operands) collect(operand)
-  return joinedToStringText(ctx, leaves, null)
+  const added = operation.form === 'binary' && operation.operator === '+'
+  for (const operand of operation.operands) collect(operand, added)
+  return refused === null ? joinedToStringText(ctx, leaves, null) : { refused, hint: 'number' }
 }
 
 /**
@@ -805,7 +849,9 @@ const unconvertibleToStringCarrier = (
 export const toStringRefusal = (
   outer: Representation,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
-  deriver: RepresentationDeriver
+  deriver: RepresentationDeriver,
+  /** The hint the refused ToPrimitive ran with: "number" for a `+` operand (`templateText`). */
+  hint: ToPrimitiveHint = 'string'
 ): string => {
   // A Date has a ToString and still reaches this function, from exactly one
   // caller: `consoleArgumentsText`, which refuses it on purpose. Saying "not
@@ -827,6 +873,14 @@ export const toStringRefusal = (
       `console.log of a "${representationKey(dictionary)}" carrier is refused: node does not ToString a console argument, it ` +
       'inspects it, and `util.inspect` prints an object as its own entries -- `console.log({ x: 1 })` is `{ x: 1 }`, not the ' +
       '`[object Object]` that ToString answers. Write `JSON.stringify(doc)` or `String(doc)` and the intended one renders'
+    )
+  }
+  const blocked = toPrimitiveBlockOf(outer, recordShapeLayoutsOf(deriver, classes).classToPrimitiveBlockerFor, hint)
+  if (blocked !== null) {
+    const inside = representationKey(blocked.carrier) === representationKey(outer) ? '' : ` (inside a "${representationKey(outer)}")`
+    return (
+      `ToPrimitive (hint "${hint}") of a "${representationKey(blocked.carrier)}" carrier${inside} is refused: the class ` +
+      `${blocked.blocker}, and this backend reads a class instance's ToPrimitive from its prototype \`toString\` alone`
     )
   }
   const carrier = unconvertibleToStringCarrier(outer, classes, deriver)

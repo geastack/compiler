@@ -864,7 +864,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     plan: representations.plan,
     deriver: representations.deriver,
     uninstantiable: frontend.uninstantiableClasses,
-    staticFieldCarriers: representations.staticFieldCarriers
+    staticFieldCarriers: representations.staticFieldCarriers,
+    wellKnownSymbols: frontend.wellKnownSymbols
   })
   // `createCppTargetManifest` (targets/cpp/manifest.ts) is the permanent home
   // for every backend capability row, this one included, and it should move

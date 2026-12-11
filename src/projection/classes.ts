@@ -178,6 +178,13 @@ export interface ClassLayout {
   readonly methods: readonly ClassMethod[]
   readonly accessors: readonly ClassAccessor[]
   /**
+   * The well-known symbols (`toPrimitive`, `iterator`, ...) this class keys an
+   * own instance member by. A member's `sym(<declaration>)` key does not say
+   * which symbol it is, and the ToPrimitive predicate
+   * (`projection/coercions.ts`) has to answer from the class table alone.
+   */
+  readonly wellKnownMembers?: readonly string[]
+  /**
    * The class's own *static* members -- kept apart from `fields`/`methods`/
    * `accessors` because a static lives on the constructor object, not on an
    * instance, and is read through a `constructor-family` receiver
@@ -413,6 +420,8 @@ export interface ClassProjectionInput {
   readonly uninstantiable?: ReadonlySet<DeclarationId>
   /** Static fields whose storage is not their declared type alone (`RepresentationPublication.staticFieldCarriers`). */
   readonly staticFieldCarriers?: ReadonlyMap<DeclarationId, Representation>
+  /** The frontend's well-known symbol declarations, which `ClassLayout.wellKnownMembers` is read against. */
+  readonly wellKnownSymbols: ReadonlyMap<DeclarationId, string>
 }
 
 /**
@@ -1082,11 +1091,29 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
       length: lengths.get(declaration) ?? null
     })
   }
-  return publishClassMethodOverrides(
-    publishClassFieldOwnership(withBaseCopies(collapseSpecializations(layouts, physicalOf), baseCopies)),
-    input
+  return publishWellKnownMembers(
+    publishClassMethodOverrides(
+      publishClassFieldOwnership(withBaseCopies(collapseSpecializations(layouts, physicalOf), baseCopies)),
+      input
+    ),
+    input.wellKnownSymbols
   )
 }
+
+/** Each layout's `wellKnownMembers`, read off its members once the specialization merge has settled them. */
+const publishWellKnownMembers = (
+  layouts: ReadonlyMap<DeclarationId, ClassLayout>,
+  wellKnownSymbols: ReadonlyMap<DeclarationId, string>
+): ReadonlyMap<DeclarationId, ClassLayout> =>
+  new Map(
+    [...layouts].map(([declaration, layout]) => {
+      const symbols = [...layout.methods, ...layout.fields, ...layout.accessors].flatMap((member) => {
+        const symbol = symbolPropertyKeyDeclarationOf(member.key)
+        return symbol === null ? [] : (wellKnownSymbols.get(symbol as DeclarationId) ?? [])
+      })
+      return [declaration, symbols.length > 0 ? { ...layout, wellKnownMembers: symbols } : layout]
+    })
+  )
 
 /** Each class's `baseCopies`: the heritage links of its own id and of every copy it was published from. */
 const withBaseCopies = (
