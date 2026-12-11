@@ -42029,8 +42029,13 @@ gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E, TReturn, TNext> source) {
   return result;
 }
 
+// `closing` is the completion the close below hands `return()`: no argument,
+// so the channel's `undefined`. A default-constructed one is that `undefined`
+// for an empty, optional or dynamic channel; the emitter passes it for any
+// other channel and refuses one that has none.
 template <typename E, typename TReturn, typename TNext, typename Callable>
-auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn) {
+auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn,
+                  typename gea::Iterator<E, TReturn, TNext>::ReturnStorage closing = {}) {
   using Produced = decltype(fromCall(fn, std::declval<const E&>(), 0.0));
   using Mapped = stored_element_t<Produced>;
   auto result = gea::makeRef<ArrayObject<Mapped>>();
@@ -42047,7 +42052,7 @@ auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn) {
       else result->push(fromCall(fn, value, index));
     } GEA_EH_CATCH_ANY(gea_eh_failed) {
       if (source.isGeneratorFrame()) {
-        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn({}); } catch (...) {} GEA_EH_FENCE_CLOSE
+        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn(std::move(closing)); } catch (...) {} GEA_EH_FENCE_CLOSE
       }
       GEA_EH_RETHROW_ANY(gea_eh_failed);
     } GEA_EH_END

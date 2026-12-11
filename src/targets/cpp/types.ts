@@ -663,6 +663,16 @@ export const cppUndefinedIn = (representation: Representation): string | null =>
   return null
 }
 
+/**
+ * What IteratorClose (ECMA-262 7.4.11) hands a generator's `return()`: no
+ * argument, so the `undefined` of the cursor's completion channel. A channel
+ * with no value (`void`/`undefined`) takes its empty storage. Null when the
+ * channel cannot carry `undefined`: a later `next()` reads the completion back
+ * (the generator's `finally` can yield), and `""` or `0` would answer it.
+ */
+export const cppCloseCompletionIn = (completion: Representation): string | null =>
+  completion.kind === 'undefined' || completion.kind === 'void' ? '{}' : cppUndefinedIn(completion)
+
 const carriesConstantLiteral = (representation: Representation, literal: ConstantLiteral): boolean => {
   if (representation.kind === 'tagged-union') return representation.arms.some((arm) => carriesConstantLiteral(arm.value, literal))
   if (literal === 'undefined' || literal === 'null') return representation.kind === literal

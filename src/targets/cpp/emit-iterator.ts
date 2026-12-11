@@ -29,6 +29,7 @@ import {
   cppRecordFieldName,
   cppRecordFieldPresenceName,
   cppBodyName,
+  cppCloseCompletionIn,
   cppStringLiteral,
   cppTypeOf,
   cppUndefinedIn,
@@ -1368,10 +1369,7 @@ const iteratorCloseStatements = (
         'cannot close a non-generator native sequence cursor'
       )
     }
-    const absent =
-      representation.completion.kind === 'undefined' || representation.completion.kind === 'void'
-        ? '{}'
-        : cppUndefinedIn(representation.completion)
+    const absent = cppCloseCompletionIn(representation.completion)
     if (absent === null) {
       throw createCppEmitBlockedError(
         `conversion:undefined->${representationKey(representation.completion)}`,
