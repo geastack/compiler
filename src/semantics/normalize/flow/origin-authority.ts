@@ -31,6 +31,12 @@ export interface SourceRecordOriginAuthority {
 
 // One caller frame shared by every traversal that can continue a value.
 /** @semanticCategory generic-primitive */
+/** A memo parked in an open coinductive frame; `depth` is the frame now holding it. */
+export interface HeldAnswer {
+  depth: number
+  readonly withdraw: () => void
+}
+
 export interface OriginAuthority extends SourceRecordOriginAuthority, ClosedCallableAuthority {
   readonly receiverValuesOf: NonNullable<ClosedCallableAuthority['receiverValuesOf']>
   readonly closedCallerSitesOf: NonNullable<ClosedCallableAuthority['closedCallerSitesOf']>
@@ -40,8 +46,16 @@ export interface OriginAuthority extends SourceRecordOriginAuthority, ClosedCall
   readonly bindingValuesOf: (declaration: ts.VariableDeclaration) => readonly ts.Expression[] | null
   /** Direct integrity check when available; otherwise obligations enter the deferred ledger. */
   readonly intrinsicIntact?: (intrinsic: 'Object' | 'Array', member: string | undefined, location: ts.Node) => boolean
-  /** Publish a positive memo only after its enclosing coinductive proof settles. */
-  readonly whenSettled: (publish: () => void) => void
+  /**
+   * Publish a positive memo only after its enclosing coinductive proof settles.
+   * With `withdraw`, a memo that has to wait comes back as a `HeldAnswer`: its
+   * owner may keep serving it to the asks inside the open proof, leaning each
+   * reader on it (`leanOn`), until it is published or `withdraw` runs because
+   * the proof holding it failed.
+   */
+  readonly whenSettled: (publish: () => void, withdraw?: () => void) => HeldAnswer | undefined
+  /** Makes the open proof depend on the frame holding `held`, as recomputing the answer would. */
+  readonly leanOn?: (held: HeldAnswer) => void
   /**
    * Compute a provenance answer once for every proof that holds the same
    * coinductive parks. A record plan or an array inventory depends on the
