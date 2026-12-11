@@ -533,6 +533,7 @@ function-value-strict-own-property.runtime.js.cpp a459a086eced
 generator-bridged-parameter-ownership.runtime.js.cpp 1323f5e0f625
 generator-completion-value.ts.cpp 2bc4ce06f478
 generator-cursor-returned-as-iterable-iterator.ts.cpp cc1ce6a400a6
+generator-drain-resumes-with-undefined-after-a-sent-value.runtime.ts.cpp 20edd53e276f
 generator-drained-by-an-empty-loop-fills-the-callers-array.runtime.ts.cpp 5ef52f99ad6a
 generator-finite-destructuring-close.ts.cpp 5077fa710b79
 generator-method-a-runtime-keyed-write-may-shadow.runtime.ts.cpp 5b7f4cde790e
@@ -1161,7 +1162,7 @@ plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5
 populated-record-late-fields.js.cpp 2a67d2df0367
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt f2acd0edfe53
+printer-drift.txt 5014aa2f83cc
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107

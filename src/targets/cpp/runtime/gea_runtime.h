@@ -17758,7 +17758,9 @@ class Iterator {
           promise->pending_return = false;
           return {true, NextStorage{}, std::move(promise->completion_value)};
         }
-        return {false, std::move(promise->resume_value), ReturnStorage{}};
+        // Leave the slot at its initial value: a later step that sends nothing
+        // (`arrayNext`, ECMA-262 27.5.3.3) must read `undefined`, not this value.
+        return {false, std::exchange(promise->resume_value, NextStorage{}), ReturnStorage{}};
       }
     };
     YieldAwaiter yield_value(E value) {
@@ -18152,7 +18154,9 @@ class Iterator {
     // none to hand it, and dropping a sent value silently would answer a
     // program that reads it with `undefined`.
     if (protocol_) gea::host::throwRuntimeError("TypeError", "a value sent to a hand-written iterator's next() is not forwarded");
-    coroutine_->handle.promise().resume_value = std::move(value);
+    // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3), and
+    // a stored value would reach the first yield that a later step resumes.
+    if (coroutine_->started) coroutine_->handle.promise().resume_value = std::move(value);
     return stepCoroutine();
   }
   /**
