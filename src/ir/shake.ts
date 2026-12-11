@@ -12,6 +12,7 @@ import { allOperationsOf, type IrBlock, type IrBlockId, type IrBody, type IrNonT
 import { arrayAllocationDrainsDynamicIterator, operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 import { verifyIrBody, type IrViolation } from './verify.js'
 import { hostTemplateMemberOf } from './host-template-conversions.js'
+import { jsonMayAskToJsonOf } from './json-to-json-census.js'
 
 /**
  * Whole-program reachability over the lowered IR.
@@ -801,11 +802,17 @@ const receiverClassScopes = (
  * a field hazard, or an elided initializer would leave the writer printing a
  * default the program never stored. A field whose carrier was not published
  * could hold anything, so it answers every class.
+ *
+ * In a program whose writer asks every object for `toJSON`
+ * (`jsonMayAskToJsonOf`), a dynamic carrier may hold an instance of any class,
+ * whose fields the writer enumerates and whose `toJSON` it calls, so it
+ * answers every class; `asking` is the deriver that walk needs, or null.
  */
 const jsonSerializedClassScopes = (
   roots: readonly Representation[],
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
-  structuralViewScopes: ReadonlyMap<string, readonly string[]>
+  structuralViewScopes: ReadonlyMap<string, readonly string[]>,
+  asking: RepresentationDeriver | null
 ): readonly string[] => {
   const scopes: string[] = []
   const seenClasses = new Set<DeclarationId>()
@@ -843,6 +850,12 @@ const jsonSerializedClassScopes = (
       case 'record':
       case 'record-with-index':
         for (const field of representation.fields) visit(field.value)
+        return
+      case 'native-record-ref':
+        if (asking !== null) visit(asking.layoutOf(representation.shapeId as StructuralTypeId))
+        return
+      case 'dynamic':
+        if (asking !== null) scopes.push(anyClassScope)
         return
       default:
         return
@@ -1443,6 +1456,11 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   // holds it.
   const slicedAtCells = new Map<FunctionId | RegionId, number>()
   const memberKey = memberKeyInterner()
+  const asksToJson = jsonMayAskToJsonOf({
+    bodies: input.bodies.values(),
+    classes: input.classes.values(),
+    dynamicFallback: input.deriver.dynamicFallback === true
+  })
   for (let owner = queue.pop(); owner !== undefined; owner = queue.pop()) {
     if (slicedAtCells.get(owner) === liveCells.size) continue
     slicedAtCells.set(owner, liveCells.size)
@@ -1461,12 +1479,19 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
         liveKeys.add(key)
         freshKeys = true
       }
-      for (const scope of [
-        ...slice.fieldHazardScopes,
-        ...jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)
-      ]) {
+      const json = jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes, asksToJson ? input.deriver : null)
+      for (const scope of [...slice.fieldHazardScopes, ...json]) {
         if (fieldHazards.has(scope)) continue
         fieldHazards.add(scope)
+        freshKeys = true
+      }
+      // SerializeJSONProperty asks every object it reaches for `toJSON`, not
+      // only the root `sliceBody` spells it on, so a class held in an array or
+      // a field keeps the method its writer is about to call.
+      for (const scope of asksToJson ? json : []) {
+        const key = memberKey(scope, 'toJSON')
+        if (liveKeys.has(key)) continue
+        liveKeys.add(key)
         freshKeys = true
       }
       for (const hazard of slice.computedMemberHazards) {
