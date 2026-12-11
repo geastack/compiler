@@ -607,11 +607,16 @@ template <typename Seed, typename Base, typename Bound, typename Step>
 
 // `denseIndexWindow` for an index `base + counter * scale` (`DenseOffset.scale`):
 // the highest counter the loop reaches times the slope, plus one element.
-// Every operand must be a whole Number inside +-2^53; a scale is at most 2^16,
-// so the products stay inside int64.
+// Every operand must be a whole Number inside +-2^53. A scale reaches 2^16, so
+// a product of two such operands can reach 2^69: it would wrap int64 to a
+// small index that passes. A product past 2^53 also rounds in the loop's own
+// Number arithmetic, which then names a different element than the one checked
+// here. So both end products must stay inside +-(2^53 - 1), where the loop's
+// index is the exact one; any other window takes the checked path.
 template <typename Seed, typename Base, typename Bound, typename Step>
 [[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
                                                           bool inclusive, bool widened, std::int64_t scale) {
+  constexpr std::int64_t safe = 9007199254740991;
   const auto whole = [](auto value, std::int64_t& out) __attribute__((always_inline)) {
     if constexpr (std::is_floating_point_v<decltype(value)>) {
       if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
@@ -626,7 +631,7 @@ template <typename Seed, typename Base, typename Bound, typename Step>
   if (!whole(seed, seed64) || !whole(base, base64) || !whole(bound, bound64) || !whole(step, step64) || step64 < 0)
     return false;
   const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
-  if (last < seed64) return false;
+  if (last < seed64 || scale <= 0 || seed64 < -(safe / scale) || last > safe / scale) return false;
   const auto low = base64 + seed64 * scale;
   const auto high = base64 + last * scale + 1;
   return low >= 0 && static_cast<std::uint64_t>(high) <= size;
@@ -11879,6 +11884,12 @@ class ArrayBuffer {
       // own alignment: a vector unit loads and stores 16 aligned bytes (the
       // ESP32-P4's QACC block of accumulators, a 128-bit row of weights), so an
       // aligned `Int32Array`/`Int8Array` takes its single-instruction path.
+      // The lead bytes must not wrap the request into a block shorter than
+      // `size_` (a 32-bit `size_t`, or `SharedArrayBuffer`'s own length).
+      if (byteLength > std::numeric_limits<std::size_t>::max() - (kAlignment - 1)) [[unlikely]] {
+        std::fprintf(stderr, "gea: ArrayBuffer of %zu bytes exceeds this target's address space (RangeError)\n", byteLength);
+        gea::detail::abortAfterFlush();
+      }
       heap_.assign(byteLength + kAlignment - 1, fill);
       usingHeap_ = true;
       lead_ = static_cast<std::uint8_t>((kAlignment - (reinterpret_cast<std::uintptr_t>(heap_.data()) & (kAlignment - 1))) & (kAlignment - 1));
@@ -12204,7 +12215,11 @@ inline std::size_t relativeIndex(double value, std::size_t length) {
  * this has already proven the value is in range.
  */
 inline std::size_t typedArrayLengthIndex(double length) {
-  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length)) {
+  // ToIndex's own ceiling is 2^53 - 1. A 32-bit `size_t` ends sooner, and a
+  // byte count it cannot hold cannot be allocated either (CreateByteDataBlock's
+  // RangeError).
+  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length) || length > 9007199254740991.0 ||
+      length > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
     std::fprintf(stderr, "gea: typed array length %f is not a valid ECMA-262 ToIndex value\n", length);
     gea::detail::abortAfterFlush();
   }
@@ -13107,6 +13122,12 @@ class TypedArray {
 
   static std::size_t checkedByteCount(std::size_t length) {
     checkedGeometry(0, length);
+    // On a 32-bit `size_t` a length under `maxLength` can still need more
+    // bytes than the type holds; the product would wrap to a short block.
+    if (length > std::numeric_limits<std::size_t>::max() / sizeof(T)) [[unlikely]] {
+      std::fprintf(stderr, "gea: typed array of %zu elements exceeds this target's address space (RangeError)\n", length);
+      gea::detail::abortAfterFlush();
+    }
     return length * sizeof(T);
   }
 
