@@ -484,6 +484,8 @@ export interface HostSpellings {
   readonly fragment: string | null
   /** Which class fields this compilation holds in a reactive cell, and the cell's own spelling. */
   readonly reactive: ReactiveCellPlan
+  /** Whether the JSON writer asks every object for `toJSON` (`jsonMayAskToJsonOf`); unset before the unit decides it. */
+  readonly jsonAsksToJson?: boolean
   /**
    * `<carrier>.<member>` keys (the same key space `HostMemberTable` uses) whose
    * REAL C++ return is `void`, when the checker's declared return is not.

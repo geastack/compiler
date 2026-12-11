@@ -1,4 +1,5 @@
 import { asyncResultConventionsOf } from '../../ir/async-result-conventions.js'
+import { jsonMayAskToJsonOf } from '../../ir/json-to-json-census.js'
 import { prototypePropertyDeclarationsOf, type ProgramConversionRecipe } from '../../ir/program-conversions.js'
 import { dynamicProtocolOmissionsOf } from '../../ir/dynamic-protocol.js'
 import { createNativeDebugSource, type NativeDebugInfo } from './native-debug-source.js'
@@ -201,6 +202,8 @@ const standardIncludes = ['#include <cmath>', '#include <cstdint>', '#include <m
  * of type X conflicts with type alias of the same name", one per stand-in.
  */
 const runtimeInclude = '#include "gea_runtime.h"'
+/** Selects the JSON writer that asks every object for `toJSON` (`gea_runtime.h`). */
+const jsonAsksToJsonDefine = '#define GEA_JSON_ASKS_TO_JSON 1'
 
 /**
  * The host headers this particular unit needs, and no others.
@@ -2193,6 +2196,12 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // `typed-array(float32)` as `native-record-ref` and `native-handle(
   // ArrayBuffer@1)` as `native-record-ref`. One plan, one deriver.
   const deriver = input.deriver
+  const jsonAsksToJson = jsonMayAskToJsonOf({
+    bodies: input.bodies,
+    classes: input.classes.values(),
+    dynamicFallback: deriver.dynamicFallback === true,
+    representations: emissionRepresentations
+  })
 
   // The prelude and the struct declarations carry no single semantic result:
   // a struct is required by every carrier that names it, not authored by one
@@ -2313,7 +2322,14 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // of the type the element declares. Each of those decides the member's type
   // for itself, and a census that narrowed one anyway would produce two
   // spellings of one storage.
-  const jsonStructs = renderJsonStructDeclarations(input.bodies, deriver, programSite.layouts, input.classes, input.hosts.reactive)
+  const jsonStructs = renderJsonStructDeclarations(
+    input.bodies,
+    deriver,
+    programSite.layouts,
+    input.classes,
+    input.hosts.reactive,
+    jsonAsksToJson
+  )
   // A reactive class is NOT among them. `records.ts`'s `fieldStorageType`
   // spells a celled member from this same answer -- `Signal<long long>` where
   // the slot narrowed, `Signal<double>` where it did not -- so the cell and the
@@ -2602,6 +2618,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     reactive.cell !== null && (structs.celledFields.size > 0 || structs.revisionFields.size > 0) ? input.hosts.reactive.cellPreamble : []
   const prelude = [
     ...standardIncludes,
+    ...(jsonAsksToJson ? [jsonAsksToJsonDefine] : []),
     ...hostPreamblesOf(emissionRepresentations, input.placements, input.hosts, input.bodies),
     ...cellPreamble,
     runtimeInclude,
@@ -2611,6 +2628,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const reactiveCensus = reactiveDependenciesOfBodies(input.bodies, input.classes, mountedReactive, input.placements)
   const hosts: HostSpellings = {
     ...input.hosts,
+    jsonAsksToJson,
     reactive: {
       ...mountedReactive,
       dependencies: reactiveCensus.all,
