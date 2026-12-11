@@ -87,7 +87,7 @@ import { localBindingValuesOf, localBindingWritesAreComplete } from './value-pro
 import { computedKeySetOf, type ComputedKeySetAuthority } from './computed-key-set.js'
 import { callableCompletionValuesOf, constructionYieldsCompletionOf } from './callable-completions.js'
 import { sourceValueSessionOf } from './source-value-session.js'
-import type { SharedProvenanceAnswer } from './origin-authority.js'
+import type { HeldAnswer, SharedProvenanceAnswer } from './origin-authority.js'
 import { settleProofMemoClaims, type ProvisionalProofMemo } from './proof-memo-settlement.js'
 import { KeySet } from '../nullable-memo.js'
 
@@ -750,7 +750,10 @@ export const closedCallableAuthorityOf = (
       protocolClosed: () => false,
       numericKey: () => false,
       recordSlotClosed: () => false,
-      whenSettled: (publish) => publish(),
+      whenSettled: (publish) => {
+        publish()
+        return undefined
+      },
       invocationFactOf: () => null,
       closedCalleeBodiesOf: () => null
     }
@@ -3258,10 +3261,21 @@ const closedMemberCallableUses = (
     invocationFactOf: (call) => invocationFactOf(call),
     closedCalleeBodiesOf: (call) => closedCalleeBodiesCascade(call),
     callThroughUncallable: (call) => callThroughUncallableBinding(call),
-    whenSettled: (publish) => {
+    whenSettled: (publish, withdraw) => {
       const pending = frames[frames.length - 1]
-      if (pending) pending.parked.push(publish)
-      else publish()
+      if (!pending) {
+        publish()
+        return undefined
+      }
+      pending.parked.push(publish)
+      if (!withdraw || !heldAnswersEnabled) return undefined
+      const held: HeldAnswer = { depth: frames.length - 1, withdraw }
+      pending.held.push(held)
+      return held
+    },
+    leanOn: (held) => {
+      const top = frames[frames.length - 1]
+      if (top && held.depth < top.lowest) top.lowest = held.depth
     },
     sharedAnswerOf,
     checker,
@@ -3543,6 +3557,16 @@ const closedMemberCallableUses = (
   interface ProofFrame {
     lowest: number
     readonly parked: (() => void)[]
+    /**
+     * The parked memos whose owners serve them while they wait (`whenSettled`
+     * with a `withdraw`). They travel with their publishers: to the parent when
+     * this frame leans on an outer one, and are withdrawn when it fails.
+     * Without them a proof that stays open for the whole of a large program
+     * recomputes every answer it parks on every ask -- a class graph with parent
+     * pointers (`child.owner.game`) asked for the same few dozen field facts
+     * hundreds of thousands of times and ran out of memory.
+     */
+    readonly held: HeldAnswer[]
     /** Where this frame's tentative answers begin in `tentativeLog`. */
     readonly tentativeStart: number
   }
@@ -3571,6 +3595,8 @@ const closedMemberCallableUses = (
   }
   /** `GEA_COINDUCT_TENTATIVE=0` drops a non-leader answer at once, as before, to A/B the tentative memo. */
   const tentativeEnabled = process.env['GEA_COINDUCT_TENTATIVE'] !== '0'
+  /** `GEA_COINDUCT_HELD=0` recomputes a parked memo on every ask, as before, to A/B the held answers. */
+  const heldAnswersEnabled = process.env['GEA_COINDUCT_HELD'] !== '0'
   const frames: ProofFrame[] = []
   const tentativeLog: Tentative[] = []
   const tentativeAnswers = new WeakMap<Map<unknown, Answer>, Map<unknown, Tentative>>()
@@ -3598,7 +3624,7 @@ const closedMemberCallableUses = (
       tentativeAnswers.get(table as Map<unknown, Answer>)!.delete(key)
     }
     const depth = frames.length
-    const frame: ProofFrame = { lowest: Number.POSITIVE_INFINITY, parked: [], tentativeStart: tentativeLog.length }
+    const frame: ProofFrame = { lowest: Number.POSITIVE_INFINITY, parked: [], held: [], tentativeStart: tentativeLog.length }
     table.set(key, depth)
     frames.push(frame)
     let result = false
@@ -3609,6 +3635,7 @@ const closedMemberCallableUses = (
       if (!result) {
         table.set(key, false)
         withdrawTentatives(frame.tentativeStart)
+        for (const held of frame.held) held.withdraw()
       } else if (frame.lowest >= depth) {
         table.set(key, true)
         for (const settle of frame.parked) settle()
@@ -3620,7 +3647,11 @@ const closedMemberCallableUses = (
           if (frame.lowest < parent.lowest) parent.lowest = frame.lowest
           for (const settle of frame.parked) parent.parked.push(settle)
           parent.parked.push(() => table.set(key, true))
-        }
+          for (const held of frame.held) {
+            held.depth = frames.length - 1
+            parent.held.push(held)
+          }
+        } else for (const held of frame.held) held.withdraw()
         // What leaned on this frame now leans on what this frame leaned on.
         const owner = frames[frame.lowest]
         if (owner !== undefined && tentativeEnabled) {
