@@ -51,7 +51,8 @@ const units = [
   'cycle-trace-leaf-class',
   'borrowed-executor-environment',
   'optional-ref-one-word',
-  'small-array-inline'
+  'small-array-inline',
+  'array-search-by-reference'
 ]
 const check = async (name) => {
   const binary = resolve(root, 'measurements/cxx-allocation-runtime', `${name}-test${executableSuffix}`)

@@ -44854,25 +44854,51 @@ bool strictlyEqual(const Optional<T>& left, const Optional<T>& right) {
 using ::gea::sameValueZero;
 
 /**
- * ECMA-262 23.1.3.17 `indexOf(searchElement, fromIndex)`.
- *
- * `-1` on miss. A hole is SKIPPED (step 9.b's `HasProperty` test), never
- * compared -- `[, 1].indexOf(undefined)` is -1 in every engine.
+ * The strictly equal element nearest `index` in one direction, among `count`
+ * indices: the scan `indexOf` runs forward and `lastIndexOf` backward, one
+ * instantiation per element type for both. A hole never matches (the
+ * `HasProperty` test of 23.1.3.17 step 9.b and 23.1.3.20 step 8.a) --
+ * `[, 1].indexOf(undefined)` is -1 in every engine.
  */
-template <typename E, typename Search>
-double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search, double fromIndex) {
-  if (!array) return -1.0;
-  const std::size_t length = array->size();
-  const E comparable = search;
-  for (std::size_t index = relativeIndex(fromIndex, length); index < length; ++index) {
-    if (array->present(index) && strictlyEqual(array->readElement(index), comparable)) return static_cast<double>(index);
+template <typename E>
+double strictlyEqualIndex(const ArrayObject<E>& array, const E& search, std::size_t index, std::size_t count, bool backward) {
+  const std::ptrdiff_t delta = backward ? -1 : 1;
+  if (array.hasOrdinaryDenseStorage()) {
+    // Compare each element where it lies: reading one out copies it, and
+    // copying a string past the small-string size allocates. A hole's cell
+    // holds a default value, so only a match asks whether it is present.
+    const auto* const cells = array.cells.data();
+    const auto& holes = array.holes;
+    for (; count > 0; --count, index += delta) {
+      if (strictlyEqual(cells[index].value, search) && (index >= holes.size() || holes[index] == 0)) return static_cast<double>(index);
+    }
+    return -1.0;
+  }
+  for (; count > 0; --count, index += delta) {
+    if (array.present(index) && strictlyEqual(array.readElementThroughStorage(index), search)) return static_cast<double>(index);
   }
   return -1.0;
 }
 
+/** ECMA-262 23.1.3.17 `indexOf(searchElement, fromIndex)`. `-1` on miss. */
+template <typename E>
+double indexOfElement(const gea::Ref<ArrayObject<E>>& array, const E& search, double fromIndex) {
+  if (!array) return -1.0;
+  const std::size_t length = array->size();
+  const std::size_t index = relativeIndex(fromIndex, length);
+  return strictlyEqualIndex(*array, search, index, length - index, false);
+}
+
+template <typename E, typename Search>
+double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search, double fromIndex) {
+  // Any other search type converts to the element type here, once, so every
+  // search type shares one scan.
+  return indexOfElement<E>(array, search, fromIndex);
+}
+
 template <typename E, typename Search>
 double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search) {
-  return indexOf(array, search, 0.0);
+  return indexOfElement<E>(array, search, 0.0);
 }
 
 /**
@@ -44889,11 +44915,8 @@ double lastIndexOf(const gea::Ref<ArrayObject<E>>& array, const std::type_identi
   const double relative = toIntegerOrInfinity(fromIndex);
   double start = relative >= 0.0 ? std::min(relative, static_cast<double>(length) - 1.0) : static_cast<double>(length) + relative;
   if (start < 0.0) return -1.0;
-  for (std::size_t step = static_cast<std::size_t>(start) + 1; step > 0; --step) {
-    const std::size_t index = step - 1;
-    if (array->present(index) && strictlyEqual(array->readElement(index), search)) return static_cast<double>(index);
-  }
-  return -1.0;
+  const std::size_t index = static_cast<std::size_t>(start);
+  return strictlyEqualIndex<E>(*array, search, index, index + 1, true);
 }
 
 template <typename E>
@@ -44918,8 +44941,28 @@ template <typename E>
 bool includes(const gea::Ref<ArrayObject<E>>& array, const std::type_identity_t<E>& search, double fromIndex) {
   if (!array) return false;
   const std::size_t length = array->size();
-  for (std::size_t index = relativeIndex(fromIndex, length); index < length; ++index) {
-    if (sameValueZero(elementOrRefuse(array, index, "includes"), search)) return true;
+  std::size_t index = relativeIndex(fromIndex, length);
+  if (array->hasOrdinaryDenseStorage() && array->holes.empty() && array->undefineds.empty()) {
+    // No hole and no `undefined`, so no element here can be the one that refuses.
+    const auto* const cells = array->cells.data();
+    for (; index < length; ++index) {
+      if (sameValueZero(cells[index].value, search)) return true;
+    }
+    return false;
+  }
+  // elementOrRefuse's rule, written out so the refusal test is inline rather than
+  // behind a call. readElement still returns each element by value; comparing in
+  // place through withElement measured faster but larger, so it is not done here.
+  for (; index < length; ++index) {
+    if (!array->present(index) || array->elementIsUndefined(index)) {
+      if constexpr (std::is_same_v<E, gea::Value> || std::is_same_v<E, gea::Undefined>) {
+        if (sameValueZero(E{}, search)) return true;
+        continue;
+      } else {
+        refuseHole("includes", index);
+      }
+    }
+    if (sameValueZero(array->readElement(index), search)) return true;
   }
   return false;
 }
@@ -44941,9 +44984,21 @@ template <typename T>
 bool includesPresent(const gea::Ref<ArrayObject<Optional<T>>>& array, const std::type_identity_t<T>& search) {
   if (!array) return false;
   const std::size_t gea_array_length = array->size();
+  if (array->hasOrdinaryDenseStorage()) {
+    // Compare in place, as strictlyEqualIndex does. Every hole writer leaves an
+    // empty Optional in the cell, which has_value() rejects; the hole test on a
+    // match keeps the answer right if one ever leaves a value behind.
+    const auto* const cells = array->cells.data();
+    const auto& holes = array->holes;
+    for (std::size_t index = 0; index < gea_array_length; ++index) {
+      const Optional<T>& element = cells[index].value;
+      if (element.has_value() && sameValueZero(*element, search) && (index >= holes.size() || holes[index] == 0)) return true;
+    }
+    return false;
+  }
   for (std::size_t index = 0; index < gea_array_length; ++index) {
     if (!array->present(index)) continue;
-    const Optional<T>& element = array->readElement(index);
+    const Optional<T> element = array->readElementThroughStorage(index);
     if (element.has_value() && sameValueZero(*element, search)) return true;
   }
   return false;
