@@ -1701,6 +1701,28 @@ namespace detail {
 [[gnu::noinline]] inline void appendStringsAliased(std::string& target, std::initializer_list<std::string_view> pieces) {
   target += concatStrings(pieces);
 }
+// libc++'s `reserve` allocates only the length it is given, rounded up to its
+// allocation granule. A reserve of the exact length before each multi-piece
+// append reallocated every few calls, so a loop of `s += a + b` was quadratic.
+// When the buffer this helper grew last comes back for a third growth in a
+// row, it grows by half its capacity instead. A string appended to once still
+// gets an exact fit, and so does a copy that lands once in a freed buffer.
+// libstdc++ and the MSVC STL already grow geometrically inside `reserve`.
+[[gnu::noinline]] inline void reserveAppended(std::string& target, std::size_t length) {
+#if defined(_LIBCPP_VERSION)
+  // The end of the buffer grown last, and whether that growth already found
+  // the same buffer. They choose only the capacity, never the contents.
+  static thread_local std::uintptr_t grownEnd = 0;
+  static thread_local bool again = false;
+  const bool same = reinterpret_cast<std::uintptr_t>(target.data()) + target.capacity() == grownEnd;
+  if (same && again) length = std::max(length, std::min(target.max_size(), target.capacity() + target.capacity() / 2));
+  again = same;
+  target.reserve(length);
+  grownEnd = reinterpret_cast<std::uintptr_t>(target.data()) + target.capacity();
+#else
+  target.reserve(length);
+#endif
+}
 [[gnu::noinline, noreturn]] inline void stringLengthExceeded() { throw std::length_error("string concatenation exceeds max_size"); }
 // Check each addition before it can wrap, including on 32-bit targets. A check
 // of the final sum alone can admit a small result for oversized pieces and
@@ -1893,7 +1915,7 @@ template <typename... Pieces> requires(sizeof...(Pieces) > 0)
     return;
   }
   if (added > target.max_size() - size) [[unlikely]] detail::stringLengthExceeded();
-  if (target.capacity() - size < added) [[unlikely]] target.reserve(size + added);
+  if (target.capacity() - size < added) [[unlikely]] detail::reserveAppended(target, size + added);
 #if defined(__GLIBCXX__) && defined(_GLIBCXX_USE_CXX11_ABI) && _GLIBCXX_USE_CXX11_ABI
   detail::overwriteString(target, size + added, [&](char* buffer, std::size_t count) __attribute__((always_inline)) {
     detail::fillPieces(buffer + size, pieces);
@@ -1916,7 +1938,7 @@ template <typename... Pieces> requires(sizeof...(Pieces) > 0)
   }
   std::size_t added = 0;
   (detail::addStringLength(added, detail::pieceSize(pieces), target.max_size() - size), ...);
-  if (target.capacity() - size < added) [[unlikely]] target.reserve(size + added);
+  if (target.capacity() - size < added) [[unlikely]] detail::reserveAppended(target, size + added);
   detail::overwriteString(target, detail::overwriteWindow(target, size + added), [&](char* buffer, std::size_t count) __attribute__((always_inline)) {
     detail::fillTypedPieces(buffer + size, buffer + count, pieces...);
     return size + added;
