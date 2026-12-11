@@ -1232,6 +1232,18 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
     // introduce, the same "nothing at this coordinate" answer a
     // pattern-nested `BindingElement` gives in `bindings.ts`.
     if (ts.isConstructorDeclaration(node)) return { kind: 'operations', operations: [], edges: [] }
+    // Applying a decorator calls it with the decorated value, and a value it
+    // returns replaces the class or method or wraps the field initializer.
+    // Nothing models that call, and dropping it runs the undecorated
+    // definition, so the program is refused here.
+    if (ts.isDecorator(node)) {
+      return asBlocked(
+        candidate.id,
+        'class-lifecycle',
+        'a decorator is not lowered: applying it can replace or wrap the class, member or initializer it decorates',
+        'P6'
+      )
+    }
     return asBlocked(candidate.id, 'class-lifecycle', 'census produced a class-lifecycle candidate of an unmodelled node kind', null)
   }
 
