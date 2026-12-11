@@ -52,6 +52,7 @@ array-isarray-guard-on-a-typed-readonly-array.runtime.ts.cpp 7afadb424587
 array-isarray-identity-conditional.ts.cpp 64b612e8fb55
 array-literal-asserted-narrower-keeps-its-own-elements.runtime.ts.cpp 91f519e92dcf
 array-logical-receiver-with-dynamic-this.runtime.ts.cpp 5ebba3e75c80
+array-loop-that-resizes-keeps-its-length-live.runtime.ts.cpp c1d6bbb233d6
 array-multiple-windows.ts.cpp e34dc4ba5882
 array-mutator-frozen-integrity.ts.cpp 3053c797d3d5
 array-narrowed-box-method-call-keeps-receiver.runtime.ts.cpp a8b181a079ef
@@ -311,9 +312,9 @@ constructor-family-into-narrower-constructor-type.runtime.ts.cpp ec19ded7a958
 constructor-family-into-open-constructor-type.runtime.ts.cpp 25565aa8c500
 constructor-function-absent-option-or-default-field.runtime.js.cpp 2916bd3f68f0
 constructor-function-array-field-of-pushed-records.runtime.js.cpp 2c2435dba06d
-constructor-function-instance-into-inline-record-param-keeps-identity.runtime.js.cpp d5502556463c
+constructor-function-instance-into-inline-record-param-keeps-identity.runtime.js.cpp 32b7de9be5e7
 constructor-function-method-field-calls-sibling-through-this.runtime.js.cpp 8d5be70c50fe
-constructor-function-omitted-option-dead-byte-guards.runtime.js.cpp 6c272dec240c
+constructor-function-omitted-option-dead-byte-guards.runtime.js.cpp 94126910ef35
 constructor-function-omitted-option-dead-guards.runtime.js.cpp bf80030e8163
 constructor-function-untyped-buffer-field-stays-native.runtime.js.cpp 03a86dea1f6b
 constructor-null-default-array-parameter.runtime.js.cpp 64e01a6e5b49
@@ -334,10 +335,10 @@ date-setter-time-value-read-first.runtime.js.cpp b9bb8b2270c3
 dead-event-emission-relay.runtime.ts.cpp cdfc6f69f66e
 dead-helper-obligations.runtime.js.cpp 2cb43ef9a086
 dead-values.ts.cpp 89d0e65569ef
-declared-float32-bindings-compute-in-single-precision.runtime.ts.cpp ad22aee9c395
+declared-float32-bindings-compute-in-single-precision.runtime.ts.cpp 78e42b4b337f
 declared-float32-bindings.runtime.ts.cpp 356e9a594416
 declared-float32-fields-and-returns.runtime.ts.cpp 9c7b6ca66a6a
-declared-float32-scales-an-integer-typed-element.runtime.ts.cpp 31e7a07e03d4
+declared-float32-scales-an-integer-typed-element.runtime.ts.cpp c1bf5e373183
 declared-integer-bindings-hold-their-width.runtime.ts.cpp 913ab0adb521
 decode-uri-component-malformed-throws-uri-error.runtime.ts.cpp 8b62a2d3e2db
 decorate-decrypted-document-symbol-keys.runtime.ts.cpp e2073bc4b37b
@@ -713,7 +714,7 @@ integer-index-cells.ts.cpp 231c8356ca4e
 integer-truthiness.ts.cpp c1393997eeab
 integer-typed-array-element-paths.ts.cpp 2d49a27b541b
 integer-version-entered-on-a-method-receiver.runtime.ts.cpp 38cddce307a4
-integer-version-entered-on-an-integral-argument.runtime.ts.cpp 0af6d8118812
+integer-version-entered-on-an-integral-argument.runtime.ts.cpp a0559536e951
 integrity-dynamic-computed-read-per-carrier.runtime.ts.cpp a3a23141ce54
 integrity-dynamic-define-property-restricts-every-carrier.runtime.ts.cpp edf44d3807a0
 integrity-dynamic-symbol-define-leaves-string-fields-plain.runtime.ts.cpp 45b6f112d25a
@@ -847,7 +848,7 @@ map-subclass-seeded-from-union-tuples.runtime.ts.cpp dbe9e15b8633
 map-subclass-super-set-returns-any-copy-union.runtime.ts.cpp 897aa6d467c1
 mapped-constraint-callee-copy.ts.cpp ac5760bb9e0f
 mapped-mixin-base-naming-its-subclass.runtime.ts.cpp 25bc1192b6c1
-math-abs-and-clz32-stay-integer.runtime.ts.cpp f30e257d917a
+math-abs-and-clz32-stay-integer.runtime.ts.cpp 687f0e643655
 math-direct-rest.ts.cpp 7ad063039893
 math-hypot-matches-v8.ts.cpp eb5c96ba7b05
 math-numeric-constants.ts.cpp 4e4411e15c07
@@ -1013,7 +1014,7 @@ nullable-class-binding-read-narrowed-to-null.runtime.ts.cpp 4acf4b729479
 nullable-class-instance-in-template-prints-null.runtime.ts.cpp f7c5b404d632
 nullable-instance-into-object-or-null-stays-null.runtime.ts.cpp 854e2965452e
 nullable-json-and-non-null-asserted-date.runtime.ts.cpp 1b47ad0da5d6
-nullish-assignment-constant-proves-the-cell-present.runtime.ts.cpp 5b75f9c1d5af
+nullish-assignment-constant-proves-the-cell-present.runtime.ts.cpp 184dcc6a5063
 nullish-iterable-parameter-default-array.runtime.ts.cpp d4ed9762b52b
 nullish-union.ts.cpp b208230d1908
 number-format-exact-ties-round-up.runtime.ts.cpp 1dd31f0d3a83
@@ -1356,7 +1357,7 @@ straight-line-char-code-reads-share-one-layout.runtime.ts.cpp 5063fdfffbe2
 strict-delete-module-exports.ts.cpp a81b21476c26
 strict-delete.ts.cpp c6d26780bdf1
 strict-equality-between-tagged-unions.runtime.ts.cpp fda359906a6f
-strided-typed-writes-take-one-view.runtime.ts.cpp 597703a9893a
+strided-typed-writes-take-one-view.runtime.ts.cpp c405c24798f2
 string-and-regexp-walks-over-long-mixed-width-text.runtime.ts.cpp 9bd1b1d6700d
 string-array-into-set-or-any-array-parameter.runtime.ts.cpp 1caf8f5148f9
 string-field-append.ts.cpp ca7ab8e4b531
@@ -1430,8 +1431,8 @@ type-query-snapshots.ts.cpp 7df957bc82ec
 typed-array-buffer-into-array-buffer-like.ts.cpp deb22d825adb
 typed-array-byte-offsets.runtime.ts.cpp 761f30a6c3a0
 typed-array-construct-from-boxed-array-or-length.runtime.js.cpp 8e95558fcaf8
-typed-array-copy-loop.ts.cpp 2bf5ca0f1aa7
-typed-array-dense-offsets.ts.cpp 4879de0e490d
+typed-array-copy-loop.ts.cpp c6e47430d1a8
+typed-array-dense-offsets.ts.cpp f6441f50215f
 typed-array-from-an-absent-buffer-entry.runtime.ts.cpp 693bdb9ab5b6
 typed-array-into-buffer-source-parameter.runtime.ts.cpp 7e86051a4bb5
 typed-array-key-bounds-the-read-not-the-rewrite.runtime.ts.cpp 2b849b5ea443
@@ -1442,10 +1443,11 @@ typed-array-multiple-windows.ts.cpp e86cf94d8d90
 typed-array-narrowing-over-class.ts.cpp dd921fc1920c
 typed-array-over-array-buffer-like-slice.runtime.ts.cpp b67c93fdc1c2
 typed-array-set-from-dynamic-source.runtime.js.cpp 695b306be920
+typed-array-store-loop-reads-its-length-once.runtime.ts.cpp cd51e04226e8
 typed-array-table-read-by-char-code.runtime.ts.cpp 957f59f9cbb2
 typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
-typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 22a3c724f109
+typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 335fa09ce34a
 typed-computed-record-read-global.ts.cpp ea0dccd46c28
 typed-computed-record-read.ts.cpp 4a3140f20f86
 typed-custom-iterator-close.ts.cpp 5077b7ac9aa0
@@ -1530,7 +1532,7 @@ virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp fac15d1d9601
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1
-wide-offset-rounds-past-two-to-the-53.runtime.ts.cpp 8b23e0b0834d
+wide-offset-rounds-past-two-to-the-53.runtime.ts.cpp bb537272fdc8
 wide-optional-options-spread-prefix-keys.runtime.ts.cpp 96032cf4c479
 wide-record-spread-short-flag-tail.runtime.ts.cpp 221a2956b905
 widened-field-in-arithmetic-and-locals.runtime.js.cpp 9b9766125fa4
