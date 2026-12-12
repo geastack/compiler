@@ -1374,6 +1374,7 @@ string-of-symbol.runtime.js.cpp 234cbfea9b0d
 string-raw-tagged-template-into-regexp.runtime.ts.cpp 6bc5e64749cd
 string-shared-layout.ts.cpp 645b4b7ef4b6
 string-store-reads-its-own-target.runtime.js.cpp fcfbbc7843be
+string-template-store-reads-its-own-target.runtime.ts.cpp 784fb94c4286
 subclass-default-options-view-reads-assigned-default.runtime.js.cpp 56057d1b8741
 subclass-member-overlay-layout.runtime.js.cpp 20f89ac53e87
 subclass-overlay-presence-storage.js.cpp 2916cc0c76f6
