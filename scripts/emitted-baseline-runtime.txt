@@ -508,7 +508,7 @@ fixed-field-define-property-widening.runtime.js.cpp 5c34f939dd93
 fixed-field-define-property.runtime.js.cpp 8ed2857b2088
 flat-over-tuples-and-from-entries-of-entries.ts.cpp c8c84217b5d5
 flat-record-reached-through-an-any-view-keeps-identity.runtime.ts.cpp a011753bed96
-float32-stencil-hot-loop.ts.cpp b5e3abdf36ae
+float32-stencil-hot-loop.ts.cpp 5fc1876b03be
 fn-classref.ts.cpp 2bca1c4f62bf
 fn-scalar.ts.cpp 0ebb1e179ff1
 for-await-break-closes-async-generator.runtime.ts.cpp e1d4abdec981
