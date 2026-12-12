@@ -53,6 +53,24 @@ struct Member {
   }
 };
 
+// A Set<bool> read through a view (`Set::items` returns the view's members).
+struct BoolSource final : gea::detail::SetViewSource<bool> {
+  gea::Set<bool> members;
+  double size() const override { return members.size(); }
+  bool has(const bool& key) const override { return members.has(key); }
+  const bool* itemAfter(std::uint64_t& serial) const override { return members.itemAfter(serial); }
+  std::span<const bool> items() const override { return members.items(); }
+  const void* identity() const override { return this; }
+  void trace(gea::detail::RefVisitor&) const override {}
+};
+
+template <typename Items>
+static std::vector<bool> boolsOf(const Items& items) {
+  std::vector<bool> out;
+  for (bool item : items) out.push_back(item);
+  return out;
+}
+
 template <typename Map>
 static std::vector<double> keysOf(const Map& map) {
   std::vector<double> keys;
@@ -237,6 +255,61 @@ int main() {
     roster = gea::Ref<Roster>();
     gea::collectCycles();
     assert(Member::live == 0);
+  }
+  // `std::vector<bool>` packs its members into bits, so it cannot back the
+  // span `items()` returns or the pointer `itemAfter` returns. A Set<bool>
+  // keeps insertion order like any other Set, on its own storage and through
+  // a view. It never reaches `frontDeleteFrom` slots (two members at most);
+  // a Map with bool values drained past it keeps its entries readable.
+  {
+    auto flags = gea::makeRef<gea::Set<bool>>();
+    flags->add(true);
+    flags->add(false);
+    flags->add(true);
+    assert(flags->size() == 2 && flags->has(true) && flags->has(false));
+    assert((boolsOf(flags->items()) == std::vector<bool>{true, false}));
+    assert(flags->remove(true) && !flags->has(true) && (boolsOf(flags->items()) == std::vector<bool>{false}));
+    flags->add(true);
+    assert((boolsOf(flags->items()) == std::vector<bool>{false, true}));
+    std::uint64_t serial = 0;
+    const bool* first = flags->itemAfter(serial);
+    assert(first != nullptr && !*first);
+    const bool* next = flags->itemAfter(serial);
+    assert(next != nullptr && *next && flags->itemAfter(serial) == nullptr);
+    for (int round = 0; round < 100; ++round) {
+      const bool oldest = flags->items()[0];
+      assert(flags->remove(oldest));
+      flags->add(oldest);
+      assert((boolsOf(flags->items()) == std::vector<bool>{!oldest, oldest}));
+    }
+
+    auto source = std::make_shared<BoolSource>();
+    source->members.add(false);
+    source->members.add(true);
+    const gea::Set<bool> viewed(source);
+    assert(viewed.size() == 2 && viewed.has(true) && (boolsOf(viewed.items()) == std::vector<bool>{false, true}));
+    serial = 0;
+    assert(!*viewed.itemAfter(serial) && *viewed.itemAfter(serial) && viewed.itemAfter(serial) == nullptr);
+
+    const gea::Set<gea::Value> boxed(std::make_shared<const gea::detail::DynamicSetSource<bool>>(flags));
+    std::vector<bool> unboxed;
+    for (const gea::Value& item : boxed.items()) unboxed.push_back(gea::detail::DynamicCarrier<bool>::in(item, 0));
+    assert((unboxed == std::vector<bool>{false, true}));
+    flags->clear();
+    assert(flags->size() == 0 && flags->items().empty() && boxed.items().empty());
+
+    gea::Map<double, bool> parity;
+    gea::Map<bool, double> counts;
+    for (int key = 0; key < 100; ++key) parity.set(key, key % 2 == 1);
+    for (int key = 0; key < 60; ++key) assert(parity.remove(key));
+    double expected = 60;
+    for (const auto& entry : parity.entries()) {
+      assert(entry.first == expected && entry.second == (static_cast<int>(expected) % 2 == 1));
+      counts.set(entry.second, (counts.has(entry.second) ? *counts.get(entry.second) : 0) + 1);
+      ++expected;
+    }
+    assert(expected == 100 && parity.size() == 40 && *counts.get(false) == 20 && *counts.get(true) == 20);
+    assert(counts.entries()[0].first == false && counts.entries()[1].first == true);
   }
   std::puts("map-set-fifo-delete: ok");
   return 0;

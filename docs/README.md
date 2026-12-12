@@ -14,6 +14,7 @@
 | [UNUSED-NATIVE-PROTOCOLS.md](UNUSED-NATIVE-PROTOCOLS.md) | Pruning native protocol registrations (virtual tables, runtime registration tables) that nothing reaches.                                 |
 | [TESTING.md](TESTING.md)                                 | Running the test suite from a fresh clone.                                                                                                |
 | [PEBBLE-SIZE.md](PEBBLE-SIZE.md)                         | The Pebble counter size regression check, run with the sibling `examples/` and `pebble/` repositories.                                    |
+| [MAP-SET-HEAP.md](MAP-SET-HEAP.md)                       | How much heap a `Map` or `Set` drained from the front holds, and when its dead slots are dropped.                                         |
 | [true-generics.md](true-generics.md)                     | Design note: carrying type parameters through the IR and emitting C++ templates instead of one copy per instantiation.                    |
 
 The repository [README](../README.md) covers the CLI itself: compiling a file,

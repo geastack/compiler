@@ -41,3 +41,5 @@ mode. It is registered in `test/allocation-runtime.mjs` for ASan/UBSan validatio
 
 These figures establish a build-size regression test. They do not measure
 physical-watch frame time or peak runtime heap usage.
+[MAP-SET-HEAP.md](MAP-SET-HEAP.md) covers the peak heap of a `Map` or `Set`
+drained from the front.
