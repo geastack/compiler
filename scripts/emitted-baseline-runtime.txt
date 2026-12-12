@@ -16,7 +16,7 @@ annotated-generic-function-alias.ts.cpp 0ba96f2c1d37
 any-argument-guard-copy-beside-typed-callers.runtime.ts.cpp 8d5df77525dd
 any-argument-outside-a-guard-parameter-domain.runtime.ts.cpp c97b2d1d2d98
 any-array-callbacks-read-fields-of-the-native-records-they-are-handed.runtime.js.cpp e2ec5fa82c83
-any-array-element-tested-for-presence-keeps-its-absence.runtime.js.cpp b3c74c70c3ab
+any-array-element-tested-for-presence-keeps-its-absence.runtime.js.cpp ed2c409cc57f
 any-asserted-to-promise-then-dispatches-on-the-box.runtime.ts.cpp d029a930797e
 any-cast-this-member-call-dispatches-over-the-receiver-classes.runtime.ts.cpp 972bdbcad5ef
 any-copy-stores-a-dynamic-value-under-a-key-the-copy-may-hold.runtime.ts.cpp 718dda8c8db9
@@ -507,6 +507,7 @@ for-of-literal-pattern-head.ts.cpp 1e9e6ab633f3
 for-of-over-string-or-class-array-sum.runtime.ts.cpp 3661d3095eeb
 for-of-union-of-distinct-arrays-refused.ts.cpp 1006f14a5679
 for-of-union-of-node-arrays.ts.cpp 3d93ae7f7de4
+for-without-update-with-continue-scans-its-string-once.runtime.ts.cpp a21af92b6fca
 format-sort-spec-through-type-guards.runtime.ts.cpp b15af4bb27d2
 forwarded-session-typed-as-bytes-on-one-source-reads-absent.runtime.ts.cpp 96b70e13973b
 forwarded-write-on-an-empty-literal-viewed-beside-a-class-read-as-empty.runtime.ts.cpp 176dd3b9ad23
@@ -824,6 +825,9 @@ logical-and-over-an-assertion-out-of-a-box.runtime.ts.cpp f92e89abe968
 logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp f7a509091b46
 logical-native-merge.ts.cpp 0ef439c3eea9
 logical-object-union-falsy-absence.ts.cpp 5540183785bc
+loop-element-read-stays-behind-an-earlier-exit.runtime.ts.cpp 301ec1be8e6a
+loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp e4efc3175060
+loop-element-read-waits-for-the-counter-the-test-reads.runtime.ts.cpp c93bfb8e5a61
 loop-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp b84758b11870
 loop-invariant-ref-argument.ts.cpp 13b32e0863b3
 loop-move-single-use.ts.cpp 4128284ffa12
@@ -873,6 +877,7 @@ module-local-ambient-any-global-guarded.runtime.ts.cpp 76e5a9ac307b
 module-local-ambient-missing-global-typeof.runtime.ts.cpp d30ad1e94f3a
 module-local-ambient-text-codec-reads-the-global.runtime.ts.cpp b797b8464f7a
 module-loop-beside-a-function-takes-dense-windows.runtime.ts.cpp 14e12d0233f9
+module-loop-reads-its-row-once.runtime.ts.cpp 47d5b4ef9d9d
 named-filter-callback-keeps-string-elements.runtime.js.cpp 8b9d391b0743
 named-import-of-export-assigned-function-expando.runtime.ts.cpp a52a26b095d1
 named-interface-into-any-dictionary.runtime.ts.cpp 5eae15a949b5
@@ -989,6 +994,7 @@ nested-dynamic-operand-roles.ts.cpp 81256627015a
 nested-generic-construct-alias-filling.runtime.ts.cpp 2cc58d044bfb
 nested-generic-construct-object-filling.runtime.ts.cpp 0fabe864e62a
 nested-literal-in-document-array-reads-absent-member.runtime.ts.cpp 61d63bbd1e64
+nested-loop-rereads-what-its-continue-loop-hoisted.runtime.ts.cpp e69f435dba3a
 nested-typed-array-union-narrowing.ts.cpp 164db4c8da23
 nested-union-arm-recast-keeps-inner-discriminant.ts.cpp 862de1d7b109
 never-arm-conditional-merge.ts.cpp 314bc90e6d70
@@ -1274,6 +1280,7 @@ returned-inferred-union.js.cpp b583dbba9316
 returned-nested-union.js.cpp 9c4f39c94ce5
 returned-object-bag.js.cpp eb68242d9c8b
 reused-field-reads-name-the-field.runtime.ts.cpp ca11e920d40c
+row-loop-under-a-float-bound-hoists-its-row.runtime.ts.cpp 3815e62176c6
 runtime-module-int-const.ts.cpp 2b96d0d87e6a
 runtime-size-mask-index.ts.cpp ace9915cbcd0
 same-block-reads-before-last-transferring-use-move.runtime.ts.cpp 75ba46449fb5
@@ -1529,6 +1536,10 @@ view-union-slot-into-tagged-view-union-parameter.runtime.ts.cpp c49ab3909237
 virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp fac15d1d9601
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
+while-with-continue-reads-no-element-before-its-break.runtime.ts.cpp 5c421cc1cbca
+while-with-continue-rereads-a-cell-its-calls-write.runtime.ts.cpp 8415f90762eb
+while-with-continue-rereads-what-its-continue-path-writes.runtime.ts.cpp 101b13bb7482
+while-with-continue-scans-its-string-once.runtime.ts.cpp 8fcd7ac78576
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1
 wide-offset-rounds-past-two-to-the-53.runtime.ts.cpp 8b23e0b0834d
 wide-optional-options-spread-prefix-keys.runtime.ts.cpp 96032cf4c479

@@ -12,7 +12,7 @@ import {
   type DominatorTree,
   type NaturalLoop
 } from './dominance.js'
-import { loopInvariantHoistsOf, type HoistPlan } from './hoist.js'
+import { frameCellOf, loopInvariantHoistsOf, type HoistPlan } from './hoist.js'
 import { borrowSafeOperationsOf, type PlainFieldRead } from './borrow-effects.js'
 import type { CodeFreeFieldRead } from './field-read-reuse.js'
 import { codeFreeGetOf } from './plain-field-read.js'
@@ -350,7 +350,15 @@ export const publishDenseLoopPlan = (
 ): IrBody => {
   const raw = denseLoopsOf(
     body,
-    loopInvariantHoistsOf(body, undefined, undefined, undefined, undefined, codeFreeGetOf(body, plainFieldRead, codeFreeFieldRead)),
+    loopInvariantHoistsOf(
+      body,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      codeFreeGetOf(body, plainFieldRead, codeFreeFieldRead),
+      frameCellOf(placements, body)
+    ),
     (receiver, key) => plainFieldRead(receiver, key) && codeFreeFieldRead(receiver, key)
   )
   const seal = (reference: DenseReference): DenseReference | null => {
