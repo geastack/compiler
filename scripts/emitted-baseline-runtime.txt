@@ -487,7 +487,7 @@ fixed-field-define-property-widening.runtime.js.cpp 5c34f939dd93
 fixed-field-define-property.runtime.js.cpp 8ed2857b2088
 flat-over-tuples-and-from-entries-of-entries.ts.cpp c8c84217b5d5
 flat-record-reached-through-an-any-view-keeps-identity.runtime.ts.cpp 63d6155f947d
-float32-stencil-hot-loop.ts.cpp 5fc1876b03be
+float32-stencil-hot-loop.ts.cpp b5e3abdf36ae
 fn-classref.ts.cpp 2bca1c4f62bf
 fn-scalar.ts.cpp 0ebb1e179ff1
 for-await-break-closes-async-generator.runtime.ts.cpp e1d4abdec981
@@ -826,8 +826,8 @@ logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp f7a509
 logical-native-merge.ts.cpp 0ef439c3eea9
 logical-object-union-falsy-absence.ts.cpp 5540183785bc
 loop-element-read-stays-behind-an-earlier-exit.runtime.ts.cpp 301ec1be8e6a
-loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp 40f2b99ede5a
-loop-element-read-waits-for-the-counter-the-test-reads.runtime.ts.cpp 10ebda79517a
+loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp e4efc3175060
+loop-element-read-waits-for-the-counter-the-test-reads.runtime.ts.cpp c93bfb8e5a61
 loop-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp b84758b11870
 loop-invariant-ref-argument.ts.cpp 13b32e0863b3
 loop-move-single-use.ts.cpp 4128284ffa12
@@ -994,6 +994,7 @@ nested-dynamic-operand-roles.ts.cpp 81256627015a
 nested-generic-construct-alias-filling.runtime.ts.cpp 2cc58d044bfb
 nested-generic-construct-object-filling.runtime.ts.cpp 0fabe864e62a
 nested-literal-in-document-array-reads-absent-member.runtime.ts.cpp 61d63bbd1e64
+nested-loop-rereads-what-its-continue-loop-hoisted.runtime.ts.cpp e69f435dba3a
 nested-typed-array-union-narrowing.ts.cpp 164db4c8da23
 nested-union-arm-recast-keeps-inner-discriminant.ts.cpp 862de1d7b109
 never-arm-conditional-merge.ts.cpp 314bc90e6d70
@@ -1279,6 +1280,7 @@ returned-inferred-union.js.cpp b583dbba9316
 returned-nested-union.js.cpp 9c4f39c94ce5
 returned-object-bag.js.cpp eb68242d9c8b
 reused-field-reads-name-the-field.runtime.ts.cpp ca11e920d40c
+row-loop-under-a-float-bound-hoists-its-row.runtime.ts.cpp 3815e62176c6
 runtime-module-int-const.ts.cpp 2b96d0d87e6a
 runtime-size-mask-index.ts.cpp ace9915cbcd0
 same-block-reads-before-last-transferring-use-move.runtime.ts.cpp 75ba46449fb5

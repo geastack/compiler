@@ -265,23 +265,47 @@ export const loopInvariantHoistsOf = (
 
   /**
    * Whether a `continue` gave this loop's header more than one back edge.
-   * Main hoisted nothing out of such a loop, so each proof that is weaker
-   * than it looks is kept to one-latch loops, where main already relied on it.
+   * Main hoisted nothing out of such a loop. A one-latch loop keeps main's
+   * rules; a loop with several latches, and an enclosing loop moving what one
+   * of those moved, takes the strict ones (`strict` below).
    */
   const hasSeveralLatches = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): boolean =>
     (graph.predecessors.get(header) ?? []).filter((latch) => blocks.has(latch)).length > 1
 
+  /** The number this value always holds, through at most one single-assignment cell. */
+  const knownNumber = (value: IrValueId): number | null => {
+    const literal = constants.get(value)
+    if (literal !== undefined) return literal
+    const cell = readsCell.get(value)
+    if (cell === undefined) return null
+    const written = cellWrites.get(cell) ?? []
+    if (written.length === 0) return programConstants.get(cell) ?? null
+    const only = written.length === 1 ? written[0] : undefined
+    return only ? (constants.get(only.value.value) ?? null) : null
+  }
+
+  const passes = (operator: string, start: number, bound: number): boolean => {
+    if (operator === '<') return start < bound
+    if (operator === '<=') return start <= bound
+    if (operator === '>') return start > bound
+    return start >= bound
+  }
+
   /**
    * Whether this loop's first test is known to pass.
    *
-   * The counter and the bound both have to hold constants when the first test
-   * reads them (`firstRead`, `firstBound`), and those constants have to pass
-   * the test. Anything less is a loop that might run zero times, and its
-   * preheader is not a place a load may be moved to. A passing test
+   * The counter's seed and the bound both have to be constants, and the seed
+   * has to satisfy the test. Anything less is a loop that might run zero times,
+   * and its preheader is not a place a load may be moved to. A passing test
    * has to stay in the loop: in `do { if (i < 2) break; ... } while (...)` the
    * header's test is the `break`, and passing it leaves.
+   *
+   * The `strict` proof takes the values the first test reads (`firstRead`,
+   * `firstBound`). The other one is main's: every write to the counter outside
+   * the loop is a seed that has to pass, and the bound is a cell's one
+   * constant write anywhere in the body.
    */
-  const entersAtLeastOnce = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): boolean => {
+  const entersAtLeastOnce = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>, strict: boolean): boolean => {
     const terminator = body.blocks.get(header)?.terminator
     if (terminator?.kind !== 'branch' || !blocks.has(terminator.whenTrue) || blocks.has(terminator.whenFalse)) return false
     const condition = conditionOf.get(header)
@@ -293,26 +317,35 @@ export const loopInvariantHoistsOf = (
     if (!ascending && !descending) return false
     const [left, right] = test.operands
     if (!left || !right) return false
-    const bound = firstBound(right.value, header, blocks)
+    if (strict) {
+      const bound = firstBound(right.value, header, blocks)
+      if (bound === null) return false
+      const start = firstRead(left.value, header, blocks)
+      return start !== null && passes(test.operator, start, bound)
+    }
+    const bound = knownNumber(right.value)
     if (bound === null) return false
-    const start = firstRead(left.value, header, blocks)
-    if (start === null) return false
-    if (test.operator === '<') return start < bound
-    if (test.operator === '<=') return start <= bound
-    if (test.operator === '>') return start > bound
-    return start >= bound
+    const counter = readsCell.get(left.value)
+    if (counter === undefined) return false
+    const seeds = (cellWrites.get(counter) ?? []).filter((write) => !blocks.has(write.block))
+    if (seeds.length === 0) return false
+    return seeds.every((seed) => {
+      const start = constants.get(seed.value.value)
+      return start !== undefined && passes(test.operator, start, bound)
+    })
   }
 
   /**
-   * The bound the first test compares against: a literal, a cell the whole
-   * program writes once, or a cell read the way the counter is. A cell this
+   * The bound the first test of a loop with several latches compares against:
+   * a literal, a cell the whole program writes once and that is settled before
+   * the loop, or a cell read the way the counter is. A cell this
    * body writes once is not enough: the write can run after the first test,
    * in the loop or after an inner loop, and a call between the write and the
    * loop can write a module cell again.
    *
    * A program constant this body never writes may not be written yet: a
    * `var` read before its initializer runs, or an inner function called
-   * above its outer function's `var`. Only one-latch loops take it on trust.
+   * above its outer function's `var`.
    */
   const firstBound = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
     const literal = constants.get(value)
@@ -320,9 +353,7 @@ export const loopInvariantHoistsOf = (
     const cell = readsCell.get(value)
     if (cell === undefined) return null
     const preheader = preheaderOf(header, blocks)
-    const settled =
-      (isProgramConstant(cell) && !hasSeveralLatches(header, blocks)) || (preheader !== null && settledBefore(cell, preheader))
-    if (settled) return programConstants.get(cell) ?? null
+    if (preheader !== null && settledBefore(cell, preheader)) return programConstants.get(cell) ?? null
     return firstRead(value, header, blocks)
   }
 
@@ -543,7 +574,7 @@ export const loopInvariantHoistsOf = (
   }
 
   /** Whether this operation reads only, and reads only things that cannot move. */
-  const isPureRead = (operation: IrNonTerminatorOperation, blocks: ReadonlySet<IrBlockId>, severalLatches: boolean): boolean => {
+  const isPureRead = (operation: IrNonTerminatorOperation, blocks: ReadonlySet<IrBlockId>, strict: boolean): boolean => {
     if (operation.kind === 'constant') return true
     // The body's receiver names one object for the whole call.
     if (operation.kind === 'receiver') return true
@@ -555,8 +586,8 @@ export const loopInvariantHoistsOf = (
     }
     if (operation.kind === 'binding-read') {
       // The one write may run while the loop runs: in a call, or across an
-      // `await` or `yield`. Only one-latch loops take it on trust.
-      if (isProgramConstant(operation.declaration)) return !severalLatches || runsNoOtherCodeOnce(blocks)
+      // `await` or `yield`. Only main's rules take it on trust.
+      if (isProgramConstant(operation.declaration)) return !strict || runsNoOtherCodeOnce(blocks)
       // A closure that captured the cell writes it only when it runs, and a
       // loop that runs no other code runs none. Refusing regardless kept every
       // bound in a module body that declares any function re-read from its
@@ -591,20 +622,99 @@ export const loopInvariantHoistsOf = (
     return []
   }
 
+  // Where each operation started, and the ones a loop with several latches
+  // moved. Such a loop takes an operation from blocks main never moved out of,
+  // under its own stricter rules; an enclosing one-latch loop that moves it on
+  // past a call has to meet those rules too.
+  const origin = new Map(location)
+  const leftSeveralLatches = new Set<IrValueId>()
+
   for (let moving = true; moving;) {
     moving = false
     for (const loop of loops) {
       const preheader = preheaderOf(loop.header, loop.blocks)
       if (preheader === null) continue
-      const entered = entersAtLeastOnce(loop.header, loop.blocks)
       const severalLatches = hasSeveralLatches(loop.header, loop.blocks)
-      const exiting = entered ? exitingBlocksOf(loop.header, loop.blocks) : []
+      const proved = new Map<boolean, { readonly entered: boolean; readonly exiting: readonly IrBlockId[] }>()
+      const proofOf = (strict: boolean): { readonly entered: boolean; readonly exiting: readonly IrBlockId[] } => {
+        const known = proved.get(strict)
+        if (known !== undefined) return known
+        const entered = entersAtLeastOnce(loop.header, loop.blocks, strict)
+        const found = { entered, exiting: entered ? exitingBlocksOf(loop.header, loop.blocks) : [] }
+        proved.set(strict, found)
+        return found
+      }
+
+      /** Whether `operation`, rendered in `blockId`, may move to the preheader under one rule set. */
+      const movable = (operation: IrNonTerminatorOperation, result: IrValueId, blockId: IrBlockId, strict: boolean): boolean => {
+        const everyTurn = dominatesEveryLatch(blockId, loop.header, loop.blocks, dominance)
+        // An immutable string's length or method read faults on nothing, so
+        // running it on a turn that would have skipped it changes nothing.
+        // Left under its branch (`i < text.length ? text.charCodeAt(i) : 0`)
+        // every character re-measured the whole string natively. Its operands
+        // go with it: a constant, and a cell read the checks below prove
+        // assigned before the loop and unwritten in it. Any other such read
+        // stays, so code that names no string keeps its shape.
+        if (!everyTurn && !immutableStringRead(operation) && !stringReadOperands.has(result)) return false
+        if (!isPureRead(operation, loop.blocks, strict)) return false
+        if (mayFault(operation)) {
+          // A load that can fault moves only when the first turn is sure to
+          // reach it: the test passes, and no `break` or `return` can leave
+          // before it.
+          const { entered, exiting } = proofOf(strict)
+          if (!entered || !everyTurn || !exiting.every((exit) => dominance.dominates(blockId, exit))) return false
+        }
+        // An element load and a `length` read both answer from storage this
+        // loop may rewrite. `isPureRead` proved the handle invariant; this
+        // proves the bytes behind it are too.
+        if (
+          operation.kind === 'get' &&
+          !immutableStringRead(operation) &&
+          !settledFieldRead(operation, loop.blocks) &&
+          storageMutatedBy(loop)
+        )
+          return false
+        // A cell read moved ahead of the loop has to name a cell something
+        // already assigned; a write that only happens AFTER the loop leaves
+        // the variable uninitialized at the new position.
+        // A cell this body never writes -- a closure's capture, a module
+        // binding -- was assigned before the body began; what could change
+        // it is other code running while the loop does. A loop that runs
+        // none reads the same value on every turn as at its preheader's end,
+        // and a capture this body holds its own copy of reads the same value
+        // whatever the loop calls: a row loop calling a helper otherwise re-read
+        // its captured bound on every turn. A settled box holds one value
+        // from its one write on, but that write can run inside the loop, in
+        // code the loop calls, after the preheader read: only a loop that
+        // changes no storage reads it early.
+        if (operation.kind === 'binding-read' && !isProgramConstant(operation.declaration)) {
+          const written = cellWrites.get(operation.declaration) ?? []
+          const assigned =
+            written.length === 0
+              ? copiedCapture(operation.declaration) ||
+                runsNoOtherCode(loop.blocks) ||
+                (settledCapture(operation.declaration) && !storageMutatedBy(loop))
+              : written.some((write) => dominance.dominates(write.block, preheader))
+          if (!assigned) return false
+          // `isPureRead` saw no write in the loop's own blocks, but a call
+          // in the loop can still write a cell another body can name.
+          if (
+            written.length > 0 &&
+            strict &&
+            !frameCell(operation.declaration) &&
+            !settledBefore(operation.declaration, preheader) &&
+            !runsNoOtherCodeOnce(loop.blocks)
+          )
+            return false
+        }
+        return operandsOf(operation).every((operand) => {
+          const where = location.get(operand.value)
+          return where === undefined || !loop.blocks.has(where)
+        })
+      }
+
       for (const blockId of body.blockOrder) {
         if (!loop.blocks.has(blockId)) continue
-        const everyTurn = dominatesEveryLatch(blockId, loop.header, loop.blocks, dominance)
-        // A load that can fault moves only when the first turn is sure to reach
-        // it: the test passes, and no `break` or `return` can leave before it.
-        const firstTurnRuns = entered && everyTurn && exiting.every((exit) => dominance.dominates(blockId, exit))
         const block = body.blocks.get(blockId)
         if (!block) continue
         // Everything that renders here NOW: what the block owns, plus whatever
@@ -616,64 +726,18 @@ export const loopInvariantHoistsOf = (
           const result = 'result' in operation ? operation.result : null
           if (!result) continue
           if (location.get(result.id) !== blockId) continue
-          // An immutable string's length or method read faults on nothing, so
-          // running it on a turn that would have skipped it changes nothing.
-          // Left under its branch (`i < text.length ? text.charCodeAt(i) : 0`)
-          // every character re-measured the whole string natively. Its operands
-          // go with it: a constant, and a cell read the checks below prove
-          // assigned before the loop and unwritten in it. Any other such read
-          // stays, so code that names no string keeps its shape.
-          if (!everyTurn && !immutableStringRead(operation) && !stringReadOperands.has(result.id)) continue
-          if (!isPureRead(operation, loop.blocks, severalLatches)) continue
-          if (mayFault(operation) && !firstTurnRuns) continue
-          // An element load and a `length` read both answer from storage this
-          // loop may rewrite. `isPureRead` proved the handle invariant; this
-          // proves the bytes behind it are too.
-          if (
-            operation.kind === 'get' &&
-            !immutableStringRead(operation) &&
-            !settledFieldRead(operation, loop.blocks) &&
-            storageMutatedBy(loop)
-          )
-            continue
-          // A cell read moved ahead of the loop has to name a cell something
-          // already assigned; a write that only happens AFTER the loop leaves
-          // the variable uninitialized at the new position.
-          // A cell this body never writes -- a closure's capture, a module
-          // binding -- was assigned before the body began; what could change
-          // it is other code running while the loop does. A loop that runs
-          // none reads the same value on every turn as at its preheader's end,
-          // and a capture this body holds its own copy of reads the same value
-          // whatever the loop calls: a row loop calling a helper otherwise re-read
-          // its captured bound on every turn. A settled box holds one value
-          // from its one write on, but that write can run inside the loop, in
-          // code the loop calls, after the preheader read: only a loop that
-          // changes no storage reads it early.
-          if (operation.kind === 'binding-read' && !isProgramConstant(operation.declaration)) {
-            const written = cellWrites.get(operation.declaration) ?? []
-            const assigned =
-              written.length === 0
-                ? copiedCapture(operation.declaration) ||
-                  runsNoOtherCode(loop.blocks) ||
-                  (settledCapture(operation.declaration) && !storageMutatedBy(loop))
-                : written.some((write) => dominance.dominates(write.block, preheader))
-            if (!assigned) continue
-            // `isPureRead` saw no write in the loop's own blocks, but a call
-            // in the loop can still write a cell another body can name.
-            if (
-              written.length > 0 &&
-              severalLatches &&
-              !frameCell(operation.declaration) &&
-              !settledBefore(operation.declaration, preheader) &&
-              !runsNoOtherCodeOnce(loop.blocks)
-            )
-              continue
-          }
-          const invariant = operandsOf(operation).every((operand) => {
-            const where = location.get(operand.value)
-            return where === undefined || !loop.blocks.has(where)
-          })
-          if (!invariant) continue
+          // One that a loop with several latches moved here goes on under
+          // main's rules only if main could have moved it from where it
+          // started (`nestCascade` in the PR: the inner loop's preheader is
+          // past the outer loop's call, its body was not).
+          const started = origin.get(result.id) ?? blockId
+          const moves = severalLatches
+            ? movable(operation, result.id, blockId, true)
+            : leftSeveralLatches.has(result.id)
+              ? movable(operation, result.id, started, false) || movable(operation, result.id, blockId, true)
+              : movable(operation, result.id, blockId, false)
+          if (!moves) continue
+          if (severalLatches) leftSeveralLatches.add(result.id)
           relocated.add(result.id)
           const previous = into.get(blockId)
           if (previous)
