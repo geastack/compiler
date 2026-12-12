@@ -487,7 +487,7 @@ fixed-field-define-property-widening.runtime.js.cpp 5c34f939dd93
 fixed-field-define-property.runtime.js.cpp 8ed2857b2088
 flat-over-tuples-and-from-entries-of-entries.ts.cpp c8c84217b5d5
 flat-record-reached-through-an-any-view-keeps-identity.runtime.ts.cpp 63d6155f947d
-float32-stencil-hot-loop.ts.cpp b5e3abdf36ae
+float32-stencil-hot-loop.ts.cpp 5fc1876b03be
 fn-classref.ts.cpp 2bca1c4f62bf
 fn-scalar.ts.cpp 0ebb1e179ff1
 for-await-break-closes-async-generator.runtime.ts.cpp e1d4abdec981
@@ -826,7 +826,7 @@ logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp f7a509
 logical-native-merge.ts.cpp 0ef439c3eea9
 logical-object-union-falsy-absence.ts.cpp 5540183785bc
 loop-element-read-stays-behind-an-earlier-exit.runtime.ts.cpp 301ec1be8e6a
-loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp 84ecfbc19a9a
+loop-element-read-waits-for-the-bound-the-test-reads.runtime.ts.cpp 40f2b99ede5a
 loop-element-read-waits-for-the-counter-the-test-reads.runtime.ts.cpp 10ebda79517a
 loop-getter-that-pushes-keeps-the-length-live.runtime.ts.cpp b84758b11870
 loop-invariant-ref-argument.ts.cpp 13b32e0863b3
@@ -877,6 +877,7 @@ module-local-ambient-any-global-guarded.runtime.ts.cpp 76e5a9ac307b
 module-local-ambient-missing-global-typeof.runtime.ts.cpp d30ad1e94f3a
 module-local-ambient-text-codec-reads-the-global.runtime.ts.cpp b797b8464f7a
 module-loop-beside-a-function-takes-dense-windows.runtime.ts.cpp 14e12d0233f9
+module-loop-reads-its-row-once.runtime.ts.cpp 47d5b4ef9d9d
 named-filter-callback-keeps-string-elements.runtime.js.cpp 8b9d391b0743
 named-import-of-export-assigned-function-expando.runtime.ts.cpp a52a26b095d1
 named-interface-into-any-dictionary.runtime.ts.cpp 5eae15a949b5
@@ -1534,6 +1535,7 @@ virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp fac15d1d9601
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
 while-with-continue-reads-no-element-before-its-break.runtime.ts.cpp 5c421cc1cbca
+while-with-continue-rereads-a-cell-its-calls-write.runtime.ts.cpp 8415f90762eb
 while-with-continue-rereads-what-its-continue-path-writes.runtime.ts.cpp 101b13bb7482
 while-with-continue-scans-its-string-once.runtime.ts.cpp 8fcd7ac78576
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1

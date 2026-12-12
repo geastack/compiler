@@ -1,4 +1,5 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
+import type { BindingPlacement } from '../projection/bindings.js'
 import { controlFlowGraphOf, cyclicBlocksOf, dominatorTreeOf, loopsByHeaderOf, naturalLoopsOf, type DominatorTree } from './dominance.js'
 import { borrowSafeOperationsOf } from './borrow-effects.js'
 import { codeFreeGetOf } from './plain-field-read.js'
@@ -160,6 +161,24 @@ export const arrayStorageMutationOf = (
 }
 
 /**
+ * Whether a cell lives in this body's own frame and no closure shares it, so
+ * only this body's writes change it. A module cell does not, nor does a cell
+ * an enclosing function owns, nor a boxed one: a function the loop calls, or
+ * an accessor it reaches, can write each of those.
+ */
+export const frameCellOf =
+  (placements: ReadonlyMap<DeclarationId, BindingPlacement>, body: IrBody): ((declaration: DeclarationId) => boolean) =>
+  (declaration) => {
+    const placement = placements.get(declaration)
+    return (
+      placement?.storage.kind === 'local' &&
+      placement.storage.owner === body.sourceOwner &&
+      body.facts !== undefined &&
+      !body.facts.boxed.has(declaration)
+    )
+  }
+
+/**
  * @param programConstants cells written exactly once program-wide, with that
  *   integer literal (`ir/integers.ts`'s `programCellConstantsOf`). A module
  *   `const` is written by the module body, so every OTHER body that reads it
@@ -167,6 +186,7 @@ export const arrayStorageMutationOf = (
  *   a loop: `for (c = 1; c < LAST - 1; c++)` recomputed its bound every turn,
  *   in software doubles on a core with no double FPU, and `dense-loops.ts`
  *   refused the window because its bound was defined inside the loop.
+ * @param frameCell `frameCellOf`: which cells only this body writes.
  */
 export const loopInvariantHoistsOf = (
   body: IrBody,
@@ -178,7 +198,8 @@ export const loopInvariantHoistsOf = (
     body,
     () => false,
     () => false
-  )
+  ),
+  frameCell: (declaration: DeclarationId) => boolean = () => false
 ): HoistPlan => {
   // A try region renders as one `try { } catch { }` chunk assembled from
   // several blocks at once, so a relocation into or out of one has no single
@@ -234,6 +255,23 @@ export const loopInvariantHoistsOf = (
   const isProgramConstant = (cell: DeclarationId): boolean => programConstants.has(cell) && !cellWrites.has(cell)
 
   /**
+   * A cell the whole program writes once, with a constant, in a block of this
+   * body that runs before the loop is entered: every read in the loop sees
+   * that constant, whatever the loop calls. A module body's
+   * `const W = 16` is one, read by the loops that same body runs.
+   */
+  const settledBefore = (cell: DeclarationId, preheader: IrBlockId): boolean =>
+    programConstants.has(cell) && (cellWrites.get(cell) ?? []).some((write) => dominance.dominates(write.block, preheader))
+
+  /**
+   * Whether a `continue` gave this loop's header more than one back edge.
+   * Main hoisted nothing out of such a loop, so each proof that is weaker
+   * than it looks is kept to one-latch loops, where main already relied on it.
+   */
+  const hasSeveralLatches = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): boolean =>
+    (graph.predecessors.get(header) ?? []).filter((latch) => blocks.has(latch)).length > 1
+
+  /**
    * Whether this loop's first test is known to pass.
    *
    * The counter and the bound both have to hold constants when the first test
@@ -271,13 +309,20 @@ export const loopInvariantHoistsOf = (
    * body writes once is not enough: the write can run after the first test,
    * in the loop or after an inner loop, and a call between the write and the
    * loop can write a module cell again.
+   *
+   * A program constant this body never writes may not be written yet: a
+   * `var` read before its initializer runs, or an inner function called
+   * above its outer function's `var`. Only one-latch loops take it on trust.
    */
   const firstBound = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
     const literal = constants.get(value)
     if (literal !== undefined) return literal
     const cell = readsCell.get(value)
     if (cell === undefined) return null
-    if (isProgramConstant(cell)) return programConstants.get(cell) ?? null
+    const preheader = preheaderOf(header, blocks)
+    const settled =
+      (isProgramConstant(cell) && !hasSeveralLatches(header, blocks)) || (preheader !== null && settledBefore(cell, preheader))
+    if (settled) return programConstants.get(cell) ?? null
     return firstRead(value, header, blocks)
   }
 
@@ -498,7 +543,7 @@ export const loopInvariantHoistsOf = (
   }
 
   /** Whether this operation reads only, and reads only things that cannot move. */
-  const isPureRead = (operation: IrNonTerminatorOperation, blocks: ReadonlySet<IrBlockId>): boolean => {
+  const isPureRead = (operation: IrNonTerminatorOperation, blocks: ReadonlySet<IrBlockId>, severalLatches: boolean): boolean => {
     if (operation.kind === 'constant') return true
     // The body's receiver names one object for the whole call.
     if (operation.kind === 'receiver') return true
@@ -509,7 +554,9 @@ export const loopInvariantHoistsOf = (
       return true
     }
     if (operation.kind === 'binding-read') {
-      if (isProgramConstant(operation.declaration)) return true
+      // The one write may run while the loop runs: in a call, or across an
+      // `await` or `yield`. Only one-latch loops take it on trust.
+      if (isProgramConstant(operation.declaration)) return !severalLatches || runsNoOtherCodeOnce(blocks)
       // A closure that captured the cell writes it only when it runs, and a
       // loop that runs no other code runs none. Refusing regardless kept every
       // bound in a module body that declares any function re-read from its
@@ -550,6 +597,7 @@ export const loopInvariantHoistsOf = (
       const preheader = preheaderOf(loop.header, loop.blocks)
       if (preheader === null) continue
       const entered = entersAtLeastOnce(loop.header, loop.blocks)
+      const severalLatches = hasSeveralLatches(loop.header, loop.blocks)
       const exiting = entered ? exitingBlocksOf(loop.header, loop.blocks) : []
       for (const blockId of body.blockOrder) {
         if (!loop.blocks.has(blockId)) continue
@@ -576,7 +624,7 @@ export const loopInvariantHoistsOf = (
           // assigned before the loop and unwritten in it. Any other such read
           // stays, so code that names no string keeps its shape.
           if (!everyTurn && !immutableStringRead(operation) && !stringReadOperands.has(result.id)) continue
-          if (!isPureRead(operation, loop.blocks)) continue
+          if (!isPureRead(operation, loop.blocks, severalLatches)) continue
           if (mayFault(operation) && !firstTurnRuns) continue
           // An element load and a `length` read both answer from storage this
           // loop may rewrite. `isPureRead` proved the handle invariant; this
@@ -610,6 +658,16 @@ export const loopInvariantHoistsOf = (
                   (settledCapture(operation.declaration) && !storageMutatedBy(loop))
                 : written.some((write) => dominance.dominates(write.block, preheader))
             if (!assigned) continue
+            // `isPureRead` saw no write in the loop's own blocks, but a call
+            // in the loop can still write a cell another body can name.
+            if (
+              written.length > 0 &&
+              severalLatches &&
+              !frameCell(operation.declaration) &&
+              !settledBefore(operation.declaration, preheader) &&
+              !runsNoOtherCodeOnce(loop.blocks)
+            )
+              continue
           }
           const invariant = operandsOf(operation).every((operand) => {
             const where = location.get(operand.value)

@@ -98,6 +98,7 @@ import { shakeProgram } from './ir/shake.js'
 import { pruneProvenBranches } from './ir/proven-branches.js'
 import { threadShortCircuitJoins } from './ir/short-circuit-threading.js'
 import { codeFreeFieldReadOf, reuseFieldReads } from './ir/field-read-reuse.js'
+import { programCellConstantsOf } from './ir/integers.js'
 import { dropUnreadPureConversions } from './ir/pure-conversion-reuse.js'
 import { publishEmissionRepresentationsOf, type EmissionRepresentationPublication } from './ir/emission-representations.js'
 import { finalizeTypedComputedReads, reflectionExposureOf, type ReflectionExposure } from './ir/reflection-demand.js'
@@ -1860,8 +1861,14 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     finalRecipeBodies = null
     const plainFieldRead = plainFieldReadOf(executableClasses, representations.deriver)
     const codeFreeFieldRead = codeFreeFieldReadOf([...taken.values()], executableClasses, representations.deriver)
+    // The same bodies the emitter's integer census reads its program
+    // constants from, so this plan hoists no read the final one keeps.
+    const programConstants = programCellConstantsOf([...taken.values()])
     return new Map(
-      [...taken].map(([id, body]) => [id, publishDenseLoopPlan(body, splitPlacements, conversionCensus, plainFieldRead, codeFreeFieldRead)])
+      [...taken].map(([id, body]) => [
+        id,
+        publishDenseLoopPlan(body, splitPlacements, conversionCensus, plainFieldRead, codeFreeFieldRead, programConstants)
+      ])
     )
   }
   const certifiedBodies = finalRecipeBodies ? denseLoopPlannedOf() : null
