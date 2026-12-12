@@ -172,6 +172,8 @@ export interface IrBodyCensusPolicy {
   readonly codeFreeStore?: (operation: SetOperation) => boolean
   /** Whether this property read runs none of the program's code (`ir/plain-field-read.ts`'s `codeFreeGetOf`); absent, only native data and host methods do. */
   readonly codeFreeGet?: (operation: GetOperation) => boolean
+  /** Whether this body's own frame holds the cell (`ir/hoist.ts`'s `frameCellOf`); absent, none is. */
+  readonly frameCell?: (declaration: DeclarationId) => boolean
 }
 
 /** What is known when `formalStorage` runs: everything except the hoists and the two censuses that read them. */
@@ -290,7 +292,8 @@ export const irBodyCensusOf = (body: IrBody, policy: IrBodyCensusPolicy): IrBody
     policy.copiedCapture,
     policy.settledCapture,
     policy.codeFreeStore,
-    policy.codeFreeGet
+    policy.codeFreeGet,
+    policy.frameCell
   )
   const hoistedStringLayouts = sharedStringLayoutsOf(body, hoists, dead)
   const stringReceivers = stableStringReceiversOf(body, stableFormals, policy.stringQueryCell)
