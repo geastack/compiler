@@ -206,7 +206,12 @@ namespace gea {
 /** `float32Product`'s pin for a double product: `Math.hypot` squares and sums
  * in one expression, and Clang's default fuses that pair into one rounding. */
 [[gnu::always_inline]] inline double float64Product(double value) {
-#if defined(__aarch64__)
+#if defined(__clang__) && !defined(__FAST_MATH__)
+  // Clang's default contracts within one expression only. Passing the
+  // product as an argument separates it from the caller's addition even
+  // after inlining. A register constraint here prevents vectorizing ordered
+  // reductions. As with separate statements, do not use -ffp-contract=fast.
+#elif defined(__aarch64__)
   __asm__("" : "+w"(value));
 #elif (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
   __asm__("" : "+x"(value));
@@ -50333,6 +50338,14 @@ void reactiveProp(Node& node, const std::string& key, const gea::Ref<Owner>& own
   });
 }
 
+// Only idempotent node writes may wait for the frame. Structural subscriptions
+// must see pendingListChange() while the array is notifying, or enqueue their
+// own work before the microtask checkpoint (including component prop refresh).
+struct ViewUpdate {
+  std::function<void()> write;
+  void operator()() const { write(); }
+};
+
 /**
  * A JSX position wired to an EXPRESSION over reactive fields, rather than to
  * one field directly.
@@ -50359,24 +50372,24 @@ void reactiveProp(Node& node, const std::string& key, const gea::Ref<Owner>& own
  * every rule `prop` has rather than restating them.
  */
 template <typename Node, typename Thunk>
-std::function<void()> reactiveChildApply(Node& node, Thunk thunk) {
+ViewUpdate reactiveChildApply(Node& node, Thunk thunk) {
   auto text = detail::createTextNode(reactiveText(thunk.call()));
   detail::appendNode(node, text);
   auto alive = detail::nodeLiveToken(text);
-  return [text, thunk, alive]() mutable {
+  return {[text, thunk, alive]() mutable {
     if (!*alive) return;
     detail::setTextNodeText(text, reactiveText(thunk.call()));
-  };
+  }};
 }
 
 template <typename Node, typename Thunk>
-std::function<void()> reactivePropApply(Node& node, const std::string& key, Thunk thunk) {
+ViewUpdate reactivePropApply(Node& node, const std::string& key, Thunk thunk) {
   prop(node, key, thunk.call());
   auto alive = detail::nodeLiveToken(node);
-  return [node, key, thunk, alive]() mutable {
+  return {[node, key, thunk, alive]() mutable {
     if (!*alive) return;
     prop(node, key, thunk.call());
-  };
+  }};
 }
 
 /**
@@ -50429,13 +50442,13 @@ SignalReader<Owner, Declaring, T> signalReader(const gea::Optional<gea::Ref<Owne
 }
 
 template <typename Node, typename Thunk>
-std::function<void()> reactiveLeafTextApply(Node& node, Thunk thunk) {
+ViewUpdate reactiveLeafTextApply(Node& node, Thunk thunk) {
   detail::setTextNodeText(node, reactiveText(thunk.call()));
   auto alive = detail::nodeLiveToken(node);
-  return [node, thunk, alive]() mutable {
+  return {[node, thunk, alive]() mutable {
     if (!*alive) return;
     detail::setTextNodeText(node, reactiveText(thunk.call()));
-  };
+  }};
 }
 
 /**
@@ -50463,15 +50476,15 @@ std::function<void()> reactiveLeafTextApply(Node& node, Thunk thunk) {
  * by-value table rather than handing this a copy per apply.
  */
 template <typename Node, typename Table, typename Write>
-std::function<void()> reactiveObjectPropApply(Node& node, const std::string& key, Table table, Write write) {
+ViewUpdate reactiveObjectPropApply(Node& node, const std::string& key, Table table, Write write) {
   write();
   prop(node, key, table);
   auto alive = detail::nodeLiveToken(node);
-  return [node, key, table, write, alive]() mutable {
+  return {[node, key, table, write, alive]() mutable {
     if (!*alive) return;
     write();
     prop(node, key, table);
-  };
+  }};
 }
 
 /**
@@ -51404,15 +51417,15 @@ template <typename Thunk>
 }  // namespace detail
 
 template <typename Node, typename Thunk>
-std::function<void()> reactiveStyleApply(Node& node, const std::string& key, const std::string& property, Thunk thunk) {
+ViewUpdate reactiveStyleApply(Node& node, const std::string& key, const std::string& property, Thunk thunk) {
   styleProperty(node, key, property, thunk.call());
   auto alive = detail::nodeLiveToken(node);
   // The first write refused any prop but `style`, so the apply need not carry
   // the prop's name: one string fewer in every reactive style member.
-  return [node, property, thunk, alive]() mutable {
+  return {[node, property, thunk, alive]() mutable {
     if (!*alive) return;
     styleProperty(node, "style", property, detail::callOwned(thunk));
-  };
+  }};
 }
 
 /**
@@ -51422,14 +51435,14 @@ std::function<void()> reactiveStyleApply(Node& node, const std::string& key, con
  * member of every list row.
  */
 template <typename Node, typename Thunk, std::size_t N>
-std::function<void()> reactiveStyleApply(Node& node, const std::string& key, const char (&property)[N], Thunk thunk) {
+ViewUpdate reactiveStyleApply(Node& node, const std::string& key, const char (&property)[N], Thunk thunk) {
   styleProperty(node, key, property, thunk.call());
   auto alive = detail::nodeLiveToken(node);
   const char* name = property;
-  return [node, name, thunk, alive]() mutable {
+  return {[node, name, thunk, alive]() mutable {
     if (!*alive) return;
     styleProperty(node, "style", name, detail::callOwned(thunk));
-  };
+  }};
 }
 
 // View bindings run once per frame, at the engine's flush, when the engine
@@ -51446,9 +51459,9 @@ std::function<void()> reactiveStyleApply(Node& node, const std::string& key, con
 #endif
 namespace detail {
 /** One `subscribeSignal` registration: the apply, and the cell it is registered on. */
-template <typename CellOwner, typename Declaring, typename T>
+template <typename CellOwner, typename Declaring, typename T, typename Apply>
 struct SignalBinding {
-  std::function<void()> apply;
+  Apply apply;
   CellOwner owner;
   gea::embedded::ui::Signal<T> Declaring::*member;
 #if defined(GEA_DEFERRED_VIEW_BINDINGS) && GEA_DEFERRED_VIEW_BINDINGS
@@ -51462,6 +51475,10 @@ struct SignalBinding {
   }
   static void run(void* self) {
     auto* binding = static_cast<SignalBinding*>(self);
+    if constexpr (!std::is_same_v<Apply, ViewUpdate>) {
+      binding->apply();
+      return;
+    }
     if (binding->queued) return;
     binding->queued = true;
     gea::embedded::ui::detail::deferRun(&SignalBinding::flushRun, binding);
@@ -51493,12 +51510,12 @@ struct SignalBinding {
 // INHERITED member yields a pointer-to-member of the BASE that declares it, so
 // a single `Owner` would fail to deduce for `shared_ptr<Derived>` against a
 // `Signal<T> Base::*`. The same reason applies to the two above.
-template <typename Node, typename Owner, typename Declaring, typename T>
+template <typename Node, typename Owner, typename Declaring, typename T, typename Apply>
 void subscribeSignal(
   const Node& node,
   const gea::Ref<Owner>& owner,
   gea::embedded::ui::Signal<T> Declaring::*member,
-  std::function<void()> apply
+  Apply apply
 ) {
   if (!owner) return;
   const auto cellOwner = nativeSignalOwner(owner);
@@ -51508,7 +51525,7 @@ void subscribeSignal(
   // runs when the node is removed, which may be after the store has stopped
   // holding this element. The release is the binding too, so recording it
   // allocates nothing of its own.
-  using Binding = detail::SignalBinding<std::decay_t<decltype(cellOwner)>, Declaring, T>;
+  using Binding = detail::SignalBinding<std::decay_t<decltype(cellOwner)>, Declaring, T, Apply>;
   auto* binding = new Binding{std::move(apply), cellOwner, member};
   ((*cellOwner).*member).subscribe(&Binding::run, binding);
   detail::recordNodeSubscription(node.id(), detail::NodeRelease{&Binding::release, binding});
@@ -51516,12 +51533,12 @@ void subscribeSignal(
 
 // A nullable owner (see `signalReader` above): an absent value is the null
 // handle, which has no cell to subscribe to; a present one subscribes to it.
-template <typename Node, typename Owner, typename Declaring, typename T>
+template <typename Node, typename Owner, typename Declaring, typename T, typename Apply>
 void subscribeSignal(
   const Node& node,
   const gea::Optional<gea::Ref<Owner>>& owner,
   gea::embedded::ui::Signal<T> Declaring::*member,
-  std::function<void()> apply
+  Apply apply
 ) {
   subscribeSignal(node, *owner, member, std::move(apply));
 }
@@ -51672,6 +51689,41 @@ inline void remove(const Element& node) { gea::jsx::detail::JsxDocument::instanc
  * written to one stringifies here, in one place, rather than at each call site.
  */
 namespace gea::runtime::host {
+
+#if defined(GEA_HOST_DECLARED) && __has_include("event_listener_options.h")
+template <typename Node, typename Result, typename... Arguments, typename Options = bool>
+  requires (sizeof...(Arguments) <= 1)
+void addDomEventListener(const Node& node, const std::string& type,
+                         const gea::CallableObject<Result(Arguments...)>& handler, const Options& options = false) {
+  if (!node.valid() || type.find('\0') != std::string::npos) return;
+  const auto& identity = handler.functionObjectIdentity();
+  if (!identity) return;
+  const auto parsed = gea::framework::events::listenerOptions(options);
+  // Mint identity before copying: the registration's held callable owns
+  // the exact identity key across aliases, removal and synchronous dispatch.
+  node.addOwnedEventListener(type.c_str(),
+    gea::framework::events::explicitEventCallback([](auto& target, auto& callback, gea::framework::events::PointerEvent& event) {
+      const auto receiver = [&] { return gea::NativeCallReceiver::primitive<Node>(target, nullptr); };
+      if constexpr (sizeof...(Arguments) == 0) {
+        callback.callWithLazyReceiver(receiver);
+      } else {
+        using Argument = std::decay_t<std::tuple_element_t<0, std::tuple<Arguments...>>>;
+        if constexpr (std::is_constructible_v<Argument, const gea::framework::events::PointerEvent&>)
+          callback.callWithLazyReceiver(receiver, static_cast<Argument>(event));
+        else
+          gea::host::throwRuntimeError("TypeError", "Native node listener requires an installed event carrier");
+      }
+    }, node, handler),
+    identity.get(), parsed.capture, parsed.once);
+}
+
+template <typename Node, typename Handler, typename Options = bool>
+void removeDomEventListener(const Node& node, const std::string& type, const Handler& handler, const Options& options = false) {
+  if (!node.valid() || type.find('\0') != std::string::npos) return;
+  const auto& identity = handler.functionObjectIdentity();
+  if (identity) node.removeOwnedEventListener(type.c_str(), identity.get(), gea::framework::events::listenerOptions<false>(options).capture);
+}
+#endif
 
 template <typename Node>
 inline void domSetAttribute(const Node& node, const std::string& name, const std::string& value) {

@@ -3,6 +3,8 @@
 //! expect: aliased 1065353216 1065353216 1065353216
 //! expect: below 9 0 9 0
 //! expect: fraction 0 0 0 0 whole 0 7 7 7
+//! expect: strided 0 0 0 0 whole 0 9 0 9
+//! emitted-has: gea::denseScaledIndexWindow(
 //! emitted-has: gea::denseCheckedIndex(
 //! emitted-has: gea_dense_extent_
 // A loop that writes a typed view at a strided index -- a vertex writer's
@@ -72,3 +74,15 @@ const fractional = (offset: number): string => {
   return Array.from(view).join(' ')
 }
 console.log('fraction', fractional(0.5), 'whole', fractional(1))
+
+// The counter times a constant plus an offset can use a scaled window.
+// Scale the sum instead so the per-write check must also reject fractions.
+const strided = (offset: number): string => {
+  const view = new Float32Array(4)
+  for (let i = 0; i < 4; i++) {
+    const v = i + offset
+    view[v * 2] = 9
+  }
+  return Array.from(view).join(' ')
+}
+console.log('strided', strided(0.25), 'whole', strided(0.5))

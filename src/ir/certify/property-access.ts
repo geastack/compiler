@@ -1,3 +1,4 @@
+import { hostNumericIndexReadOf } from '../../targets/cpp/host/host-members.js'
 import type { DeclarationId, SemanticResultId, StructuralTypeId } from '../../identity/ids.js'
 import { disjointNativeRecordIndexOf } from '../native-record-index.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
@@ -438,6 +439,20 @@ const accessDemandOf = (operation: AccessOperation, ctx: CertifyContext): readon
   const sealedDefinition = operation.kind === 'define-own-property' && operation.typedComputedWrite !== undefined
   const computed = key !== null && isComputedKey(ctx, key) && !sealedDefinition
   const keyText = key !== null ? constantKeyTextOf(ctx, key) : null
+  if (operation.kind === 'get' && ctx.hosts && representation.kind === 'native-handle') {
+    const index = hostNumericIndexReadOf(
+      ctx.hosts.members,
+      representation,
+      operation.key.representation,
+      operation.result.representation,
+      keyText
+    )
+    if (index)
+      return [
+        { key: computed ? 'property-access:native-handle:get:true' : 'property-access:native-handle:get:false' },
+        { key: `host-invocation:${index.member}` }
+      ]
+  }
   const access: Access = { receiver: representation.kind, method: operation.kind, computed }
   const receiverKey = receiverKeyOf(ctx, access, representation, key, keyText, semanticOp)
   return [

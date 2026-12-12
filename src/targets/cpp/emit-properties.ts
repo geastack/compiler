@@ -1,3 +1,4 @@
+import { fillHostTemplate, hostNumericIndexReadOf } from './host/host-members.js'
 import type { Ownership, RecordAccessor, RecordField, Representation } from '../../representation/model.js'
 import { errorConstructorGetText, errorConstructorMemberText } from './emit-error-constructor.js'
 import { dictionaryKeyDomainOf, isOpenDocument, ownershipOf, representationKey } from '../../representation/model.js'
@@ -647,6 +648,38 @@ export const emitGet = (ctx: EmitContext, lines: string[], operation: GetOperati
 }
 
 const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOperation): void => {
+  const index = hostNumericIndexReadOf(
+    ctx.hosts.members,
+    operation.receiver.representation,
+    operation.key.representation,
+    operation.result.representation,
+    ctx.staticKeyTexts.get(operation.key.value) ?? null
+  )
+  if (index) {
+    const receiver = operandText(ctx, operation.receiver)
+    const result = cppTypeOf(operation.result.representation)
+    const indexedRead = (argument: string): string => {
+      const lookup = fillHostTemplate(index.emit, 'gea_index_receiver', [argument])
+      if (lookup === null) throw new Error('an installed host index read lost its indexed template')
+      return `const auto gea_found = ${lookup}; return gea_found ? ${result}{*gea_found} : ${result}{};`
+    }
+    const namedRead = (template: string, key: string): string => {
+      const named = fillHostTemplate(template, 'gea_index_receiver', [key])
+      if (named === null) throw new Error('an installed host index read lost its named template')
+      return `const auto gea_named = ${named}; return gea_named ? ${result}{gea_named} : ${result}{};`
+    }
+    const key = index.key
+    const body =
+      key.kind === 'constant'
+        ? indexedRead(`${key.index}u`)
+        : key.kind === 'name'
+          ? namedRead(key.named, cppStringLiteral(key.text))
+          : `const auto gea_numeric_key = gea::PropertyKey::number(${operandText(ctx, operation.key)}); std::size_t gea_native_index; ` +
+            `if (gea_numeric_key.numericArrayIndex(gea_native_index)) { ${indexedRead('static_cast<std::uint32_t>(gea_native_index)')} } ` +
+            namedRead(key.named, 'gea_numeric_key.text()')
+    lines.push(`${defineValue(ctx, operation.result)} = ([&]() -> ${result} { const auto& gea_index_receiver = ${receiver}; ${body} }());`)
+    return
+  }
   const objectData = nativeObjectDataGetText(ctx, operation)
   if (objectData !== null) {
     lines.push(`${defineValue(ctx, operation.result)} = ${objectData};`)

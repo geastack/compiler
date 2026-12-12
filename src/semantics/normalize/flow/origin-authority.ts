@@ -29,14 +29,14 @@ export interface SourceRecordOriginAuthority {
   readonly graphValuesOf?: (expression: ts.Expression) => readonly ts.Expression[] | null
 }
 
-// One caller frame shared by every traversal that can continue a value.
-/** @semanticCategory generic-primitive */
 /** A memo parked in an open coinductive frame; `depth` is the frame now holding it. */
 export interface HeldAnswer {
   depth: number
   readonly withdraw: () => void
 }
 
+// One caller frame shared by every traversal that can continue a value.
+/** @semanticCategory generic-primitive */
 export interface OriginAuthority extends SourceRecordOriginAuthority, ClosedCallableAuthority {
   readonly receiverValuesOf: NonNullable<ClosedCallableAuthority['receiverValuesOf']>
   readonly closedCallerSitesOf: NonNullable<ClosedCallableAuthority['closedCallerSitesOf']>

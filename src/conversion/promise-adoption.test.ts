@@ -125,3 +125,45 @@ test('promise conversion memoization never lends a never-fulfillment proof to a 
     assert.notEqual(approved.id, refused.id)
   }
 })
+
+test('promise adoption dispatches two required iterator flags by their checked boolean literals', () => {
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const record = (shapeId: string, value: Representation): Extract<Representation, { kind: 'record' }> => ({
+    kind: 'record',
+    shapeId,
+    ownership: 'shared-refcount',
+    accessors: [],
+    fields: [
+      { key: 'done', value: { kind: 'scalar', domain: 'boolean' }, required: true },
+      { key: 'value', value, required: true }
+    ]
+  })
+  const source = record('source', dynamic)
+  const arm = (text: string, value: Representation): Extract<Representation, { kind: 'tagged-union' }>['arms'][number] => ({
+    tag: text,
+    value: record(text, value),
+    semanticType: text as never,
+    runtimeDiscriminator: { kind: 'record-literal', key: 'done', primitive: 'boolean', text }
+  })
+  const returned = arm('true', undefinedValue)
+  const yielded = arm('false', dynamic)
+  for (const arms of [
+    [returned, yielded],
+    [yielded, returned]
+  ]) {
+    const target: Representation = { kind: 'tagged-union', arms }
+    const plan = promiseAdoptionPlanOf(promise(source), promise(target), census.nodeFor, census.nodeById)
+    assert.ok(plan?.kind === 'payload-transfer')
+    const capability = plan.conversion.capability
+    assert.ok('materializer' in capability)
+    const view = capability.materializer.recordView?.view
+    assert.ok(view?.kind === 'iterator-result')
+    assert.equal(view.returnHome.index, arms.indexOf(returned))
+    assert.equal(view.yieldHome.index, arms.indexOf(yielded))
+  }
+  const unmarked: Representation = {
+    kind: 'tagged-union',
+    arms: [returned, yielded].map((arm) => ({ ...arm, runtimeDiscriminator: { kind: 'carrier' as const } }))
+  }
+  assert.equal(promiseAdoptionPlanOf(promise(source), promise(unmarked), census.nodeFor, census.nodeById), null)
+})
