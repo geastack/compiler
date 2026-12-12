@@ -26,7 +26,6 @@ test('a present native handle reaches a host template untouched', () => {
   assert.equal(hostArgumentText(textField, 'editorDate'), 'editorDate')
 })
 
-
 const dynamicHostCall = { kind: 'path', text: 'host.evaluate', result: 'dynamic' } as const
 const emptyLayouts: RecordLayoutPolicy = {
   forShape: () => null,
