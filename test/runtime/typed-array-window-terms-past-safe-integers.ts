@@ -22,6 +22,20 @@ function three(x: Int32Array, a: number, b: number, c: number, n: number): void 
 function literal(x: Int32Array, a: number, n: number): void {
   for (let i = 0; i < n; i++) x[a + i * 2 - 1] = 7
 }
+// Called only with whole literals, so the compiler carries a and b as integers;
+// its integer sum still rounds past 2^53, as a Number does.
+function wholeScaled(x: Int32Array, a: number, b: number, n: number): void {
+  for (let i = 0; i < n; i++) x[a + i * 4 - b] = 7
+}
+function wholeUnscaled(x: Int32Array, a: number, b: number, n: number): void {
+  for (let i = 0; i < n; i++) x[a + i - b] = 7
+}
+function wholeNested(x: Int32Array, a: number, b: number, n: number): void {
+  for (let i = 0; i < n; i++) x[a - (b - i)] = 7
+}
+function wholeThree(x: Int32Array, a: number, b: number, c: number, n: number): void {
+  for (let i = 0; i < n; i++) x[a + i + b - c] = 7
+}
 function report(x: Int32Array, y: Int32Array): string {
   let set = 0
   for (let k = 0; k < x.length; k++) if (x[k] === 7) set++
@@ -36,7 +50,7 @@ const safe = inputs[1]!
 const half = inputs[2]!
 const rest = inputs[3]!
 const results: string[] = []
-for (let round = 0; round < 13; round++) {
+for (let round = 0; round < 21; round++) {
   const buffer = new ArrayBuffer(2 * 201 * 4)
   const x = new Int32Array(buffer, 0, 201)
   const y = new Int32Array(buffer, 201 * 4, 201)
@@ -54,8 +68,16 @@ for (let round = 0; round < 13; round++) {
   if (round === 10) three(x, 6, 1, 7, 201)
   if (round === 11) literal(x, 1, 101)
   if (round === 12) unscaled(x, 3, 3, 0)
+  if (round === 13) wholeScaled(x, 9007199254740991, 9007199254740991, 51)
+  if (round === 14) wholeUnscaled(x, 9007199254740991, 9007199254740991, 201)
+  if (round === 15) wholeScaled(x, 5, 5, 51)
+  if (round === 16) wholeUnscaled(x, 3, 3, 201)
+  if (round === 17) wholeNested(x, -9007199254740991, -9007199254740991, 201)
+  if (round === 18) wholeThree(x, 4503599627370496, 4503599627370495, 9007199254740991, 201)
+  if (round === 19) wholeNested(x, 4, 4, 201)
+  if (round === 20) wholeThree(x, 6, 1, 7, 201)
   results.push(report(x, y))
 }
 console.log(results.join(' | '))
-//! expect: 1 0 | 1 0 | 50 0 | 101 0 | 101 0 | 101 0 | 51 0 | 51 0 | 201 0 | 201 0 | 201 0 | 101 0 | 0 0
+//! expect: 1 0 | 1 0 | 50 0 | 101 0 | 101 0 | 101 0 | 51 0 | 51 0 | 201 0 | 201 0 | 201 0 | 101 0 | 0 0 | 50 0 | 101 0 | 51 0 | 201 0 | 101 0 | 101 0 | 201 0 | 201 0
 //! emitted-has: gea::denseBaseReach(

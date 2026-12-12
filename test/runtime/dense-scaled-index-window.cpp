@@ -52,14 +52,27 @@ static void termWindows() {
   assert(!gea::denseIndexWindow(200, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(3.0, 3.0)));
   assert(gea::denseIndexWindow(201, 0.0, 0.0, 0.0, 1.0, false, false, gea::denseBaseReach(3.0, 3.0)));
   assert(gea::denseScaledIndexWindow(201, 0.0, 0.0, 51.0, 1.0, false, false, 4, gea::denseBaseReach(5.0, 5.0)));
-  // An integer base and counter add in integers, which do not round; an integer
-  // term still counts once the counter is a Number.
+  // A Number carried as `long long` adds in `faithfulIntegerSum`, which rounds
+  // as a Number does, so 64-bit terms count like Number terms. Terms of 32 bits
+  // cannot round, whatever `reach` says.
   const std::int64_t big = 9007199254740991;
   assert(gea::denseBaseReach(std::int32_t{-5}, std::int32_t{5}) == 10);
   assert(!gea::detail::denseReaches(gea::denseBaseReach(std::uint64_t{1} << 63, std::int32_t{0}), 0));
-  assert(gea::denseIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
-                               gea::denseBaseReach(big, big)));
+  assert(!gea::denseIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
+                                gea::denseBaseReach(big, big)));
+  assert(!gea::denseScaledIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{51}, std::int64_t{1}, false, false,
+                                      4, gea::denseBaseReach(big, big)));
+  // Reach 2^53 - 1 - 200 lets a counter end at 200, not at 201.
+  const std::int64_t half = (big - 200) / 2;
+  assert(gea::denseIndexWindow(1000, std::int64_t{0}, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
+                               gea::denseBaseReach(half, -half - 1)));
+  assert(!gea::denseIndexWindow(1000, std::int64_t{0}, std::int64_t{0}, std::int64_t{202}, std::int64_t{1}, false, false,
+                                gea::denseBaseReach(half, -half - 1)));
   assert(gea::denseScaledIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{51}, std::int64_t{1}, false, false,
+                                     4, gea::denseBaseReach(std::int64_t{5}, std::int64_t{5})));
+  assert(gea::denseIndexWindow(201, std::int64_t{0}, std::int32_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
+                               gea::denseBaseReach(big, big)));
+  assert(gea::denseScaledIndexWindow(201, std::int32_t{0}, std::int32_t{0}, std::int32_t{51}, std::int32_t{1}, false, false,
                                      4, gea::denseBaseReach(big, big)));
   assert(!gea::denseIndexWindow(201, 0.0, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
                                 gea::denseBaseReach(big, big)));

@@ -1468,9 +1468,16 @@ const denseWindowChecks = (ctx: EmitContext, array: DenseArray, size: string): r
           ? operandText(ctx, offset.terms[0]!.operand)
           : `(${offset.terms.map((term, at) => `${term.negated ? '-' : at === 0 ? '' : '+'} (${operandText(ctx, term.operand)})`).join(' ')})`
     // The loop adds several terms to its counter one at a time, and a partial
-    // sum the check never sees can round (`gea::denseBaseReach`).
+    // sum the check never sees can round (`gea::denseBaseReach`). It cannot
+    // when every value of the index is an integer the census proved inside
+    // 2^53, added by plain `long long` arithmetic: no Number, no rounding
+    // helper, no declared-width wrap. There the check would only cost time:
+    // 10% on a 9-element window entered once per output.
+    const exact =
+      offset?.steps !== undefined &&
+      offset.steps.every((value) => ctx.integerValues.has(value) && !ctx.roundingArithmetic.has(value) && !ctx.declaredWidths.has(value))
     const reach =
-      offset !== null && offset.terms.length > 1
+      offset !== null && offset.terms.length > 1 && !exact
         ? `, gea::denseBaseReach(${offset.terms.map((term) => operandText(ctx, term.operand)).join(', ')})`
         : ''
     if (offset?.scale !== undefined)
