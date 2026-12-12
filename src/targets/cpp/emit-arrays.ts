@@ -1461,12 +1461,6 @@ const denseWindowChecks = (ctx: EmitContext, array: DenseArray, size: string): r
   const seed = array.seed !== undefined ? operandText(ctx, array.seed) : (denseCellName(ctx, array.counter) ?? '')
   const step = array.step === null ? '1' : operandText(ctx, array.step)
   return array.bases.map((offset) => {
-    const base =
-      offset === null || offset.terms.length === 0
-        ? '0'
-        : offset.terms.length === 1 && !offset.terms[0]!.negated
-          ? operandText(ctx, offset.terms[0]!.operand)
-          : `(${offset.terms.map((term, at) => `${term.negated ? '-' : at === 0 ? '' : '+'} (${operandText(ctx, term.operand)})`).join(' ')})`
     // The loop adds several terms to its counter one at a time, and a partial
     // sum the check never sees can round (`gea::denseBaseReach`). It cannot
     // when every value of the index is an integer the census proved inside
@@ -1476,10 +1470,37 @@ const denseWindowChecks = (ctx: EmitContext, array: DenseArray, size: string): r
     const exact =
       offset?.steps !== undefined &&
       offset.steps.every((value) => ctx.integerValues.has(value) && !ctx.roundingArithmetic.has(value) && !ctx.declaredWidths.has(value))
+    // Anywhere else a term may be a `float` or an `i32`, which the loop widens
+    // before it adds and C++ would not: the check sums each term as the loop
+    // does (`gea::denseTerm`), or it checks another base than the loop's.
+    const term = (operand: IrOperand): string => (exact ? `(${operandText(ctx, operand)})` : `gea::denseTerm(${operandText(ctx, operand)})`)
+    const base =
+      offset === null || offset.terms.length === 0
+        ? '0'
+        : offset.terms.length === 1 && !offset.terms[0]!.negated
+          ? operandText(ctx, offset.terms[0]!.operand)
+          : `(${offset.terms.map((part, at) => `${part.negated ? '-' : at === 0 ? '' : '+'} ${term(part.operand)}`).join(' ')})`
+    // Every value of the index an `i32` the loop wraps at 32 bits, each leaf an
+    // `i32` or a literal inside it: the wrapped index is the exact one modulo
+    // 2^32, and the 32-bit counter's own rules already end the window at 2^31,
+    // so no partial sum needs the reach (`gea::denseWrapped`).
+    const wrapped =
+      !exact &&
+      offset?.steps !== undefined &&
+      offset.steps.every((value) => {
+        if (ctx.declaredWidths.get(value) === 'int32') return true
+        const literal = ctx.constantTexts.get(value)
+        if (literal === undefined) return false
+        const whole = Number(literal)
+        // Only a plain decimal spelling: `String(whole) === literal` turns away hex, exponents and fractions.
+        return Number.isInteger(whole) && whole >= 0 && whole <= 2147483647 && String(whole) === literal
+      })
     const reach =
-      offset !== null && offset.terms.length > 1 && !exact
-        ? `, gea::denseBaseReach(${offset.terms.map((term) => operandText(ctx, term.operand)).join(', ')})`
-        : ''
+      offset === null || offset.terms.length <= 1 || exact
+        ? ''
+        : wrapped
+          ? ', gea::denseWrapped'
+          : `, gea::denseBaseReach(${offset.terms.map((term) => operandText(ctx, term.operand)).join(', ')})`
     if (offset?.scale !== undefined)
       return `gea::denseScaledIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}, ${offset.scale}${reach})`
     return `gea::denseIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}${reach})`

@@ -1449,7 +1449,8 @@ typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
 typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 22a3c724f109
 typed-array-window-integer-terms-keep-fast-path.ts.cpp e70d7805dc56
-typed-array-window-terms-past-safe-integers.ts.cpp f7da04a7f2e2
+typed-array-window-narrow-terms.ts.cpp 9491d13539de
+typed-array-window-terms-past-safe-integers.ts.cpp 6120a30fc87a
 typed-computed-record-read-global.ts.cpp ea0dccd46c28
 typed-computed-record-read.ts.cpp 4a3140f20f86
 typed-custom-iterator-close.ts.cpp 5077b7ac9aa0
