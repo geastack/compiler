@@ -10,6 +10,7 @@ import type { CallOperation, IrOperand, IrResult } from '../../../ir/model.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import { dictionaryKeyDomainOf, representationKey } from '../../../representation/model.js'
 import { hasReferenceIdentity } from '../../../representation/collections.js'
+import { promiseThenResultOf } from '../../../ir/promise-reaction-conversions.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
 import { alignedValueText, callableObjectAbi, readOnlyMapViewText } from '../emit-narrowing.js'
 import { operationConversionText } from '../emit-certified-conversion.js'
@@ -326,14 +327,9 @@ const promiseThenText = (
   // constructor from a promise over an arm. Reconciling it here routes the
   // difference through the one conversion authority, which hands the text back
   // untouched when the two already agree (the common case).
-  //
-  // A handler whose own result is a sum is left alone: the runtime's
-  // `promise_result` collapses `TaggedUnion<T, Promise<T>>` to `Promise<T>` and
-  // keeps a genuine union of fulfillment values whole, and re-deciding that
-  // here would be a THIRD authority free to disagree with both.
   const handlerResult = abi === null ? null : abi.result
-  if (result === null || handlerResult === null || handlerResult.kind === 'tagged-union') return text
-  const deduced: Representation = { kind: 'promise', value: handlerResult.kind === 'promise' ? handlerResult.value : handlerResult }
+  if (result === null || handlerResult === null) return text
+  const deduced = promiseThenResultOf(handlerResult)
   const aligned = operationConversionText(ctx, operation, 'promise-reaction', deduced, result.representation, text)
   if (aligned === null) {
     throw createCppEmitBlockedError(

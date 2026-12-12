@@ -1,3 +1,4 @@
+import { canonicalIndexLiteral } from '../../../representation/array-index.js'
 import type { DeclarationId, FunctionId, RegionId } from '../../../identity/ids.js'
 import type { ReactiveDependency, ReactiveList } from '../reactive-dependencies.js'
 import type { HostIntrinsicMember } from '../../../semantics/host-protocols.js'
@@ -40,6 +41,7 @@ export type HostMember =
       readonly kind: 'property'
       readonly emit: string | null
       readonly store: string | null
+      readonly numericIndexRead?: { readonly payloadNative: string; readonly namedFallback?: string }
       /** Fixed carrier returned by the host template, when it differs from a site's checker result. */
       readonly resultRepresentation?: Representation
       /** A readonly first-class native Function whose implementation ignores its logical this value. */
@@ -112,6 +114,35 @@ export type HostMember =
 
 /** Key: `<protocol>.<member>`, the same protocol string the checker bound. */
 export type HostMemberTable = ReadonlyMap<string, HostMember>
+
+export const hostNumericIndexReadOf = (
+  members: HostMemberTable,
+  receiver: Representation,
+  key: Representation,
+  result: Representation,
+  keyText: string | null
+) => {
+  if (receiver.kind !== 'native-handle' || receiver.native === null) return null
+  const member = `${receiver.native}.[[NumericIndexGet]]`
+  const row = members.get(member)
+  if (row?.kind !== 'property' || row.store !== null || row.emit === null || !row.numericIndexRead) return null
+  if (
+    result.kind !== 'optional' ||
+    result.absence !== 'undefined' ||
+    result.payload.kind !== 'native-handle' ||
+    result.payload.native !== row.numericIndexRead.payloadNative
+  )
+    return null
+  const index = keyText === null ? null : canonicalIndexLiteral(keyText)
+  const named = row.numericIndexRead.namedFallback
+  if (fillHostTemplate(row.emit, 'receiver', ['index']) === null) return null
+  if (index !== null) return { member, emit: row.emit, key: { kind: 'constant', index } } as const
+  if (named === undefined || fillHostTemplate(named, 'receiver', ['name']) === null) return null
+  if (keyText !== null)
+    return String(Number(keyText)) === keyText ? ({ member, emit: row.emit, key: { kind: 'name', text: keyText, named } } as const) : null
+  if (key.kind !== 'scalar' || key.domain !== 'number') return null
+  return { member, emit: row.emit, key: { kind: 'number', named } } as const
+}
 
 /**
  * What constructing one of a host's own types costs, as the host spells it.
@@ -1224,8 +1255,10 @@ export const coreHostConstants: ReadonlyMap<string, string> = new Map<string, st
  * its own, and a lookup that read a module-level map could only ever see this
  * file's half of the answer.
  */
-export const hostMemberOf = (table: HostMemberTable, protocol: string, member: string): HostMember | undefined =>
-  table.get(`${protocol}.${member}`)
+export const hostMemberOf = (table: HostMemberTable, protocol: string, member: string): HostMember | undefined => {
+  const row = table.get(protocol + '.' + member)
+  return row?.kind === 'property' && row.numericIndexRead ? undefined : row
+}
 
 /**
  * A builtin method's own `length` where ECMA-262 states one that the

@@ -10,6 +10,7 @@ import { cppRegExpNativeTypes } from '../targets/cpp/regexp-types.js'
 import type { CallOperation, IrOperation } from './model.js'
 import { thrownValueCarrier } from './lower-exceptions.js'
 import { operationConversionInputsOf, operationConversionsMatch, operationConversionsOf } from './operation-conversions.js'
+import { promiseThenResultOf } from './promise-reaction-conversions.js'
 import { nativeUnionMethodTargetMatches } from './native-union-method-targets.js'
 
 const number: Representation = { kind: 'scalar', domain: 'number' }
@@ -630,6 +631,57 @@ test('RegExp lastIndex writes cite the native property cell rather than its sema
   const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
   const recipes = operationConversionsOf(inputs, census)
   assert.equal(operationConversionsMatch(inputs, recipes, census), true)
+})
+
+test('then certifies a distinct handler sum into a wider promise while adopting homogeneous results', () => {
+  const promise = (value: Representation): Representation => ({ kind: 'promise', value })
+  assert.deepEqual(promiseThenResultOf(sum(number, promise(number))), promise(number))
+  assert.deepEqual(promiseThenResultOf(sum(promise(number), number)), promise(number))
+  const handled = sum(number, string)
+  const published = promise(sum(number, { kind: 'scalar', domain: 'boolean' }, string))
+  const callback: Representation = {
+    kind: 'function-value-dispatch',
+    abi: { receiver: null, parameters: [], result: handled, restFrom: null }
+  }
+  const callee: Representation = {
+    kind: 'function-value-dispatch',
+    abi: { receiver: null, parameters: [{ value: callback, passing: 'by-value', ownership: 'owned' }], result: published, restFrom: null }
+  }
+  const definitions = new Map<string, IrOperation>([
+    ['key', { kind: 'constant', lineage: 'key' as never, literal: 'string', text: 'then', result: result(string) }],
+    [
+      'method',
+      {
+        kind: 'get',
+        lineage: 'read' as never,
+        receiver: operand(promise(number)),
+        key: { ...operand(string), value: 'key' as never },
+        result: result(callee)
+      }
+    ]
+  ])
+  const operation: CallOperation = {
+    kind: 'call',
+    lineage: 'then' as never,
+    callee: { ...operand(callee), value: 'method' as never },
+    receiver: null,
+    arguments: [operand(callback)],
+    result: result(published)
+  }
+  const inputs = operationConversionInputsOf(
+    operation,
+    null,
+    deriver,
+    new Map(),
+    false,
+    undefined,
+    (value) => definitions.get(value) ?? null
+  )
+  assert.deepEqual(inputs, [{ role: 'promise-reaction', source: promise(handled), target: published }])
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const recipes = operationConversionsOf(inputs, census)
+  assert.equal(operationConversionsMatch(inputs, recipes, census), true)
+  assert.notEqual(census.nodeFor(promise(handled), published).capability.kind, 'never')
 })
 
 test('promise reactions certify optional thenable adoption and implicit undefined separately', () => {
