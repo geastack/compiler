@@ -110,7 +110,8 @@ static void narrowWindows() {
                                 false, false, gea::denseBaseReach(most, most)));
   // `x[at + k]`, `x[k - off]`: a window past 2^31 is refused for a 32-bit
   // counter, which would wrap there, and kept for a 64-bit one.
-  const std::size_t huge = std::size_t{1} << 32;
+  // 2^32 where `size_t` holds it; the largest `size_t` otherwise, still past 2^31.
+  const std::size_t huge = sizeof(std::size_t) > 4 ? static_cast<std::size_t>(1ull << 32) : std::numeric_limits<std::size_t>::max();
   assert(gea::denseIndexWindow(huge, std::int32_t{0}, most - 8, std::int32_t{9}, std::int32_t{1}, false, false));
   assert(!gea::denseIndexWindow(huge, std::int32_t{0}, most - 7, std::int32_t{9}, std::int32_t{1}, false, false));
   assert(!gea::denseIndexWindow(huge, std::int32_t{0}, -gea::denseTerm(std::numeric_limits<std::int32_t>::min()), std::int32_t{9},
@@ -160,6 +161,10 @@ int main(int argc, char** argv) {
   termWindows();
   widenedTerms();
   narrowWindows();
-  assert(gea::detail::typedArrayLengthIndex(9007199254740991.0) == 9007199254740991ull);
+  // The largest length this target can hold: 2^53 - 1, or SIZE_MAX if smaller.
+  constexpr std::size_t maxLength = std::numeric_limits<std::size_t>::max() < 9007199254740991ull
+                                        ? std::numeric_limits<std::size_t>::max()
+                                        : static_cast<std::size_t>(9007199254740991ull);
+  assert(gea::detail::typedArrayLengthIndex(static_cast<double>(maxLength)) == maxLength);
   return 0;
 }
