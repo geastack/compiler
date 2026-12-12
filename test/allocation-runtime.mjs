@@ -51,7 +51,8 @@ const units = [
   'cycle-trace-leaf-class',
   'borrowed-executor-environment',
   'optional-ref-one-word',
-  'small-array-inline'
+  'small-array-inline',
+  'dense-scaled-index-window'
 ]
 const check = async (name) => {
   const binary = resolve(root, 'measurements/cxx-allocation-runtime', `${name}-test${executableSuffix}`)
@@ -89,6 +90,17 @@ const check = async (name) => {
     const sparse = spawnSync(binary, ['hole'], { encoding: 'utf8' })
     assert.notEqual(sparse.status, 0)
     assert.match(sparse.stderr, /array with a hole at index (1|3)/)
+  }
+  if (name === 'dense-scaled-index-window') {
+    // A byte count past what `size_t` and ToIndex allow is a RangeError, never a short block.
+    for (const [mode, message] of [
+      ['length', /not a valid ECMA-262 ToIndex value/],
+      ['buffer', /exceeds this target's address space/]
+    ]) {
+      const refused = spawnSync(binary, [mode], { encoding: 'utf8' })
+      assert.notEqual(refused.status, 0)
+      assert.match(refused.stderr, message)
+    }
   }
   if (name === 'async-suspension') {
     // A blocking await inside a Promise job is a nested pump; it must abort, never pump.
