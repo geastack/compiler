@@ -1321,7 +1321,11 @@ export const dynamicPromiseAdoptionText = (
   // and the layout-free load below would unbox it by identity only.
   if (layouts !== undefined && result.value.kind !== 'void') {
     const settledType = cppTypeOf(result.value)
-    const settled = dynamicNamedRecordText(layouts, { kind: 'dynamic', reason: 'declared-any-never-narrowed' }, result.value, 'gea_settled')
+    // Promise adoption creates a new settled payload: rebuilding a shared
+    // named record is safe here because no existing program identity is lost.
+    // Keep ordinary dynamic reads on the identity-preserving path.
+    const expanded = expandedNamedRecords(layouts, result.value, new Set())
+    const settled = expanded === null ? null : unboxedLoadText(expanded, 'gea_settled', undefined, true)
     if (settled !== null)
       return `gea::detail::promiseFromDynamic<${settledType}>(${text}, [](const gea::Value& gea_settled) { return ${settledType}(${settled}); })`
   }
