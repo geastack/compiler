@@ -17752,9 +17752,12 @@ class Iterator {
     E current_value{};
     /**
      * The value `next(v)` sends to the paused `yield`: `resumeWith`'s own
-     * argument, named only while that call steps the frame, so a later step
-     * that sends nothing (`arrayNext`, ECMA-262 27.5.3.3) cannot read it again.
-     * A `void` channel keeps no pointer.
+     * argument. `resumeWith` sets it only on a started frame, and a started
+     * frame that is not done is paused at a `yield`, so the step it starts
+     * takes the pointer back to null in `await_resume`. A later step that
+     * sends nothing (`arrayNext`, ECMA-262 27.5.3.3) finds it null and cannot
+     * read the value again. A done frame never resumes, so a pointer set on
+     * one is never read. A `void` channel keeps no pointer.
      */
     std::conditional_t<std::is_same_v<NextStorage, VoidSlot>, VoidSlot, NextStorage*> resume_value{};
     std::exception_ptr pending_exception;
@@ -17786,7 +17789,8 @@ class Iterator {
     template <typename MakeUndefined>
     struct YieldAwaiterOf {
       promise_type* promise;
-      MakeUndefined makeUndefined;
+      // An empty maker takes no room in the frame.
+      [[no_unique_address]] MakeUndefined makeUndefined;
       bool await_ready() noexcept { return false; }
       void await_suspend(handle_type) noexcept {}
       detail::YieldResumption<NextStorage, ReturnStorage> await_resume() {
@@ -17801,8 +17805,8 @@ class Iterator {
         if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
           return {false, VoidSlot{}, ReturnStorage{}};
         } else {
-          if (promise->resume_value != nullptr) [[unlikely]] {
-            return {false, std::move(*promise->resume_value), ReturnStorage{}};
+          if (NextStorage* sent = std::exchange(promise->resume_value, nullptr)) {
+            return {false, std::move(*sent), ReturnStorage{}};
           }
           return {false, makeUndefined(), ReturnStorage{}};
         }
@@ -18205,17 +18209,15 @@ class Iterator {
     // none to hand it, and dropping a sent value silently would answer a
     // program that reads it with `undefined`.
     if (protocol_) gea::host::throwRuntimeError("TypeError", "a value sent to a hand-written iterator's next() is not forwarded");
-    // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3), and
-    // a stored value would reach the first yield that a later step resumes.
+    // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3):
+    // the pointer would outlive this call and reach the first yield that a
+    // later step resumes. Every other step clears it in `await_resume`
+    // (`promise_type::resume_value`), so no guard runs here.
     if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
       return stepCoroutine();
     } else {
       if (!coroutine_->started) return stepCoroutine();
-      struct Sending {
-        promise_type& promise;
-        ~Sending() { promise.resume_value = nullptr; }
-      } sending{coroutine_->handle.promise()};
-      sending.promise.resume_value = &value;
+      coroutine_->handle.promise().resume_value = &value;
       return stepCoroutine();
     }
   }
