@@ -155,7 +155,12 @@ export const hostMemberReceiverText = (ctx: EmitContext, read: HostMemberRead): 
  * already selected -- `gea::detail::hostTypedArrayResult`'s own header
  * explains why that is still not a guess.
  */
-export const hostResultText = (representation: Representation, text: string, spelling?: HostCallSpelling, layouts?: RecordLayoutPolicy): string => {
+export const hostResultText = (
+  representation: Representation,
+  text: string,
+  spelling?: HostCallSpelling,
+  layouts?: RecordLayoutPolicy
+): string => {
   // A host that states `result: 'dynamic'` answers in a `gea::Value` and the
   // program holds whatever the compiler proved -- so the crossing back is the
   // same checked unbox a dynamic property read performs, and a no-op when the
