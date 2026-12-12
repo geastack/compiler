@@ -621,7 +621,8 @@ const abiOf = (member: Representation): CallableAbi | null => {
  * The two homes of a record that ties between `IteratorResult`'s arms, told
  * apart the way `prototype/emit-prototype-iterator.ts` tells them apart: the
  * return arm declares `done: true` (REQUIRED) and the yield arm `done?: false`
- * (optional). Only for a source whose own `done` is a required `boolean`,
+ * (optional). Stream reads instead require both flags and publish opposite
+ * literal discriminators. Only for a source whose own `done` is a required `boolean`,
  * which is the field the runtime choice is read from.
  */
 const iteratorResultHomes = (
@@ -648,7 +649,23 @@ const iteratorResultHomes = (
   const [first, second] = homes as [IteratorResultHome, IteratorResultHome]
   const firstDone = doneOf(first)
   const secondDone = doneOf(second)
-  if (firstDone === null || secondDone === null || firstDone.required === secondDone.required) return null
+  if (firstDone === null || secondDone === null) return null
+  if (firstDone.required === secondDone.required) {
+    if (!firstDone.required) return null
+    // A boolean carrier alone loses the literal. Only a complementary pair
+    // on the exact field the dispatch reads can distinguish the two layouts.
+    const flag = (home: IteratorResultHome): string | null => {
+      const discriminator = target.arms[home.index]?.runtimeDiscriminator
+      return discriminator?.kind === 'record-literal' && discriminator.primitive === 'boolean' && discriminator.key === sourceDone.key
+        ? discriminator.text
+        : null
+    }
+    const left = flag(first)
+    const right = flag(second)
+    if (left === 'true' && right === 'false') return { returnHome: first, yieldHome: second }
+    if (left === 'false' && right === 'true') return { returnHome: second, yieldHome: first }
+    return null
+  }
   return firstDone.required ? { returnHome: first, yieldHome: second } : { returnHome: second, yieldHome: first }
 }
 

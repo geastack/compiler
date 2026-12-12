@@ -1,6 +1,5 @@
 // Compile a compiler-owned fixture; no demo build or generated demo artifact is required.
 import { executableSuffix } from './executable-suffix.mjs'
-import fs from 'node:fs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
@@ -37,12 +36,7 @@ for (; depth && index < cpp.length; index++) {
 }
 const declaration = cpp.slice(start, index) + ';'
 assert(/array::reduce\([^;\n]*static_cast<double>\(\(0\)\)\)/.test(cpp), 'Numeric reducer seeds must use the sealed double carrier')
-const runtime = fs.readFileSync(root + '/src/targets/cpp/runtime/gea_runtime.h', 'utf8')
-const helperStart = runtime.indexOf('template <typename Owner>\ngea::Ref<Owner> nativeSignalOwner')
-const helperEnd = runtime.indexOf('template <typename Node, typename Thunk>\nstd::function<void()> reactiveLeafTextApply', helperStart)
-assert(helperStart >= 0 && helperEnd > helperStart)
-const helpers = runtime.slice(helperStart, helperEnd)
-const code = `#include "gea_runtime.h"\n#include "ui/signal.h"\n#include <cassert>\nstruct ${found[1]};\nnamespace gea::detail {template<>struct NativeViewTarget<::${found[1]}> : std::true_type {}; }\n${declaration}\nnamespace gea::jsx {${helpers}}\nint main(){\n auto weights=gea::arrayOf<double>({2.4,0.2}); auto sum=[](double a,double b){return a+b;};\n assert(std::abs(gea::runtime::array::reduce(weights,sum,static_cast<double>(0))-2.6)<0.000001);\n assert(std::abs(gea::runtime::array::reduceRight(weights,sum,static_cast<double>(0))-2.6)<0.000001);\n ${found[1]} item;item.slot="Neural";int changes=0;item.slot.subscribe([&](){changes++;});\n std::optional<std::string> read;gea::NativeFieldRead protocol(read);\n assert(item.gea_readOwnFieldNative(gea::PropertyKey::string("slot"),protocol));assert(read=="Neural");\n std::string value="Optics";gea::NativeFieldWrite write(value);\n assert(item.gea_writeOwnFieldNative(gea::PropertyKey::string("slot"),write));assert(item.slot.get()=="Optics");assert(changes==1);\n std::optional<double> wrong;gea::NativeFieldRead bad(wrong);assert(!item.gea_readOwnFieldNative(gea::PropertyKey::string("slot"),bad));
+const code = `#define GEA_HOST_DECLARED 1\n#include "gea/embedded.h"\n#include "gea_runtime.h"\n#include <cassert>\nstruct ${found[1]};\nnamespace gea::detail {template<>struct NativeViewTarget<::${found[1]}> : std::true_type {}; }\n${declaration}\nint main(){\n auto weights=gea::arrayOf<double>({2.4,0.2}); auto sum=[](double a,double b){return a+b;};\n assert(std::abs(gea::runtime::array::reduce(weights,sum,static_cast<double>(0))-2.6)<0.000001);\n assert(std::abs(gea::runtime::array::reduceRight(weights,sum,static_cast<double>(0))-2.6)<0.000001);\n ${found[1]} item;item.slot="Neural";int changes=0;item.slot.subscribe([&](){changes++;});\n std::optional<std::string> read;gea::NativeFieldRead protocol(read);\n assert(item.gea_readOwnFieldNative(gea::PropertyKey::string("slot"),protocol));assert(read=="Neural");\n std::string value="Optics";gea::NativeFieldWrite write(value);\n assert(item.gea_writeOwnFieldNative(gea::PropertyKey::string("slot"),write));assert(item.slot.get()=="Optics");assert(changes==1);\n std::optional<double> wrong;gea::NativeFieldRead bad(wrong);assert(!item.gea_readOwnFieldNative(gea::PropertyKey::string("slot"),bad));
  double incompatible=9;gea::NativeFieldWrite badWrite(incompatible);
  assert(!item.gea_writeOwnFieldNative(gea::PropertyKey::string("slot"),badWrite));assert(item.slot.get()=="Optics");assert(changes==1);
  auto owner=gea::makeRef<${found[1]}>();owner->slot="Origin";

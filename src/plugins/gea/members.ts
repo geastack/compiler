@@ -197,6 +197,16 @@ export const geaHostMembers = (): HostMemberTable => {
         : { kind: 'property', emit: null, store: emit }
   )
   addDocumentRows(rows, shims.nativeTypes?.Document)
+  const tagCollection = shims.nativeTypes?.HTMLCollection
+  const tagElement = shims.nativeTypes?.Element
+  if (tagCollection === 'gea::embedded::ui::ElementTagCollection' && tagElement === 'gea::embedded::ui::NodeHandle') {
+    rows.set(`${tagCollection}.[[NumericIndexGet]]`, {
+      kind: 'property',
+      emit: '({receiver}).indexed({arg0})',
+      store: null,
+      numericIndexRead: { payloadNative: tagElement, namedFallback: '({receiver}).namedItem({arg0})' }
+    })
+  }
   addCanvasRows(rows, shims.canvasContextMethods, shims.canvasContextPropertySetters)
   addElementMethodRows(rows, shims.domElementMethods, shims.nativeTypes?.GeaCanvasElement)
   return rows

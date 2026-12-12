@@ -3,6 +3,7 @@ import { abiOfCallee } from '../projection/callee.js'
 import type { ClassLayout } from '../projection/classes.js'
 import { classMemberOf } from '../projection/fields.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
+import { samePhysicalCarrier } from '../representation/physical-carrier.js'
 import { thrownValueCarrier } from './lower-exceptions.js'
 import type { CallOperation, IrOperation } from './model.js'
 import type { OperationConversionInput } from './operation-conversions.js'
@@ -20,6 +21,24 @@ const promiseReceiversOf = (
   if (value.kind === 'class-ref' && value.nativeBase?.kind === 'promise' && classMemberOf(classes, value.declaration, member) === null)
     return [value.nativeBase]
   return []
+}
+
+type NativePromise = Extract<Representation, { kind: 'promise' }>
+
+const adoptedPromise = (value: Representation): NativePromise => (value.kind === 'promise' ? value : { kind: 'promise', value })
+
+/** Match the runtime's promise_result before converting to the published call
+ * cell. A handler returning T | Promise<T> settles with T, but a handler
+ * returning distinct alternatives keeps its own sum, even when the caller
+ * publishes a wider one. */
+export const promiseThenResultOf = (handled: Representation): NativePromise => {
+  if (handled.kind !== 'tagged-union') return adoptedPromise(handled)
+  const first = handled.arms[0]
+  if (first && handled.arms.every((arm) => arm.runtimeDiscriminator.kind !== 'callable-tag')) {
+    const settled = adoptedPromise(first.value)
+    if (handled.arms.every((arm) => samePhysicalCarrier(settled, adoptedPromise(arm.value)))) return settled
+  }
+  return adoptedPromise(handled)
 }
 
 /** Native reaction completion and callback frames, resolved from the callee's actual property read. */
@@ -75,8 +94,7 @@ export const promiseReactionConversionInputsOf = (
         fulfilledAbi.restFrom === null
       )
         add(receiver.value, fulfilledAbi.parameters[0]!.value)
-      if (published && fulfilledAbi.result.kind !== 'tagged-union')
-        add({ kind: 'promise', value: fulfilledAbi.result.kind === 'promise' ? fulfilledAbi.result.value : fulfilledAbi.result }, published)
+      if (published) add(promiseThenResultOf(fulfilledAbi.result), published)
       continue
     }
     if (rejectedAbi === null) continue
