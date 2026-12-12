@@ -17112,7 +17112,7 @@ class Map {
    * The storage size from which a front delete leaves a dead slot. The dead
    * slots let the storage grow to twice the live entries before they are
    * dropped, and below this size shifting the few later entries costs less
-   * than that heap.
+   * than that heap. `docs/MAP-SET-HEAP.md` has the measured peaks.
    */
   static constexpr std::size_t frontDeleteFrom = 32;
   static constexpr std::size_t notFound = static_cast<std::size_t>(-1);
@@ -17300,13 +17300,59 @@ struct SetViewSource {
   virtual double size() const = 0;
   virtual bool has(const K& key) const = 0;
   virtual const K* itemAfter(std::uint64_t& serial) const = 0;
-  virtual const std::vector<K>& items() const = 0;
+  virtual std::span<const K> items() const = 0;
   /** The source allocation the view reads, so `===` answers for the one object both names hold. */
   virtual const void* identity() const = 0;
   virtual void trace(RefVisitor& visitor) const = 0;
   virtual bool add(const K&) const { return false; }
   virtual bool remove(const K&, bool&) const { return false; }
   virtual bool clear() const { return false; }
+};
+
+/**
+ * `Set<bool>`'s member storage. `std::vector<bool>` packs its members into
+ * bits, so it cannot back `Set::items`'s `std::span<const bool>`, the
+ * `const bool*` the Set Iterator walks (`Set::itemAfter`) or the `const bool&`
+ * the position index reads. A Set of booleans holds two members at most, and
+ * a front delete leaves a dead slot only from `Set::frontDeleteFrom` slots on,
+ * so two inline slots always suffice.
+ */
+class SetBoolItems {
+ public:
+  bool empty() const { return size_ == 0; }
+  std::size_t size() const { return size_; }
+  void reserve(std::size_t) {}
+  void clear() { size_ = 0; }
+  void push_back(bool item) {
+    if (size_ == 2) [[unlikely]] std::abort();
+    items_[size_++] = item;
+  }
+  bool& operator[](std::size_t at) { return items_[at]; }
+  const bool& operator[](std::size_t at) const { return items_[at]; }
+  bool* data() { return items_; }
+  const bool* data() const { return items_; }
+  bool* begin() { return items_; }
+  bool* end() { return items_ + size_; }
+  const bool* begin() const { return items_; }
+  const bool* end() const { return items_ + size_; }
+  bool* erase(bool* at) { return erase(at, at + 1); }
+  bool* erase(bool* first, bool* last) {
+    std::copy(last, end(), first);
+    size_ = static_cast<std::uint8_t>(size_ - (last - first));
+    return first;
+  }
+
+ private:
+  bool items_[2] = {};
+  std::uint8_t size_ = 0;
+};
+template <typename K>
+struct SetItemsOf {
+  using type = std::vector<K>;
+};
+template <>
+struct SetItemsOf<bool> {
+  using type = SetBoolItems;
 };
 }  // namespace detail
 
@@ -17470,7 +17516,7 @@ class Set {
     rebuildIndex();
   }
 
-  std::vector<K> items_;
+  typename detail::SetItemsOf<K>::type items_;
   std::vector<std::uint64_t> serials_;
   /** `Map::head_`'s twin. */
   std::size_t head_ = 0;
@@ -28614,7 +28660,7 @@ class DynamicSetSource final : public SetViewSource<Value> {
     current_.emplace(DynamicCarrier<K>::out(*item));
     return &*current_;
   }
-  const std::vector<Value>& items() const override {
+  std::span<const Value> items() const override {
     snapshot_.clear();
     for (const K& item : source_->items()) snapshot_.push_back(DynamicCarrier<K>::out(item));
     return snapshot_;
