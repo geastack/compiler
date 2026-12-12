@@ -1,5 +1,5 @@
 import './host-toolchain.mjs'
-import { compilerFramework, frameworkFor } from './native-host-includes.mjs'
+import { installLatestGeastack } from './install-latest-geastack.mjs'
 import { readdirSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, copyFileSync, rmSync } from 'node:fs'
 import { join, resolve, relative, basename, dirname } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -19,6 +19,11 @@ const distRoot = '../dist'
 if (process.env.GEA_CORPUS_DIST) {
   throw new Error('GEA_CORPUS_DIST is gone: there is ONE compiler, `dist/`. Rebuild it and measure that. See CLAUDE.md.')
 }
+const here = resolve(fileURLToPath(new URL('..', import.meta.url)))
+await installLatestGeastack(here)
+const appsRoot = process.env.GEA_APPS_ROOT && resolve(process.env.GEA_APPS_ROOT)
+if (appsRoot && existsSync(join(appsRoot, 'package.json'))) await installLatestGeastack(appsRoot)
+const { nativeHostIncludes } = await import('./native-host-includes.mjs')
 const { loadCliPlugins } = await import(`${distRoot}/plugins/load.js`)
 const { compile } = await import(`${distRoot}/compiler.js`)
 const { findProjectFile } = await import(`${distRoot}/semantics/program.js`)
@@ -41,10 +46,6 @@ const { findProjectFile } = await import(`${distRoot}/semantics/program.js`)
  * declaration the project declares, which is the only configuration in which
  * what this reports is what shipping the app would report.
  */
-
-// fileURLToPath, not `.pathname`: on Windows the latter keeps the URL's
-// leading slash, and resolving `/C:/...` yields `C:\C:\...`.
-const here = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
 const sourceFilesIn = (dir) => {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) return []
@@ -161,19 +162,9 @@ const appsIn = (dir) => {
  * host object and this compiler demands a native protocol for it. That is a
  * measurement of the harness, not of the app.
  */
-// Resolve runtime.ts and the C++ headers from the same installation. An
-// examples workspace may require a newer Core than the compiler's fixtures.
-const frameworkForApp = async (dir) => {
-  const manifest = resolve(dir, 'package.json')
-  const require = createRequire(manifest)
-  try {
-    require.resolve('@geastack/core/package.json')
-  } catch (error) {
-    if (error.code === 'MODULE_NOT_FOUND') return compilerFramework
-    throw error
-  }
-  return { ...(await frameworkFor(manifest)), plugin: require.resolve('@geastack/geatsc-plugin-gea') }
-}
+const require = createRequire(import.meta.url)
+const core = dirname(require.resolve('@geastack/core/package.json'))
+const geaPlugin = require.resolve('@geastack/geatsc-plugin-gea')
 
 // Generated, not hand-written: 56 near-identical override files would drift
 // the moment an app's own tsconfig changes lib/jsx/types, and this directory
@@ -294,7 +285,7 @@ const ambientAssets = join(here, 'test', 'fixtures', 'ambient', 'assets.d.ts')
  */
 const noAmbientTypePackages = { types: [] }
 
-const projectForApp = (appDir, appName, core) => {
+const projectForApp = (appDir, appName) => {
   const frameworkPaths = {
     '@geastack/core': [join(core, 'runtime.ts')],
     '@geastack/core/*': [join(core, '*')]
@@ -429,10 +420,9 @@ const measureOne = async (target) => {
     // includes also pick up test runners and build tools that never ship.
     // Use the same app-owned source transforms and host bindings as the CLI.
     const root = target.appRoot
-    const framework = root ? await frameworkForApp(root) : compilerFramework
-    const project = root ? projectForApp(root, target.name, framework.core) : target.project
+    const project = root ? projectForApp(root, target.name) : target.project
     const own = root && join(root, 'geatsc-plugin.mjs')
-    const plugins = framework.plugin ? [framework.plugin] : []
+    const plugins = root ? [geaPlugin] : []
     if (own && existsSync(own)) plugins.push(own)
     const result = compile({
       rootFileNames: [target.file],
@@ -450,7 +440,6 @@ const measureOne = async (target) => {
     return {
       ...target,
       project,
-      includes: framework.includes,
       threw: null,
       ms: Number((process.hrtime.bigint() - started) / 1000000n),
       operations: result.graph.operations.size,
@@ -584,9 +573,13 @@ for (const row of rows) {
     // check, both declare the same UIKit, and the simulator sysroot is the one
     // present on a machine with Xcode and no device provisioning.
     const sdk = row.platform === 'ios' ? iosSdkArguments() : []
-    execFileSync('clang++', ['-std=c++20', '-fsyntax-only', ...language, ...sdk, `-I${cxxDir}`, ...nativeInclude, ...row.includes, path], {
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
+    execFileSync(
+      'clang++',
+      ['-std=c++20', '-fsyntax-only', ...language, ...sdk, `-I${cxxDir}`, ...nativeInclude, ...nativeHostIncludes, path],
+      {
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    )
     row.compiles = 'yes'
   } catch (error) {
     row.compiles = 'NO'
