@@ -48,15 +48,20 @@ test('a dynamic host Promise<string> result adopts its settled value', () => {
 })
 
 test('a dynamic host Promise<Record> result rebuilds the declared record', () => {
+  const fields = [{ key: 'count', value: { kind: 'scalar', domain: 'number' } as const, required: true }]
   const record: Representation = {
-    kind: 'record',
+    kind: 'native-record-ref',
     shapeId: 'HostResult',
-    fields: [{ key: 'count', value: { kind: 'scalar', domain: 'number' }, required: true }],
-    accessors: [],
-    ownership: 'owned'
+    ownership: 'shared-refcount',
+    native: null
+  }
+  const layouts: RecordLayoutPolicy = {
+    forShape: (shapeId) => (shapeId === 'HostResult' ? fields : null),
+    indexesForShape: () => [],
+    accessorsForShape: () => []
   }
   const promise: Representation = { kind: 'promise', value: record }
-  const result = hostResultText(promise, 'host.evaluate()', dynamicHostCall, emptyLayouts)
+  const result = hostResultText(promise, 'host.evaluate()', dynamicHostCall, layouts)
   assert.match(result, /gea::detail::promiseFromDynamic</)
   assert.match(result, /gea_settled/)
   assert.match(result, /count/)
