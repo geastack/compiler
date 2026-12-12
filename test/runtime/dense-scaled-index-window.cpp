@@ -4,6 +4,7 @@
 // would wrap `size_t` must abort with a RangeError rather than allocate short.
 #include "gea_runtime.h"
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -24,6 +25,48 @@ static void scaledWindows() {
   assert(gea::denseScaledIndexWindow(8, -2.0, 8.0, 0.0, 1.0, false, false, 4));
 }
 
+// A base of several terms, `x[a + i - b]`: the window sees only their sum.
+static void termWindows() {
+  constexpr double safe = 9007199254740991.0;
+  // a = b = 2^53 - 1: the sum is 0 and the window [0, 201) passes, but the
+  // loop's a + 200 rounds to 2^53 + 200, so it writes index 201.
+  assert(gea::denseIndexWindow(201, 0.0, 0.0, 201.0, 1.0, false, false));
+  assert(!gea::detail::denseReaches(gea::denseBaseReach(safe, safe), 0));
+  assert(!gea::denseIndexWindow(201, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(safe, safe)));
+  assert(!gea::denseScaledIndexWindow(201, 0.0, 0.0, 51.0, 1.0, false, false, 4, gea::denseBaseReach(safe, safe)));
+  assert(!gea::denseIndexWindow(201, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(1152921504606846976.0, 1152921504606846976.0)));
+  assert(!gea::denseIndexWindow(201, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(0.5, 0.5)));
+  // Terms that fit leave only the counter's reach: up to 2^53 - 1 in all.
+  assert(gea::denseBaseReach(3.0, -3.0, 1.0) == 7);
+  assert(gea::denseBaseReach(4503599627370496.0, -4503599627370495.0) == 9007199254740991);
+  assert(!gea::detail::denseReaches(gea::denseBaseReach(4503599627370496.0, -4503599627370496.0), 0));
+  assert(!gea::detail::denseReaches(gea::denseBaseReach(std::nan(""), 0.0), 0));
+  assert(!gea::detail::denseReaches(gea::denseBaseReach(-HUGE_VAL, 0.0), 0));
+  assert(gea::denseIndexWindow(1000, 0.0, 0.0, 201.0, 1.0, false, false, std::int64_t{9007199254740991 - 200}));
+  assert(!gea::denseIndexWindow(1000, 0.0, 0.0, 202.0, 1.0, false, false, std::int64_t{9007199254740991 - 200}));
+  assert(gea::denseScaledIndexWindow(1000, 0.0, 0.0, 51.0, 1.0, false, false, 4, std::int64_t{9007199254740991 - 200}));
+  assert(!gea::denseScaledIndexWindow(1000, 0.0, 0.0, 52.0, 1.0, false, false, 4, std::int64_t{9007199254740991 - 200}));
+  assert(!gea::denseScaledIndexWindow(1000, -51.0, 204.0, 0.0, 1.0, false, false, 4, std::int64_t{9007199254740991 - 200}));
+  // In-range windows keep the fast path, an empty one answers as before.
+  assert(gea::denseIndexWindow(201, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(3.0, 3.0)));
+  assert(!gea::denseIndexWindow(200, 0.0, 0.0, 201.0, 1.0, false, false, gea::denseBaseReach(3.0, 3.0)));
+  assert(gea::denseIndexWindow(201, 0.0, 0.0, 0.0, 1.0, false, false, gea::denseBaseReach(3.0, 3.0)));
+  assert(gea::denseScaledIndexWindow(201, 0.0, 0.0, 51.0, 1.0, false, false, 4, gea::denseBaseReach(5.0, 5.0)));
+  // An integer base and counter add in integers, which do not round; an integer
+  // term still counts once the counter is a Number.
+  const std::int64_t big = 9007199254740991;
+  assert(gea::denseBaseReach(std::int32_t{-5}, std::int32_t{5}) == 10);
+  assert(!gea::detail::denseReaches(gea::denseBaseReach(std::uint64_t{1} << 63, std::int32_t{0}), 0));
+  assert(gea::denseIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
+                               gea::denseBaseReach(big, big)));
+  assert(gea::denseScaledIndexWindow(201, std::int64_t{0}, std::int64_t{0}, std::int64_t{51}, std::int64_t{1}, false, false,
+                                     4, gea::denseBaseReach(big, big)));
+  assert(!gea::denseIndexWindow(201, 0.0, std::int64_t{0}, std::int64_t{201}, std::int64_t{1}, false, false,
+                                gea::denseBaseReach(big, big)));
+  assert(!gea::denseScaledIndexWindow(201, 0.0, std::int64_t{0}, std::int64_t{51}, std::int64_t{1}, false, false, 4,
+                                      gea::denseBaseReach(big, big)));
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "length") == 0) {
     gea::detail::typedArrayLengthIndex(18446744073709551616.0);
@@ -34,6 +77,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   scaledWindows();
+  termWindows();
   assert(gea::detail::typedArrayLengthIndex(9007199254740991.0) == 9007199254740991ull);
   return 0;
 }
