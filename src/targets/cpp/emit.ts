@@ -219,7 +219,9 @@ import {
   cppConstantLiteral,
   cppStringLiteral,
   cppTypeOf,
-  cppUndefinedValue
+  cppUndefinedIn,
+  cppUndefinedValue,
+  defaultsToUndefined
 } from './types.js'
 import { awaitTickText, awaitedText, coroutineAwaitStatements } from './prototype/emit-prototype-promise.js'
 import { isAsyncCoroutineBody } from './coroutine-bodies.js'
@@ -1883,11 +1885,22 @@ const emitYield = (ctx: EmitContext, lines: string[], operation: YieldOperation,
     )
   }
   const yielded = operand ? alignedText(ctx, cursor.element, operand, 'yield') : bareUndefined
+  // A step that sends nothing resumes this yield with `undefined` (ECMA-262
+  // 27.5.3.3). The runtime makes the channel's default-constructed value
+  // there, which is `undefined` only for some channels; a read yield on any
+  // other channel that has an `undefined` (a class `Ref`, a union arm) names
+  // it. A channel with none is refused at the drains.
+  const resumeUndefined =
+    cursor.kind === 'iterator' && operation.result !== null && !defaultsToUndefined(cursor.resume) ? cppUndefinedIn(cursor.resume) : null
   // 27.6.3.8 AsyncGeneratorYield AWAITS the value before settling the pending
   // `next()` with it; `gea::AsyncGenerator` adds no Await of its own, so the
   // tick is written here.
   const yieldText =
-    cursor.kind === 'async-generator' ? `(co_yield ${awaitTickText(cursor.element, `${yielded}`)})` : `(co_yield ${yielded})`
+    cursor.kind === 'async-generator'
+      ? `(co_yield ${awaitTickText(cursor.element, `${yielded}`)})`
+      : resumeUndefined === null
+        ? `(co_yield ${yielded})`
+        : `(co_yield ${cppTypeOf(cursor)}::yieldWithUndefined(${yielded}, [] { return ${resumeUndefined}; }))`
   // What the resumption carries (`gea::detail::YieldResumption`): the
   // `next(v)` value, or a `.return(v)` delivered at this yield. The latter is
   // an abrupt RETURN completion of the generator body (ECMA-262 27.5.3.2 step

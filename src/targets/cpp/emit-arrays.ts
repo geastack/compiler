@@ -55,6 +55,7 @@ import { alignedText } from './emit-callable.js'
 import { cppConstantLiteral, cppNarrowedIntegerType, cppRecordFieldName, cppTypeOf, cppScalarType } from './types.js'
 import { alignedValueText, namedConversionText, type ConversionSite } from './emit-narrowing.js'
 import { arrayBulkAppendMethodName } from './prototype/emit-prototype-array.js'
+import { refuseDrainWithoutResumeUndefined } from './emit-iterator.js'
 import { setValues } from '../../collection-lists.js'
 
 /**
@@ -432,6 +433,7 @@ export const emitAllocateArrayObject = (ctx: EmitContext, lines: string[], opera
             `a cursor spread element yields "${representationKey(spread.element)}", which this array's "${representationKey(representation.element)}" element carrier cannot hold`
           )
         }
+        refuseDrainWithoutResumeUndefined(spread, 'a spread')
         lines.push(`gea::appendIteratorRange(*${name}, ${operandText(ctx, slot.value)});`)
         continue
       }

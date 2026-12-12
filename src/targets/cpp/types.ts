@@ -664,6 +664,19 @@ export const cppUndefinedIn = (representation: Representation): string | null =>
 }
 
 /**
+ * Whether a carrier's default-constructed value is its `undefined`, decided by
+ * kind: an empty or `undefined` carrier, a `dynamic` box (`Tag::Undefined`),
+ * and an optional whose absence is `undefined`. A shared `Ref` defaults to
+ * `null`, and a tagged union to whichever arm `DefaultUnionArmIndex` picks, so
+ * a site that needs `undefined` there spells it with `cppUndefinedIn`.
+ */
+export const defaultsToUndefined = (representation: Representation): boolean =>
+  representation.kind === 'void' ||
+  representation.kind === 'undefined' ||
+  representation.kind === 'dynamic' ||
+  (representation.kind === 'optional' && representation.absence === 'undefined')
+
+/**
  * What IteratorClose (ECMA-262 7.4.11) hands a generator's `return()`: no
  * argument, so the `undefined` of the cursor's completion channel. A channel
  * with no value (`void`/`undefined`) takes its empty storage. Null when the

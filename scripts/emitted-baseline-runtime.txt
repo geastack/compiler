@@ -533,6 +533,8 @@ function-value-strict-own-property.runtime.js.cpp a459a086eced
 generator-bridged-parameter-ownership.runtime.js.cpp 1323f5e0f625
 generator-completion-value.ts.cpp 2bc4ce06f478
 generator-cursor-returned-as-iterable-iterator.ts.cpp cc1ce6a400a6
+generator-drain-resumes-a-class-channel-with-undefined.runtime.ts.cpp c4bd562e50a8
+generator-drain-resumes-a-union-channel-with-its-undefined-arm.runtime.ts.cpp 3596d99e9f35
 generator-drain-resumes-with-undefined-after-a-sent-value.runtime.ts.cpp 20edd53e276f
 generator-drained-by-an-empty-loop-fills-the-callers-array.runtime.ts.cpp 5ef52f99ad6a
 generator-finite-destructuring-close.ts.cpp 5077fa710b79
@@ -1162,7 +1164,7 @@ plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5
 populated-record-late-fields.js.cpp 2a67d2df0367
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 5014aa2f83cc
+printer-drift.txt a32c7f96a969
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1476,7 +1478,7 @@ unbound-native-method-absence-transport.runtime.ts.cpp d11107879fc8
 unbound-native-method-receiver-observations.runtime.ts.cpp d087ffd7b6c1
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 17003891e1f7
-uncertified.txt 568808bdfb99
+uncertified.txt 050fd6536309
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp f104099042fd
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 3235423deee5
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec

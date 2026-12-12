@@ -17652,6 +17652,20 @@ struct YieldResumption {
   Return completion{};
 };
 
+/**
+ * A `co_yield` operand that also says how to make the resume channel's
+ * `undefined`, for a channel whose default-constructed value is something
+ * else: a `Ref`'s `undefined()` (a null `Ref` is `null`), or a union's
+ * `undefined` arm (its default arm is `DefaultUnionArmIndex`'s choice). A step
+ * that sends nothing (`arrayNext`) resumes the paused `yield` with what
+ * `makeUndefined` returns (ECMA-262 27.5.3.3); `next(v)` resumes it with `v`.
+ */
+template <typename E, typename MakeUndefined>
+struct YieldWithUndefined {
+  E value;
+  MakeUndefined makeUndefined;
+};
+
 template <typename T, bool = std::is_void_v<T>>
 struct IteratorPromiseReturn;
 
@@ -17704,6 +17718,15 @@ class Iterator {
   using NextStorage = std::conditional_t<std::is_void_v<TNext>, VoidSlot, TNext>;
   /** What `co_yield` evaluates to in this generator's body; see `detail::YieldResumption`. */
   using Resumption = detail::YieldResumption<NextStorage, ReturnStorage>;
+  /**
+   * A yield that names the resume channel's `undefined`; see
+   * `detail::YieldWithUndefined`. A function, not braces: a yielded `int`
+   * converts to a `double` element here as it does in `yield_value(E)`.
+   */
+  template <typename MakeUndefined>
+  static detail::YieldWithUndefined<E, MakeUndefined> yieldWithUndefined(E value, MakeUndefined makeUndefined) {
+    return {std::move(value), std::move(makeUndefined)};
+  }
 
   /**
    * `generator.return(v)`/`.throw(e)` injected at a suspended `yield`
@@ -17727,7 +17750,13 @@ class Iterator {
    */
   struct promise_type : detail::IteratorPromiseReturn<TReturn> {
     E current_value{};
-    NextStorage resume_value{};
+    /**
+     * The value `next(v)` sends to the paused `yield`: `resumeWith`'s own
+     * argument, named only while that call steps the frame, so a later step
+     * that sends nothing (`arrayNext`, ECMA-262 27.5.3.3) cannot read it again.
+     * A `void` channel keeps no pointer.
+     */
+    std::conditional_t<std::is_same_v<NextStorage, VoidSlot>, VoidSlot, NextStorage*> resume_value{};
     std::exception_ptr pending_exception;
     bool pending_throw = false;
     bool pending_return = false;
@@ -17745,8 +17774,19 @@ class Iterator {
      * the three-way branch ECMA-262 27.5.3.2 step 6.b-d makes at a
      * `GeneratorYield`.
      */
-    struct YieldAwaiter {
+    /** The `undefined` of a channel whose default-constructed value is `undefined`. */
+    struct DefaultUndefined {
+      NextStorage operator()() const { return NextStorage{}; }
+    };
+    /**
+     * A step that sends nothing (`arrayNext`, ECMA-262 27.5.3.3) resumes the
+     * paused `yield` with `undefined`, which `makeUndefined` makes; `next(v)`
+     * resumes it with `v`. A `void` channel carries neither.
+     */
+    template <typename MakeUndefined>
+    struct YieldAwaiterOf {
       promise_type* promise;
+      MakeUndefined makeUndefined;
       bool await_ready() noexcept { return false; }
       void await_suspend(handle_type) noexcept {}
       detail::YieldResumption<NextStorage, ReturnStorage> await_resume() {
@@ -17758,14 +17798,25 @@ class Iterator {
           promise->pending_return = false;
           return {true, NextStorage{}, std::move(promise->completion_value)};
         }
-        // Leave the slot at its initial value: a later step that sends nothing
-        // (`arrayNext`, ECMA-262 27.5.3.3) must read `undefined`, not this value.
-        return {false, std::exchange(promise->resume_value, NextStorage{}), ReturnStorage{}};
+        if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+          return {false, VoidSlot{}, ReturnStorage{}};
+        } else {
+          if (promise->resume_value != nullptr) [[unlikely]] {
+            return {false, std::move(*promise->resume_value), ReturnStorage{}};
+          }
+          return {false, makeUndefined(), ReturnStorage{}};
+        }
       }
     };
+    using YieldAwaiter = YieldAwaiterOf<DefaultUndefined>;
     YieldAwaiter yield_value(E value) {
       current_value = std::move(value);
-      return YieldAwaiter{this};
+      return YieldAwaiter{this, {}};
+    }
+    template <typename MakeUndefined>
+    YieldAwaiterOf<MakeUndefined> yield_value(detail::YieldWithUndefined<E, MakeUndefined> yielded) {
+      current_value = std::move(yielded.value);
+      return YieldAwaiterOf<MakeUndefined>{this, std::move(yielded.makeUndefined)};
     }
     // The specialized base declares exactly one of `return_void` and
     // `return_value`. A constrained member here would still form a forbidden
@@ -18156,8 +18207,17 @@ class Iterator {
     if (protocol_) gea::host::throwRuntimeError("TypeError", "a value sent to a hand-written iterator's next() is not forwarded");
     // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3), and
     // a stored value would reach the first yield that a later step resumes.
-    if (coroutine_->started) coroutine_->handle.promise().resume_value = std::move(value);
-    return stepCoroutine();
+    if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+      return stepCoroutine();
+    } else {
+      if (!coroutine_->started) return stepCoroutine();
+      struct Sending {
+        promise_type& promise;
+        ~Sending() { promise.resume_value = nullptr; }
+      } sending{coroutine_->handle.promise()};
+      sending.promise.resume_value = &value;
+      return stepCoroutine();
+    }
   }
   /**
    * `generator.return(v)` (ECMA-262 27.5.3.3). A frame that never started, or
