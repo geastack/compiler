@@ -1,5 +1,5 @@
 import './host-toolchain.mjs'
-import { nativeHostIncludes } from './native-host-includes.mjs'
+import { compilerFramework, frameworkFor } from './native-host-includes.mjs'
 import { readdirSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, copyFileSync, rmSync } from 'node:fs'
 import { join, resolve, relative, basename, dirname } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -19,6 +19,7 @@ const distRoot = '../dist'
 if (process.env.GEA_CORPUS_DIST) {
   throw new Error('GEA_CORPUS_DIST is gone: there is ONE compiler, `dist/`. Rebuild it and measure that. See CLAUDE.md.')
 }
+const { loadCliPlugins } = await import(`${distRoot}/plugins/load.js`)
 const { compile } = await import(`${distRoot}/compiler.js`)
 const { findProjectFile } = await import(`${distRoot}/semantics/program.js`)
 
@@ -137,7 +138,7 @@ const appsIn = (dir) => {
   if (!existsSync(dir)) return []
   return readdirSync(dir)
     .sort()
-    .map((name) => ({ name, entry: entryOf(join(dir, name)) }))
+    .map((name) => ({ name, root: join(dir, name), entry: entryOf(join(dir, name)) }))
     .filter((app) => app.entry !== null)
 }
 
@@ -160,12 +161,18 @@ const appsIn = (dir) => {
  * host object and this compiler demands a native protocol for it. That is a
  * measurement of the harness, not of the app.
  */
-// @geastack/core is a package, so its root is its own package.json's directory.
-const frameworkRoot = dirname(fileURLToPath(import.meta.resolve('@geastack/core/package.json')))
-
-const frameworkPaths = {
-  '@geastack/core': [join(frameworkRoot, 'runtime.ts')],
-  '@geastack/core/*': [join(frameworkRoot, '*')]
+// Resolve runtime.ts and the C++ headers from the same installation. An
+// examples workspace may require a newer Core than the compiler's fixtures.
+const frameworkForApp = async (dir) => {
+  const manifest = resolve(dir, 'package.json')
+  const require = createRequire(manifest)
+  try {
+    require.resolve('@geastack/core/package.json')
+  } catch (error) {
+    if (error.code === 'MODULE_NOT_FOUND') return compilerFramework
+    throw error
+  }
+  return { ...(await frameworkFor(manifest)), plugin: require.resolve('@geastack/geatsc-plugin-gea') }
 }
 
 // Generated, not hand-written: 56 near-identical override files would drift
@@ -287,7 +294,11 @@ const ambientAssets = join(here, 'test', 'fixtures', 'ambient', 'assets.d.ts')
  */
 const noAmbientTypePackages = { types: [] }
 
-const projectForApp = (appDir, appName) => {
+const projectForApp = (appDir, appName, core) => {
+  const frameworkPaths = {
+    '@geastack/core': [join(core, 'runtime.ts')],
+    '@geastack/core/*': [join(core, '*')]
+  }
   const ownTsconfig = findProjectFile(appDir)
   const config = ownTsconfig
     ? {
@@ -367,16 +378,16 @@ const targets = [
     label: 'examples',
     name: app.name,
     file: app.entry,
-    project: projectForApp(dirname(app.entry), app.name),
+    appRoot: app.root,
     // Which platform this app is FOR, as the app itself states it
     // (`package.json`'s `gea.targets`). An iOS app's host spellings are UIKit's
     // -- `UIScreen`, `UILabel`, `UIColor` -- which do not exist in the macOS
     // SDK, so checking one against the default sysroot reports every one of
     // them as an unknown name and measures the wrong platform.
-    platform: appPlatform(dirname(app.entry)),
+    platform: appPlatform(app.root),
     // Where this app's own native half lives, read from the app rather than
     // restated here. See `nativeDirectoriesOf`.
-    native: nativeDirectoriesOf(dirname(app.entry))
+    native: nativeDirectoriesOf(app.root)
   }))
 ]
 
@@ -409,12 +420,27 @@ const selected = (() => {
   return filtered.filter((_, position) => position % count === index)
 })()
 
-const measureOne = (target) => {
+const measureOne = async (target) => {
   const started = process.hrtime.bigint()
   try {
     // Each measured target is compiled as one standalone native program. This
     // closes only its classic-script lexical realm, not globalThis or objects.
-    const result = compile({ rootFileNames: [target.file], projectFileName: target.project, closedScriptScope: true })
+    // An example is its entry and imports plus project declarations. Wildcard
+    // includes also pick up test runners and build tools that never ship.
+    // Use the same app-owned source transforms and host bindings as the CLI.
+    const root = target.appRoot
+    const framework = root ? await frameworkForApp(root) : compilerFramework
+    const project = root ? projectForApp(root, target.name, framework.core) : target.project
+    const own = root && join(root, 'geatsc-plugin.mjs')
+    const plugins = framework.plugin ? [framework.plugin] : []
+    if (own && existsSync(own)) plugins.push(own)
+    const result = compile({
+      rootFileNames: [target.file],
+      projectFileName: project,
+      closedScriptScope: true,
+      statedModuleSet: Boolean(root),
+      ...(plugins.length ? { plugins: await loadCliPlugins(plugins) } : {})
+    })
     // Optional rows are excluded: an unbuilt fast path gates nothing, so
     // counting one as a gap would rank a devirtualization above the primitives
     // that actually stop a program from compiling.
@@ -423,6 +449,8 @@ const measureOne = (target) => {
     )
     return {
       ...target,
+      project,
+      includes: framework.includes,
       threw: null,
       ms: Number((process.hrtime.bigint() - started) / 1000000n),
       operations: result.graph.operations.size,
@@ -436,6 +464,7 @@ const measureOne = (target) => {
       certificate: result.certificate ? result.certificate.id : null,
       loweringBlockers: result.loweringBlockers.map((blocker) => blocker.reason),
       abiBlockers: result.abiBlockers.map((blocker) => blocker.reason),
+      certificationRefusals: result.refusals.filter((r) => r.stage === 'certify').map((r) => r.reason),
       emissionRefusals: result.emissionRefusals.map((refusal) => refusal.reason),
       diagnostics: result.diagnostics.diagnostics.filter((row) => row.severity === 'root').map((row) => row.message),
       // A WITHHELD producer is not a root diagnostic and never appeared in any
@@ -464,32 +493,8 @@ const measureOne = (target) => {
   }
 }
 
-const rows = selected.map(measureOne)
-
-/**
- * The only claim about emitted C++ that is worth anything: a compiler accepted
- * it. Line counts say a file was produced, not that it is valid, and every
- * defect found in this backend so far -- a `shared_ptr` initialized from a
- * reference, an unquoted string literal, a member named `0` -- reads as a
- * perfectly plausible line until a compiler sees it.
- */
-/**
- * The engine's own headers, for the units that name its spellings.
- *
- * A program that reaches a gea host namespace emits `#include
- * "gea/embedded.h"` -- the declaration the plugin package states for those
- * spellings -- so checking it without the engine on the include path measures
- * whether a header was found, not whether the program is valid C++.
- *
- * Six roots because that is how the engine lays its headers out: each package
- * includes its siblings' by bare name. They are read from the tree rather than
- * copied, so a header that moves breaks this loudly instead of silently
- * reverting the column to measuring the fiction it measured before -- a unit
- * that compiled only because it declared its own `extern` for every host
- * global and would never have linked.
- */
-
-const engineIncludes = nativeHostIncludes
+const rows = []
+for (const target of selected) rows.push(await measureOne(target))
 
 /**
  * The iOS simulator sysroot and target triple, or an empty list when this
@@ -548,6 +553,8 @@ const writeAppleBridgeHeader = () => {
   }
 }
 writeAppleBridgeHeader()
+// Syntax-check with the same installation's headers as the runtime.ts
+// used above. A certificate alone cannot catch a missing C++ declaration.
 for (const row of rows) {
   const path = join(cxxDir, `${row.label}-${row.name.replace(/\.[jt]sx?$/, '')}.cpp`)
   // A program that emitted nothing this run must not leave the file it emitted
@@ -577,13 +584,9 @@ for (const row of rows) {
     // check, both declare the same UIKit, and the simulator sysroot is the one
     // present on a machine with Xcode and no device provisioning.
     const sdk = row.platform === 'ios' ? iosSdkArguments() : []
-    execFileSync(
-      'clang++',
-      ['-std=c++20', '-fsyntax-only', ...language, ...sdk, `-I${cxxDir}`, ...nativeInclude, ...engineIncludes, path],
-      {
-        stdio: ['ignore', 'pipe', 'pipe']
-      }
-    )
+    execFileSync('clang++', ['-std=c++20', '-fsyntax-only', ...language, ...sdk, `-I${cxxDir}`, ...nativeInclude, ...row.includes, path], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
     row.compiles = 'yes'
   } catch (error) {
     row.compiles = 'NO'
@@ -643,8 +646,10 @@ const rankedPredicates = rank((row) => row.missingPredicates)
 process.stdout.write(`\nmissing primitives, ranked by programs blocked (${rankedPredicates.length} distinct):\n`)
 for (const [predicate, count] of rankedPredicates.slice(0, 30)) process.stdout.write(`  ${pad(count, 4)} ${predicate}\n`)
 
-const rankedBlockers = rank((row) => [...row.loweringBlockers, ...row.abiBlockers, ...row.emissionRefusals].map((r) => r.slice(0, 110)))
-process.stdout.write(`\nlowering / abi / emission blockers, ranked (${rankedBlockers.length} distinct):\n`)
+const rankedBlockers = rank((row) =>
+  [...row.loweringBlockers, ...row.abiBlockers, ...(row.certificationRefusals ?? []), ...row.emissionRefusals].map((r) => r.slice(0, 110))
+)
+process.stdout.write(`\nlowering / abi / certification / emission blockers, ranked (${rankedBlockers.length} distinct):\n`)
 for (const [reason, count] of rankedBlockers.slice(0, 30)) process.stdout.write(`  ${pad(count, 4)} ${reason}\n`)
 
 const rankedDiagnostics = rank((row) => row.diagnostics.map((message) => message.slice(0, 110)))
@@ -661,5 +666,5 @@ mkdirSync(outDir, { recursive: true })
 const label =
   process.argv.find((argument) => !argument.startsWith('--') && argument !== process.argv[0] && argument !== process.argv[1]) ?? 'latest'
 const outFile = join(outDir, `${label}.json`)
-writeFileSync(outFile, `${JSON.stringify({ rows: rows.map(({ source, ...rest }) => rest) }, null, 2)}\n`)
+writeFileSync(outFile, `${JSON.stringify({ rows: rows.map(({ source, includes, appRoot, ...rest }) => rest) }, null, 2)}\n`)
 process.stdout.write(`\nrecord: ${relative(here, outFile)} (${rows.length} programs)\n`)
