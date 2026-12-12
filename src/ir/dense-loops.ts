@@ -346,13 +346,14 @@ export const publishDenseLoopPlan = (
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
   conversions: ConversionCensus,
   plainFieldRead: PlainFieldRead,
-  codeFreeFieldRead: CodeFreeFieldRead
+  codeFreeFieldRead: CodeFreeFieldRead,
+  programConstants: ReadonlyMap<DeclarationId, number> = new Map<DeclarationId, number>()
 ): IrBody => {
   const raw = denseLoopsOf(
     body,
     loopInvariantHoistsOf(
       body,
-      undefined,
+      programConstants,
       undefined,
       undefined,
       undefined,
