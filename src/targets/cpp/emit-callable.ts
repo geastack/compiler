@@ -1648,6 +1648,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
               ? withArrayArguments(hostFunction, 'snapshot')
               : hostFunction,
         fixed: passed.slice(0, passed.length - optionals),
+        layouts: ctx.layouts,
         optionals: passed.slice(passed.length - optionals),
         result:
           operation.result && !voidResult
