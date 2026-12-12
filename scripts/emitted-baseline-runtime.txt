@@ -488,7 +488,7 @@ fixed-field-define-property-widening.runtime.js.cpp 5c34f939dd93
 fixed-field-define-property.runtime.js.cpp 8ed2857b2088
 flat-over-tuples-and-from-entries-of-entries.ts.cpp c8c84217b5d5
 flat-record-reached-through-an-any-view-keeps-identity.runtime.ts.cpp 63d6155f947d
-float32-stencil-hot-loop.ts.cpp b5e3abdf36ae
+float32-stencil-hot-loop.ts.cpp 7570a00f6d31
 fn-classref.ts.cpp 2bca1c4f62bf
 fn-scalar.ts.cpp 0ebb1e179ff1
 for-await-break-closes-async-generator.runtime.ts.cpp e1d4abdec981
@@ -1448,6 +1448,7 @@ typed-array-table-read-by-char-code.runtime.ts.cpp 957f59f9cbb2
 typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
 typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 22a3c724f109
+typed-array-window-terms-past-safe-integers.ts.cpp 732995a89747
 typed-computed-record-read-global.ts.cpp ea0dccd46c28
 typed-computed-record-read.ts.cpp 4a3140f20f86
 typed-custom-iterator-close.ts.cpp 5077b7ac9aa0

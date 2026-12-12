@@ -1467,9 +1467,15 @@ const denseWindowChecks = (ctx: EmitContext, array: DenseArray, size: string): r
         : offset.terms.length === 1 && !offset.terms[0]!.negated
           ? operandText(ctx, offset.terms[0]!.operand)
           : `(${offset.terms.map((term, at) => `${term.negated ? '-' : at === 0 ? '' : '+'} (${operandText(ctx, term.operand)})`).join(' ')})`
+    // The loop adds several terms to its counter one at a time, and a partial
+    // sum the check never sees can round (`gea::denseBaseReach`).
+    const reach =
+      offset !== null && offset.terms.length > 1
+        ? `, gea::denseBaseReach(${offset.terms.map((term) => operandText(ctx, term.operand)).join(', ')})`
+        : ''
     if (offset?.scale !== undefined)
-      return `gea::denseScaledIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}, ${offset.scale})`
-    return `gea::denseIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened})`
+      return `gea::denseScaledIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}, ${offset.scale}${reach})`
+    return `gea::denseIndexWindow(${size}, ${seed}, ${base}, ${operandText(ctx, array.bound)}, ${step}, ${array.inclusive}, ${array.widened}${reach})`
   })
 }
 
