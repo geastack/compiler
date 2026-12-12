@@ -546,6 +546,99 @@ inline const bool terminateFlushInstalled = [] {
 #endif
 }
 
+/** A dense window operand as int64, or false unless it is a whole Number inside +-(2^53 - 1). */
+template <typename T>
+[[gnu::always_inline]] inline bool denseWhole(T value, std::int64_t& out) {
+#if GEA_SOFT_DOUBLE
+  if constexpr (std::is_same_v<T, double>)
+    return doubleBitsInteger(value, out) && out >= -9007199254740991LL && out <= 9007199254740991LL;
+#endif
+  if constexpr (std::is_floating_point_v<T>) {
+    if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
+    out = static_cast<std::int64_t>(value);
+    return static_cast<T>(out) == value;
+  } else {
+    if constexpr (std::is_unsigned_v<T>) {
+      if (value > 9007199254740991ULL) return false;
+    }
+    out = static_cast<std::int64_t>(value);
+    return out >= -9007199254740991LL && out <= 9007199254740991LL;
+  }
+}
+
+#if GEA_SOFT_DOUBLE
+// What `denseBaseReach` answers on a soft-float core: an integer, -1 when it refuses.
+using DenseReach = std::int64_t;
+#else
+// What `denseBaseReach` answers on a hard-float core: a double, NaN when it refuses.
+using DenseReach = double;
+#endif
+
+// `denseBaseReach`'s place for a base the loop sums in 32-bit wrapping
+// arithmetic: see the `denseIndexWindow` overload that takes it.
+struct DenseWrapped {};
+
+/** Whether terms of this reach plus a counter of this magnitude stay inside 2^53 - 1. */
+[[gnu::always_inline]] inline bool denseReaches(DenseReach reach, std::int64_t counter) {
+#if GEA_SOFT_DOUBLE
+  return reach >= 0 && counter <= 9007199254740991LL - reach;
+#else
+  // A `counter` inside 2^53 - 1 makes the bound exact, and a whole `reach`
+  // below it too. A larger one makes the bound negative, which refuses, and so
+  // does NaN.
+  return reach <= static_cast<double>(9007199254740991LL - counter);
+#endif
+}
+
+template <bool Terms>
+[[gnu::always_inline]] inline bool denseNumberWindow(std::size_t size, double seed, double base, double bound, double step,
+                                                     bool inclusive, bool widened, DenseReach reach) {
+  constexpr std::int64_t safe = 9007199254740991;
+#if GEA_SOFT_DOUBLE
+  std::int64_t seedInt, baseInt, boundInt, stepInt;
+  const auto integral = [](double value, std::int64_t& out) __attribute__((always_inline)) {
+    return doubleBitsInteger(value, out) && out >= -safe && out <= safe;
+  };
+  if (!integral(seed, seedInt) || !integral(base, baseInt) || !integral(bound, boundInt) ||
+      !integral(step, stepInt) || stepInt < 0)
+    return false;
+#else
+  const auto integral = [](double value) {
+    return value >= -9007199254740991.0 && value <= 9007199254740991.0 &&
+           static_cast<double>(static_cast<std::int64_t>(value)) == value;
+  };
+  if (!integral(seed) || (!Terms && !integral(base)) || !integral(bound) || !integral(step) || step < 0) return false;
+  const auto seedInt = static_cast<std::int64_t>(seed);
+  const auto boundInt = static_cast<std::int64_t>(bound);
+  const auto stepInt = static_cast<std::int64_t>(step);
+#endif
+  if constexpr (Terms) {
+    const auto last = boundInt - 1 + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
+    if (!denseReaches(reach, std::max(seedInt < 0 ? -seedInt : seedInt, last < 0 ? -last : last))) return false;
+  }
+#if !GEA_SOFT_DOUBLE
+  // Under `reach`, whole terms with magnitudes inside 2^53 - 1 sum exactly, so
+  // `base` is whole and inside +-reach without a test of its own.
+  const auto baseInt = static_cast<std::int64_t>(base);
+#endif
+  const auto low = baseInt + seedInt;
+  const auto high = baseInt + boundInt + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
+  return low >= 0 && high >= low && high <= safe && static_cast<std::uint64_t>(high) <= size;
+}
+
+// An `i32` counter (a seed of 32 bits or fewer) advances in
+// `wrappingAdd<std::int32_t>`. Its last advance, one step past the last value
+// the body sees, must not pass 2^31 - 1: a counter that wraps there is
+// negative, still below a wider bound, and the loop goes on outside the
+// window. `k <= b` with `b = 2^31 - 1` never ends that way. The index then
+// ends at 2^31 as well, where 32-bit sums, wrapped or not, agree with the
+// exact index.
+[[gnu::always_inline]] inline bool denseNarrowCounter(std::int64_t base, std::int64_t bound, std::int64_t step, bool inclusive,
+                                                      bool widened) {
+  const auto high = base + bound + (widened ? step : 0) + (inclusive ? 1 : 0);
+  return high <= 2147483648LL && bound <= 2147483648LL - (inclusive ? 1 : 0) - step;
+}
+
 }  // namespace detail
 
 // A checked typed window's Number index (`DenseArray.checked`): a whole
@@ -560,40 +653,40 @@ inline const bool terminateFlushInstalled = [] {
 // A loop guard must validate Number operands before converting them to native
 // indices. Fractional/non-finite inputs keep the ordinary access path. Once
 // these inputs are safe integers, the endpoint sums fit in int64_t (at most
-// four safe integers), so neither C++ overflow nor rounded double arithmetic
-// can make an insufficient buffer appear large enough.
+// four safe integers), so C++ overflow cannot make an insufficient buffer
+// appear large enough. The loop's own index `base + counter` is one Number
+// addition whose exact answer, inside the window, it cannot round. A base of
+// several terms is several additions: see `denseBaseReach`.
 inline bool denseIndexWindow(std::size_t size, double seed, double base, double bound,
                              double step, bool inclusive, bool widened) {
-  constexpr double limit = 9007199254740991.0;
-#if GEA_SOFT_DOUBLE
-  constexpr std::int64_t safe = 9007199254740991;
-  std::int64_t seedInt, baseInt, boundInt, stepInt;
-  const auto integral = [](double value, std::int64_t& out) __attribute__((always_inline)) {
-    return detail::doubleBitsInteger(value, out) && out >= -safe && out <= safe;
-  };
-  if (!integral(seed, seedInt) || !integral(base, baseInt) || !integral(bound, boundInt) ||
-      !integral(step, stepInt) || stepInt < 0)
-    return false;
-  const auto low = baseInt + seedInt;
-  const auto high = baseInt + boundInt + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
-#else
-  const auto integral = [](double value) {
-    return value >= -9007199254740991.0 && value <= 9007199254740991.0 &&
-           static_cast<double>(static_cast<std::int64_t>(value)) == value;
-  };
-  if (!integral(seed) || !integral(base) || !integral(bound) || !integral(step) || step < 0) return false;
-  const auto low = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(seed);
-  const auto high = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(bound) +
-                    (widened ? static_cast<std::int64_t>(step) : 0) + (inclusive ? 1 : 0);
-#endif
-  return low >= 0 && high >= low && high <= static_cast<std::int64_t>(limit) &&
-         static_cast<std::uint64_t>(high) <= size;
+  return detail::denseNumberWindow<false>(size, seed, base, bound, step, inclusive, widened, 0);
+}
+
+// An `i32` counter with a Number among the other operands takes the Number
+// window and then the counter's own rule (`detail::denseNarrowCounter`). The
+// overload above would take it too, as a `double`, and lose the counter's
+// width: `x[at + k]` with `at = 2^31 - 5` and `k < n` for a Number `n` then
+// passed on a view of more than 2^31 elements, and the loop wrote at the
+// wrapped, negative index. The window passed, so each operand converts exactly.
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && sizeof(Seed) <= 4 &&
+           !(std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>))
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened) {
+  return detail::denseNumberWindow<false>(size, seed, base, bound, step, inclusive, widened, 0) &&
+         detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound),
+                                    static_cast<std::int64_t>(step), inclusive, widened);
 }
 
 // Every operand already an integer -- an `i32` counter, base and bound: no
 // Number to validate, so the window is plain int64 arithmetic. The double
 // overload above is soft-float on a single-precision FPU, and a short inner
 // loop entered once per output (a conv's per-channel dot) paid it every entry.
+//
+// An `i32` counter the loop adds to an `i32` base in `wrappingAdd<std::int32_t>`,
+// so an index past 2^31 - 1 wraps negative there while the window, in 64 bits,
+// puts it inside a view of more than 2^31 elements: `detail::denseNarrowCounter`.
+// A wider base adds in 64 bits and never wraps; it is refused past 2^31 too.
 template <typename Seed, typename Base, typename Bound, typename Step>
   requires(std::is_integral_v<Seed> && std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>)
 [[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
@@ -602,34 +695,200 @@ template <typename Seed, typename Base, typename Bound, typename Step>
   if (step64 < 0) return false;
   const auto low = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(seed);
   const auto high = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(bound) + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  if constexpr (sizeof(Seed) <= 4) {
+    if (!detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound), step64, inclusive, widened))
+      return false;
+  }
   return low >= 0 && high >= low && static_cast<std::uint64_t>(high) <= size;
 }
 
+// One term of a window's base, summed as the loop sums it. The compiler spells
+// the base as the terms' sum, and C++ would add them in their own types: two
+// `float` terms, or a `float` and a `long long`, sum in `float`, and two
+// `int32_t` terms sum in `int`. The loop adds a `float` term as a `double`, so
+// a `float` sum of 2^30 and 63 rounds to 2^30 where the loop's is 2^30 + 63,
+// and the window checks another base than the one the loop indexes from. An
+// `int32_t` difference of 2^31 - 1 and -1 overflows `int`. Widened first, the
+// check's sum is exact; `denseBaseReach` keeps the loop's own sums exact too.
+template <typename T>
+[[gnu::always_inline]] constexpr auto denseTerm(T value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    return static_cast<double>(value);
+  } else {
+    return static_cast<std::int64_t>(value);
+  }
+}
+
+// A base the program wrote as two or more loop invariants (`x[a + i - b]`,
+// `DenseOffset.terms`). The window checks the terms' sum, but the loop adds
+// them to its counter one at a time in Number arithmetic, so a partial sum
+// past 2^53 rounds and the loop names another element than the one checked:
+// with a = b = 2^53 - 1, `a + 200` rounds to 2^53 + 200 and the loop writes
+// index 201 of a window that ends at 200. When every term is whole and the
+// terms' magnitudes plus the counter's stay inside 2^53 - 1, every partial
+// sum, in whatever order the program adds them, is an exact integer. This
+// answers the magnitudes' sum, which `detail::denseReaches` refuses when a
+// term is not whole.
+//
+// A 32-bit integer term (an `i32`, or an `int` literal) the loop adds in
+// `wrappingAdd<std::int32_t>` when the other operand is 32 bits too, as an
+// `i32` counter is: a partial sum past 2^31 - 1 wraps there, and on a view of
+// more than 2^31 elements the wrapped index is negative while the checked one
+// is inside. The answer then starts at the gap between 2^53 and 2^31, so the
+// magnitudes plus the counter's must stay inside 2^31 - 1, where no 32-bit
+// partial sum wraps. Any one 32-bit term turns this on, whatever the other
+// terms and the counter are, so a `long long` base with one `int` literal is
+// held to 2^31 too though it never wraps: a loose bound costs the fast path of
+// such a base past 2^31, never a wrong index. Exact integer arithmetic below
+// 2^53, on either core.
+template <typename... Terms>
+[[gnu::always_inline]] inline detail::DenseReach denseBaseReach(Terms... terms) {
+  constexpr bool narrow = ((std::is_integral_v<Terms> && sizeof(Terms) <= 4) || ...);
+  constexpr std::int64_t start = narrow ? 9007199254740991LL - 2147483647LL : 0;
+#if GEA_SOFT_DOUBLE
+  std::int64_t reach = start;
+  const auto add = [&reach](auto term) __attribute__((always_inline)) {
+    std::int64_t value;
+    if (!detail::denseWhole(term, value)) return false;
+    reach += value < 0 ? -value : value;
+    return reach <= 9007199254740991LL;
+  };
+  return (add(terms) && ...) ? reach : -1;
+#else
+  // A term past 2^53 makes the sum fail `detail::denseReaches` on its own.
+  double reach = static_cast<double>(start);
+  bool whole = true;
+  ((whole = whole && static_cast<double>(terms) == std::trunc(static_cast<double>(terms)),
+    reach += std::fabs(static_cast<double>(terms))),
+   ...);
+  return whole ? reach : std::numeric_limits<double>::quiet_NaN();
+#endif
+}
+
+// `denseIndexWindow` for a base of several terms, `reach` from
+// `denseBaseReach`: the window above, and no counter value the loop reaches
+// can carry a partial sum past 2^53 - 1.
+inline bool denseIndexWindow(std::size_t size, double seed, double base, double bound, double step, bool inclusive,
+                             bool widened, detail::DenseReach reach) {
+  return detail::denseNumberWindow<true>(size, seed, base, bound, step, inclusive, widened, reach);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && sizeof(Seed) <= 4 &&
+           !(std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>))
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseReach reach) {
+  return detail::denseNumberWindow<true>(size, seed, base, bound, step, inclusive, widened, reach) &&
+         detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound),
+                                    static_cast<std::int64_t>(step), inclusive, widened);
+}
+
+// An integer base and counter. A 64-bit term is a Number the compiler carries
+// as `long long`, and the loop adds it in `faithfulIntegerSum`, which rounds
+// past 2^53 as a Number does, so it needs `reach` too, and so do `i32` terms,
+// which can wrap at 2^31 (`denseBaseReach`). The compiler widens every term of
+// a base that carries `reach` (`denseTerm`), so the base here is 64 bits even
+// when the terms are `i32`. When the loop adds `long long` terms
+// in plain arithmetic the compiler proved stays inside 2^53, nothing rounds,
+// and the compiler calls the overload without `reach`.
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>)
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseReach reach) {
+  if (!denseIndexWindow(size, seed, base, bound, step, inclusive, widened)) return false;
+  constexpr std::int64_t safe = 9007199254740991;
+  const auto seed64 = static_cast<std::int64_t>(seed);
+  const auto last = static_cast<std::int64_t>(bound) - 1 + (widened ? static_cast<std::int64_t>(step) : 0) + (inclusive ? 1 : 0);
+  if (seed64 < -safe || seed64 > safe || last < -safe || last > safe) return false;
+  return detail::denseReaches(reach, std::max(seed64 < 0 ? -seed64 : seed64, last < 0 ? -last : last));
+}
+
+namespace detail {
+
+template <bool Terms, typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          DenseReach reach) {
+  constexpr std::int64_t safe = 9007199254740991;
+  std::int64_t seed64, base64, bound64, step64;
+  if (!denseWhole(seed, seed64) || (!Terms && !denseWhole(base, base64)) || !denseWhole(bound, bound64) ||
+      !denseWhole(step, step64) || step64 < 0)
+    return false;
+  const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  if (last < seed64 || scale <= 0 || seed64 < -(safe / scale) || last > safe / scale) return false;
+  const auto lowProduct = seed64 * scale;
+  const auto highProduct = last * scale;
+  // An `i32` counter the loop multiplies in `wrappingMultiply<std::int32_t>`:
+  // a product past 2^31 - 1 wraps, and a base of another width then adds to
+  // the wrapped product, not the one checked here. As for `denseIndexWindow`,
+  // the window also ends at 2^31, and the counter's last advance stays below it
+  // (`denseNarrowCounter`).
+  if constexpr (std::is_integral_v<Seed> && sizeof(Seed) <= 4) {
+    if (lowProduct < -2147483648LL || highProduct > 2147483647LL) return false;
+    if (bound64 > 2147483648LL - (inclusive ? 1 : 0) - step64) return false;
+  }
+  if constexpr (Terms) {
+    const auto counter = std::max(lowProduct < 0 ? -lowProduct : lowProduct, highProduct < 0 ? -highProduct : highProduct);
+    if (!denseReaches(reach, counter)) return false;
+    // Whole terms with magnitudes inside 2^53 - 1 sum exactly: `base` is whole.
+    base64 = static_cast<std::int64_t>(base);
+  }
+  const auto low = base64 + lowProduct;
+  const auto high = base64 + highProduct + 1;
+  if constexpr (std::is_integral_v<Seed> && sizeof(Seed) <= 4) {
+    if (high > 2147483648LL) return false;
+  }
+  return low >= 0 && static_cast<std::uint64_t>(high) <= size;
+}
+
+}  // namespace detail
+
 // `denseIndexWindow` for an index `base + counter * scale` (`DenseOffset.scale`):
 // the highest counter the loop reaches times the slope, plus one element.
-// Every operand must be a whole Number inside +-2^53; a scale is at most 2^16,
-// so the products stay inside int64.
+// Every operand must be a whole Number inside +-2^53. A scale reaches 2^16, so
+// a product of two such operands can reach 2^69: it would wrap int64 to a
+// small index that passes. A product past 2^53 also rounds in the loop's own
+// Number arithmetic, which then names a different element than the one checked
+// here. So both end products must stay inside +-(2^53 - 1); any other window
+// takes the checked path. A base of one term then adds to an exact product, and
+// a base of several terms also carries `reach` (`denseBaseReach`).
 template <typename Seed, typename Base, typename Bound, typename Step>
 [[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
                                                           bool inclusive, bool widened, std::int64_t scale) {
-  const auto whole = [](auto value, std::int64_t& out) __attribute__((always_inline)) {
-    if constexpr (std::is_floating_point_v<decltype(value)>) {
-      if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
-      out = static_cast<std::int64_t>(value);
-      return static_cast<decltype(value)>(out) == value;
-    } else {
-      out = static_cast<std::int64_t>(value);
-      return out >= -9007199254740991LL && out <= 9007199254740991LL;
-    }
-  };
-  std::int64_t seed64, base64, bound64, step64;
-  if (!whole(seed, seed64) || !whole(base, base64) || !whole(bound, bound64) || !whole(step, step64) || step64 < 0)
-    return false;
-  const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
-  if (last < seed64) return false;
-  const auto low = base64 + seed64 * scale;
-  const auto high = base64 + last * scale + 1;
-  return low >= 0 && static_cast<std::uint64_t>(high) <= size;
+  return detail::denseScaledIndexWindow<false>(size, seed, base, bound, step, inclusive, widened, scale, 0);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          detail::DenseReach reach) {
+  return detail::denseScaledIndexWindow<true>(size, seed, base, bound, step, inclusive, widened, scale, reach);
+}
+
+// A base of several terms where every value the index computes, the counter
+// and the index included, is an `i32` the loop wraps at 32 bits, and every
+// leaf is an `i32` or a whole literal (`gea::denseWrapped` in place of
+// `denseBaseReach`). Wrapping `+ - *` agree with exact arithmetic modulo 2^32,
+// so the loop's index is the exact index modulo 2^32 whatever its partial
+// sums did. The 32-bit counter's rules hold the exact index inside [0, 2^31),
+// where an `int32_t` has one value of each class, so the two are equal. The
+// reach's cap at 2^31 bought nothing here and cost an `i32` kernel of short
+// inner loops 11% at -O2 over main.
+inline constexpr detail::DenseWrapped denseWrapped{};
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseWrapped) {
+  static_assert(std::is_integral_v<Seed> && sizeof(Seed) <= 4, "a wrapped base needs the 32-bit counter's rules");
+  return denseIndexWindow(size, seed, base, bound, step, inclusive, widened);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          detail::DenseWrapped) {
+  static_assert(std::is_integral_v<Seed> && sizeof(Seed) <= 4, "a wrapped base needs the 32-bit counter's rules");
+  return detail::denseScaledIndexWindow<false>(size, seed, base, bound, step, inclusive, widened, scale, 0);
 }
 
 // The sum of a[i] * b[i] over n int8 pairs, exact: a dense loop the compiler
@@ -11879,6 +12138,12 @@ class ArrayBuffer {
       // own alignment: a vector unit loads and stores 16 aligned bytes (the
       // ESP32-P4's QACC block of accumulators, a 128-bit row of weights), so an
       // aligned `Int32Array`/`Int8Array` takes its single-instruction path.
+      // The lead bytes must not wrap the request into a block shorter than
+      // `size_` (a 32-bit `size_t`, or `SharedArrayBuffer`'s own length).
+      if (byteLength > std::numeric_limits<std::size_t>::max() - (kAlignment - 1)) [[unlikely]] {
+        std::fprintf(stderr, "gea: ArrayBuffer of %zu bytes exceeds this target's address space (RangeError)\n", byteLength);
+        gea::detail::abortAfterFlush();
+      }
       heap_.assign(byteLength + kAlignment - 1, fill);
       usingHeap_ = true;
       lead_ = static_cast<std::uint8_t>((kAlignment - (reinterpret_cast<std::uintptr_t>(heap_.data()) & (kAlignment - 1))) & (kAlignment - 1));
@@ -12204,7 +12469,11 @@ inline std::size_t relativeIndex(double value, std::size_t length) {
  * this has already proven the value is in range.
  */
 inline std::size_t typedArrayLengthIndex(double length) {
-  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length)) {
+  // ToIndex's own ceiling is 2^53 - 1. A 32-bit `size_t` ends sooner, and a
+  // byte count it cannot hold cannot be allocated either (CreateByteDataBlock's
+  // RangeError).
+  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length) || length > 9007199254740991.0 ||
+      length > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
     std::fprintf(stderr, "gea: typed array length %f is not a valid ECMA-262 ToIndex value\n", length);
     gea::detail::abortAfterFlush();
   }
@@ -13107,6 +13376,12 @@ class TypedArray {
 
   static std::size_t checkedByteCount(std::size_t length) {
     checkedGeometry(0, length);
+    // On a 32-bit `size_t` a length under `maxLength` can still need more
+    // bytes than the type holds; the product would wrap to a short block.
+    if (length > std::numeric_limits<std::size_t>::max() / sizeof(T)) [[unlikely]] {
+      std::fprintf(stderr, "gea: typed array of %zu elements exceeds this target's address space (RangeError)\n", length);
+      gea::detail::abortAfterFlush();
+    }
     return length * sizeof(T);
   }
 

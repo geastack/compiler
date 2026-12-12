@@ -33,6 +33,7 @@ arithmetic-over-two-dynamic-operands.runtime.js.cpp f48d25865463
 array-assignment-rest-target.ts.cpp a626d34a038a
 array-buffer-inline-storage-aliasing.runtime.ts.cpp 5c5d11f7f02a
 array-buffer-is-view-of-dynamic.runtime.ts.cpp 9d7b5c8da100
+array-buffer-length-past-safe-integer.ts.cpp 3b48aae91f81
 array-capacity-hint-counts-from-the-counter-start.runtime.ts.cpp 1f57798ad08f
 array-concat-array-argument.ts.cpp db9be36008ed
 array-concat-of-element-or-array-union.ts.cpp 081901235970
@@ -1441,11 +1442,15 @@ typed-array-masked-and-remainder-table-lookup.runtime.ts.cpp 2cde8575503b
 typed-array-multiple-windows.ts.cpp e86cf94d8d90
 typed-array-narrowing-over-class.ts.cpp dd921fc1920c
 typed-array-over-array-buffer-like-slice.runtime.ts.cpp b67c93fdc1c2
+typed-array-scaled-window-past-safe-integers.ts.cpp 86f9a9f7873e
 typed-array-set-from-dynamic-source.runtime.js.cpp 695b306be920
 typed-array-table-read-by-char-code.runtime.ts.cpp 957f59f9cbb2
 typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
 typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 22a3c724f109
+typed-array-window-integer-terms-keep-fast-path.ts.cpp e70d7805dc56
+typed-array-window-narrow-terms.ts.cpp 9491d13539de
+typed-array-window-terms-past-safe-integers.ts.cpp 6120a30fc87a
 typed-computed-record-read-global.ts.cpp ea0dccd46c28
 typed-computed-record-read.ts.cpp 4a3140f20f86
 typed-custom-iterator-close.ts.cpp 5077b7ac9aa0

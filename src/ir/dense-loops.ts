@@ -243,6 +243,14 @@ export type DenseOffset = {
    * with the slope folded in (`gea::denseScaledIndexWindow`).
    */
   readonly scale?: number
+  /**
+   * Every value the index computes from the terms and the counter, leaves
+   * included, across every access that shares this base. The loop adds the
+   * terms one at a time, and whether a partial sum can round depends on how
+   * the target spells those additions, which only it knows
+   * (`gea::denseBaseReach`). Absent when unknown.
+   */
+  readonly steps?: readonly IrValueId[]
 } | null
 
 export type DenseReference =
@@ -934,7 +942,11 @@ const foldedWindowsOf = (
         if (operand === null) return null
         terms.push({ operand, negated: term.negated })
       }
-      bases.push(base.scale === undefined ? { terms } : { terms, scale: base.scale })
+      bases.push({
+        terms,
+        ...(base.scale === undefined ? {} : { scale: base.scale }),
+        ...(base.steps === undefined ? {} : { steps: base.steps })
+      })
     }
     const reference = candidate.reference
     let placed: { readonly reference: DenseReference; readonly rows: boolean } | null = null
@@ -1451,7 +1463,16 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
               known.terms.every(
                 (term, at) => term.operand.value === base.terms[at]?.operand.value && term.negated === base.terms[at]?.negated
               )
-        if (!found.bases.some(same)) found.bases.push(base)
+        const known = found.bases.findIndex(same)
+        if (known < 0) found.bases.push(base)
+        else {
+          const kept = found.bases[known]
+          if (kept !== null && kept !== undefined && base !== null)
+            found.bases[known] =
+              kept.steps === undefined || base.steps === undefined
+                ? { terms: kept.terms, ...(kept.scale === undefined ? {} : { scale: kept.scale }) }
+                : { ...kept, steps: [...new Set([...kept.steps, ...base.steps])] }
+        }
         found.operations.push(operation)
         if (signed) found.signed.push(operation)
       }
@@ -1651,7 +1672,9 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
   // Exactly one positive counter leaf, possibly times a literal slope; every
   // other leaf invariant. Depth is bounded by the expression the program
   // wrote, a handful of terms.
+  const steps: IrValueId[] = []
   const walk = (operand: IrOperand, negated: boolean, depth: number): number | undefined => {
+    steps.push(operand.value)
     // Through the widening an int32 counter takes into a Number sum
     // (`acc[2 * n + o]` with `o: i32`): the same value.
     if (cellReadThroughWidening(operand, context) === context.counter) return negated ? undefined : 1
@@ -1668,6 +1691,7 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
       const counted = (side: IrOperand): boolean => cellReadThroughWidening(side, context) === context.counter
       const slope = counted(left) ? slopeOf(right) : counted(right) ? slopeOf(left) : undefined
       if (slope === undefined) return undefined
+      steps.push(left.value, right.value)
       scale = slope
       return 1
     }
@@ -1680,7 +1704,7 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
     return more === undefined ? undefined : counted + more
   }
   if (walk(key, false, 0) !== 1) return undefined
-  return scale === undefined || scale === 1 ? { terms } : { terms, scale }
+  return scale === undefined || scale === 1 ? { terms, steps } : { terms, scale, steps }
 }
 
 /** Two counters advanced together by one differ by their initial offset.
