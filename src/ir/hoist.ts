@@ -1,5 +1,6 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
-import { controlFlowGraphOf, cyclicBlocksOf, dominatorTreeOf, naturalLoopsOf, type DominatorTree } from './dominance.js'
+import type { BindingPlacement } from '../projection/bindings.js'
+import { controlFlowGraphOf, cyclicBlocksOf, dominatorTreeOf, loopsByHeaderOf, naturalLoopsOf, type DominatorTree } from './dominance.js'
 import { borrowSafeOperationsOf } from './borrow-effects.js'
 import { codeFreeGetOf } from './plain-field-read.js'
 import type { GetOperation, IrBlockId, IrBody, IrNonTerminatorOperation, IrOperand, SetOperation } from './model.js'
@@ -27,7 +28,9 @@ import { representationKey } from '../representation/model.js'
  *     below a known constant bound is hoisted out of.
  *   - **The operation runs on every iteration.** Its block has to dominate
  *     every back edge, or the move turns a conditional load into an
- *     unconditional one -- the same fault, one level in. An immutable
+ *     unconditional one -- the same fault, one level in. A load also has to
+ *     dominate every block that leaves the loop past its test: an `if (stop)
+ *     break` ahead of it runs on the first turn too. An immutable
  *     string's length or method read can fault on nothing and is exempt.
  *
  * Only operations that read: arithmetic, a cell whose loop writes nothing, and
@@ -158,6 +161,24 @@ export const arrayStorageMutationOf = (
 }
 
 /**
+ * Whether a cell lives in this body's own frame and no closure shares it, so
+ * only this body's writes change it. A module cell does not, nor does a cell
+ * an enclosing function owns, nor a boxed one: a function the loop calls, or
+ * an accessor it reaches, can write each of those.
+ */
+export const frameCellOf =
+  (placements: ReadonlyMap<DeclarationId, BindingPlacement>, body: IrBody): ((declaration: DeclarationId) => boolean) =>
+  (declaration) => {
+    const placement = placements.get(declaration)
+    return (
+      placement?.storage.kind === 'local' &&
+      placement.storage.owner === body.sourceOwner &&
+      body.facts !== undefined &&
+      !body.facts.boxed.has(declaration)
+    )
+  }
+
+/**
  * @param programConstants cells written exactly once program-wide, with that
  *   integer literal (`ir/integers.ts`'s `programCellConstantsOf`). A module
  *   `const` is written by the module body, so every OTHER body that reads it
@@ -165,6 +186,7 @@ export const arrayStorageMutationOf = (
  *   a loop: `for (c = 1; c < LAST - 1; c++)` recomputed its bound every turn,
  *   in software doubles on a core with no double FPU, and `dense-loops.ts`
  *   refused the window because its bound was defined inside the loop.
+ * @param frameCell `frameCellOf`: which cells only this body writes.
  */
 export const loopInvariantHoistsOf = (
   body: IrBody,
@@ -176,7 +198,8 @@ export const loopInvariantHoistsOf = (
     body,
     () => false,
     () => false
-  )
+  ),
+  frameCell: (declaration: DeclarationId) => boolean = () => false
 ): HoistPlan => {
   // A try region renders as one `try { } catch { }` chunk assembled from
   // several blocks at once, so a relocation into or out of one has no single
@@ -185,7 +208,7 @@ export const loopInvariantHoistsOf = (
 
   const graph = controlFlowGraphOf(body)
   const dominance = dominatorTreeOf(body)
-  const loops = naturalLoopsOf(graph, dominance)
+  const loops = loopsByHeaderOf(graph, dominance)
   if (loops.length === 0) return emptyHoistPlan
 
   const constants = new Map<IrValueId, number>()
@@ -228,29 +251,31 @@ export const loopInvariantHoistsOf = (
     (operation) => operation.kind === 'allocate-callable' || operation.kind === 'allocate-constructor'
   )
 
-  /** The number this value always holds, through at most one single-assignment cell. */
-  const knownNumber = (value: IrValueId): number | null => {
-    const literal = constants.get(value)
-    if (literal !== undefined) return literal
-    const cell = readsCell.get(value)
-    if (cell === undefined) return null
-    const written = cellWrites.get(cell) ?? []
-    if (written.length === 0) return programConstants.get(cell) ?? null
-    const only = written.length === 1 ? written[0] : undefined
-    return only ? (constants.get(only.value.value) ?? null) : null
-  }
-
   /** A cell this body never writes and the whole program writes once: it holds the same value at every read here. */
   const isProgramConstant = (cell: DeclarationId): boolean => programConstants.has(cell) && !cellWrites.has(cell)
 
   /**
+   * A cell the whole program writes once, with a constant, in a block of this
+   * body that runs before the loop is entered: every read in the loop sees
+   * that constant, whatever the loop calls. A module body's
+   * `const W = 16` is one, read by the loops that same body runs.
+   */
+  const settledBefore = (cell: DeclarationId, preheader: IrBlockId): boolean =>
+    programConstants.has(cell) && (cellWrites.get(cell) ?? []).some((write) => dominance.dominates(write.block, preheader))
+
+  /**
    * Whether this loop's first test is known to pass.
    *
-   * The counter's seed and the bound both have to be constants, and the seed
-   * has to satisfy the test. Anything less is a loop that might run zero times,
-   * and its preheader is not a place a load may be moved to.
+   * The counter and the bound both have to hold constants when the first test
+   * reads them (`firstRead`, `firstBound`), and those constants have to pass
+   * the test. Anything less is a loop that might run zero times, and its
+   * preheader is not a place a load may be moved to. A passing test
+   * has to stay in the loop: in `do { if (i < 2) break; ... } while (...)` the
+   * header's test is the `break`, and passing it leaves.
    */
   const entersAtLeastOnce = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): boolean => {
+    const terminator = body.blocks.get(header)?.terminator
+    if (terminator?.kind !== 'branch' || !blocks.has(terminator.whenTrue) || blocks.has(terminator.whenFalse)) return false
     const condition = conditionOf.get(header)
     if (condition === undefined) return false
     const test = operationOf.get(condition)
@@ -260,23 +285,81 @@ export const loopInvariantHoistsOf = (
     if (!ascending && !descending) return false
     const [left, right] = test.operands
     if (!left || !right) return false
-    const bound = knownNumber(right.value)
+    const bound = firstBound(right.value, header, blocks)
     if (bound === null) return false
-    const counter = readsCell.get(left.value)
-    if (counter === undefined) return false
-    // Every write outside the loop is a seed; each one has to be a constant
-    // that passes the test, because any of them could be the value the loop
-    // starts from.
-    const seeds = (cellWrites.get(counter) ?? []).filter((write) => !blocks.has(write.block))
-    if (seeds.length === 0) return false
-    return seeds.every((seed) => {
-      const start = constants.get(seed.value.value)
-      if (start === undefined) return false
-      if (test.operator === '<') return start < bound
-      if (test.operator === '<=') return start <= bound
-      if (test.operator === '>') return start > bound
-      return start >= bound
-    })
+    const start = firstRead(left.value, header, blocks)
+    if (start === null) return false
+    if (test.operator === '<') return start < bound
+    if (test.operator === '<=') return start <= bound
+    if (test.operator === '>') return start > bound
+    return start >= bound
+  }
+
+  /**
+   * The bound the first test compares against: a literal, a cell the whole
+   * program writes once, or a cell read the way the counter is. A cell this
+   * body writes once is not enough: the write can run after the first test,
+   * in the loop or after an inner loop, and a call between the write and the
+   * loop can write a module cell again.
+   *
+   * A program constant this body never writes may not be written yet: a
+   * `var` read before its initializer runs, or an inner function called
+   * above its outer function's `var`.
+   */
+  const firstBound = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
+    const literal = constants.get(value)
+    if (literal !== undefined) return literal
+    const cell = readsCell.get(value)
+    if (cell === undefined) return null
+    const preheader = preheaderOf(header, blocks)
+    if (preheader === null) return null
+    if (settledBefore(cell, preheader)) return programConstants.get(cell) ?? null
+    // A row width can be fractional and initialized outside an enclosing
+    // loop. Calls cannot change an unshared local, but its sole initializer
+    // still has to run before every entry to this loop.
+    const writes = cellWrites.get(cell)
+    const only = writes?.length === 1 ? writes[0] : undefined
+    if (only && frameCell(cell) && dominance.dominates(only.block, preheader)) return constants.get(only.value.value) ?? null
+    return firstRead(value, header, blocks)
+  }
+
+  /**
+   * The constant a header's cell read sees on the loop's first test, or
+   * `null` when that is not known.
+   *
+   * It is the last write ahead of the read: one in the header, as in
+   * `while ((i = 5, i < 2))`, or else the preheader's last write. A call that
+   * can write the cell, between that write and the read, changes it. The
+   * value an inner loop left behind also reaches its next entry, so an older
+   * write further up proves nothing.
+   */
+  const firstRead = (value: IrValueId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>): number | null => {
+    const cell = readsCell.get(value)
+    if (cell === undefined) return null
+    const headerOperations = body.blocks.get(header)?.operations ?? []
+    const readAt = headerOperations.findIndex((operation) => operation.kind === 'binding-read' && operation.result.id === value)
+    if (readAt === -1) return null
+    const inHeader = heldAfter(headerOperations, readAt, cell)
+    if (inHeader !== undefined) return inHeader
+    const preheader = preheaderOf(header, blocks)
+    const entryOperations = preheader === null ? [] : (body.blocks.get(preheader)?.operations ?? [])
+    return heldAfter(entryOperations, entryOperations.length, cell) ?? null
+  }
+
+  /**
+   * What a cell holds once the operations before `end` have run: the constant
+   * the last write stored, `undefined` when none of them writes it, and `null`
+   * when that write stores no constant or a later operation can run code that
+   * writes the cell.
+   */
+  const heldAfter = (operations: readonly IrNonTerminatorOperation[], end: number, cell: DeclarationId): number | null | undefined => {
+    for (let at = end - 1; at >= 0; at -= 1) {
+      const operation = operations[at]
+      if (operation === undefined) return null
+      if (operation.kind === 'binding-write' && operation.declaration === cell) return constants.get(operation.value.value) ?? null
+      if (!runsNoOtherCodeAt(operation)) return null
+    }
+    return undefined
   }
 
   /** The single entry into this loop from outside it. */
@@ -287,6 +370,15 @@ export const loopInvariantHoistsOf = (
 
   const dominatesEveryLatch = (blockId: IrBlockId, header: IrBlockId, blocks: ReadonlySet<IrBlockId>, tree: DominatorTree): boolean =>
     (graph.predecessors.get(header) ?? []).every((latch) => !blocks.has(latch) || tree.dominates(blockId, latch))
+
+  /**
+   * The blocks past the header that can leave the loop: a `break`, a `return`
+   * or a `throw`, or a later half of the test. The entry proof covers only the
+   * header's test, so a load that one of these can skip on the first turn
+   * would run in the preheader when the source never runs it.
+   */
+  const exitingBlocksOf = (header: IrBlockId, blocks: ReadonlySet<IrBlockId>): readonly IrBlockId[] =>
+    [...blocks].filter((blockId) => blockId !== header && (graph.successors.get(blockId) ?? []).some((next) => !blocks.has(next)))
 
   /**
    * Whether running this operation where it never would have run can fault.
@@ -343,6 +435,37 @@ export const loopInvariantHoistsOf = (
    */
   const mutatesArrayStorage = arrayStorageMutationOf(body, codeFreeStore, codeFreeGet)
 
+  // Use the same native-call proof as the storage scan. In particular,
+  // numeric Math operations in a stencil cannot initialize a module cell.
+  let nativeOperations: ReadonlySet<IrNonTerminatorOperation> | undefined
+  /** Whether this one operation cannot hand control to other code: see `runsNoOtherCode`. */
+  const runsNoOtherCodeAt = (operation: IrNonTerminatorOperation): boolean => {
+    if (operation.kind === 'get' || operation.kind === 'call') {
+      nativeOperations ??= borrowSafeOperationsOf(body)
+      if (nativeOperations.has(operation)) return true
+    }
+    if (operation.kind === 'constant' || operation.kind === 'phi') return true
+    if (operation.kind === 'binding-read' || operation.kind === 'binding-write' || operation.kind === 'parameter') return true
+    if (operation.kind === 'compute' && pureOperators.has(operation.operator))
+      return operation.operands.every((operand) => operand.representation.kind === 'scalar')
+    if (isNumberWidthConversion(operation)) return true
+    // A checked numeric element read can yield absence. Unwrapping that
+    // optional can fail but cannot call user code that changes a loop bound.
+    // Keep the conversion in place. Only the cell stability proof uses this.
+    if (
+      operation.kind === 'convert' &&
+      operation.source.representation.kind === 'optional' &&
+      operation.source.representation.payload.kind === 'scalar' &&
+      operation.source.representation.payload.domain === 'number' &&
+      operation.result.representation.kind === 'scalar' &&
+      operation.result.representation.domain === 'number'
+    )
+      return true
+    if ((operation.kind === 'get' || operation.kind === 'set') && elementStorageKinds.has(operation.receiver.representation.kind))
+      return operation.key.representation.kind === 'scalar' && operation.key.representation.domain === 'number'
+    return false
+  }
+
   /**
    * Whether every operation in these blocks is one that cannot hand control to
    * other code: no call or construction, no property access that could reach
@@ -353,19 +476,7 @@ export const loopInvariantHoistsOf = (
     for (const blockId of blocks) {
       const block = body.blocks.get(blockId)
       if (!block) return false
-      for (const operation of block.operations) {
-        if (operation.kind === 'constant' || operation.kind === 'phi') continue
-        if (operation.kind === 'binding-read' || operation.kind === 'binding-write' || operation.kind === 'parameter') continue
-        if (operation.kind === 'compute' && pureOperators.has(operation.operator)) {
-          if (operation.operands.every((operand) => operand.representation.kind === 'scalar')) continue
-          return false
-        }
-        if (isNumberWidthConversion(operation)) continue
-        if ((operation.kind === 'get' || operation.kind === 'set') && elementStorageKinds.has(operation.receiver.representation.kind)) {
-          if (operation.key.representation.kind === 'scalar' && operation.key.representation.domain === 'number') continue
-        }
-        return false
-      }
+      for (const operation of block.operations) if (!runsNoOtherCodeAt(operation)) return false
     }
     return true
   }
@@ -385,7 +496,6 @@ export const loopInvariantHoistsOf = (
    * a getter. An element store into an Array or a typed view writes no field.
    */
   const storedKeys = new WeakMap<ReadonlySet<IrBlockId>, ReadonlySet<string> | null>()
-  let neutralCalls: ReadonlySet<IrNonTerminatorOperation> | null = null
   const fieldKeysStoredBy = (blocks: ReadonlySet<IrBlockId>): ReadonlySet<string> | null => {
     if (storedKeys.has(blocks)) return storedKeys.get(blocks) ?? null
     const keys = new Set<string>()
@@ -406,8 +516,8 @@ export const loopInvariantHoistsOf = (
             continue
           }
           if (operation.kind === 'call') {
-            neutralCalls ??= borrowSafeOperationsOf(body)
-            if (neutralCalls.has(operation)) continue
+            nativeOperations ??= borrowSafeOperationsOf(body)
+            if (nativeOperations.has(operation)) continue
           }
           return null
         }
@@ -459,7 +569,9 @@ export const loopInvariantHoistsOf = (
       return true
     }
     if (operation.kind === 'binding-read') {
-      if (isProgramConstant(operation.declaration)) return true
+      // The one write may run while the loop runs: in a call, or across an
+      // `await` or `yield`.
+      if (isProgramConstant(operation.declaration)) return runsNoOtherCodeOnce(blocks)
       // A closure that captured the cell writes it only when it runs, and a
       // loop that runs no other code runs none. Refusing regardless kept every
       // bound in a module body that declares any function re-read from its
@@ -500,9 +612,13 @@ export const loopInvariantHoistsOf = (
       const preheader = preheaderOf(loop.header, loop.blocks)
       if (preheader === null) continue
       const entered = entersAtLeastOnce(loop.header, loop.blocks)
+      const exiting = entered ? exitingBlocksOf(loop.header, loop.blocks) : []
       for (const blockId of body.blockOrder) {
         if (!loop.blocks.has(blockId)) continue
         const everyTurn = dominatesEveryLatch(blockId, loop.header, loop.blocks, dominance)
+        // A load that can fault moves only when the first turn is sure to reach
+        // it: the test passes, and no `break` or `return` can leave before it.
+        const firstTurnRuns = entered && everyTurn && exiting.every((exit) => dominance.dominates(blockId, exit))
         const block = body.blocks.get(blockId)
         if (!block) continue
         // Everything that renders here NOW: what the block owns, plus whatever
@@ -523,7 +639,7 @@ export const loopInvariantHoistsOf = (
           // stays, so code that names no string keeps its shape.
           if (!everyTurn && !immutableStringRead(operation) && !stringReadOperands.has(result.id)) continue
           if (!isPureRead(operation, loop.blocks)) continue
-          if (mayFault(operation) && !entered) continue
+          if (mayFault(operation) && !firstTurnRuns) continue
           // An element load and a `length` read both answer from storage this
           // loop may rewrite. `isPureRead` proved the handle invariant; this
           // proves the bytes behind it are too.
@@ -556,6 +672,15 @@ export const loopInvariantHoistsOf = (
                   (settledCapture(operation.declaration) && !storageMutatedBy(loop))
                 : written.some((write) => dominance.dominates(write.block, preheader))
             if (!assigned) continue
+            // `isPureRead` saw no write in the loop's own blocks, but a call
+            // in the loop can still write a cell another body can name.
+            if (
+              written.length > 0 &&
+              !frameCell(operation.declaration) &&
+              !settledBefore(operation.declaration, preheader) &&
+              !runsNoOtherCodeOnce(loop.blocks)
+            )
+              continue
           }
           const invariant = operandsOf(operation).every((operand) => {
             const where = location.get(operand.value)

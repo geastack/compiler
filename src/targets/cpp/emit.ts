@@ -154,7 +154,7 @@ import type { IntegerMagnitude, IntegerStorageFacts } from '../../ir/integers.js
 import { noInstantiationFacts, type InstantiationFacts } from '../../ir/instantiation.js'
 import { observesEveryCallableIdentity, type CallableIdentityDemand } from '../../ir/callable-identity-demand.js'
 import { stringConstantsOf } from '../../ir/dead-values.js'
-import { arrayStorageMutationOf, type HoistPlan } from '../../ir/hoist.js'
+import { arrayStorageMutationOf, frameCellOf, type HoistPlan } from '../../ir/hoist.js'
 import type { DenseRegion } from '../../ir/dense-loops.js'
 import { bodyValueOriginsOf, irBodyCensusOf } from '../../ir/facts.js'
 import {
@@ -3492,6 +3492,7 @@ export const emitBody = (
     settledCapture: (declaration) => copiedCaptureName(ctx, declaration, true) !== null,
     codeFreeStore,
     codeFreeGet,
+    frameCell: frameCellOf(ctx.placements, body),
     // A read of a plain field defers like an Array's `length` does -- see
     // `deferrableValuesOf`. Not a read of a reactive CELL: `gea_this->count`
     // spells the `Signal<double>` itself, and only the temporary it used to be
