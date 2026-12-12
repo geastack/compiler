@@ -3,6 +3,8 @@ import { cppRecordFieldName, cppScalarType, cppTypeOf } from '../types.js'
 import { createCppEmitBlockedError, operandText, type EmitContext, type HostMemberRead } from '../emit-context.js'
 import { fillHostTemplate, hostCallName, hostMemberOf, type HostCallSpelling } from './host-members.js'
 import { unboxedReadText } from '../emit-dynamic-properties.js'
+import { dynamicPromiseAdoptionText } from '../emit-narrowing.js'
+import type { RecordLayoutPolicy } from '../../../representation/policies.js'
 
 /**
  * A host call whose trailing arguments the program may omit.
@@ -59,6 +61,8 @@ export interface HostArityCall {
    * `hostResultText`.
    */
   readonly result: { readonly name: string; readonly representation: Representation } | null
+  /** Layouts used to reconstruct named records settled from a dynamic Promise. */
+  readonly layouts: RecordLayoutPolicy
 }
 
 /**
@@ -151,13 +155,29 @@ export const hostMemberReceiverText = (ctx: EmitContext, read: HostMemberRead): 
  * already selected -- `gea::detail::hostTypedArrayResult`'s own header
  * explains why that is still not a guess.
  */
-export const hostResultText = (representation: Representation, text: string, spelling?: HostCallSpelling): string => {
+export const hostResultText = (
+  representation: Representation,
+  text: string,
+  spelling?: HostCallSpelling,
+  layouts?: RecordLayoutPolicy
+): string => {
   // A host that states `result: 'dynamic'` answers in a `gea::Value` and the
   // program holds whatever the compiler proved -- so the crossing back is the
   // same checked unbox a dynamic property read performs, and a no-op when the
   // program's own carrier is dynamic too.
-  if (spelling?.result === 'dynamic')
+  if (spelling?.result === 'dynamic') {
+    if (representation.kind === 'promise') {
+      const adopted = dynamicPromiseAdoptionText(representation, text, layouts)
+      if (adopted === null) {
+        throw createCppEmitBlockedError(
+          `host-invocation:${hostCallName(spelling)}`,
+          'the dynamic host result cannot be adopted into the declared Promise result'
+        )
+      }
+      return adopted
+    }
     return unboxedReadText(representation, text, `${hostCallName(spelling)} result`, spelling.freshResult === true)
+  }
   if (representation.kind === 'array-object') return `gea::detail::hostArrayResult(${text})`
   if (representation.kind === 'typed-array') return `gea::detail::hostTypedArrayResult<${cppScalarType(representation.element)}>(${text})`
   // TypeScript tuples derive as records with required consecutive numeric
@@ -230,7 +250,7 @@ const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], ind
       call.spelling,
       passed.map((argument) => hostArgumentText(argument.representation, argument.text, call.spelling.arrayArguments))
     )
-    const bound = call.result === null ? null : hostResultText(call.result.representation, text, call.spelling)
+    const bound = call.result === null ? null : hostResultText(call.result.representation, text, call.spelling, call.layouts)
     return [`${indent}${call.result === null ? `${text};` : `${call.result.name} = ${bound};`}`]
   }
   // Bound once, then branched on: the argument's text is an expression, and

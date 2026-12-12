@@ -1292,7 +1292,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     const hostMember = read === undefined ? undefined : hostMemberOf(ctx.hosts.members, read.protocol, read.member)
     const dynamicHostResult = hostMember?.kind === 'method' && hostMember.result === 'dynamic'
     const spelling = dynamicHostResult ? { kind: 'path' as const, text: hostCall, result: 'dynamic' as const } : undefined
-    lines.push(`${defineValue(ctx, operation.result)} = ${hostResultText(operation.result.representation, hostCall, spelling)};`)
+    lines.push(`${defineValue(ctx, operation.result)} = ${hostResultText(operation.result.representation, hostCall, spelling, ctx.layouts)};`)
     return
   }
   // A String/Array.prototype method read defers the same way a host member's
@@ -1648,6 +1648,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
               ? withArrayArguments(hostFunction, 'snapshot')
               : hostFunction,
         fixed: passed.slice(0, passed.length - optionals),
+        layouts: ctx.layouts,
         optionals: passed.slice(passed.length - optionals),
         result:
           operation.result && !voidResult
