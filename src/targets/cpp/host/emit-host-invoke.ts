@@ -26,8 +26,11 @@ import {
   cppRecordFieldPresenceName,
   cppRecordStructName,
   cppResultTypeOf,
-  cppTypeOf
+  cppTypeOf,
+  cppUndefinedIn,
+  defaultsToUndefined
 } from '../types.js'
+import { refuseDrainWithoutResumeUndefined } from '../emit-iterator.js'
 import { awaitedRepresentation, coroutineAwaitStatements } from '../prototype/emit-prototype-promise.js'
 import { elementAdaptedCallbackText } from '../prototype/emit-prototype-array.js'
 import { nativePromiseBaseOf } from '../class-ref-transport.js'
@@ -667,6 +670,7 @@ const promiseAllOverIteratorText = (
         `"${result === undefined ? 'nothing' : representationKey(result)}"`
     )
   }
+  refuseDrainWithoutResumeUndefined(elements, '"Promise.all"')
   const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllOverIteratorText', elements.element)
   const resultType = cppTypeOf(result)
   return (
@@ -1269,6 +1273,28 @@ const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand): string => {
   return `${operandText(ctx, source)}${memberAccessOperator(carrier.ownership)}${cppRecordFieldName('length')}`
 }
 
+/**
+ * The completion a mapped `Array.from` closes a generator source with when
+ * its mapper throws (IfAbruptCloseIterator, 23.1.2.1 step 5.k.vi): the
+ * channel's `undefined`, as a `for`-`of` close hands it. The runtime's default
+ * is a default-constructed completion, which is that `undefined` for a channel
+ * `defaultsToUndefined` names, so only a channel that spells it otherwise (a
+ * `Ref`'s `undefined()`, a union's `undefined` arm) passes it; a channel with
+ * no `undefined` is refused.
+ */
+const fromIteratorCloseArgument = (carrier: Extract<Representation, { kind: 'iterator' }>, callback: IrOperand | undefined): string => {
+  if (!callback || carrier.source !== 'generator' || defaultsToUndefined(carrier.completion)) return ''
+  const absent = cppUndefinedIn(carrier.completion)
+  if (absent === null) {
+    throw createCppEmitBlockedError(
+      `conversion:undefined->${representationKey(carrier.completion)}`,
+      `"Array.from" closes this generator with return() and no value when its mapper throws, but its completion channel ` +
+        `"${representationKey(carrier.completion)}" cannot carry undefined`
+    )
+  }
+  return `, ${absent}`
+}
+
 /** `Array.from(source[, mapfn])`, over the four source carriers the runtime can iterate without a dynamic `@@iterator` lookup. */
 const arrayFromText = (ctx: EmitContext, operation: CallOperation): string => {
   const source = operation.arguments[0]
@@ -1302,7 +1328,10 @@ const arrayFromText = (ctx: EmitContext, operation: CallOperation): string => {
   // too; only the arms below, which build into the result's carrier, need one.
   if (!result || result.kind === 'array-object') {
     if (carrier.kind === 'array-object') return `gea::runtime::array::fromArray(${args})`
-    if (carrier.kind === 'iterator') return `gea::runtime::array::fromIterator(${args})`
+    if (carrier.kind === 'iterator') {
+      refuseDrainWithoutResumeUndefined(carrier, '"Array.from"')
+      return `gea::runtime::array::fromIterator(${args}${fromIteratorCloseArgument(carrier, callback)})`
+    }
     if (carrier.kind === 'typed-array') {
       // The helper builds `ArrayObject<double>` whatever the operation says it
       // returns. A result carrier that disagrees is an upstream typing hole

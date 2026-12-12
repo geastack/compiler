@@ -17652,6 +17652,20 @@ struct YieldResumption {
   Return completion{};
 };
 
+/**
+ * A `co_yield` operand that also says how to make the resume channel's
+ * `undefined`, for a channel whose default-constructed value is something
+ * else: a `Ref`'s `undefined()` (a null `Ref` is `null`), or a union's
+ * `undefined` arm (its default arm is `DefaultUnionArmIndex`'s choice). A step
+ * that sends nothing (`arrayNext`) resumes the paused `yield` with what
+ * `makeUndefined` returns (ECMA-262 27.5.3.3); `next(v)` resumes it with `v`.
+ */
+template <typename E, typename MakeUndefined>
+struct YieldWithUndefined {
+  E value;
+  MakeUndefined makeUndefined;
+};
+
 template <typename T, bool = std::is_void_v<T>>
 struct IteratorPromiseReturn;
 
@@ -17704,6 +17718,15 @@ class Iterator {
   using NextStorage = std::conditional_t<std::is_void_v<TNext>, VoidSlot, TNext>;
   /** What `co_yield` evaluates to in this generator's body; see `detail::YieldResumption`. */
   using Resumption = detail::YieldResumption<NextStorage, ReturnStorage>;
+  /**
+   * A yield that names the resume channel's `undefined`; see
+   * `detail::YieldWithUndefined`. A function, not braces: a yielded `int`
+   * converts to a `double` element here as it does in `yield_value(E)`.
+   */
+  template <typename MakeUndefined>
+  static detail::YieldWithUndefined<E, MakeUndefined> yieldWithUndefined(E value, MakeUndefined makeUndefined) {
+    return {std::move(value), std::move(makeUndefined)};
+  }
 
   /**
    * `generator.return(v)`/`.throw(e)` injected at a suspended `yield`
@@ -17727,7 +17750,16 @@ class Iterator {
    */
   struct promise_type : detail::IteratorPromiseReturn<TReturn> {
     E current_value{};
-    NextStorage resume_value{};
+    /**
+     * The value `next(v)` sends to the paused `yield`: `resumeWith`'s own
+     * argument. `resumeWith` sets it only on a started frame, and a started
+     * frame that is not done is paused at a `yield`, so the step it starts
+     * takes the pointer back to null in `await_resume`. A later step that
+     * sends nothing (`arrayNext`, ECMA-262 27.5.3.3) finds it null and cannot
+     * read the value again. A done frame never resumes, so a pointer set on
+     * one is never read. A `void` channel keeps no pointer.
+     */
+    std::conditional_t<std::is_same_v<NextStorage, VoidSlot>, VoidSlot, NextStorage*> resume_value{};
     std::exception_ptr pending_exception;
     bool pending_throw = false;
     bool pending_return = false;
@@ -17745,8 +17777,20 @@ class Iterator {
      * the three-way branch ECMA-262 27.5.3.2 step 6.b-d makes at a
      * `GeneratorYield`.
      */
-    struct YieldAwaiter {
+    /** The `undefined` of a channel whose default-constructed value is `undefined`. */
+    struct DefaultUndefined {
+      NextStorage operator()() const { return NextStorage{}; }
+    };
+    /**
+     * A step that sends nothing (`arrayNext`, ECMA-262 27.5.3.3) resumes the
+     * paused `yield` with `undefined`, which `makeUndefined` makes; `next(v)`
+     * resumes it with `v`. A `void` channel carries neither.
+     */
+    template <typename MakeUndefined>
+    struct YieldAwaiterOf {
       promise_type* promise;
+      // An empty maker takes no room in the frame.
+      [[no_unique_address]] MakeUndefined makeUndefined;
       bool await_ready() noexcept { return false; }
       void await_suspend(handle_type) noexcept {}
       detail::YieldResumption<NextStorage, ReturnStorage> await_resume() {
@@ -17758,12 +17802,25 @@ class Iterator {
           promise->pending_return = false;
           return {true, NextStorage{}, std::move(promise->completion_value)};
         }
-        return {false, std::move(promise->resume_value), ReturnStorage{}};
+        if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+          return {false, VoidSlot{}, ReturnStorage{}};
+        } else {
+          if (NextStorage* sent = std::exchange(promise->resume_value, nullptr)) {
+            return {false, std::move(*sent), ReturnStorage{}};
+          }
+          return {false, makeUndefined(), ReturnStorage{}};
+        }
       }
     };
+    using YieldAwaiter = YieldAwaiterOf<DefaultUndefined>;
     YieldAwaiter yield_value(E value) {
       current_value = std::move(value);
-      return YieldAwaiter{this};
+      return YieldAwaiter{this, {}};
+    }
+    template <typename MakeUndefined>
+    YieldAwaiterOf<MakeUndefined> yield_value(detail::YieldWithUndefined<E, MakeUndefined> yielded) {
+      current_value = std::move(yielded.value);
+      return YieldAwaiterOf<MakeUndefined>{this, std::move(yielded.makeUndefined)};
     }
     // The specialized base declares exactly one of `return_void` and
     // `return_value`. A constrained member here would still form a forbidden
@@ -18152,8 +18209,17 @@ class Iterator {
     // none to hand it, and dropping a sent value silently would answer a
     // program that reads it with `undefined`.
     if (protocol_) gea::host::throwRuntimeError("TypeError", "a value sent to a hand-written iterator's next() is not forwarded");
-    coroutine_->handle.promise().resume_value = std::move(value);
-    return stepCoroutine();
+    // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3):
+    // the pointer would outlive this call and reach the first yield that a
+    // later step resumes. Every other step clears it in `await_resume`
+    // (`promise_type::resume_value`), so no guard runs here.
+    if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+      return stepCoroutine();
+    } else {
+      if (!coroutine_->started) return stepCoroutine();
+      coroutine_->handle.promise().resume_value = &value;
+      return stepCoroutine();
+    }
   }
   /**
    * `generator.return(v)` (ECMA-262 27.5.3.3). A frame that never started, or
@@ -18353,15 +18419,17 @@ class LocalDictionaryCursor {
  * The sibling of `appendSetRange`/`appendCodePointRange`/`appendMapRange` for
  * a source that is ALREADY a cursor: a generator (or any value this compiler
  * carries as `gea::Iterator<E>`) has no storage to range-copy, so the copy IS
- * the walk. Taken by value because walking a cursor consumes it, and a spread
- * of a generator is specified to consume it (ECMA-262 13.2.4.1 drains the
- * iterator); the caller's own cursor is therefore left untouched, which is the
+ * the walk. A spread never reads the completion value and never resumes with
+ * one, so the cursor's TReturn and TNext carriers are left open. Taken by
+ * value because walking a cursor consumes it, and a spread of a generator is
+ * specified to consume it (ECMA-262 13.2.4.1 drains the iterator); the
+ * caller's own cursor is therefore left untouched, which is the
  * behaviour a copy gives for a storage-backed source and the SHARED coroutine
  * frame correctly does not give for a generator -- `[...g]` after `g.next()`
  * resumes where the generator actually is, as the language says.
  */
-template <typename E>
-inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E, TReturn, TNext> source) {
   for (;;) {
     E step = source.arrayNext();
     if (source.done()) return;
@@ -42016,8 +42084,8 @@ gea::Ref<ArrayObject<E>> fromArray(const gea::Ref<ArrayObject<E>>& source) {
   return result;
 }
 
-template <typename E>
-gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E, TReturn, TNext> source) {
   auto result = gea::makeRef<ArrayObject<E>>();
   while (true) {
     E value = source.arrayNext();
@@ -42027,8 +42095,13 @@ gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
   return result;
 }
 
-template <typename E, typename Callable>
-auto fromIterator(gea::Iterator<E> source, const Callable& fn) {
+// `closing` is the completion the close below hands `return()`: no argument,
+// so the channel's `undefined`. A default-constructed one is that `undefined`
+// for an empty, optional or dynamic channel; the emitter passes it for any
+// other channel and refuses one that has none.
+template <typename E, typename TReturn, typename TNext, typename Callable>
+auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn,
+                  typename gea::Iterator<E, TReturn, TNext>::ReturnStorage closing = {}) {
   using Produced = decltype(fromCall(fn, std::declval<const E&>(), 0.0));
   using Mapped = stored_element_t<Produced>;
   auto result = gea::makeRef<ArrayObject<Mapped>>();
@@ -42045,7 +42118,7 @@ auto fromIterator(gea::Iterator<E> source, const Callable& fn) {
       else result->push(fromCall(fn, value, index));
     } GEA_EH_CATCH_ANY(gea_eh_failed) {
       if (source.isGeneratorFrame()) {
-        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn({}); } catch (...) {} GEA_EH_FENCE_CLOSE
+        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn(std::move(closing)); } catch (...) {} GEA_EH_FENCE_CLOSE
       }
       GEA_EH_RETHROW_ANY(gea_eh_failed);
     } GEA_EH_END

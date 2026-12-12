@@ -29,10 +29,12 @@ import {
   cppRecordFieldName,
   cppRecordFieldPresenceName,
   cppBodyName,
+  cppCloseCompletionIn,
   cppStringLiteral,
   cppTypeOf,
   cppUndefinedIn,
-  cppUndefinedValue
+  cppUndefinedValue,
+  defaultsToUndefined
 } from './types.js'
 import { alignedValueText } from './emit-narrowing.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
@@ -1340,6 +1342,23 @@ const staticallyObjectCloseResult = (representation: Representation): boolean =>
   return representation.kind === 'tagged-union' && representation.arms.every((arm) => staticallyObjectCloseResult(arm.value))
 }
 
+/**
+ * Refuses a drain (a spread, `Array.from`, `Promise.all`) over a generator
+ * whose resume channel cannot carry `undefined`. A drain steps the generator
+ * with no argument, so a paused `yield` resumes with `undefined` (ECMA-262
+ * 27.5.3.3), which a `number` or `string` channel would answer with `0` or
+ * `""`. A channel that has an `undefined` gets it from the yield itself
+ * (`emit.ts`'s `emitYield`).
+ */
+export const refuseDrainWithoutResumeUndefined = (cursor: Extract<Representation, { kind: 'iterator' }>, drain: string): void => {
+  if (cursor.source !== 'generator' || defaultsToUndefined(cursor.resume) || cppUndefinedIn(cursor.resume) !== null) return
+  throw createCppEmitBlockedError(
+    `conversion:undefined->${representationKey(cursor.resume)}`,
+    `${drain} resumes this generator's paused yield with undefined, but its resume channel ` +
+      `"${representationKey(cursor.resume)}" cannot carry undefined`
+  )
+}
+
 /** Statements implementing IteratorClose for either an admitted dynamic value or a concrete typed iterator record. */
 const iteratorCloseStatements = (
   ctx: EmitContext,
@@ -1368,10 +1387,7 @@ const iteratorCloseStatements = (
         'cannot close a non-generator native sequence cursor'
       )
     }
-    const absent =
-      representation.completion.kind === 'undefined' || representation.completion.kind === 'void'
-        ? '{}'
-        : cppUndefinedIn(representation.completion)
+    const absent = cppCloseCompletionIn(representation.completion)
     if (absent === null) {
       throw createCppEmitBlockedError(
         `conversion:undefined->${representationKey(representation.completion)}`,

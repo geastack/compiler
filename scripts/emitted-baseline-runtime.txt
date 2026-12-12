@@ -38,6 +38,7 @@ array-concat-array-argument.ts.cpp db9be36008ed
 array-concat-of-element-or-array-union.ts.cpp 081901235970
 array-element-string-key.ts.cpp b6686ecc9c24
 array-entries-keys-values-iterators.ts.cpp 8e06cbb0f417
+array-from-closes-a-generator-with-an-undefined-completion.runtime.ts.cpp c5326ae1ee99
 array-from-length-mapper-takes-element-and-index.ts.cpp a492db7d41c8
 array-from-optional-typed-array-union.runtime.js.cpp d25a9ca46e69
 array-from-set-and-iterable-class.ts.cpp fd2ebe031921
@@ -88,6 +89,7 @@ async-fused-await-ordering.runtime.ts.cpp 184bba90cbf7
 async-generator-awaits-timer-between-yields.runtime.ts.cpp c4060edce32a
 async-generator-queued-requests-settle-in-order.runtime.ts.cpp e195706c6d70
 async-generator-return-through-suspending-finally.runtime.ts.cpp 435c6b120051
+async-generator-valueless-return-fills-an-optional-completion.runtime.ts.cpp 6d592689f7c1
 async-integer-result.ts.cpp 64bf260d786b
 async-method-into-promiselike-slot.runtime.ts.cpp 2b43ac4a7d85
 async-return-promise-undefined-into-void.ts.cpp 2bfedc5d2cae
@@ -531,6 +533,9 @@ function-value-strict-own-property.runtime.js.cpp a459a086eced
 generator-bridged-parameter-ownership.runtime.js.cpp 1323f5e0f625
 generator-completion-value.ts.cpp 2bc4ce06f478
 generator-cursor-returned-as-iterable-iterator.ts.cpp cc1ce6a400a6
+generator-drain-resumes-a-class-channel-with-undefined.runtime.ts.cpp c4bd562e50a8
+generator-drain-resumes-a-union-channel-with-its-undefined-arm.runtime.ts.cpp 3596d99e9f35
+generator-drain-resumes-with-undefined-after-a-sent-value.runtime.ts.cpp 20edd53e276f
 generator-drained-by-an-empty-loop-fills-the-callers-array.runtime.ts.cpp 5ef52f99ad6a
 generator-finite-destructuring-close.ts.cpp 5077fa710b79
 generator-method-a-runtime-keyed-write-may-shadow.runtime.ts.cpp 5b7f4cde790e
@@ -539,6 +544,7 @@ generator-resume-value.ts.cpp 9740d5a5b341
 generator-return-runs-finally.ts.cpp d381bee3ffd7
 generator-throw-caught.ts.cpp 8644126a3c98
 generator-throws-before-first-yield.ts.cpp 03a1dc572b9b
+generator-valueless-return-fills-an-optional-completion.runtime.ts.cpp 7df2338d6384
 generator-valueless-yield-read.ts.cpp b90d9416a303
 generator-with-default-parameter-keeps-its-cells.runtime.ts.cpp a618685efeb9
 generator-with-nested-loop-yields-pushes-every-anchored-range.runtime.ts.cpp b60e3e3ae1f5
@@ -1158,7 +1164,7 @@ plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5
 populated-record-late-fields.js.cpp 2a67d2df0367
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 4f4f1828ba2d
+printer-drift.txt a32c7f96a969
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1320,6 +1326,7 @@ spread-excess-keys-into-narrower-record-keep-source-order.runtime.ts.cpp c0bae5f
 spread-index-signature-document-return.ts.cpp 0d538741ff23
 spread-narrowed-unknown-into-literal-in-option-table.runtime.ts.cpp ccebb76f6de0
 spread-narrowed-unknown-record-cast-any-into-options.runtime.ts.cpp e57d94687b2a
+spread-of-a-generator-with-a-completion-value.runtime.ts.cpp b69b1c0f45c6
 spread-of-an-options-view-into-a-frozen-pool-options-literal.runtime.ts.cpp c98e00110fd1
 spread-of-null-class-reference-copies-nothing.runtime.ts.cpp 9af9c0d25e95
 spread-of-unreflected-record-keeps-creation-order.runtime.ts.cpp 458647004b0b
@@ -1471,7 +1478,7 @@ unbound-native-method-absence-transport.runtime.ts.cpp d11107879fc8
 unbound-native-method-receiver-observations.runtime.ts.cpp d087ffd7b6c1
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 17003891e1f7
-uncertified.txt 08141dde5898
+uncertified.txt 050fd6536309
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp f104099042fd
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 3235423deee5
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec
