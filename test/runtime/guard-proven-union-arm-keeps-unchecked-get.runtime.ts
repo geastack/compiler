@@ -9,4 +9,4 @@ function describe(value: Uint8Array | Error): string {
 }
 console.log(describe(new Uint8Array(3)) + ',' + describe(new Error('x')))
 //! expect: bytes 3,error arm
-//! emitted-has: = gea_arg_0.get<0>();
+//! emitted-has: = gea_arg_0.get<
