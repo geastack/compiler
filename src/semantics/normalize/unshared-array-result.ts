@@ -48,7 +48,26 @@ export const unsharedArrayResultBodyOf = (checker: ts.TypeChecker, node: ts.Call
   return returnsFreshArray(checker, body) ? body : null
 }
 
-const returnsFreshArray = (checker: ts.TypeChecker, body: ts.MethodDeclaration): boolean => {
+/**
+ * The same proof over a plain function: `f(...)` whose exact target (a
+ * never-reassigned binding holding exactly this one source function, which the
+ * caller authenticates) returns an array no other reference holds. A generator
+ * or an `async` body hands back something else, and an expression-bodied arrow
+ * has no local to fill, so each refuses.
+ */
+export const functionReturnsUnsharedArray = (
+  checker: ts.TypeChecker,
+  body: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction
+): boolean =>
+  body.body !== undefined &&
+  ts.isBlock(body.body) &&
+  body.asteriskToken === undefined &&
+  (ts.getCombinedModifierFlags(body) & ts.ModifierFlags.Async) === 0 &&
+  returnsFreshArray(checker, body)
+
+type FreshArrayBody = ts.MethodDeclaration | ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction
+
+const returnsFreshArray = (checker: ts.TypeChecker, body: FreshArrayBody): boolean => {
   const returns: ts.Expression[] = []
   let bare = false
   const collect = (node: ts.Node): void => {
@@ -64,7 +83,7 @@ const returnsFreshArray = (checker: ts.TypeChecker, body: ts.MethodDeclaration):
   return returns.every((expression) => ts.isArrayLiteralExpression(expression) || freshLocal(checker, body, expression))
 }
 
-const freshLocal = (checker: ts.TypeChecker, body: ts.MethodDeclaration, expression: ts.Expression): boolean => {
+const freshLocal = (checker: ts.TypeChecker, body: FreshArrayBody, expression: ts.Expression): boolean => {
   if (!ts.isIdentifier(expression)) return false
   const symbol = checker.getSymbolAtLocation(expression)
   const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined

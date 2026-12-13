@@ -3,19 +3,19 @@ import type { SemanticOperand } from '../semantics/model/operands.js'
 import type { StructuralType } from '../semantics/model/structural-types.js'
 import type { RepresentationDeriver } from './derive.js'
 import { carriesMergeAbsence, carriesUndefined, contributesOnlyAbsence, type Representation } from './model.js'
+import { nullableHandle } from './optional.js'
 
 /** The exact value retained by an object-shaped falsy `&&` operand.
  * An explicitly tagged destination must preserve null versus undefined.
  * This is branch-local materialization, never a general object conversion.
+ * A carrier whose empty handle is `null` (`nullableHandle`: a shared class
+ * instance, or a shared record this compiler lays out) retains that null --
+ * the same carriers `optionalOf` folds `T | null` onto, so a record left
+ * typed `T | null` lands here exactly as a class left does.
  */
 export const mergeTaggedAbsence = (source: Representation, target: Representation): 'null' | 'undefined' | null => {
   if (target.kind !== 'tagged-union') return null
-  const absence =
-    source.kind === 'optional'
-      ? source.absence
-      : source.kind === 'native-handle' || (source.kind === 'class-ref' && source.ownership === 'shared-refcount')
-        ? 'null'
-        : null
+  const absence = source.kind === 'optional' ? source.absence : source.kind === 'native-handle' || nullableHandle(source) ? 'null' : null
   return absence && target.arms.some((arm) => arm.value.kind === absence) ? absence : null
 }
 
