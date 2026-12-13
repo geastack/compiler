@@ -367,6 +367,14 @@ export interface InvocationOperation extends SemanticOperationBase {
    */
   readonly unsharedArrayResult?: { readonly functionId: FunctionId; readonly key: string }
   /**
+   * The same fact for a plain function call: the call's exact target
+   * (`exactFunctionTarget` -- a never-reassigned binding holding exactly one
+   * source function) returns an array no other reference holds. A function
+   * has no family to dispatch into another body, so the target proof is the
+   * whole admission and lowering needs no second one.
+   */
+  readonly unsharedFunctionArrayResult?: true
+  /**
    * The call is the standard library's own `Array.prototype` method that
    * answers a NEW array (`map`, `filter`, `slice`, `concat`, `flat`,
    * `flatMap`, `toSorted`, `toReversed`, `toSpliced`, `with` -- ECMA-262
