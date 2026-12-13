@@ -411,10 +411,10 @@ dynamic-iterator-header-close.ts.cpp e523af83c5e0
 dynamic-keyed-copy-into-inferred-fields.runtime.js.cpp 0ec9492178b4
 dynamic-method-logical-receiver.runtime.ts.cpp 6df66219e3af
 dynamic-method-native-view-origin.runtime.ts.cpp cd650c087cc0
-dynamic-method-shadow-lives-out-of-line.runtime.ts.cpp 54390d6d9bcc
+dynamic-method-shadow-lives-out-of-line.runtime.ts.cpp 8a7bf8ceddd6
 dynamic-nested-field-load-keeps-native-live-aliases.runtime.ts.cpp 267fda99b2c7
 dynamic-number-and-boolean-read-their-prototype-methods.runtime.js.cpp ea5bdf22bda3
-dynamic-object-assign-into-inferred-fields.runtime.js.cpp e16e60d435e8
+dynamic-object-assign-into-inferred-fields.runtime.js.cpp b1f3b186c005
 dynamic-operands-in-arithmetic-comparison-and-unary-operators.runtime.js.cpp bf1c2edea162
 dynamic-optional-absence-mismatch.ts.cpp ed2499511ca5
 dynamic-parameter-and-call-results-into-inferred-fields.runtime.js.cpp 8d637098ea00
@@ -679,7 +679,7 @@ inferred-callable-union.ts.cpp 10becfe4955b
 inferred-field-filled-from-a-parameter-its-callers-type-stays-narrow.runtime.js.cpp f5a8800e119a
 inferred-field-read-off-a-parameter-its-callers-type-stays-narrow.runtime.js.cpp f89af11fb0b9
 inferred-field-written-only-its-own-type-stays-narrow.runtime.js.cpp 76418eabe9b5
-inferred-fields-filled-from-typed-sources-stay-narrow.runtime.js.cpp ee9c537c1cca
+inferred-fields-filled-from-typed-sources-stay-narrow.runtime.js.cpp 4637a341c81d
 inferred-logical-result.runtime.js.cpp 578011c473d8
 inferred-polymorphic-this.js.cpp b16705c65b11
 inherited-class-family-field-projection.runtime.js.cpp 52c806b06a1b
@@ -860,8 +860,8 @@ merge-arm-empty-array-into-native-array.ts.cpp f1b520762837
 merge-arm-nullish-fallback-is-dead.ts.cpp f8cbb9c04b1f
 merged-interface-emit-dispatch.runtime.ts.cpp cba8b1dd354e
 merged-options-viewed-then-read-as-a-document-keep-their-values.runtime.ts.cpp 66c67795d573
-method-shadow-call-through-a-slot-wider-than-the-override.runtime.ts.cpp 37a06f215ebc
-method-shadowed-through-an-any-parameter.runtime.ts.cpp 520b36288e0a
+method-shadow-call-through-a-slot-wider-than-the-override.runtime.ts.cpp fd05dd5dc64f
+method-shadowed-through-an-any-parameter.runtime.ts.cpp 313aaf6948bf
 method-slot-widened-parameter-narrowed-in-frame.ts.cpp fc9a5f518fca
 method-with-tagged-view-parameter-into-wider-view-union-slot.runtime.ts.cpp cc66874bcada
 mixed-dictionary-union.ts.cpp 51a7c491bcda
@@ -1141,7 +1141,7 @@ override-field-stored-by-the-base-constructor-keeps-the-wider-record.runtime.ts.
 override-field-with-a-wider-record-keeps-identity.runtime.ts.cpp 0331af0961d7
 override-field-with-a-wider-record-type-keeps-its-fields.runtime.ts.cpp 27acf14825c7
 own-keys-declared-order.runtime.js.cpp 916e90e2e8f6
-own-shadow-guarded-method-call.runtime.ts.cpp a69346c17fa7
+own-shadow-guarded-method-call.runtime.ts.cpp 54499ea963c4
 owned-formal.ts.cpp 46e1278a15b6
 owned-string-dynamic-transfer.ts.cpp e59ebcc190c1
 parameter-properties.ts.cpp 53628a090cd8
@@ -1194,7 +1194,7 @@ property-test-over-a-boxed-map.runtime.ts.cpp cece6aadc338
 prototype-constructor-and-number-reflection.runtime.js.cpp 80a36008202e
 prototype-method-own-length.runtime.js.cpp 9aa016a9ecdc
 prototype-method-value-call.runtime.js.cpp a5dc1dbdc7ce
-prototype-object-class-typed-instance.ts.cpp 4e8f4e817b9b
+prototype-object-class-typed-instance.ts.cpp 9bfe25dc1667
 proxy-answered-method-called-with-the-proxy-as-this-aborts-by-name.runtime.ts.cpp 4a9b1cd4ca9e
 proxy-error-module-at-any-stays-native.runtime.ts.cpp 32643cbf43a0
 proxy-error-module-method-reads-become-typed-callables.runtime.ts.cpp d66c524266c3
@@ -1382,6 +1382,7 @@ subclass-overlay-presence-storage.js.cpp 2916cc0c76f6
 subclass-overlay-receiver-storage.js.cpp 5f3b956e7e36
 subclass-overlay-unused-storage.js.cpp f534c8a7052f
 super-accessor-read-with-overriding-subclass.runtime.ts.cpp 3dbd375823b0
+super-call-returning-this-under-a-shadow-guard-keeps-its-receiver.runtime.ts.cpp ee6f6855c4c7
 super-constructor-opaque-argument.runtime.js.cpp c8cdd27e2cf7
 suppressed-spread-foreign-arm-reaches-typed-slot.ts.cpp 32ec70380061
 switch-clause-groups.ts.cpp fe573ec3c033
