@@ -4,7 +4,7 @@ import { hostTemplateOfRead, type HostTemplate } from '../representation/host-te
 import type { RepresentationDeriver } from '../representation/derive.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import type { SealedRepresentationPlan } from '../representation/plan.js'
-import { hostMemberOf, type HostMemberTable } from '../targets/cpp/host/host-members.js'
+import { hostMemberOf, type HostMember, type HostMemberTable } from '../targets/cpp/host/host-members.js'
 import { mixedPrototypeCallArmsOf, nativeHostReflectionMemberOf, nativePrototypeTemplateOf } from './native-prototype-methods.js'
 import { functionSourceReadProtocolOf } from './function-source.js'
 export { objectShapePrototypeMethods } from './native-prototype-methods.js'
@@ -421,12 +421,54 @@ export const numericRestHostCallOf = (
   input: CalleeRenderingInput,
   operation: InvocationOperation
 ): { readonly protocol: string; readonly member: string } | null => {
-  if (operation.internalMethod !== 'call' || operation.optionalChain) return null
+  if (operation.optionalChain) return null
+  const read = directHostCallMemberOf(input, operation)
+  return read?.host.kind === 'property' && read.host.numericRestCall !== undefined ? { protocol: read.protocol, member: read.member } : null
+}
+
+/**
+ * The abstract operation a call's builtin applies to each of its arguments
+ * before reading it (`HostMember.argumentCoercion`): the callee is a member
+ * read off its native holder, directly or through `const` bindings of that
+ * read. A builtin reached any other way states nothing here, and its
+ * arguments are stores into its declared formals.
+ */
+export const hostArgumentCoercionOf = (input: CalleeRenderingInput, operation: InvocationOperation): 'ToNumber' | null => {
+  if (operation.internalMethod !== 'call') return null
+  let callee = operandOf(operation, 'callee')
+  const seen = new Set<SemanticResultId>()
+  while (callee?.source.kind === 'result' && !seen.has(callee.source.result)) {
+    seen.add(callee.source.result)
+    const id = input.graph.results.get(callee.source.result)
+    const producer = id === undefined ? undefined : input.graph.operations.get(id)
+    if (producer === undefined) return null
+    if (producer.family === 'property') {
+      const host = hostMemberReadOf(input, producer)?.host
+      return host?.kind === 'property' ? (host.argumentCoercion ?? null) : null
+    }
+    callee = immutableBindingInitializerOf(input.graph, producer)
+  }
+  return null
+}
+
+const directHostCallMemberOf = (
+  input: CalleeRenderingInput,
+  operation: InvocationOperation
+): { readonly protocol: string; readonly member: string; readonly host: HostMember } | null => {
+  if (operation.internalMethod !== 'call') return null
   const callee = operandOf(operation, 'callee')
   if (callee?.source.kind !== 'result') return null
   const producerId = input.graph.results.get(callee.source.result)
   const producer = producerId === undefined ? undefined : input.graph.operations.get(producerId)
-  if (producer?.family !== 'property' || producer.internalMethod !== 'get' || producer.keyIsComputed) return null
+  return producer === undefined ? null : hostMemberReadOf(input, producer)
+}
+
+/** The host row a non-computed read off a native holder names. */
+const hostMemberReadOf = (
+  input: CalleeRenderingInput,
+  producer: SemanticOperation
+): { readonly protocol: string; readonly member: string; readonly host: HostMember } | null => {
+  if (producer.family !== 'property' || producer.internalMethod !== 'get' || producer.keyIsComputed) return null
   const receiver = operandOf(producer, 'receiver')
   const key = operandOf(producer, 'key')
   if (receiver?.source.kind !== 'result' || key?.source.kind !== 'constant') return null
@@ -435,7 +477,7 @@ export const numericRestHostCallOf = (
   const protocol = held.native ?? held.protocol
   const member = key.source.text
   const host = hostMemberOf(input.hostMembers, protocol, member)
-  return host?.kind === 'property' && host.numericRestCall !== undefined ? { protocol, member } : null
+  return host === undefined ? null : { protocol, member, host }
 }
 
 /**

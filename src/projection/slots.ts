@@ -24,6 +24,7 @@ import {
   calleeRenderingOf,
   constructAbiOfCallee,
   deferredCalleeOf,
+  hostArgumentCoercionOf,
   isClosedContiguousTupleRecord,
   returnPayloadOf
 } from './callee.js'
@@ -194,6 +195,20 @@ const absentCapableNumber = (carrier: Representation): boolean =>
   carrier.kind === 'optional' &&
   carrier.payload.kind === 'scalar' &&
   (carrier.payload.domain === 'number' || carrier.payload.domain === 'float64')
+
+/**
+ * A Number that may also be absent: `undefined`, `null`, or an optional
+ * whose payload ToNumber reads as a Number. Stored into a Number formal it is
+ * a presence load, which fails on the absent value; ToNumber instead answers
+ * NaN for `undefined` and 0 for `null`.
+ */
+const absentOrNumber = (carrier: Representation): boolean =>
+  carrier.kind === 'undefined' ||
+  carrier.kind === 'null' ||
+  (carrier.kind === 'optional' &&
+    carrier.payload.kind === 'scalar' &&
+    carrier.payload.domain !== 'boolean' &&
+    carrier.payload.domain !== 'bigint')
 
 /** The formal a physical argument position fills, with the rest tail unpacked to its element or tuple field. */
 export const callArgumentSlotOf = (abi: CallableAbi | null, callee: Representation | null, position: number): SlotAnswer => {
@@ -614,7 +629,23 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
       return raw('discarded')
     }
     if (role === 'spread-argument') return raw('spread-range')
-    if (role === 'argument') return callArgumentSlotOf(abi, callee, operand.ordinal)
+    if (role === 'argument') {
+      const formal = callArgumentSlotOf(abi, callee, operand.ordinal)
+      // A builtin that runs ToNumber on its arguments (`Math.sqrt(x)`) takes an
+      // absent one as NaN, exactly as `x * 4` does (`binarySlot`). A program
+      // function's Number formal is a store, not a ToNumber: its body receives
+      // `undefined` itself, so that formal must hold the absence or refuse it.
+      const held = carrierOf(operation, operand)
+      if (
+        formal.kind === 'slot' &&
+        representationKey(formal.representation) === representationKey(numberScalar) &&
+        held !== null &&
+        absentOrNumber(held) &&
+        hostArgumentCoercionOf(input, operation) === 'ToNumber'
+      )
+        return coerce('ToNumber')
+      return formal
+    }
     return unclassified(`role "${role}" on an invocation`)
   }
 
