@@ -821,6 +821,7 @@ local-iteration.ts.cpp 6fb13cc498f5
 log-transform-reads-name-off-a-spread-command-record-or-document.runtime.ts.cpp 5559556f0b73
 log-transform-switches-on-the-name-of-an-event-class-record-or-document.runtime.ts.cpp b6223cfe013a
 logical-and-object-left-falsy-arm.ts.cpp 7dd7cec59664
+logical-and-over-a-nullable-record-keeps-its-null.runtime.ts.cpp 1002b7f35f5c
 logical-and-over-an-assertion-out-of-a-box.runtime.ts.cpp 49e207ab8570
 logical-merge-of-mixed-operands-tested-without-building-it.runtime.ts.cpp 4d46dca07d5d
 logical-native-merge.ts.cpp 31dd6f80c651
