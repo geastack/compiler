@@ -50,6 +50,12 @@ export type HostMember =
       readonly numericRestCall?: string
       /** A fixed numeric call can bypass callable materialization; first-class reads still use emit. */
       readonly numericDirectCall?: { readonly arity: number; readonly emit: string }
+      /**
+       * The abstract operation the builtin applies to every argument before it
+       * reads one, as its specification states it. Its absent arguments are
+       * therefore values (`ToNumber(undefined)` is NaN), not missing ones.
+       */
+      readonly argumentCoercion?: 'ToNumber'
     }
   | {
       readonly kind: 'method'
@@ -582,13 +588,17 @@ const nativeHandleProperty = (protocol: string, emit: string): HostMember => ({
  * the value would forward to. Without the direct spelling every call in a
  * pixel loop materialized a `CallableObject` and called through it -- Bloom's
  * Gray-Scott step made forty of those per cell per frame.
+ *
+ * Every `Math` function begins with ToNumber of each argument (ECMA-262
+ * 21.3.2), so `Math.sqrt(undefined)` is NaN, never an error.
  */
 const mathDirect = (name: string, arity: 1 | 2): HostMember => ({
   kind: 'property',
   store: null,
   logicalReceiver: 'ignored',
   emit: `gea::host::Math::${name}`,
-  numericDirectCall: { arity, emit: `gea::host::Math::detail::${name}_invoke(nullptr, ${arity === 1 ? '{arg0}' : '{arg0}, {arg1}'})` }
+  numericDirectCall: { arity, emit: `gea::host::Math::detail::${name}_invoke(nullptr, ${arity === 1 ? '{arg0}' : '{arg0}, {arg1}'})` },
+  argumentCoercion: 'ToNumber'
 })
 
 export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
@@ -708,7 +718,8 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
       store: null,
       emit: 'gea::host::Math::round',
       logicalReceiver: 'ignored',
-      numericDirectCall: { arity: 1, emit: 'gea::host::Math::detail::round_invoke(nullptr, {arg0})' }
+      numericDirectCall: { arity: 1, emit: 'gea::host::Math::detail::round_invoke(nullptr, {arg0})' },
+      argumentCoercion: 'ToNumber'
     }
   ],
   ['Math.sin', mathDirect('sin', 1)],
@@ -735,7 +746,8 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
       store: null,
       emit: 'gea::host::Math::max',
       numericRestCall: 'gea::host::Math::maxDirect({args})',
-      logicalReceiver: 'ignored'
+      logicalReceiver: 'ignored',
+      argumentCoercion: 'ToNumber'
     }
   ],
   [
@@ -745,11 +757,15 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
       store: null,
       emit: 'gea::host::Math::min',
       numericRestCall: 'gea::host::Math::minDirect({args})',
-      logicalReceiver: 'ignored'
+      logicalReceiver: 'ignored',
+      argumentCoercion: 'ToNumber'
     }
   ],
   // `hypot_invoke(void*, values)` never reads `this`, exactly like `max`/`min`.
-  ['Math.hypot', { kind: 'property', store: null, emit: 'gea::host::Math::hypot', logicalReceiver: 'ignored' }],
+  [
+    'Math.hypot',
+    { kind: 'property', store: null, emit: 'gea::host::Math::hypot', logicalReceiver: 'ignored', argumentCoercion: 'ToNumber' }
+  ],
   // The sixteen `Math` members `gea_runtime.h` did not have. `cbrt` is v1's
   // (`gea::runtime::math::cbrt`, stdlib.cpp); the other fifteen are written
   // against ECMA-262 §21.3.2 there, because v1's own `gea::runtime::math`

@@ -1877,9 +1877,14 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     const forwarded = names.map((name) => `std::forward<decltype(${name})>(${name})`)
     const shadow = cppTypeOf({ kind: 'function-value-dispatch', abi: { ...held, receiver: null } })
     const shadowCall = `gea_shadow_callable.callWithReceiver(${['gea::NativeCallReceiver::object(' + self + ')', ...forwarded].join(', ')})`
+    // The normal path answers by value. A borrowed entry returning its own
+    // receiver or argument (`return this`) answers a reference to its
+    // parameter, and a super or base call binds that parameter to a converted
+    // temporary that dies with this return statement: a reference handed out
+    // of the lambda dangled before the caller copied it.
     return (
       `[&](const auto& ${self}${names.map((name) => `, auto&& ${name}`).join('')}) { ` +
-      `auto gea_shadow_normal = [&]() -> decltype(auto) { return ${normal(self, forwarded)}; }; ` +
+      `auto gea_shadow_normal = [&]() { return ${normal(self, forwarded)}; }; ` +
       'using gea_shadow_result = std::remove_cvref_t<decltype(gea_shadow_normal())>; ' +
       `if (gea::detail::nativeExpandoPresent(${self})) [[unlikely]] { ` +
       `if (const auto gea_shadow = gea::detail::nativeExpandoOwnValue(${self}, ${cppStringLiteral(shadowGuard.key)})) { ` +
