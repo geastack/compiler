@@ -19,7 +19,12 @@ import { isFabricatedSignatureShape, structuralCallSignatures } from '../structu
 import { contextualArrayConstructTypeAt, contextualCollectionTypeAt, statedCollectionTypeAt } from '../structural-array-element.js'
 import { implementationSignatureOf } from '../structural-declarations.js'
 import { physicalGeneratorOverloadResultAt, physicalInheritedCallableReturnAt } from '../physical-overload-result.js'
-import { readOnlyArrayArgumentAt, unsharedArrayResultBodyOf, type ArgumentFormalOf } from '../unshared-array-result.js'
+import {
+  functionReturnsUnsharedArray,
+  readOnlyArrayArgumentAt,
+  unsharedArrayResultBodyOf,
+  type ArgumentFormalOf
+} from '../unshared-array-result.js'
 import {
   regionId,
   semanticResultId,
@@ -658,6 +663,24 @@ const unsharedArrayResultFactOf = (
   const body = unsharedArrayResultBodyOf(context.checker, node)
   if (!body || !ts.isIdentifier(body.name) || body.getSourceFile().isDeclarationFile) return {}
   return { unsharedArrayResult: { functionId: context.identities.functionIdOf(body), key: body.name.text } }
+}
+
+/** See `InvocationOperation.unsharedFunctionArrayResult`. */
+const unsharedFunctionArrayResultFactOf = (
+  context: ProducerContext,
+  node: ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression
+): { unsharedFunctionArrayResult?: true } => {
+  if (!ts.isCallExpression(node) || ts.isOptionalChain(node)) return {}
+  if (!context.checker.isArrayType(context.checker.getTypeAtLocation(node))) return {}
+  const signature = context.checker.getResolvedSignature(node)
+  if (!signature || exactFunctionTarget(context, node, signature) === null) return {}
+  const declaration = sourceImplementationSignatureOf(context, signature, 'generic-too')?.declaration ?? signature.declaration
+  if (
+    declaration === undefined ||
+    !(ts.isFunctionDeclaration(declaration) || ts.isFunctionExpression(declaration) || ts.isArrowFunction(declaration))
+  )
+    return {}
+  return functionReturnsUnsharedArray(context.checker, declaration) ? { unsharedFunctionArrayResult: true } : {}
 }
 
 /**
@@ -2405,6 +2428,7 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
         ? { intrinsicObservation: intrinsicPropertyCall }
         : {}),
       ...unsharedArrayResultFactOf(context, node),
+      ...unsharedFunctionArrayResultFactOf(context, node),
       ...freshIntrinsicArrayResultFactOf(context, node),
       ...freshIntrinsicArrayFactoryFactOf(context, node),
       ...deadEventCallFactOf(context, node),

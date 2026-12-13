@@ -1234,11 +1234,24 @@ const freshIntrinsicArrayEntry = (
   slot: Representation
 ): IrOperand | null => {
   const source = resolved.representation
-  if (source.kind !== 'array-object' || slot.kind !== 'array-object') return null
-  if (source.ownership !== slot.ownership || source.extension !== null || slot.extension !== null) return null
+  const arm = soleArrayLeafOf(slot)
+  if (source.kind !== 'array-object' || arm === null) return null
+  if (source.ownership !== arm.ownership || source.extension !== null || arm.extension !== null) return null
   if (operand.source.kind !== 'result') return null
   const producer = ctx.graph.operations.get(operationOfResult(operand.source.result))
   if (producer?.family !== 'invocation') return null
+  // A program function's fresh array (`InvocationOperation.unsharedFunctionArrayResult`)
+  // is unshared, but its ELEMENTS are whatever the body pushed, which other
+  // holders may still reach: each must cross by identity, as an unshared
+  // local's do below.
+  if (producer.unsharedFunctionArrayResult === true) {
+    const element = ctx.program.conversions.nodeFor(source.element, arm.element)
+    if (!elementCrossesByIdentity(element, ctx.program.conversions.nodeById)) return null
+    return throughArrayArm(ctx, block, lineage, slot, arm, () => ({
+      value: ctx.builder.convert(block, lineage, element.id, resolved, arm, 'unshared-array', undefined, undefined, true),
+      representation: arm
+    }))
+  }
   // `Array.from`/`Array.of` answer a fresh array off the intrinsic constructor
   // itself, whose elements the program's own mapper produced. Either way the
   // fresh array is consumed here and nowhere else, so each element is moved
@@ -1256,12 +1269,45 @@ const freshIntrinsicArrayEntry = (
     const held = receiver?.source.kind === 'result' ? ctx.plan.selected.get(receiver.source.result) : undefined
     if (held?.kind !== 'array-object' || held.extension !== null) return null
   }
-  const element = ctx.program.conversions.nodeFor(source.element, slot.element)
+  const element = ctx.program.conversions.nodeFor(source.element, arm.element)
   if (element.capability.kind === 'never') return null
-  return {
-    value: ctx.builder.convert(block, lineage, element.id, resolved, slot, 'unshared-array', undefined, undefined, true),
-    representation: slot
+  return throughArrayArm(ctx, block, lineage, slot, arm, () => ({
+    value: ctx.builder.convert(block, lineage, element.id, resolved, arm, 'unshared-array', undefined, undefined, true),
+    representation: arm
+  }))
+}
+
+/**
+ * The one Array a slot can hold: the slot itself, or the sole `array-object`
+ * among the leaves of a sum slot (`Float32Array | number[] | null`). An
+ * unshared array rebuilt at that arm's element enters the sum through the
+ * arm's ordinary injection, which installs nothing an array-to-array pair
+ * would; two Array arms leave the copy's carrier ambiguous, so they refuse.
+ */
+const soleArrayLeafOf = (slot: Representation): Extract<Representation, { kind: 'array-object' }> | null => {
+  const leaves: Extract<Representation, { kind: 'array-object' }>[] = []
+  const visit = (value: Representation): void => {
+    if (value.kind === 'array-object') leaves.push(value)
+    else if (value.kind === 'optional') visit(value.payload)
+    else if (value.kind === 'tagged-union') for (const arm of value.arms) visit(arm.value)
   }
+  visit(slot)
+  return leaves.length === 1 ? leaves[0]! : null
+}
+
+const throughArrayArm = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  slot: Representation,
+  arm: Representation,
+  rebuild: () => IrOperand
+): IrOperand | null => {
+  if (arm === slot) return rebuild()
+  // Asked before the rebuild is appended, so a sum the arm cannot enter
+  // leaves no orphaned copy behind its refusal.
+  if (ctx.program.conversions.nodeFor(arm, slot).capability.kind === 'never') return null
+  return convertTo(ctx, block, lineage, rebuild(), slot)
 }
 
 /**
@@ -1291,24 +1337,25 @@ const unsharedOperandArrayEntry = (
   const consumed = operand.unsharedFreshArray === true
   if (!consumed && operand.readOnlyArrayArgument !== true) return null
   const source = resolved.representation
-  if (source.kind !== 'array-object' || slot.kind !== 'array-object') return null
-  if (source.ownership !== slot.ownership || source.extension !== null || slot.extension !== null) return null
-  const element = ctx.program.conversions.nodeFor(source.element, slot.element)
+  const arm = soleArrayLeafOf(slot)
+  if (source.kind !== 'array-object' || arm === null) return null
+  if (source.ownership !== arm.ownership || source.extension !== null || arm.extension !== null) return null
+  const element = ctx.program.conversions.nodeFor(source.element, arm.element)
   if (!elementCrossesByIdentity(element, ctx.program.conversions.nodeById)) return null
-  return {
+  return throughArrayArm(ctx, block, lineage, slot, arm, () => ({
     value: ctx.builder.convert(
       block,
       lineage,
       element.id,
       resolved,
-      slot,
+      arm,
       'unshared-array',
       undefined,
       undefined,
       consumed ? true : undefined
     ),
-    representation: slot
-  }
+    representation: arm
+  }))
 }
 
 const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {
