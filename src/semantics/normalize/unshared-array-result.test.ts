@@ -1,7 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import ts from 'typescript'
-import { readOnlyArrayArgumentAt, unsharedReturnedArray, type ArgumentFormalOf } from './unshared-array-result.js'
+import {
+  functionReturnsUnsharedArray,
+  readOnlyArrayArgumentAt,
+  unsharedReturnedArray,
+  type ArgumentFormalOf
+} from './unshared-array-result.js'
 
 /** One module, checked against the real lib so `Array` members resolve to their lib declarations. */
 const programOf = (source: string): { checker: ts.TypeChecker; file: ts.SourceFile } => {
@@ -149,4 +154,33 @@ test('the caller local must have no other holder either', () => {
   )
   assert.equal(argument(callee + 'export const blades: Blade[] = []\nmerge(blades)'), false)
   assert.equal(argument(callee + 'const blades: Blade[] = []\nmerge(blades)\nexport {}'), true)
+})
+
+/** The verdict for the function named `f` in `source`. */
+const functionResult = (source: string): boolean => {
+  const { checker, file } = programOf(source)
+  return functionReturnsUnsharedArray(
+    checker,
+    find(file, ts.isFunctionDeclaration, (node) => node.name?.text === 'f')
+  )
+}
+
+test('a function returning a local it only filled answers an unshared array', () => {
+  assert.equal(
+    functionResult(
+      'export function f(n: number): number[] { const out: number[] = []; for (let i = 0; i < n; i++) out.push(0); return out }'
+    ),
+    true
+  )
+  assert.equal(functionResult('export function f(): number[] { return [1, 2] }'), true)
+})
+
+test('a function returning an array another reference holds, or not a plain body, refuses', () => {
+  assert.equal(functionResult('const kept: number[] = []\nexport function f(): number[] { return kept }'), false)
+  assert.equal(
+    functionResult('const keep: number[][] = []\nexport function f(): number[] { const out: number[] = []; keep.push(out); return out }'),
+    false
+  )
+  assert.equal(functionResult('export async function f(): Promise<number[]> { const out: number[] = []; return out }'), false)
+  assert.equal(functionResult('export function* f(): Generator<number[]> { const out: number[] = []; yield out }'), false)
 })
