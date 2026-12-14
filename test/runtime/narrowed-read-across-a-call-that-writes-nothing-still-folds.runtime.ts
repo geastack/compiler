@@ -1,6 +1,8 @@
 //! expect: logged 1
 //! expect: absent after log
-//! emitted-once: if (!(true)) goto
+//! emitted-once: ->slot).has_value()
+//! emitted-lacks: if (!(true)) goto
+//! emitted-lacks: "present "
 
 // The other half of `narrowed-mutable-read-after-a-call-is-not-trusted`: a
 // call only takes a narrowing back when it can reach a write of the narrowed

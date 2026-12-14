@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolve } from 'node:path'
 import ts from 'typescript'
-import { symbolWritesNoIntrinsicProperty } from './host-effect-contracts.js'
+import { symbolStatesHostReadInert, symbolWritesNoIntrinsicProperty } from './host-effect-contracts.js'
 
 test('native contracts compose with library overloads without admitting uncovered hosts or library mutators', () => {
   const entry = resolve('test/fixtures/host-effect-overloads.ts')
@@ -15,6 +15,14 @@ test('native contracts compose with library overloads without admitting uncovere
       /** @gea-host-no-property-writes */
       function customHost(value: object): void
       function customHost(value: string): void
+      interface NativeState {
+        /** @gea-host-inert-read */
+        readonly size: number
+        readonly other: number
+        /** @gea-host-inert-read */
+        method(): number
+      }
+      const nativeState: NativeState
     }
   `
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, strict: true, types: [] }
@@ -38,4 +46,8 @@ test('native contracts compose with library overloads without admitting uncovere
   const object = checker.getTypeOfSymbolAtLocation(global('Object'), file)
   assert.equal(symbolWritesNoIntrinsicProperty(object.getProperty('assign')), false)
   assert.equal(symbolWritesNoIntrinsicProperty(object.getProperty('keys')), true)
+  const state = checker.getTypeOfSymbolAtLocation(global('nativeState'), file)
+  assert.equal(symbolStatesHostReadInert(state.getProperty('size')), true)
+  assert.equal(symbolStatesHostReadInert(state.getProperty('other')), false)
+  assert.equal(symbolStatesHostReadInert(state.getProperty('method')), false)
 })

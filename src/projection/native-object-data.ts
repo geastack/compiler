@@ -1,4 +1,5 @@
 import type { OperationId, StructuralTypeId } from '../identity/ids.js'
+import { nativeSumHousesLeaves } from '../conversion/native-sum.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { representationKey, type Representation } from '../representation/model.js'
 import type { NativeObjectDataAllocation, NativeObjectDataSlotSchema } from '../semantics/native-object-data-slots.js'
@@ -8,6 +9,7 @@ import { operandOf, resultOf } from '../semantics/model/operands.js'
 import {
   nativeCallableDataCarrierHasStorageIdentity as carrierHasStorageIdentity,
   nativeCallableDataValueRepresentationOf,
+  nativeDataWriterCarrierOf,
   storedSourceValueOf
 } from '../representation/native-callable-data-storage.js'
 import type { NativeOwnAssignmentValue } from '../semantics/native-own-assignment.js'
@@ -95,6 +97,18 @@ export const nativeObjectDataStorageOf = (
   const nativeCallableDataCarrierHasStorageIdentity = (source: Representation): boolean =>
     (table && source.kind === 'dynamic') || carrierHasStorageIdentity(source)
   const writers: NativeObjectDataStorage['writers'][number][] = []
+  const copied: { source: Representation; semanticType: StructuralTypeId }[] | null =
+    !table &&
+    schema.writers.every(
+      ({ mutation }) =>
+        mutation.copiedSlot !== undefined &&
+        mutation.copiedSlot.described !== true &&
+        mutation.operation.family === 'invocation' &&
+        mutation.operation.intrinsicMutation === 'object-assign' &&
+        mutation.operation.nativeOwnAssignment?.prototype === 'ordinary-intact-absent'
+    )
+      ? []
+      : null
   const bulkValueRepresentationOf = (value: NativeOwnAssignmentValue): Representation | null =>
     storedSourceValueOf(deriver, { callable: value.source.kind === 'function' ? value.source.callable : null, type: value.type })
   for (const writer of schema.writers) {
@@ -129,16 +143,32 @@ export const nativeObjectDataStorageOf = (
         const source = bulkValueRepresentationOf(value)
         if (!source || !nativeCallableDataCarrierHasStorageIdentity(source)) return null
         writers.push({ writer, source })
+        copied?.push({ source, semanticType: value.type })
       }
       continue
     }
     if (!writer.value || (!dataDefinition && !ordinarySet && !reflectSet)) return null
+    // One closed same-key copy can populate several different slots. Its
+    // whole RHS carrier describes all selected keys, while this complete
+    // per-slot census describes only what this writer can install here.
+    if (
+      schema.writers.length === 1 &&
+      operation.family === 'property' &&
+      operation.nativeSameKeyDataCopy !== undefined &&
+      writer.value.result?.id === operation.nativeSameKeyDataCopy &&
+      schema.storedValues !== undefined &&
+      !table
+    ) {
+      const selected = schema.storedValues.filter((value) => value.absence !== true).map(bulkValueRepresentationOf)
+      if (!selected.length || selected.some((source) => source === null || !carrierHasStorageIdentity(source))) return null
+      for (const source of selected) if (source !== null) writers.push({ writer, source })
+      continue
+    }
     const source = nativeCallableDataValueRepresentationOf(writer.value, deriver)
     if (!source || !nativeCallableDataCarrierHasStorageIdentity(source)) return null
     writers.push({ writer, source })
   }
-  const storage = writers[0]!.source
-  if (writers.some(({ source }) => representationKey(source) !== representationKey(storage))) return null
+  const stored = writers.map(({ source }) => source)
   // The local semantic origin map intentionally does not invent parameter
   // aliases. When the source session closes that domain, its complete slot
   // inputs must agree with this storage too, including writes in the called
@@ -149,10 +179,54 @@ export const nativeObjectDataStorageOf = (
     for (const value of schema.storedValues) {
       if (value.absence === true) continue
       const source = bulkValueRepresentationOf(value)
-      if (!source || !nativeCallableDataCarrierHasStorageIdentity(source) || representationKey(source) !== representationKey(storage))
-        return null
+      if (!source || !nativeCallableDataCarrierHasStorageIdentity(source)) return null
+      stored.push(source)
+      copied?.push({ source, semanticType: value.type })
     }
-  return { schema, storage, writers }
+  const first = stored[0]!
+  const storage = stored.every((source) => representationKey(source) === representationKey(first))
+    ? first
+    : copied === null
+      ? null
+      : (nullableCopiedRecordOf(stored) ?? nativeDataWriterCarrierOf(copied))
+  if (storage === null) return null
+  if (copied === null || (storage.kind !== 'optional' && storage.kind !== 'tagged-union')) return { schema, storage, writers }
+  // An admitted whole-slot read copies the fixed donor's physical envelope.
+  // Reserve capacity for those exact alternatives, even if the source-value
+  // ledger spells a narrower or differently canonicalized writer family.
+  // A recursive copy extension is not a fixed donor, so it cannot make this
+  // layout decision depend on itself.
+  const unhomed = schema.writers.flatMap(({ mutation }) =>
+    (mutation.copiedSlot?.fixedDonorTypes ?? []).flatMap(({ owner, field }) => {
+      const source = spreadFieldRepresentationOf(deriver, owner, schema.key)
+      return source === null || nativeSumHousesLeaves(source, storage) ? [] : [{ source, semanticType: field }]
+    })
+  )
+  const joined = unhomed.length === 0 ? storage : nativeDataWriterCarrierOf([...copied, ...unhomed])
+  return { schema, storage: joined ?? storage, writers }
+}
+
+/** Exact bulk writers agree on one original shared record, possibly null. */
+const nullableCopiedRecordOf = (stored: readonly Representation[]): Representation | null => {
+  let payload: Representation | null = null
+  let hasNull = false
+  for (const source of stored) {
+    if (source.kind === 'null') {
+      hasNull = true
+      continue
+    }
+    if (source.kind === 'optional' && source.absence !== 'null') return null
+    const candidate = source.kind === 'optional' ? source.payload : source
+    if (
+      !(candidate.kind === 'record' || (candidate.kind === 'native-record-ref' && candidate.native === null)) ||
+      candidate.ownership !== 'shared-refcount' ||
+      (payload !== null && representationKey(candidate) !== representationKey(payload))
+    )
+      return null
+    payload = candidate
+    hasNull ||= source.kind === 'optional'
+  }
+  return payload !== null && hasNull ? { kind: 'optional', payload, absence: 'null' } : null
 }
 
 /** The consumers that reach an allocation's own properties only through its

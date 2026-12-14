@@ -1,7 +1,62 @@
 import ts from '#typescript'
 import type { ValueFlowIndex } from './model.js'
 import { outermostErasureOf } from '../producers/erasure.js'
+import { isStrictContext } from '../producers/shared.js'
 import { isTypePositionReference, namespaceMemberDeclarationOf } from './targets.js'
+import { prototypeFunctionInstallOf } from '../../constructor-function-class-source-transform.js'
+
+export const isDeferredPrototypeMethod = (declaration: ts.Declaration): boolean =>
+  ts.isMethodDeclaration(declaration) &&
+  (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Static) === 0 &&
+  ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'geaDeferredPrototypeInstall')
+
+export const deferredPrototypeWriteOf = (
+  flow: ValueFlowIndex,
+  reference: ts.Expression,
+  owner: ts.ClassDeclaration | ts.ClassExpression
+): { readonly method: ts.MethodDeclaration; readonly body: ts.FunctionExpression } | null => {
+  if (!owner.name || owner.heritageClauses?.length || flow.targetOf(reference)?.declaration !== owner) return null
+  const prototype = reference.parent
+  if (!ts.isPropertyAccessExpression(prototype) || prototype.expression !== reference || prototype.name.text !== 'prototype') return null
+  const member = prototype.parent
+  if (!ts.isPropertyAccessExpression(member) || member.expression !== prototype) return null
+  const assignment = member.parent
+  if (!ts.isBinaryExpression(assignment) || assignment.left !== member || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+    return null
+  const statement = ts.findAncestor(assignment, ts.isExpressionStatement)
+  if (!statement || statement.parent !== owner.parent) return null
+  const scope = statement.parent
+  const nested = ts.isBlock(scope) && ts.isFunctionLike(scope.parent) && isStrictContext(scope, flow.buildIsStrict)
+  if (!ts.isSourceFile(scope) && !nested) return null
+  const install = prototypeFunctionInstallOf(statement)
+  if (
+    !install ||
+    (!nested && install.targets.length < 2) ||
+    !install.targets.some(({ className, name }) => className === owner.name!.text && name === member.name.text)
+  )
+    return null
+  const methods = owner.members.filter(
+    (declaration) =>
+      ts.isMethodDeclaration(declaration) &&
+      isDeferredPrototypeMethod(declaration) &&
+      ts.isIdentifier(declaration.name) &&
+      declaration.name.text === member.name.text
+  ) as ts.MethodDeclaration[]
+  return methods.length === 1 ? { method: methods[0]!, body: install.value } : null
+}
+
+export const deferredPrototypeBodyOf = (flow: ValueFlowIndex, method: ts.MethodDeclaration): ts.FunctionExpression | null => {
+  const owner = method.parent
+  if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) return null
+  let installed: ts.FunctionExpression | null = null
+  for (const reference of flow.referencesToDeclaration(owner)) {
+    const write = deferredPrototypeWriteOf(flow, reference, owner)
+    if (write?.method !== method) continue
+    if (installed !== null) return null
+    installed = write.body
+  }
+  return installed
+}
 
 /**
  * A declaration that puts a source method in a class's non-static prototype

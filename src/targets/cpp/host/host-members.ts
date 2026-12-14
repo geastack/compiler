@@ -1,8 +1,9 @@
-import { canonicalIndexLiteral } from '../../../representation/array-index.js'
 import type { DeclarationId, FunctionId, RegionId } from '../../../identity/ids.js'
 import type { ReactiveDependency, ReactiveList } from '../reactive-dependencies.js'
 import type { HostIntrinsicMember } from '../../../semantics/host-protocols.js'
 import type { Representation } from '../../../representation/model.js'
+import type { ClassLayout } from '../../../projection/classes.js'
+import { canonicalIndexLiteral } from '../../../representation/array-index.js'
 /**
  * What a host protocol's members lower to.
  *
@@ -41,9 +42,17 @@ export type HostMember =
       readonly kind: 'property'
       readonly emit: string | null
       readonly store: string | null
-      readonly numericIndexRead?: { readonly payloadNative: string; readonly namedFallback?: string }
+      /** Coercion the host applies to the evaluated JavaScript setter value. */
+      readonly storeArgument?: 'nullable-dom-string'
+      /** A mutable extension on the intrinsic's runtime own-property table. */
+      readonly sidecar?: true
       /** Fixed carrier returned by the host template, when it differs from a site's checker result. */
       readonly resultRepresentation?: Representation
+      /** Fixed getter result available when this host row serves a tagged union arm. */
+      readonly unionResultRepresentation?: Representation
+      /** Provider-declared backing for a named native record returned by this getter. */
+      readonly unionResultBacking?: string
+      readonly nullableNativeResult?: { readonly backing: string; readonly emit: string }
       /** A readonly first-class native Function whose implementation ignores its logical this value. */
       readonly logicalReceiver?: 'ignored'
       /** Direct numeric operands can use this borrowed sequence spelling; reads and spreads retain the callable ABI. */
@@ -56,12 +65,31 @@ export type HostMember =
        * therefore values (`ToNumber(undefined)` is NaN), not missing ones.
        */
       readonly argumentCoercion?: 'ToNumber'
+      /** Read-only [[Get]] of an indexed host. The indexed spelling returns std::optional of the native payload. */
+      readonly numericIndexRead?: {
+        readonly payloadNative: string
+        /** The named read for Number keys outside the indexed domain, returning a nullable native payload. */
+        readonly namedFallback?: string
+      }
     }
   | {
       readonly kind: 'method'
       readonly emit: string
       readonly arity: number
+      /** Additional evaluated JS arguments the provider permits this entry to discard. */
+      readonly ignoredTrailingArguments?: number
+      /** Fixed parameter ordinals whose host declaration requires JavaScript ToString. */
+      readonly stringArguments?: readonly number[]
+      /** Fixed argument ordinals requiring an exact native handle or an abrupt type check. */
+      readonly checkedNativeArguments?: Readonly<Record<number, string>>
+      /** Checked slots whose native default handle represents a nullish argument. */
+      readonly nullableNativeArguments?: readonly number[]
+      /** Slots that throw on a statically identifiable non-host JS value. */
+      readonly nativeArgumentBrandChecks?: readonly number[]
+      readonly receiverPresenceTest?: string
       readonly receiver?: 'host' | 'raw'
+      /** Exact C++ result shared by fixed templates that dispatch by native receiver protocol. */
+      readonly perNativeReceiverResult?: string
       /** The host returns a dynamic Value that must be checked at the result boundary. */
       readonly result?: 'dynamic'
     }
@@ -97,6 +125,8 @@ export type HostMember =
       readonly arity: 'call-site'
       readonly receiver?: 'host' | 'raw'
       readonly result?: 'dynamic'
+      /** An overload with a complete ABI when the method is stored as a value. */
+      readonly dynamicPredicateValue?: { readonly arity: number; readonly emit: string }
     }
   // A member whose host spelling takes the call's arguments through, in order
   // and each in its own carrier, however many there are. `{args}` is the slot,
@@ -116,6 +146,8 @@ export type HostMember =
       readonly arity: 'pass-through'
       readonly receiver?: 'host' | 'raw'
       readonly result?: 'dynamic'
+      /** A void template that can dispatch on each native receiver alternative. */
+      readonly perNativeReceiver?: true
     }
 
 /** Key: `<protocol>.<member>`, the same protocol string the checker bound. */
@@ -148,6 +180,30 @@ export const hostNumericIndexReadOf = (
     return String(Number(keyText)) === keyText ? ({ member, emit: row.emit, key: { kind: 'name', text: keyText, named } } as const) : null
   if (key.kind !== 'scalar' || key.domain !== 'number') return null
   return { member, emit: row.emit, key: { kind: 'number', named } } as const
+}
+
+export const fixedHostMethodAcceptsArity = (member: HostMember, supplied: number): boolean =>
+  member.kind === 'method' &&
+  typeof member.arity === 'number' &&
+  supplied >= member.arity &&
+  supplied <= member.arity + (member.ignoredTrailingArguments ?? 0)
+
+export const checkedHostMethodArgumentCarrier = (
+  carrier: Representation,
+  native: string,
+  brandCheckClasses?: ReadonlyMap<DeclarationId, ClassLayout>
+): boolean => {
+  if (carrier.kind === 'native-handle') return carrier.native === native
+  if (carrier.kind === 'optional') return checkedHostMethodArgumentCarrier(carrier.payload, native, brandCheckClasses)
+  if (carrier.kind === 'tagged-union')
+    return carrier.arms.length > 0 && carrier.arms.every(({ value }) => checkedHostMethodArgumentCarrier(value, native, brandCheckClasses))
+  if (carrier.kind === 'undefined' || carrier.kind === 'null') return true
+  if (brandCheckClasses === undefined) return false
+  if (carrier.kind === 'class-ref')
+    return [carrier.declaration, ...carrier.ancestors].every((owner) => brandCheckClasses.get(owner)?.nativeBase === null)
+  return (
+    carrier.kind === 'record' || carrier.kind === 'record-with-index' || (carrier.kind === 'native-record-ref' && carrier.native === null)
+  )
 }
 
 /**
@@ -512,6 +568,11 @@ export interface HostSpellings {
   readonly namespaces: HostNamespaceTable
   /** A host's own `[[HasInstance]]` per namespace-root carrier -- see `PluginCapabilities.hostInstanceTests`. */
   readonly instanceTests: ReadonlyMap<string, string>
+  readonly propertyPresence?: ReadonlyMap<string, ReadonlyMap<string, boolean>>
+  readonly namedPropertyPresence?: ReadonlyMap<string, ReadonlyMap<string, string>>
+  readonly stringPropertyPresence?: ReadonlyMap<string, string>
+  readonly nativeSingletonFieldReaders?: ReadonlySet<string>
+  readonly stringIndexStores?: ReadonlyMap<string, string>
   /** The global names a host holds one instance of and reaches by name -- see `PluginCapabilities.hostSingletons`. */
   readonly singletons: ReadonlySet<string>
   /** What a unit must declare before it may name a spelling, keyed by the spelling. */
@@ -600,6 +661,14 @@ const mathDirect = (name: string, arity: 1 | 2): HostMember => ({
   numericDirectCall: { arity, emit: `gea::host::Math::detail::${name}_invoke(nullptr, ${arity === 1 ? '{arg0}' : '{arg0}, {arg1}'})` },
   argumentCoercion: 'ToNumber'
 })
+
+export const hasIntrinsicSidecarAccess = (members: HostMemberTable, protocol: string): boolean => {
+  const prefix = `${protocol}.`
+  for (const [key, member] of members) {
+    if (key.startsWith(prefix) && member.kind === 'property' && member.sidecar) return true
+  }
+  return false
+}
 
 export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // Atomics is a finite language primitive, not an any-shaped Node shim. The
@@ -801,6 +870,15 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   ['Math.LOG10E', { kind: 'property', store: null, emit: 'gea::host::Math::LOG10E' }],
   ['Math.SQRT1_2', { kind: 'property', store: null, emit: 'gea::host::Math::SQRT1_2' }],
   ['Math.SQRT2', { kind: 'property', store: null, emit: 'gea::host::Math::SQRT2' }],
+  [
+    'ErrorConstructor.prepareStackTrace',
+    {
+      kind: 'property',
+      sidecar: true,
+      emit: 'gea::detail::hostIntrinsicSidecar("ErrorConstructor").get(gea::PropertyKey::string("prepareStackTrace"))',
+      store: 'gea::detail::hostIntrinsicSidecar("ErrorConstructor").set(gea::PropertyKey::string("prepareStackTrace"), {value})'
+    }
+  ],
   ['DateConstructor.now', { kind: 'property', store: null, emit: 'gea::host::DateConstructor::now', logicalReceiver: 'ignored' }],
   // The prototype slot is a handle of its own protocol (`Date.prototype@1`,
   // registered by `bindHostObjectClosure` beside the constructor): reading it
@@ -978,7 +1056,7 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // routinely a `gea_record_type_N` this header cannot name), so only the
   // call has a spelling and `promiseResolveText` states it.
   //
-  // `allSettled`, `any` and the remaining combinators still have no
+  // `any` and the remaining combinators still have no
   // implementation and no row, so they refuse by name at the access -- the
   // corpus census behind that choice, and the one `Promise.all` site it found,
   // are in citations.md. `reject`, `all` and `race` have since each been given
@@ -993,6 +1071,10 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // `PromiseResolve` is a carrier question only the emitter can answer, so the
   // renderer hands the runtime a lambda rather than a fixed spelling.
   ['PromiseConstructor.all', { kind: 'method', emit: '/* unused: see promiseAllText, emit-host-invoke.ts */', arity: 'call-site' }],
+  [
+    'PromiseConstructor.allSettled',
+    { kind: 'method', emit: '/* unused: see promiseAllSettledText, emit-host-invoke.ts */', arity: 'call-site' }
+  ],
   // `Promise.race` -- 27.2.4.5, `call-site` for the same reason `all` is: the
   // promise it mints is typed by the call's own `Awaited<T>` and the per-element
   // registration is a carrier question only the emitter can answer, so the
@@ -1122,7 +1204,15 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
     { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }
   ],
   ['ObjectConstructor.hasOwn', { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }],
-  ['ObjectConstructor.is', { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }],
+  [
+    'ObjectConstructor.is',
+    {
+      kind: 'method',
+      emit: '/* unused: see objectMemberText, emit-host-invoke.ts */',
+      arity: 'call-site',
+      dynamicPredicateValue: { arity: 2, emit: 'gea::Value::sameValue({arg0}, {arg1})' }
+    }
+  ],
   [
     'ObjectConstructor.getPrototypeOf',
     { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }
@@ -1272,7 +1362,7 @@ export const coreHostConstants: ReadonlyMap<string, string> = new Map<string, st
  * file's half of the answer.
  */
 export const hostMemberOf = (table: HostMemberTable, protocol: string, member: string): HostMember | undefined => {
-  const row = table.get(protocol + '.' + member)
+  const row = table.get(`${protocol}.${member}`)
   return row?.kind === 'property' && row.numericIndexRead ? undefined : row
 }
 

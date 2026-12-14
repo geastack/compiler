@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolve } from 'node:path'
 import ts from 'typescript'
+import { compile } from '../../compiler.js'
+import { nodeOfOperation } from '../../identity/ids.js'
 import { censusObjectBagBindings } from './object-bag-bindings.js'
 import { indexValueFlow } from './flow/value-flow.js'
 import { wholeProgram } from './reachability.js'
 import { emptyParameterBindingCensus } from './parameter-bindings.js'
+import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from './deferred-intrinsic-protocols.js'
 
 const audit = (source: string) => {
   const entry = resolve('test/fixtures/populated-record-late-fields.js')
@@ -20,6 +23,7 @@ const audit = (source: string) => {
   const checker = program.getTypeChecker()
   const file = program.getSourceFile(entry)!
   const flow = indexValueFlow(checker, [file], wholeProgram)
+  attachDeferredIntrinsicProtocolLedger(flow, createDeferredIntrinsicProtocolLedger())
   const bags = censusObjectBagBindings(checker, [file], wholeProgram, emptyParameterBindingCensus, flow)
   const declarations = new Map<string, ts.Node>()
   const walk = (node: ts.Node): void => {
@@ -56,6 +60,41 @@ const audit = (source: string) => {
   }
 }
 
+test('a saved bag slot retains a callable record absorbed by its conditional checker type', () => {
+  const project = (observe = '') =>
+    audit(`
+      export {};
+      const owner = { slot: null };
+      owner.extra = 0;
+      const quiet = { run: function() {} };
+      const active = { run: function() { return 1 }, ready: true };
+      function save() {
+        const previous = owner.slot;
+        owner.slot = quiet;
+        return previous === null ? quiet : previous;
+      }
+      function render(pick) {
+        const previous = save();
+        const selected = pick ? quiet : active;
+        owner.slot = selected;
+        const result = owner.slot;
+        owner.slot = previous;
+        return result;
+      }
+      ${observe}
+      void render(Math.random() > 0.5);
+    `)
+      .shape('owner')
+      ?.members.get('slot')
+  const arms = (type: ts.Type | undefined) =>
+    (type?.isUnion() ? type.types : [type]).map((arm) => arm?.getSymbol()?.valueDeclaration?.parent)
+  const names = (type: ts.Type | undefined) =>
+    arms(type).flatMap((node) => (node && ts.isVariableDeclaration(node) ? [node.name.getText()] : []))
+  assert.deepEqual(names(project()).sort(), ['active', 'quiet'])
+  assert.ok(!names(project('unknown(owner);')).includes('active'))
+  assert.ok(!names(project("Object.defineProperty(owner, 'slot', { set(value) {} });")).includes('active'))
+})
+
 test('populated records retain allocation fields and infer later named writes through aliases', () => {
   const { checker, shape } = audit(`
     const record = { count: 4, label: 'seed' };
@@ -90,6 +129,47 @@ test('an initial field joins later writes and deletion retains its absence', () 
   assert.ok(count.types.some((type) => (type.flags & ts.TypeFlags.StringLike) !== 0))
 })
 
+test('a placeholder slot includes direct and paired queue writes to its own allocation', () => {
+  const { checker, shape } = audit(`
+    export {};
+    (() => {
+      const entries = [];
+      let end = 0;
+      function append(receiver, value) {
+        entries[end++] = receiver;
+        entries[end++] = value;
+      }
+      function drain() {
+        for (let limit = end, i = (end = 0); i < limit;) {
+          const receiver = entries[i];
+          entries[i++] = null;
+          const value = entries[i];
+          entries[i++] = null;
+          if (receiver !== null && value !== null) receiver.pending = value;
+        }
+      }
+      const left = { pending: null, channel: 1 };
+      const right = { pending: null, channel: 'b' };
+      append(left, { queuedLeft: 2 });
+      append(right, { queuedRight: 4 });
+      left.pending = { directLeft: 1 };
+      right.pending = { directRight: 3 };
+      drain();
+    })()
+  `)
+  for (const [owner, own, other] of [
+    ['left', 'Left', 'Right'],
+    ['right', 'Right', 'Left']
+  ] as const) {
+    const type = shape(owner)!.members.get('pending')!
+    assert.ok(type.isUnion(), checker.typeToString(type))
+    for (const prefix of ['direct', 'queued']) {
+      assert.ok(type.types.some((arm) => checker.getPropertyOfType(arm, prefix + own)))
+      assert.ok(!type.types.some((arm) => checker.getPropertyOfType(arm, prefix + other)))
+    }
+  }
+})
+
 test('populated record augmentation does not claim unchanged, explicitly stated, or reassigned storage', () => {
   const { shape } = audit(`
     const unchanged = { count: 4 };
@@ -105,6 +185,107 @@ test('populated record augmentation does not claim unchanged, explicitly stated,
   assert.equal(shape('unchanged'), null)
   assert.equal(shape('stated'), null)
   assert.equal(shape('replaced'), null)
+})
+
+test('a closed null-initialized record slot preserves distinct callable-bearing allocations', () => {
+  const check = (extra: string) =>
+    audit(`
+    export {};
+    const record = { selected: null };
+    const other = { selected: null };
+    const resting = { read: function () {} };
+    const active = { read: function () { return 42; }, marker: true };
+    const alias = record;
+    alias.selected = resting;
+    alias.selected = active;
+    other.selected = { extra: 'unrelated' };
+    ${extra}
+  `)
+  const exact = check('')
+  const held = exact.shape('record')?.members.get('selected')
+  assert.ok(held?.isUnion())
+  assert.equal(held.types.length, 3)
+  assert.equal(
+    held.types.some((arm) => arm.getProperty('marker') !== undefined),
+    true
+  )
+  assert.equal(
+    held.types.some((arm) => arm.getProperty('extra') !== undefined),
+    false
+  )
+  assert.equal(exact.checker.isTypeAssignableTo(exact.type('active'), exact.type('resting')), true)
+  const open = check('publish(record);')
+  assert.equal(open.shape('record')?.members.get('selected')?.getProperty('marker'), undefined)
+})
+
+test('a closed bag slot preserves the allocations written through recursive cursors', () => {
+  const entry = resolve('test/fixtures/populated-record-late-fields.js')
+  const source = `// @ts-nocheck
+    export {};
+    let holder = { head: null };
+    let current = null, work = null;
+    function mount() {
+      const hook = { state: null, base: null, next: null };
+      if (work === null) holder.head = work = hook;
+      else work = work.next = hook;
+      return hook;
+    }
+    function update() {
+      let next = current === null ? holder.head : current.next;
+      const existing = work === null ? holder.head : work.next;
+      if (existing !== null) {
+        work = existing;
+        current = next;
+      } else {
+        if (next === null) throw Error();
+        current = next;
+        next = { state: current.state, base: current.base, next: null };
+        if (work === null) holder.head = work = next;
+        else work = work.next = next;
+      }
+      return work;
+    }
+    function make(value) { return { value }; }
+    function mountEffect(value) { const hook = mount(); hook.state = make(value); }
+    function mountState(value) { const hook = mount(); hook.state = hook.base = value; }
+    function updateEffect(value) { const hook = update(); const old = hook.state.value; hook.state = make(value); return old; }
+    function updateState(value) { const hook = update(); const old = hook.base; hook.state = hook.base = value; return old; }
+    mountState(1);
+    mountEffect(1);
+    work = current = null;
+    console.log(updateState(2), updateEffect(2));
+  `
+  for (const includeNumber of [false, true]) {
+    const body = includeNumber ? source.replace('return hook;', 'if (Math.random() > 0.5) hook.next = 0; return hook;') : source
+    const result = compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      javaScriptSources: true,
+      sourceOverlay: new Map([[entry, body]])
+    })
+    const allocation = [...result.graph.operations.values()].find(
+      (operation) =>
+        operation.family === 'allocation' && result.textOfNode(nodeOfOperation(operation.id)) === '{ state: null, base: null, next: null }'
+    )
+    assert.ok(allocation)
+    const owner = allocation.results[0]!.type
+    const shape = result.graph.structuralTypes.get(owner)?.shape
+    assert.ok(shape?.kind === 'object')
+    const next = shape.members.find((member) => member.key.kind === 'string' && member.key.value === 'next')
+    assert.ok(next)
+    const slot = result.graph.structuralTypes.get(next.type)?.shape
+    assert.ok(slot?.kind === 'union', JSON.stringify(slot))
+    const members = slot.members.map((member) => result.graph.structuralTypes.get(member)?.shape)
+    const records = members.filter((member) => member?.kind === 'object')
+    assert.ok(
+      records.some((member) =>
+        member.members.some((field) => field.key.kind === 'string' && field.key.value === 'next' && field.type === next.type)
+      )
+    )
+    assert.equal(records.length, includeNumber ? 2 : 1)
+    const primitives = members.filter((member) => member?.kind === 'primitive')
+    assert.deepEqual(primitives.map((member) => member.primitive).sort(), includeNumber ? ['null', 'number'] : ['null'])
+  }
 })
 
 test('late-field inference preserves populated identity through a factory return and a parameter', () => {

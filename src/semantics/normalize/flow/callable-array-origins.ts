@@ -4,6 +4,7 @@ import { isVacuousOrigin, seededOriginSolver } from './seeded-origins.js'
 import { isModuleExportedDeclaration, isTypePositionReference, resolveFlowSymbolAlias, unwrapNaming } from './targets.js'
 
 type CallableBody = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction
+type CallableOrigin = ts.FunctionDeclaration | ts.Expression
 
 const original = (expression: ts.Expression): ts.Expression => {
   let held = unwrapNaming(expression)
@@ -36,7 +37,9 @@ export interface ClosedCallableAuthority {
   /** Identity and mutation proof for an explicit Function.call/apply invocation. */
   readonly explicitInvocationIsIntact?: (call: ts.CallExpression) => boolean
   /** Complete inbound frame, including defaults and writes; partial callers are not evidence. */
-  readonly parameterValuesOf: (parameter: ts.ParameterDeclaration) => readonly ts.Expression[] | null
+  readonly parameterValuesOf: (parameter: ts.ParameterDeclaration, use?: ts.Identifier) => readonly ts.Expression[] | null
+  /** Complete parameter contents reaching this exact read. */
+  readonly parameterValuesAt?: (parameter: ts.ParameterDeclaration, use: ts.Identifier) => readonly CallableOrigin[] | null
   /** Complete receiver frame; null when a call can enter with an unaccounted receiver. */
   readonly receiverValuesOf?: (callable: ts.SignatureDeclaration) => readonly ts.Expression[] | null
   /**
@@ -76,8 +79,9 @@ const closedCallableResolver = (
   authority: ClosedCallableAuthority,
   targets: Set<CallableBody>
 ): ((expression: ts.Expression) => boolean) => {
-  const origins = seededOriginSolver<ts.Expression>((value) => {
-    if (ts.isFunctionExpression(value) || ts.isArrowFunction(value)) {
+  const origins = seededOriginSolver<CallableOrigin>((value) => {
+    if (ts.isFunctionDeclaration(value) || ts.isFunctionExpression(value) || ts.isArrowFunction(value)) {
+      if (!value.body) return { seed: false, admitted: false, dependencies: [] }
       targets.add(value)
       return { seed: true, admitted: true, dependencies: [] }
     }
@@ -87,7 +91,7 @@ const closedCallableResolver = (
       for (const target of incoming ?? []) targets.add(target)
       return { seed: (incoming?.length ?? 0) > 0, admitted: incoming !== null && incoming !== undefined, dependencies: [] }
     }
-    let values: readonly ts.Expression[] | null = null
+    let values: readonly CallableOrigin[] | null = null
     if (ts.isConditionalExpression(value)) values = [value.whenTrue, value.whenFalse]
     else if (
       ts.isBinaryExpression(value) &&
@@ -103,7 +107,7 @@ const closedCallableResolver = (
         symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? resolveFlowSymbolAlias(checker, symbol)?.valueDeclaration : undefined
       const owner = alias ?? (shorthand ? symbol?.valueDeclaration : flow.targetOf(value)?.declaration)
       if (owner && ts.isParameter(owner)) {
-        values = authority.parameterValuesOf(owner)
+        values = authority.parameterValuesAt?.(owner, value) ?? authority.parameterValuesOf(owner)
         // No observed argument is not proof that this frame is unreachable.
         if (values?.length === 0 && !(ts.isFunctionLike(owner.parent) && authority.closedCallerSitesOf?.(owner.parent)?.length === 0))
           values = null
@@ -125,7 +129,11 @@ const closedCallableResolver = (
           values = writes.map((write) => write.value!)
       }
     }
-    return { seed: false, admitted: values !== null, dependencies: (values ?? []).map(original) }
+    return {
+      seed: false,
+      admitted: values !== null,
+      dependencies: (values ?? []).map((origin) => (ts.isFunctionDeclaration(origin) ? origin : original(origin)))
+    }
   })
   return (expression) => origins(original(expression)) !== 'refused'
 }

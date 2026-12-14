@@ -106,6 +106,8 @@ export interface StructuralTypeTable {
   readonly isOpen: (id: StructuralTypeId) => boolean
   /** Whether the shape at this id reaches an anchor a frame abandoned. See the implementation. */
   readonly citesAbandoned: (id: StructuralTypeId) => boolean
+  /** Whether a memoized layout can still be reused after a recursive walk abandoned an anchor. */
+  readonly reusable: (id: StructuralTypeId) => boolean
   /** The id the next reservation or new shape will get, as an ordinal: what `releaseCitingAbandonedSince` scopes a sweep by. */
   readonly watermark: () => number
   /**
@@ -138,6 +140,15 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
   // "completed twice" are different defects with different fixes, and one
   // message covering both sends the reader to the wrong one.
   const abandoned = new Map<StructuralTypeId, string>()
+  const watchedRecordFields = process.env['GEA_RECORD_LAYOUT_FIELDS_DEBUG']?.split(',')
+  const traceRecordLayout = (stage: string, id: StructuralTypeId, shape: StructuralShape): void => {
+    if (!watchedRecordFields || shape.kind !== 'object' || watchedRecordFields.length !== shape.members.length) return
+    if (!shape.members.every((member, index) => member.key.kind === 'string' && member.key.value === watchedRecordFields[index])) return
+    process.stderr.write(
+      `[RECORD-LAYOUT] ${stage} ${id} ${JSON.stringify(shape.members.map((member) => [member.key, member.type]))}\n` +
+        `${new Error().stack ?? ''}\n`
+    )
+  }
   // A monotonic counter, never `byKey.size`: `abandon` releases a key, and a
   // size-derived id would then hand the next shape an id already in use --
   // two unrelated types under one identity, which is not a wrong answer this
@@ -211,6 +222,7 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     byKey.set(key, id)
     idToKey.set(id, key)
     byId.set(id, shape)
+    if (watchedRecordFields) traceRecordLayout('intern', id, shape)
     return id
   }
 
@@ -238,6 +250,7 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     }
     const shape = canonicalShape(input)
     byId.set(id, shape)
+    if (watchedRecordFields) traceRecordLayout('complete', id, shape)
     // An anchor is reserved by DECLARATION and completed with CONTENT, and
     // until this line the content was never addressable: `intern` looks a
     // shape up by `structuralShapeKey`, `complete` only wrote `byId`, so the
@@ -337,6 +350,13 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
       forEachCitedId(shape, (cited) => pending.push(cited))
     }
     return false
+  }
+  const reuseChecks = new Map<StructuralTypeId, number>()
+  const reusable = (id: StructuralTypeId): boolean => {
+    if (abandoned.size === 0 || reuseChecks.get(id) === abandoned.size) return true
+    if (citesAbandoned(id)) return false
+    if (openAnchors.size === 0) reuseChecks.set(id, abandoned.size)
+    return true
   }
 
   const watermark = (): number => nextId
@@ -463,6 +483,7 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     complete,
     abandon,
     citesAbandoned,
+    reusable,
     watermark,
     releaseCitingAbandonedSince,
     releaseKey,

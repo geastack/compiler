@@ -9,6 +9,7 @@ import {
   datePrototypeMethods,
   dictionaryPrototypeMethods,
   declaredStringPrototypeMemberNames,
+  dynamicObjectPrototypeBooleanResults,
   errorPrototypeMethods,
   isDateCarrier,
   isNativeError,
@@ -83,7 +84,7 @@ export const nativePrototypeMethodOf = (carrier: Representation, member: string)
       : null
   if (carrier.kind === 'dictionary') return dictionaryPrototypeMethods.has(member) ? 'dictionary' : null
   if (isNativeCallableCarrier(carrier.kind)) return objectShapePrototypeMethods.has(member) ? 'callable-shape' : null
-  if (carrier.kind === 'dynamic') return member === 'hasOwnProperty' ? 'dynamic-object' : null
+  if (carrier.kind === 'dynamic') return dynamicObjectPrototypeBooleanResults.has(member) ? 'dynamic-object' : null
   if (carrier.kind === 'record')
     return !carrier.fields.some((field) => field.key === member) &&
       !carrier.accessors.some((accessor) => accessor.key === member) &&
@@ -142,6 +143,7 @@ export const prototypeEntryMayBeCallable = (representation: Representation): boo
 
 /** Only a native property domain that positively excludes a callable can license a noncallable sum arm. */
 export const prototypeArmHasNoCallableMember = (arm: Representation, member: string): boolean => {
+  if (arm.kind === 'undefined' || arm.kind === 'null' || arm.kind === 'void') return true
   if (objectPrototypeMemberNames.has(member)) return false
   if (arm.kind === 'string') return !declaredStringPrototypeMemberNames.has(member)
   if (arm.kind === 'symbol') return !symbolPrototypeCallableMembers.has(member)

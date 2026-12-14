@@ -4,17 +4,22 @@ import { resolve } from 'node:path'
 import ts from 'typescript'
 import { indexValueFlow } from './value-flow.js'
 import { wholeProgram } from '../reachability.js'
-import { exactClassAllocationOriginsOf, type ClassAllocationAuthority } from './member-call-forwarding.js'
+import {
+  exactClassAllocationOriginsOf,
+  ordinarySourceClassInstanceTestOf,
+  type ClassAllocationAuthority
+} from './member-call-forwarding.js'
 import { closedClassAllocationOriginsOf } from './callable-reach.js'
 import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from '../deferred-intrinsic-protocols.js'
 
-const inspect = (source: string) => {
-  const entry = resolve('test/fixtures/exact-class-allocation-origins.ts')
-  const host = ts.createCompilerHost({ target: ts.ScriptTarget.ES2022, types: [] })
+const inspect = (source: string, extension = 'ts') => {
+  const entry = resolve(`test/fixtures/exact-class-allocation-origins.${extension}`)
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, types: [], allowJs: extension === 'js' }
+  const host = ts.createCompilerHost(options)
   const original = host.getSourceFile.bind(host)
   host.getSourceFile = (name, version, ...rest) =>
     resolve(name) === resolve(entry) ? ts.createSourceFile(name, `export {};\n${source}`, version, true) : original(name, version, ...rest)
-  const program = ts.createProgram([entry], { target: ts.ScriptTarget.ES2022, types: [] }, host)
+  const program = ts.createProgram([entry], options, host)
   const checker = program.getTypeChecker()
   const file = program.getSourceFile(entry)!
   const flow = indexValueFlow(checker, [file], wholeProgram)
@@ -33,8 +38,8 @@ const authorityWith = (overrides: Partial<ClassAllocationAuthority>): ClassAlloc
   ...overrides
 })
 
-const classesOf = (source: string) => {
-  const { checker, flow, expression } = inspect(source)
+const classesOf = (source: string, extension?: string) => {
+  const { checker, flow, expression } = inspect(source, extension)
   const answer = closedClassAllocationOriginsOf(checker, flow, expression)
   return answer ? [...answer.classes].map((owner) => owner.name?.text).sort() : null
 }
@@ -66,6 +71,30 @@ test('class allocation cycles close only on their own allocation origins', () =>
   assert.equal(classesOf('class Item {} declare const external: unknown; probe(Math.random() ? new Item() : external as Item);'), null)
 })
 
+test('an explicitly marked empty constructor can ground a nominal origin', () => {
+  assert.deepEqual(classesOf('/** @class */\nfunction Empty() {}\nprobe(new Empty());', 'js'), ['Empty'])
+  assert.equal(classesOf('/** @class */\nfunction* Empty() {}\nprobe(new Empty());', 'js'), null)
+})
+
+test('an ordinary constructor function admits an instance test only with closed prototype uses', () => {
+  const source = '/** @class */\nfunction Empty() {}\nconst value = new Empty(); probe(value instanceof Empty);'
+  const proofOf = (text: string) => {
+    const { checker, flow, expression } = inspect(text, 'js')
+    assert.ok(ts.isBinaryExpression(expression))
+    return ordinarySourceClassInstanceTestOf(checker, flow, expression)
+  }
+  assert.equal(proofOf(source), true)
+  assert.equal(proofOf(source.replace('probe(', 'Empty.prototype = {}; probe(')), false)
+  assert.equal(proofOf(source.replace('probe(', 'Object.defineProperty(Empty, Symbol.hasInstance, { value: () => false }); probe(')), false)
+})
+
+test('assignment and sequence expressions expose the origin of the value they return', () => {
+  assert.deepEqual(classesOf('class Old {} class Current {} let saved: object = new Old(); probe((new Old(), saved = new Current()));'), [
+    'Current'
+  ])
+  assert.equal(classesOf('class Item {} declare const external: object; let saved: object = new Item(); probe(saved = external);'), null)
+})
+
 test('recursive factory completions share the same grounded component independent of declaration order', () => {
   const factories = ['function first() { return Math.random() ? new Item() : second() }', 'function second() { return first() }']
   for (const ordered of [factories, [...factories].reverse()]) {
@@ -77,6 +106,67 @@ test('recursive factory completions share the same grounded component independen
     ),
     null
   )
+})
+
+test('a returned closure collects callers from each immutable factory result', () => {
+  const source = `
+    class Item {}
+    class Other {}
+    function factory(enabled: boolean) {
+      return function (item: unknown) { if (enabled) probe(item); };
+    }
+    const first = factory(true), second = factory(false);
+    first(new Item());
+    second(new Other());
+  `
+  assert.deepEqual(classesOf(source), ['Item', 'Other'])
+  assert.equal(classesOf(source + 'export { first };'), null)
+  assert.equal(classesOf(source + 'declare function escape(value: unknown): void; escape(second);'), null)
+})
+
+test('an escaped bound callback retains the class origins of its bound argument prefix', () => {
+  const source = `
+    declare function schedule(callback: (value?: unknown) => void): void;
+    class Item {}
+    function visit(item?: unknown) { probe(item); }
+    visit(new Item());
+    schedule(visit.bind(null, new Item()));
+  `
+  const proofOf = (text: string) => {
+    const { checker, flow, expression } = inspect(text)
+    const ledger = createDeferredIntrinsicProtocolLedger()
+    attachDeferredIntrinsicProtocolLedger(flow, ledger)
+    return ledger.capture(() => closedClassAllocationOriginsOf(checker, flow, expression))
+  }
+  const proof = proofOf(source)
+  assert.deepEqual(
+    [...(proof.value?.classes ?? [])].map((owner) => owner.name?.text),
+    ['Item']
+  )
+  assert.ok(proof.requirements.some((requirement) => requirement.intrinsic === 'Function'))
+  assert.equal(proofOf(source.replace('bind(null, new Item())', 'bind(null)')).value, null)
+  assert.equal(
+    proofOf(source.replace('schedule(visit.bind', 'Object.defineProperty(visit, "bind", { value: () => visit }); schedule(visit.bind'))
+      .value,
+    null
+  )
+})
+
+test('a dominating parameter reassignment replaces the incoming class origin for that read', () => {
+  const source = `
+    class Old {}
+    class Current {}
+    function run(value: unknown, condition: boolean) {
+      if (condition) {
+        value = new Current();
+        probe(value);
+      }
+    }
+    run(new Old(), true);
+  `
+  assert.deepEqual(classesOf(source), ['Current'])
+  assert.deepEqual(classesOf(source.replace('value = new Current();', 'if (condition) value = new Current();')), ['Current', 'Old'])
+  assert.deepEqual(classesOf(source.replace('value = new Current();', 'value = new Current(); arguments;')), null)
 })
 
 test('allocation proofs do not reuse a different receiver authority answer', () => {

@@ -188,6 +188,22 @@ test('a settled census that types an untyped store receiver as a foreign diction
   assert.equal(built.readOf('dialect', { typeAt: () => null }), null)
 })
 
+test('computed writers on disjoint receivers and with disjoint member payloads preserve family absence', () => {
+  const fixtures = [
+    'function key(k) { return k; } ({})[key(globalThis.external)] = 1;',
+    '/** @type {Record<string, number>} */ const dictionary = {}; dictionary[globalThis.external] = 1;',
+    'const cache = { appearance: {} }; cache.appearance[globalThis.external] = 1;'
+  ]
+  for (const extra of fixtures) assert.deepEqual(program({ extra }).readOf('dialect'), ['null', 'string', 'undefined'])
+
+  // A computed write can also put a family instance in the receiver slot,
+  // or target a lacking instance itself. Both cases keep the complete query.
+  const overlappingPayload = 'const cache = { appearance: {} }; cache.appearance[globalThis.external] = new BasicMaterial({});'
+  const overlappingReceiver = 'function mutate(owner, key) { owner[key] = 1; } mutate(new BasicMaterial({}), globalThis.external);'
+  assert.equal(program({ extra: overlappingPayload }).readOf('dialect'), null)
+  assert.equal(program({ extra: overlappingReceiver }).readOf('dialect'), null)
+})
+
 test('reflective definitions and prototype replacement on a family receiver refuse', () => {
   const basic = 'const basic = new BasicMaterial( {} );'
   assert.equal(program({ extra: `${basic} Object.defineProperty( basic, 'dialect', { value: 3 } );` }).readOf('dialect'), null)

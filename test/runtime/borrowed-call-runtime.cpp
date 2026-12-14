@@ -11,7 +11,7 @@ struct Tracked {
 int borrowed(const Tracked& value) { return value.value; }
 int known(void*, Tracked value) { return borrowed(value); }
 int replaced(void*, Tracked value) { return value.value + 1; }
-int construct(void*) { return 0; }
+int construct(void*, const gea::Ref<gea::DynamicObject>&) { return 0; }
 
 template <typename Callable> void check(Callable& callable) {
   Tracked value(42);

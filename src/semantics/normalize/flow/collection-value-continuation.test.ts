@@ -6,9 +6,11 @@ import { indexValueFlow } from './value-flow.js'
 import { wholeProgram } from '../reachability.js'
 import { hasClosedValueUses } from './callable-reach.js'
 import { censusArgumentsObjects } from '../arguments-objects.js'
+import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from '../deferred-intrinsic-protocols.js'
+import { lexicalMapGetWriterSourcesOf } from './lexical-map-writers.js'
 import { collectionKeyArgumentIsInert, collectionStoredValuesOf, collectionValueContinuationsOf } from './collection-value-continuation.js'
 
-const inspect = (source: string, readText?: string) => {
+const inspect = (source: string, readText?: string, lexical = false) => {
   const entry = resolve('test/fixtures/collection-value-continuation.ts')
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022 }
   const host = ts.createCompilerHost(options)
@@ -19,6 +21,13 @@ const inspect = (source: string, readText?: string) => {
   const file = program.getSourceFile(entry)!
   const checker = program.getTypeChecker()
   const flow = indexValueFlow(checker, [file], wholeProgram)
+  if (lexical) {
+    const read = flow.calls.find((site) => site.call.getText(file) === readText)?.call
+    if (!read || !ts.isCallExpression(read)) return null
+    const ledger = createDeferredIntrinsicProtocolLedger()
+    attachDeferredIntrinsicProtocolLedger(flow, ledger)
+    return ledger.capture(() => lexicalMapGetWriterSourcesOf(checker, flow, read)).value?.map((node) => node.getText(file)) ?? null
+  }
   const args = censusArgumentsObjects(checker, [file])
   const closed = (plan: import('./native-collection-protocol.js').NativeCollectionProtocolPlan) =>
     hasClosedValueUses(
@@ -184,4 +193,41 @@ test('iteration, key extraction and an escaping map keep the key argument open',
     ),
     false
   )
+})
+
+test('a lexical Map lookup follows a returned collection through a rebound local and recursive formal', () => {
+  const sources = (extra = '', afterLookup = '') =>
+    inspect(
+      `function build(node) {
+        for (var map = new Map(); node !== null; node = node.sibling) {
+          if (node.key === null) map.set(node.index, node);
+          else map.set(node.key, node);
+        }
+        return map;
+      }
+      function lookup(map, key) {
+        if (key === 0) return lookup(map, 1);
+        map = map.get(key) || null;
+        ${afterLookup}
+        return map;
+      }
+      function run(node) {
+        let table = 0;
+        for (table = build(node); unknownCondition();) {
+          lookup(table, 0);
+          table.delete(0);
+        }
+        table.forEach(value => void value);
+        ${extra}
+      }
+      run(null);`,
+      'map.get(key)',
+      true
+    )
+
+  assert.deepEqual(sources('', 'external(map);'), ['node', 'node'])
+  assert.equal(sources('external(table);'), null)
+  assert.equal(sources('table.forEach(function (value, key, map) { external(map); });'), null)
+  assert.equal(sources('external(table.set(1, {}));'), null)
+  assert.equal(sources('table.get = external;'), null)
 })

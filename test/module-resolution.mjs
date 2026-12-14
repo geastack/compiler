@@ -242,6 +242,31 @@ const programIn = (files, extra = {}) =>
     sourceOverlay: virtual(files).overlay,
     ...extra
   })
+
+test('a module graph routes CommonJS requires to the bundler-selected implementation', () => {
+  const entry = path('main.cjs')
+  const specifier = 'sample'
+  const imported = path('sample-import.mjs')
+  const required = path('sample-require.cjs')
+  const result = programIn(
+    {
+      'main.cjs': "exports.value = require('sample').value",
+      'sample-import.mjs': 'export const value = 1',
+      'sample-require.cjs': 'exports.value = 2'
+    },
+    {
+      rootFileNames: [entry],
+      options: { ...options, allowJs: true },
+      moduleResolution: new Map([[entry, new Map([[specifier, imported]])]]),
+      requireModuleResolution: new Map([[entry, new Map([[specifier, required]])]])
+    }
+  )
+  assert.equal(result.runtimeModuleTargetOf(specifier, entry, 'import'), imported)
+  assert.equal(result.runtimeModuleTargetOf(specifier, entry, 'require'), required)
+  assert.ok(result.program.getSourceFile(required))
+  assert.equal(result.program.getSourceFile(imported), undefined)
+})
+
 const pathMappedSourceFixture = resolve(compiler, 'test/fixtures/path-mapped-source-module')
 
 test('an exact tsconfig source path wins over only its competing ambient module declaration', () => {

@@ -1762,6 +1762,10 @@ export const arrayFromCopyTypeAt = (
   if (!listsElements) return null
   const element = checker.getIndexTypeOfType(sourceType, ts.IndexKind.Number)
   if (!element || isUnusableEvidence(element)) return null
+  return arrayTypeWithElement(checker, element)
+}
+
+export const arrayTypeWithElement = (checker: ts.TypeChecker, element: ts.Type): ts.Type | null => {
   const constructing = checker as unknown as { createArrayType?: (element: ts.Type) => ts.Type }
   return typeof constructing.createArrayType === 'function' ? constructing.createArrayType(element) : null
 }
@@ -1837,7 +1841,7 @@ export const memberTypeOf = (
  * `!x`, an `if`/loop/`?:` condition, and either operand of a `&&`/`||` that is
  * itself in such a position (`a && x && f()` reads `a && x` only as a test).
  */
-const isTruthinessOnlyPosition = (node: ts.Expression): boolean => {
+export const isTruthinessOnlyPosition = (node: ts.Expression): boolean => {
   let outer: ts.Node = node
   while (
     ts.isParenthesizedExpression(outer.parent) ||
@@ -2213,6 +2217,14 @@ export const isStandardGlobalValue = (checker: ts.TypeChecker, expression: ts.Ex
   return actual !== undefined && expected !== undefined && actual === expected
 }
 
+export const standardIntrinsicNamespaceOf = (checker: ts.TypeChecker, expression: ts.Expression): 'Reflect' | 'Math' | 'JSON' | null => {
+  if (!ts.isIdentifier(expression)) return null
+  const name = expression.text
+  return (name === 'Reflect' || name === 'Math' || name === 'JSON') && isStandardGlobalValue(checker, expression, name) ? name : null
+}
+
+type CapturedStaticMember = (expression: ts.Expression) => ts.PropertyAccessExpression | null
+
 /**
  * The target type of an authenticated `Object.assign` call with at least one source.
  *
@@ -2228,8 +2240,23 @@ export const isStandardGlobalValue = (checker: ts.TypeChecker, expression: ts.Ex
  * A primitive target is excluded because Object.assign first boxes it, and
  * this backend does not implement wrapper-object carriers.
  */
-export const objectAssignTargetType = (checker: ts.TypeChecker, node: ts.Node): ts.Type | null => {
-  if (!isGlobalObjectAssign(checker, node) || node.arguments.length < 2) return null
+export const objectAssignTargetType = (
+  checker: ts.TypeChecker,
+  node: ts.Node,
+  capturedStaticMemberAt?: CapturedStaticMember
+): ts.Type | null => {
+  if (!ts.isCallExpression(node) || node.arguments.length < 2) return null
+  const direct: boolean = isGlobalObjectAssign(checker, node)
+  if (!direct) {
+    if (ts.isCallChain(node) || !ts.isIdentifier(unwrapErasedExpression(node.expression))) return null
+    const captured = capturedStaticMemberAt?.(node.expression)
+    if (
+      !captured ||
+      captured.name.text !== 'assign' ||
+      !isGlobalObjectConstructor(checker, captured.expression, checker.getTypeAtLocation(captured.expression))
+    )
+      return null
+  }
   const target = node.arguments[0]
   if (!target) return null
   const fresh = ts.isObjectLiteralExpression(target) ? objectAssignFreshTargetType(checker, target) : null
@@ -2250,24 +2277,33 @@ export const objectAssignTargetType = (checker: ts.TypeChecker, node: ts.Node): 
  * and the value handed back out of it cannot become two carriers of one
  * object. An annotated cell keeps its annotation: that is a stated conversion.
  */
-export const objectAssignCellTargetType = (checker: ts.TypeChecker, declaration: ts.Node | undefined): ts.Type | null => {
+export const objectAssignCellTargetType = (
+  checker: ts.TypeChecker,
+  declaration: ts.Node | undefined,
+  capturedStaticMemberAt?: CapturedStaticMember
+): ts.Type | null => {
   if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.type || !declaration.initializer) return null
   const list = declaration.parent
   if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Const) === 0) return null
   let initializer = declaration.initializer
   while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression
-  return objectAssignTargetType(checker, initializer)
+  return objectAssignTargetType(checker, initializer, capturedStaticMemberAt)
 }
 
 /**
  * The object an authenticated `Object.assign` returns, read at the call or at
  * the `const` cell holding its result (`objectAssignCellTargetType`).
  */
-export const objectAssignedValueTypeOf = (checker: ts.TypeChecker, node: ts.Node): ts.Type | null => {
+export const objectAssignedValueTypeOf = (
+  checker: ts.TypeChecker,
+  node: ts.Node,
+  capturedStaticMemberAt?: CapturedStaticMember
+): ts.Type | null => {
   let unwrapped = node
   while (ts.isParenthesizedExpression(unwrapped)) unwrapped = unwrapped.expression
-  if (ts.isIdentifier(unwrapped)) return objectAssignCellTargetType(checker, checker.getSymbolAtLocation(unwrapped)?.valueDeclaration)
-  return objectAssignTargetType(checker, unwrapped)
+  if (ts.isIdentifier(unwrapped))
+    return objectAssignCellTargetType(checker, checker.getSymbolAtLocation(unwrapped)?.valueDeclaration, capturedStaticMemberAt)
+  return objectAssignTargetType(checker, unwrapped, capturedStaticMemberAt)
 }
 
 /**
@@ -2941,11 +2977,46 @@ const isEvaluatedEmptyObjectLiteralType = (checker: ts.TypeChecker, type: ts.Typ
   checker.getIndexInfosOfType(type).length === 0 &&
   type.getCallSignatures().length === 0
 
+const hasIncompatibleArrayCarrier = (checker: ts.TypeChecker, other: ts.Type, candidate: ts.Type): boolean => {
+  const anyOrUnknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown
+  if (checker.isArrayType(other) && checker.isArrayType(candidate)) {
+    const otherElem = checker.getIndexTypeOfType(other, ts.IndexKind.Number)
+    const candElem = checker.getIndexTypeOfType(candidate, ts.IndexKind.Number)
+    if (!otherElem || !candElem || otherElem === candElem || (otherElem.flags & ts.TypeFlags.Never) !== 0) return false
+    if (!checker.isTypeAssignableTo(candElem, otherElem)) return true
+    if (((otherElem.flags & anyOrUnknown) !== 0) !== ((candElem.flags & anyOrUnknown) !== 0)) return true
+    if ((otherElem.flags & ts.TypeFlags.Object) !== 0 && (candElem.flags & ts.TypeFlags.Object) !== 0) {
+      // Looking up a symbol key by display name escapes its leading underscores
+      // again. Compare the actual keys, including the tuple iterator.
+      const otherProperties = new Map(checker.getPropertiesOfType(otherElem).map((prop) => [prop.escapedName, prop]))
+      for (const prop of checker.getPropertiesOfType(candElem)) {
+        const otherProp = otherProperties.get(prop.escapedName)
+        if (!otherProp) return true
+        const candPropType = checker.getTypeOfSymbol(prop)
+        const otherPropType = checker.getTypeOfSymbol(otherProp)
+        if (((otherPropType.flags & anyOrUnknown) !== 0) !== ((candPropType.flags & anyOrUnknown) !== 0)) return true
+      }
+    }
+    return false
+  }
+  if ((other.flags & ts.TypeFlags.Object) !== 0 && (candidate.flags & ts.TypeFlags.Object) !== 0) {
+    for (const prop of checker.getPropertiesOfType(candidate)) {
+      const candPropType = checker.getTypeOfSymbol(prop)
+      if (!checker.isArrayType(candPropType)) continue
+      const otherProp = checker.getPropertyOfType(other, prop.getName())
+      if (!otherProp) continue
+      if (hasIncompatibleArrayCarrier(checker, checker.getTypeOfSymbol(otherProp), candPropType)) return true
+    }
+  }
+  return false
+}
+
 export const widestOf = (checker: ts.TypeChecker, types: readonly ts.Type[]): ts.Type | null => {
   const agree = (other: ts.Type, candidate: ts.Type): boolean => {
     const candidateArity = soleCallArity(candidate)
     const otherArity = soleCallArity(other)
     if (candidateArity !== null && otherArity !== null && candidateArity !== otherArity) return false
+    if (hasIncompatibleArrayCarrier(checker, other, candidate)) return false
     // Two DIFFERENT classes' constructor objects never agree, however alike
     // their shapes: `class {}` beside `class X {}` is structurally assignable
     // both ways to the checker, but this compiler's `constructor-family`
@@ -3044,6 +3115,8 @@ const binaryExpressionType = (
   read: (operand: ts.Expression) => ts.Type | null
 ): ts.Type | null => {
   const op = node.operatorToken.kind
+  // A successful PutValue completes with the assigned RHS.
+  if (op === ts.SyntaxKind.EqualsToken) return read(node.right)
   if (op === ts.SyntaxKind.PlusToken || op === ts.SyntaxKind.PlusEqualsToken) {
     const left = read(node.left)
     const right = read(node.right)
@@ -3665,6 +3738,16 @@ export const disjointUnionTypeOf = (checker: ts.TypeChecker, types: readonly ts.
   )
   if (!members) return null
   return checkerUnionOf(checker, members)
+}
+
+/** Preserve distinct object alternatives already allocated in a closed indexed layout. */
+export const indexedStorageUnionOf = (checker: ts.TypeChecker, types: readonly ts.Type[]): ts.Type | null => {
+  const flattened = types.flatMap((type) => (type.isUnion() ? type.types : [type]))
+  if (flattened.some(carriesNoEvidence)) return null
+  const members = [...new Set(flattened.map((type) => widenLiteralForm(checker, type)))]
+  if (members.filter((type) => (type.flags & ts.TypeFlags.Object) !== 0).length < 2) return null
+  const constructing = checker as unknown as { getUnionType?: (types: readonly ts.Type[]) => ts.Type }
+  return constructing.getUnionType?.(members) ?? null
 }
 
 // -----------------------------------------------------------------------

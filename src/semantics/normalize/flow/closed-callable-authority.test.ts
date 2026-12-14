@@ -92,6 +92,10 @@ const frame = (
     assert.ok(ts.isVariableDeclaration(global.sourceGlobalBinding!))
     assert.equal(global.sourceGlobalBinding!.name!.getText(file), 'held')
     assert.equal(global.location, global.sourceGlobalBinding)
+  }
+  // A provisional frame cannot be used until its prototype receipts
+  // have been checked against the source writes.
+  if (values !== null && (sealGlobalBinding || source.includes('take.call'))) {
     const identities = createIdentityTable(program, checker)
     const taint = censusGlobalHostMutations(checker, identities, [file], censusUnresolvableNames(checker, [file]), new Set(), flow)
     const failed = failedIntrinsicProtocolRequirements(
@@ -145,13 +149,20 @@ test('a stated script lexical realm closes bindings while retaining object and p
 test('a closed script realm includes writes and callers from every script', () => {
   const entry = resolve('test/fixtures/script-scope-entry.ts')
   const sibling = resolve('test/fixtures/script-scope-sibling.ts')
-  for (const opaque of [false, true]) {
+  for (const origin of ['local', 'opaque', 'escaped']) {
     const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, types: [] }
     const host = ts.createCompilerHost(options)
     const read = host.getSourceFile.bind(host)
     const sources = new Map([
       [entry, 'class Owner { value = 0; take(second) { this.value = second } } let held = new Owner(); held.take(1);'],
-      [sibling, opaque ? 'declare function outside(): any; held = outside(); held.take(2);' : 'held = new Owner(); held.take(2);']
+      [
+        sibling,
+        origin === 'escaped'
+          ? 'declare function outside(v: unknown): any; held = outside(held); held.take(2);'
+          : origin === 'opaque'
+            ? 'declare function outside(): any; held = outside(); held.take(2);'
+            : 'held = new Owner(); held.take(2);'
+      ]
     ])
     host.getSourceFile = (name, version, ...rest) => {
       const text = sources.get(resolve(name))
@@ -171,7 +182,14 @@ test('a closed script realm includes writes and callers from every script', () =
       () => undefined
     )
     const values = authority.parameterValuesOf(take.parameters[0]!)
-    assert.deepEqual(values?.map((value) => value.getText()).sort() ?? null, opaque ? null : ['1', '2'])
+    // An unknown replacement leaves this dispatch open, but only
+    // publishing the original instance adds unknown callers of Owner.take.
+    const last = files[1]!.statements.at(-1)!
+    assert.ok(ts.isExpressionStatement(last) && ts.isCallExpression(last.expression))
+    const targets = sourceValueSessionOf(checker, flow).invocationTargetsOf(last.expression)
+    if (origin === 'local') assert.ok(targets?.length === 1 && targets[0] === take)
+    else assert.ok(targets === null)
+    assert.deepEqual(values?.map((value) => value.getText()).sort() ?? null, origin === 'escaped' ? null : ['1', '2'])
   }
 })
 

@@ -12,6 +12,7 @@ import {
   type NativeObjectDataSlotInput
 } from './native-object-data-slots.js'
 import { nativeObjectDataSlotSchemasOf } from '../semantics/native-object-data-slots.js'
+import { operationsExcludedBySealedGuards } from '../semantics/model/graph.js'
 
 const entry = resolve('test/runtime/typed-shared-view-preserves-primitive-sidecar-aliases.runtime.ts')
 const compileSource = (source = readFileSync(entry, 'utf8')) =>
@@ -30,6 +31,368 @@ const inputOf = (result: CompilationResult): NativeObjectDataSlotInput => ({
   graph: result.graph,
   deriver: result.representations.deriver,
   conversions: result.conversionCensus
+})
+
+test('a sealed absent member comparison retains the null receiver throw and refuses accessor substitutes', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  for (const [setup, argument, absent] of [
+    ['', '{}', true],
+    ['', '{ get extra() { console.log(17); return void 0; } }', false],
+    ['Object.defineProperty(Object.prototype, "extra", { get() { console.log(18); return void 0; } });', '{}', false]
+  ] as const) {
+    const result = compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+        export {};
+        ${setup}
+        function hasMissing(receiver) { return receiver.extra == null; }
+        console.log(hasMissing(${argument}));
+        try { hasMissing(null); } catch { console.log("null receiver"); }
+      `
+        ]
+      ])
+    })
+    const exact = [...result.graph.operations.values()].filter(
+      (operation) => operation.family === 'property' && operation.exactLiteralMemberAbsent === true
+    )
+    assert.equal(exact.length, absent ? 1 : 0)
+    if (!absent) continue
+    assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+    assert.ok(
+      operationsOf(result).some(
+        (operation) =>
+          operation.kind === 'compute' && operation.form === 'require-object-coercible' && operation.lineage?.includes(exact[0]!.id)
+      )
+    )
+  }
+})
+
+test('a nested absent member observed against undefined still checks the receiver', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const check = (contents: string, mutation = '', direct = false) =>
+    compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+      export {};
+      ${mutation}
+      function install(target, element) {
+        ${
+          direct
+            ? `if (typeof element === 'object' && element !== null && void 0 === element.props.ref) console.log('no ref');`
+            : `element = element.props.ref;
+        target.ref = void 0 !== element ? element : null;`
+        }
+      }
+      const target = { ref: null };
+      install(target, { props: ${contents} });
+      try { install(target, { props: null }); } catch { console.log('null props'); }
+    `
+        ]
+      ])
+    })
+  const absence = (result: CompilationResult) =>
+    [...result.graph.operations.values()].find(
+      (operation) => operation.family === 'property' && operation.exactLiteralMemberAbsent === true
+    )
+  const absent = check('Object.assign({}, { label: "ordinary" })')
+  const proof = absence(absent)
+  assert.ok(proof)
+  assert.ok(
+    operationsOf(absent).some(
+      (operation) => operation.kind === 'compute' && operation.form === 'require-object-coercible' && operation.lineage?.includes(proof.id)
+    )
+  )
+  assert.equal(absence(check('{ ref: "present" }')), undefined)
+  assert.equal(absence(check('{}', 'Object.defineProperty(Object.prototype, "ref", {get() { return "inherited"; }});')), undefined)
+  const direct = check('Object.assign({}, { label: "ordinary" })', '', true)
+  const directProof = absence(direct)
+  assert.ok(directProof)
+  assert.ok(
+    operationsOf(direct).some(
+      (operation) =>
+        operation.kind === 'compute' && operation.form === 'require-object-coercible' && operation.lineage?.includes(directProof.id)
+    )
+  )
+  assert.equal(absence(check('{ ref: () => 1 }', '', true)), undefined)
+  assert.equal(absence(check('{}', 'Object.defineProperty(Object.prototype, "ref", {get() { return "inherited"; }});', true)), undefined)
+})
+
+test('typeof a missing ordinary member stays undefined without hiding a live thenable', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const check = (child: string) =>
+    compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+      export {};
+      function observe(child) {
+        if (typeof child.then === 'function') console.log('thenable');
+      }
+      observe(${child});
+      try { observe(null); } catch { console.log('null child'); }
+    `
+        ]
+      ])
+    })
+  const absence = (result: CompilationResult) =>
+    [...result.graph.operations.values()].find((one) => one.family === 'property' && one.exactLiteralMemberAbsent)
+  const missing = check('Object.assign({}, { label: "ordinary" })')
+  const proof = absence(missing)
+  assert.ok(proof)
+  assert.ok(
+    operationsOf(missing).some(
+      (operation) => operation.kind === 'compute' && operation.form === 'require-object-coercible' && operation.lineage?.includes(proof.id)
+    )
+  )
+  assert.equal(absence(check('{ then: () => 1 }')), undefined)
+  const getter = check('{ get then() { console.log("read effect"); return () => 1; } }')
+  assert.equal(absence(getter), undefined)
+  assert.match(getter.source ?? '', /read effect/)
+})
+
+test('a guarded own-key copy stores its exact native callable alongside fixed fields', () => {
+  const file = resolve('test/runtime/js-field-seeded-null-holds-every-later-write.runtime.js')
+  const result = compile({
+    rootFileNames: [file],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    javaScriptSources: true,
+    statedModuleSet: true,
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        file,
+        `// @ts-nocheck
+          export {};
+          function clicked() { return 1; }
+          function copy(config) {
+            var key, props = {}, identifier = null;
+            if (config !== null)
+              for (key in (config.key !== undefined && (identifier = '' + config.key), config))
+                config.hasOwnProperty(key) && key !== 'key' && (props[key] = config[key]);
+            props.children = 'nested';
+            return { identifier, props };
+          }
+          const element = copy({ onClick: clicked });
+          if (!element.props) throw Error('missing props');`
+      ]
+    ])
+  })
+  assert.ok(result.source, JSON.stringify(result.refusals))
+  const copied = operationsOf(result).find((operation) => operation.kind === 'set' && operation.provenKeyTexts?.includes('onClick'))
+  assert.ok(copied?.kind === 'set')
+  assert.equal(copied.nativeObjectDataSlot?.storage.kind, 'function-value-dispatch')
+})
+
+test('a guarded own-key copy keeps distinct native writers for callable and string keys', () => {
+  const file = resolve('test/runtime/js-field-seeded-null-holds-every-later-write.runtime.js')
+  const check = (key = 'key', installDefaults = false) =>
+    compile({
+      rootFileNames: [file],
+      projectFileName: resolve('test/runtime/tsconfig.json'),
+      javaScriptSources: true,
+      statedModuleSet: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+      export {};
+      function clicked() { return 1; }
+      function copy(type, config) {
+        var key, props = {}, identifier = null;
+        if (config !== null)
+          for (key in (config.key !== undefined && (identifier = '' + config.key), config))
+            config.hasOwnProperty(key) && key !== 'key' && (props[key] = config[${key}]);
+        props.children = 'nested';
+        if (type && type.defaultProps)
+          for (key in type.defaultProps)
+            if (props[key] === undefined) props[key] = type.defaultProps[key];
+        return { identifier, props };
+      }
+      ${installDefaults ? "clicked.defaultProps = { className: 'default' };" : ''}
+      const first = copy('button', { key: 'one', onClick: clicked, className: 'button' });
+      const second = copy(clicked, { key: 'two', className: 'group', 'aria-live': 'polite' });
+      if (!first.props || !second.props) throw Error('missing props');
+    `
+        ]
+      ])
+    })
+  const closed = check()
+  assert.ok(closed.source, JSON.stringify(closed.refusals))
+  const copied = operationsOf(closed).find((operation) => operation.kind === 'set' && operation.nativeObjectDataSlot?.writesByKey)
+  assert.ok(copied?.kind === 'set')
+  assert.deepEqual(
+    copied.nativeObjectDataSlot?.writesByKey?.map(({ key, storage }) => [key, storage.kind]),
+    [
+      ['key', 'string'],
+      ['onClick', 'function-value-dispatch'],
+      ['className', 'string'],
+      ['aria-live', 'string']
+    ]
+  )
+  const donor = operationsOf(closed).find((operation) => operation.kind === 'get' && operation.nativeFieldViewRead?.keyDomain)
+  assert.ok(donor?.kind === 'get')
+  assert.equal(donor.nativeFieldViewRead?.originalAbsent, true)
+  assert.deepEqual(donor.nativeFieldViewRead?.sources.map(({ source }) => source.kind).sort(), [
+    'function-value-dispatch',
+    'string',
+    'undefined'
+  ])
+  const changedKey = check('(key = "onClick")')
+  assert.ok(operationsOf(changedKey).every((operation) => operation.kind !== 'set' || !operation.nativeObjectDataSlot?.writesByKey))
+  const hasDefaultsWriterExcluded = (result: CompilationResult) => {
+    const excluded = operationsExcludedBySealedGuards(result.graph)
+    return [...result.graph.operations.values()].some(
+      (operation) =>
+        operation.family === 'property' && operation.internalMethod === 'set' && operation.keyIsComputed && excluded.has(operation.id)
+    )
+  }
+  assert.equal(hasDefaultsWriterExcluded(closed), true)
+  assert.equal(hasDefaultsWriterExcluded(check('key', true)), false)
+})
+
+test('a property store observes the parameter entry value before a later rebind', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const run = (origin: string, before: string, conditional = true) =>
+    compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+        export {};
+        function createUpdate() { return { payload: null, next: null }; }
+        function consume(update) { return { next: update }; }
+        const updater = { replace: function(payload) {
+          const update = createUpdate();
+          ${before}
+          update.payload = payload;
+          ${conditional ? 'if (Math.random() > 0)' : ''} payload = consume(update);
+          return payload;
+        } };
+        function accept(instance) { return updater.replace(instance.state); }
+        const root = Math.random() > 0.1 ? ${origin} : null;
+        try { console.log(accept(root).next.payload === undefined); } catch { console.log('caught'); }
+      `
+        ]
+      ])
+    })
+  const reads = (result: CompilationResult) =>
+    [...result.graph.operations.values()].filter(
+      (operation) => operation.family === 'binding' && operation.exactNullishRead === 'undefined'
+    )
+  // A straight-line rebind is split into its own local by the source
+  // transform. A conditional rebind keeps both values in one parameter.
+  const split = run('{ render: true }', '', false)
+  assert.ok(split.source, JSON.stringify(split.refusals))
+  assert.equal(reads(split).length, 0)
+  const result = run('{ render: true }', '')
+  assert.equal(reads(result).length, 1)
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.equal(reads(run('{ render: true, state: 42 }', '')).length, 0)
+  assert.equal(reads(run('{ render: true }', 'payload = 42;')).length, 0)
+})
+
+test('a bitwise parameter read projects the reaching Number from its shared storage', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const run = (origin: string) =>
+    compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          file,
+          `// @ts-nocheck
+        export {};
+        function mask(value) {
+          const result = 1 & value;
+          value = { code: 4 };
+          console.log(value.code);
+          return result;
+        }
+        console.log(mask(Math.random() > 0.5 ? 2 : ${origin}));
+      `
+        ]
+      ])
+    })
+  const exact = run('3')
+  assert.ok(exact.certificate, JSON.stringify(exact.refusals))
+  const representation = (result: CompilationResult) => {
+    const operation = operationsOf(result).find((operation) => operation.kind === 'compute' && operation.operator === '&')
+    return operation?.kind === 'compute' ? operation.operands[1]?.representation : null
+  }
+  assert.deepEqual(representation(exact), { kind: 'scalar', domain: 'number' })
+  assert.notDeepEqual(representation(run('{ code: 9 }')), { kind: 'scalar', domain: 'number' })
+})
+
+test('a Number recurrence projects its local before computing and storing a bitmask', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const result = compile({
+    rootFileNames: [file],
+    projectFileName: null,
+    javaScriptSources: true,
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        file,
+        `// @ts-nocheck
+      export {};
+      function combine(queue, incoming, rounds) {
+        var scratch = queue.last;
+        if (scratch !== null) console.log(scratch.id);
+        if (incoming !== null) scratch = incoming;
+        if (scratch !== null) console.log(scratch.id);
+        scratch = 0;
+        let index = 0;
+        do {
+          if (index >= rounds) break;
+          scratch |= 1 << index;
+          index++;
+        } while (true);
+        let flags = 0;
+        flags |= scratch;
+        return flags;
+      }
+      console.log(combine({last: Math.random() > 0.5 ? null : {id: 5}}, {id: 7}, Math.random() > 0.5 ? 2 : 3));
+    `
+      ]
+    ])
+  })
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  const masks = operationsOf(result).filter((operation) => operation.kind === 'compute' && operation.operator === '|')
+  assert.equal(masks.length, 2)
+  for (const mask of masks) {
+    assert.ok(mask.kind === 'compute')
+    assert.deepEqual(
+      mask.operands.map((value) => value.representation),
+      [
+        { kind: 'scalar', domain: 'number' },
+        { kind: 'scalar', domain: 'number' }
+      ]
+    )
+  }
 })
 
 test('standard zero-argument Object calls lower their native fresh result as an allocation', () => {
@@ -111,6 +474,54 @@ test('an optional native extension owner retains the nullish lookup path indepen
   )
   assert.match(result.source!, /Cannot access a nullish native view/)
   assert.doesNotMatch(result.source!, /gea::Value::object\(\)/)
+})
+
+test('a tagged native receiver dispatches one numeric slot across fixed and extension originals', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const result = compile({
+    rootFileNames: [file],
+    projectFileName: null,
+    javaScriptSources: true,
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        file,
+        `
+      // @ts-nocheck
+      export {};
+      function makeLeft() { return { element: 1 }; }
+      function makeRight() { return { retryLane: 0, dehydrated: 1 }; }
+      function rootFor(left) { return left ? makeLeft() : makeRight(); }
+      function wrap(input) { return { memoizedState: input }; }
+      function bump(owner, lane) {
+        owner = owner.memoizedState;
+        if (null !== owner && null !== owner.dehydrated) {
+          const previous = owner.retryLane;
+          owner.retryLane = 0 !== previous && previous < lane ? previous : lane;
+          console.log(previous);
+        }
+      }
+      for (let index = 0; index < 2; ++index) {
+        const root = rootFor(index === 0);
+        bump(wrap(root), 2);
+        const copy = Object.assign({}, root);
+        console.log(copy.retryLane);
+      }
+    `
+      ]
+    ])
+  })
+  assert.notEqual(result.source, null, JSON.stringify(result.refusals))
+  const slots = operationsOf(result).flatMap((op) =>
+    (op.kind === 'get' || op.kind === 'set') && op.nativeObjectDataSlot?.dispatch ? [{ kind: op.kind, slot: op.nativeObjectDataSlot }] : []
+  )
+  assert.deepEqual(slots.map(({ kind }) => kind).sort(), ['get', 'set'])
+  for (const { slot } of slots) {
+    assert.deepEqual(slot.dispatch?.map(({ fixed }) => fixed).sort(), [false, true])
+    assert.deepEqual(slot.storage, { kind: 'scalar', domain: 'number' })
+  }
+  assert.match(result.source!, /nativeObjectDataGet/)
+  assert.match(result.source!, /nativeObjectDataSet/)
 })
 
 test('typed alias keys use canonical native fixed slots or exact native extension receipts', () => {

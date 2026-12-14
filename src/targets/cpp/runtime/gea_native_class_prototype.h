@@ -28,7 +28,8 @@ Ref<NativeClassMethodState> nativeClassPrototypeLookupStart(const Ref<NativeClas
 // declaring prototype's original function is used only before that prototype
 // object has been materialized; materialization installs its original slot.
 template <typename Owner, typename Callable, typename Read>
-Callable nativeClassPrototypeMethod(const Ref<NativeClassMethodState>& state, Callable original, Read read) {
+Callable nativeClassPrototypeMethod(
+    const Ref<NativeClassMethodState>& state, Callable original, Read read, bool originalInstalled = true) {
   auto* current = state.get();
   while (current) {
     if (current->prototypeObject) {
@@ -37,7 +38,10 @@ Callable nativeClassPrototypeMethod(const Ref<NativeClassMethodState>& state, Ca
       if (current->declaration == &nativeClassMethodDeclaration<Owner>)
         detail::refusePayloadMismatch("deleted native prototype method has no representable callable");
     }
-    if (current->declaration == &nativeClassMethodDeclaration<Owner>) return original;
+    if (current->declaration == &nativeClassMethodDeclaration<Owner>) {
+      if (originalInstalled) return original;
+      detail::refusePayloadMismatch("native prototype method read before its deferred installation");
+    }
     current = current->parent.get();
   }
   detail::refusePayloadMismatch("native prototype method has no declaring class evaluation");

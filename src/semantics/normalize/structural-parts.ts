@@ -28,6 +28,8 @@ import { inferredArrayElementAt, inferredCollectionTypeArgumentsAt } from './str
 import type { IdentityTable } from './identities.js'
 import { withAbsences, type SloppyAbsenceCensus } from './sloppy-absence.js'
 
+const watchedSignatureResult = process.env['GEA_DEBUG_SIGNATURE_RESULT']
+
 /**
  * The member signatures of a union's composite call signature (TypeScript's
  * internal `compositeKind`/`compositeSignatures`), or none. Read by presence,
@@ -159,6 +161,7 @@ export interface StructuralPartsInput {
    * without the bag census is a second authority over the same storage.
    */
   readonly bags?: ObjectBagCensus
+  readonly closedRecordValueAt?: (node: ts.Node) => StructuralTypeId | null
   /**
    * The absences a class field's writers store beyond its erased checker type
    * in a build without `strictNullChecks` -- `sloppy-absence.ts`. Asked here
@@ -170,11 +173,15 @@ export interface StructuralPartsInput {
   /** A member slot a suppressed type error stores a foreign value into, widened by it -- `suppressed-write-arms.ts`. */
   readonly foreignArmsOfMember?: (symbol: ts.Symbol, type: StructuralTypeId) => StructuralTypeId
   readonly mutableFieldStorageTypeOf?: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
+  readonly inferredLocalInitializerTypeAt?: (expression: ts.Expression) => StructuralTypeId | null
+  readonly initializedRecordValueTypeAt?: (read: ts.Identifier) => StructuralTypeId | null
+  readonly recordFamilyInitializersOf?: (member: ts.Symbol) => readonly ts.Identifier[]
 }
 
 export interface StructuralParts {
+  readonly parameterOf: (parameter: ts.Symbol) => SignatureParameter
   readonly signatureOf: (signature: ts.Signature, resultOverride?: ts.Type) => SignatureShape
-  readonly memberOf: (symbol: ts.Symbol, location: ts.Node | null) => StructuralMember | null
+  readonly memberOf: (symbol: ts.Symbol, location: ts.Node | null, originalDataMember?: ts.Symbol) => StructuralMember | null
   readonly indexesOf: (type: ts.Type) => readonly StructuralIndexShape[]
   readonly tupleElementsOf: (type: ts.TupleTypeReference) => readonly TupleElement[]
 }
@@ -345,10 +352,16 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // in its body too (`isOverloadOmissibleParameter`), so the type both ends
     // share admits it, exactly as `required?: boolean` would state.
     const omissible = isParameter && isOverloadOmissibleParameter(declaration)
+    // A closed untyped JavaScript call can omit a formal even when the
+    // checker does not classify it as optional. Use the parameter census's
+    // settled caller evidence for both the physical slot and the body type.
+    const inferredOmission = isParameter && parameters.omissionWritesUndefinedAt?.(declaration) === true
     const stated = bound ?? typeOfSymbolAt(parameter, declaration ?? parameter.valueDeclaration)
     const declared = omissible ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated
     const flags = {
-      optional: isParameter ? (checker.isOptionalParameter(declaration) || omissible) && declaration.initializer === undefined : false,
+      optional: isParameter
+        ? (checker.isOptionalParameter(declaration) || omissible || inferredOmission) && declaration.initializer === undefined
+        : false,
       rest: forceRest || (isParameter ? declaration.dotDotDotToken !== undefined : false),
       hasInitializer: isParameter ? declaration.initializer !== undefined : false
     }
@@ -416,10 +429,14 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // (`impliedPatternArrayElementAt`) answers it for the body's own binding
     // (`structural.ts`'s `typeAt`) and for this slot, so the two agree.
     const impliedElement = isParameter ? impliedPatternArrayElementAt(checker, parameters, declaration) : null
-    const overridden = isParameter
-      ? (input.parameterOverrideAt?.(declaration) ?? (table ? bagShapeTypeAt(table, typeOf, bags, declaration) : null))
-      : null
-    const type = overridden
+    // A closure-style JSDoc signature can have an unnamed synthetic
+    // parameter. It describes the ABI, but supplies no named source
+    // binding to refine from caller or storage evidence.
+    const overridden =
+      isParameter && declaration.name
+        ? (input.parameterOverrideAt?.(declaration) ?? (table ? bagShapeTypeAt(table, typeOf, bags, declaration) : null))
+        : null
+    const base = overridden
       ? overridden
       : impliedElement
         ? internArray(typeOf(impliedElement))
@@ -430,8 +447,18 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
                 // through is that map (`collection-bindings.ts`'s parameter
                 // publication), exactly as the body's own cell reads it.
                 (arm) =>
-                  (table && declaration ? inferredCollectionTypeArgumentsAt(collections, table, typeOf, bags, arm, declaration) : null) ??
-                  typeOf(arm)
+                  (table && declaration
+                    ? inferredCollectionTypeArgumentsAt(
+                        collections,
+                        table,
+                        typeOf,
+                        bags,
+                        arm,
+                        declaration,
+                        input.closedRecordValueAt,
+                        (value) => checker.getTypeAtLocation(value)
+                      )
+                    : null) ?? typeOf(arm)
               )
             )
           : censusRestElement !== null
@@ -446,7 +473,16 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // The slot widens the SAME type the body binds -- the census's answer when
     // it has one, the checker's otherwise -- for the reason stated on the
     // `parameters` field above: one census, both ends, one answer.
-    return { type, slot: parameterSlotTypeOf(input.internUnion, typeOf(checker.getUndefinedType()), flags, type), ...flags }
+    const undefinedType = typeOf(checker.getUndefinedType())
+    const withOmission = inferredOmission ? input.internUnion([base, undefinedType]) : base
+    // A plain parameter is initialized directly into its mutable cell. In
+    // non-strict-null programs the body's carrier includes absence observed
+    // by the cell census even when the checker erased it from the signature.
+    const type =
+      isParameter && !flags.hasInitializer && table && input.sloppyAbsence
+        ? withAbsences(table, withOmission, input.sloppyAbsence.absencesAt(declaration))
+        : withOmission
+    return { type, slot: parameterSlotTypeOf(input.internUnion, undefinedType, flags, type), ...flags }
   }
 
   /**
@@ -571,6 +607,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     const censusUnionArms = resultOverride === undefined && declaration !== undefined ? parameters.unionArmsAt(declaration) : null
     const bagResult =
       resultOverride === undefined && declaration !== undefined && table != null ? bagReturnTypeOf(table, typeOf, bags, declaration) : null
+    let refusedArrayReturn = false
     const collectionResult = (() => {
       if (resultOverride !== undefined || !declaration || !table) return null
       const expressions: ts.Expression[] = []
@@ -597,15 +634,39 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
         if (body) visit(body)
       }
       if (expressions.length === 0) return null
+      if (
+        censusResult &&
+        !declaration.type &&
+        !ts.getJSDocReturnType(declaration) &&
+        !ts.getJSDocType(declaration) &&
+        (checkerResult.flags & ts.TypeFlags.Any) !== 0 &&
+        (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0
+      ) {
+        const present = checker.getNonNullableType(censusResult)
+        const element = checker.isArrayType(present) ? checker.getIndexTypeOfType(present, ts.IndexKind.Number) : undefined
+        if (element && (element.flags & ts.TypeFlags.Never) !== 0) {
+          const readsRefusedArray = (value: ts.Expression): boolean => {
+            while (ts.isParenthesizedExpression(value)) value = value.expression
+            return ts.isConditionalExpression(value)
+              ? readsRefusedArray(value.whenTrue) || readsRefusedArray(value.whenFalse)
+              : collections.arrayRefusalForRead(value) !== null
+          }
+          refusedArrayReturn = expressions.some(readsRefusedArray)
+        }
+      }
       let agreed: StructuralTypeId | null = null
       for (const expression of expressions) {
+        const expressionType = checker.getTypeAtLocation(expression)
+        const own = (expressionType.flags & ts.TypeFlags.Any) !== 0 && censusResult ? censusResult : expressionType
         const inferred = inferredCollectionTypeArgumentsAt(
           collections,
           table,
           typeOf,
           bags,
-          checker.getTypeAtLocation(expression),
-          expression
+          own,
+          expression,
+          input.closedRecordValueAt,
+          (value) => checker.getTypeAtLocation(value)
         )
         if (inferred === null || (agreed !== null && inferred !== agreed)) return null
         agreed = inferred
@@ -688,6 +749,53 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
             }))
       if (parameter && type !== undefined) parameterShapes[phantomIndex] = { ...parameter, type, slot: type, argumentsFrame: 'actual' }
     }
+    const structuralResult = resultOverride === undefined && declaration ? input.resultOverrideAt?.(declaration) : null
+    // The inferred [] floor can nominate array recovery above. When the
+    // collection census has open writers and no result proof recovered their
+    // storage, that floor cannot establish an undefined-only mutable ABI.
+    const result =
+      structuralResult ??
+      (neverOverrideResult ? typeOf(neverOverrideResult) : null) ??
+      (declaredMemberResult ? typeOf(declaredMemberResult) : null) ??
+      (contextualSlotResult ? typeOf(contextualSlotResult) : null) ??
+      bagResult ??
+      collectionResult ??
+      (refusedArrayReturn ? table?.intern({ kind: 'unresolved', reason: 'array-return-storage-unresolved' }) : null) ??
+      (censusUnionArms ? input.internUnion(censusUnionArms.map(typeOf)) : typeOf(resultOverride ?? censusResult ?? checkerResult))
+    if (
+      watchedSignatureResult &&
+      declaration &&
+      ts.isFunctionDeclaration(declaration) &&
+      declaration.name?.text === watchedSignatureResult
+    ) {
+      const describe = (id: StructuralTypeId, depth: number): unknown => {
+        if (!table || !table.reusable(id) || table.isOpen(id)) return { id }
+        const shape = table.get(id).shape
+        if (depth > 0 && shape.kind === 'union') return { id, union: shape.members.map((arm) => describe(arm, depth - 1)) }
+        if (depth > 0 && shape.kind === 'array') return { id, element: describe(shape.element, depth - 1) }
+        return { id, kind: shape.kind === 'primitive' ? shape.primitive : shape.kind }
+      }
+      const file = declaration.getSourceFile()
+      const line = file.getLineAndCharacterOfPosition(declaration.getStart(file)).line + 1
+      const spell = (type: ts.Type | null | undefined): string | null => (type ? checker.typeToString(type) : null)
+      console.error(
+        `[SIGNATURE-RESULT] ${file.fileName}:${line} ${watchedSignatureResult}`,
+        JSON.stringify({
+          result: describe(result, 3),
+          structuralResult,
+          bagResult,
+          collectionResult,
+          refusedArrayReturn,
+          explicitOverride: spell(resultOverride),
+          censusResult: spell(censusResult),
+          checkerResult: spell(checkerResult),
+          neverOverride: spell(neverOverrideResult),
+          declaredMemberResult: spell(declaredMemberResult),
+          contextualSlotResult: spell(contextualSlotResult),
+          censusUnionArms: censusUnionArms?.map((arm) => checker.typeToString(arm))
+        })
+      )
+    }
     return {
       parameters: parameterShapes,
       minimumArity: minimumArityOf(signature),
@@ -695,14 +803,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       // out of the parameter list is what stops it becoming a physical argument.
       thisParameter: receiverType,
       ...(written === null && receiverType !== null ? { implicitReceiver: true as const } : {}),
-      result:
-        (resultOverride === undefined && declaration ? input.resultOverrideAt?.(declaration) : null) ??
-        (neverOverrideResult ? typeOf(neverOverrideResult) : null) ??
-        (declaredMemberResult ? typeOf(declaredMemberResult) : null) ??
-        (contextualSlotResult ? typeOf(contextualSlotResult) : null) ??
-        bagResult ??
-        collectionResult ??
-        (censusUnionArms ? input.internUnion(censusUnionArms.map(typeOf)) : typeOf(resultOverride ?? censusResult ?? checkerResult))
+      result
     }
   }
 
@@ -753,7 +854,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     if ((ts.isAsExpression(holder) || ts.isTypeAssertionExpression(holder)) && ts.isConstTypeReference(holder.type)) return type
     return checker.getBaseTypeOfLiteralType(type)
   }
-  const memberOf = (symbol: ts.Symbol, location: ts.Node | null): StructuralMember | null => {
+  const memberOf = (symbol: ts.Symbol, location: ts.Node | null, originalDataMember?: ts.Symbol): StructuralMember | null => {
     if (memberDebug === symbol.name) process.stderr.write(`\n[MEMBER-ENTER] ${symbol.name}\n`)
     const key = keyOfSymbol(symbol)
     if (!key) return null
@@ -881,7 +982,11 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // (`structural-array-element.ts`) for why the checker's answer needs a
     // second opinion here at all.
     const inferredCollection =
-      table && declaration ? inferredCollectionTypeArgumentsAt(collections, table, typeOf, bags, declared, declaration) : null
+      table && declaration
+        ? inferredCollectionTypeArgumentsAt(collections, table, typeOf, bags, declared, declaration, input.closedRecordValueAt, (value) =>
+            checker.getTypeAtLocation(value)
+          )
+        : null
     const arrayElement = censusNode
       ? inferredArrayElementAt(checker, collections, (node) => checker.getTypeAtLocation(node), censusNode)
       : null
@@ -922,9 +1027,40 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // `exactOptionalPropertyTypes`, and every one whose payload cannot
     // absorb an absence -- so this adds a state only where one was missing.
     const stated = widenedMutableBooleanLiteral(checker, declaration, physical ?? declared)
+    const literal =
+      declaration && ts.isPropertyAssignment(declaration) && ts.isObjectLiteralExpression(declaration.parent) ? declaration.parent : null
+    const contextual = literal && checker.getContextualType(literal)
+    const inferredLiteralMember =
+      literal &&
+      declaration &&
+      ts.isPropertyAssignment(declaration) &&
+      (literal.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      (!contextual || (contextual.flags & ts.TypeFlags.Any) !== 0) &&
+      ts.getJSDocType(declaration) === undefined
+        ? declaration
+        : null
+    const inferredFromWrite = inferredLiteralMember ? input.inferredLocalInitializerTypeAt?.(inferredLiteralMember.initializer) : null
     const statedMemberType =
-      inferredBag ?? arraySlot ?? inferredCollection ?? typeOf(optional ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated)
-    const storage = input.mutableFieldStorageTypeOf?.(symbol, statedMemberType) ?? statedMemberType
+      inferredBag ??
+      arraySlot ??
+      inferredCollection ??
+      (inferredFromWrite && optional ? input.internUnion([inferredFromWrite, typeOf(checker.getUndefinedType())]) : inferredFromWrite) ??
+      typeOf(optional ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated)
+    const lifetimeStorage = input.mutableFieldStorageTypeOf?.(originalDataMember ?? symbol, statedMemberType) ?? statedMemberType
+    const initializer = inferredLiteralMember?.initializer
+    const initialStorage = initializer && ts.isIdentifier(initializer) ? input.initializedRecordValueTypeAt?.(initializer) : null
+    const siblingStorage = inferredLiteralMember
+      ? input.recordFamilyInitializersOf?.(symbol).flatMap((read) => {
+          const type = input.initializedRecordValueTypeAt?.(read)
+          return type ? [type] : []
+        })
+      : undefined
+    // The local's completed read supplies the actual allocation reference
+    // installed by this literal. Keep the separately attributed writes that
+    // can subsequently change the same slot.
+    const ownStorage =
+      initialStorage && initialStorage !== lifetimeStorage ? input.internUnion([lifetimeStorage, initialStorage]) : lifetimeStorage
+    const storage = siblingStorage?.length ? input.internUnion([ownStorage, ...siblingStorage]) : ownStorage
     const memberType = input.foreignArmsOfMember ? input.foreignArmsOfMember(symbol, storage) : storage
     return {
       key,
@@ -975,7 +1111,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
    * the type of the value the member holds.
    */
 
-  return { signatureOf, memberOf, indexesOf, tupleElementsOf }
+  return { parameterOf, signatureOf, memberOf, indexesOf, tupleElementsOf }
 }
 
 // A callable (a method's own function type) can end up the OUTER frame of a

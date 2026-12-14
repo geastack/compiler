@@ -8,7 +8,12 @@ import type { SemanticGraph } from '../../semantics/model/graph.js'
 import { operandOf } from '../../semantics/model/operands.js'
 import type { SemanticOperation } from '../../semantics/model/operations.js'
 import { directCallMemberUsersOf } from './function-source.js'
-import { callableBuiltinResolution, callableMutationFactsOf, callableOriginsOf } from '../../semantics/callable-origins.js'
+import {
+  callableBuiltinResolution,
+  callableMutationFactsOf,
+  callableOriginsOf,
+  ordinaryDirectBindMatches
+} from '../../semantics/callable-origins.js'
 
 /**
  * The receiver-side vocabulary of the `property-access` capability family:
@@ -289,8 +294,10 @@ export const callableBuiltinResolutionAt = (
   const receiver = operandOf(operation, 'receiver')
   if (receiver?.source.kind !== 'result') return null
   const origins = callableOriginsOf(graph)
+  const functionId = origins.get(receiver.source.result) ?? null
+  if (member === 'bind' && ordinaryDirectBindMatches(operation, functionId)) return 'builtin'
   const facts = callableMutationFactsOf(graph, plan, origins)
-  return callableBuiltinResolution(facts, origins.get(receiver.source.result) ?? null, member)
+  return callableBuiltinResolution(facts, functionId, member)
 }
 
 export const callableBuiltinRecipeKey = (

@@ -2,10 +2,18 @@ import ts from '#typescript'
 import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
 import { isGlobalObjectConstructor, isStandardGlobalValue, literalMemberNameOf } from '../derived-expression-type.js'
 import { isAssignmentPattern } from '../assignment-patterns.js'
-import { createPropertyKeyDomains, everyWriteReachable } from '../property-key-domain.js'
+import { isStrictContext } from '../producers/shared.js'
+import {
+  createPropertyKeyDomains,
+  everyWriteReachable,
+  hasClosedActivationScope,
+  privateDirectArgumentSourcesOf,
+  privateDirectCallSitesOf,
+  variableInitializationPrecedesRead
+} from '../property-key-domain.js'
 import { isClassSpelledSourceClass, type SourceClass, type ValueFlowIndex, type ValueWrite } from './model.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from '../deferred-intrinsic-protocols.js'
-import { invocationValueUsesOf } from './invocation-facts.js'
+import { invocationValueUsesOf, type InvocationValueUses, type SourceInvocationFact } from './invocation-facts.js'
 import { collectionStoredValuesOf, collectionValueContinuationsOf } from './collection-value-continuation.js'
 import { arrayIterationKeys, computedKeySetOf, type ComputedKeySetAuthority } from './computed-key-set.js'
 import { classConstructorKeepsInstanceOf } from './member-call-forwarding.js'
@@ -14,9 +22,20 @@ import type { HeldAnswer, OriginAuthority } from './origin-authority.js'
 import { originAuthorityIdentity } from './origin-authority.js'
 import { isVacuousOrigin, seededOriginSolver, type SeededOriginNode, type SeededOriginVerdict } from './seeded-origins.js'
 import { sourceClassKeyReadPlanOf } from './source-class-data.js'
-import { isModuleExportedDeclaration, isTypePositionReference, resolveFlowSymbolAlias } from './targets.js'
-import { valueLeavesOf } from './value-provenance.js'
+import { isModuleExportedDeclaration, isTypePositionReference, resolveFlowSymbolAlias, runtimeParametersOf } from './targets.js'
+import {
+  denseOwnElementRead,
+  functionLocalBindingWritesAreComplete,
+  localBindingOverwriteBefore,
+  mayExposeBinding,
+  sourceBindingValuesOf,
+  valueLeavesOf
+} from './value-provenance.js'
 import { enterHypothesisGuard, exitHypothesisGuard, noteHypothesis } from './proof-hypotheses.js'
+import { sourceCallableObjectOf } from './source-callable-own-data.js'
+import { sourceNumberCompletion } from './number-completion.js'
+import { namedCallbackArgumentSourcesOf, pairedCallbackArgumentTargetsOf } from './source-executing-parameter-values.js'
+import { stockArrayPushApplySyntax, stockLiteralStringSplitOf } from '../stock-array-operation.js'
 
 /**
  * Every value ever stored into a native array, for a consumer that reads one
@@ -59,6 +78,16 @@ import { enterHypothesisGuard, exitHypothesisGuard, noteHypothesis } from './pro
 /** A parameter is a cell whose writes are its arguments over closed callers (`parameterValuesOf`). */
 type ArrayCell = ts.VariableDeclaration | ts.PropertyDeclaration | ts.ParameterDeclaration
 
+const isArrayElementMethod = (name: string): boolean => name === 'pop' || name === 'shift' || name === 'at'
+
+/** Syntax which can read an element if the storage inventory admits the receiver. */
+export const isArrayElementReadCandidate = (value: ts.Expression): boolean => {
+  if (ts.isElementAccessExpression(value)) return true
+  if (!ts.isCallExpression(value)) return false
+  const member = unwrapErasedExpression(value.expression)
+  return ts.isPropertyAccessExpression(member) && isArrayElementMethod(member.name.text)
+}
+
 /**
  * A public data field, as one cell across the class family that declares it.
  *
@@ -78,8 +107,21 @@ type Cell = ArrayCell | FieldCell
 type OriginKey = ts.Node | FieldCell
 const isFieldCell = (key: OriginKey): key is FieldCell => !('kind' in key)
 
-interface ArrayInventory {
+export interface ArrayStorageFamily {
   readonly values: readonly ts.Expression[]
+  readonly elementReads: ReadonlySet<ts.ElementAccessExpression | ts.CallExpression>
+  readonly allocations: readonly ts.Expression[]
+  readonly intrinsicAllocations: ReadonlySet<ts.Expression>
+  readonly onlyParameterCells: boolean
+  readonly onlyUnstatedParameterCells: boolean
+  readonly parameters: readonly ts.ParameterDeclaration[]
+  readonly unchangedCallbackRelays: ReadonlyMap<ts.ParameterDeclaration, ReadonlySet<'null' | 'undefined'>>
+  readonly hasLengthWrite: boolean
+}
+
+interface ArrayInventory extends ArrayStorageFamily {
+  readonly hasIndexWriteOrDelete: boolean
+  readonly lengthReads: ReadonlySet<ts.PropertyAccessExpression>
   /** Intrinsic protocols assumed intact while enumerating; each query re-asks every one. */
   readonly plans: ReadonlySet<NativeCollectionProtocolPlan>
   /** Index keys the checker cannot type as numbers; the caller's authority must discharge each. */
@@ -270,12 +312,25 @@ interface FieldState {
   syntax?: ProgramSyntax
   reflective?: { readonly calls: readonly ReflectiveCall[]; readonly escaped: ts.Node | null }
   keys?: ReturnType<typeof createPropertyKeyDomains>
+  readonly numericKeys: WeakMap<ts.Expression, readonly IntrinsicProtocolRequirement[]>
+  readonly literalReceiverBindings: WeakMap<ts.VariableDeclaration, readonly IntrinsicProtocolRequirement[]>
 }
 /** Field identity, family and inventory read only the flow index and declared types: one answer per (flow, field declaration). */
 const fieldStates = new WeakMap<ValueFlowIndex, FieldState>()
 const fieldStateOf = (flow: ValueFlowIndex): FieldState => {
   let state = fieldStates.get(flow)
-  if (!state) fieldStates.set(flow, (state = { cells: new Map(), roots: new Map(), families: new Map(), recorded: new Map() }))
+  if (!state)
+    fieldStates.set(
+      flow,
+      (state = {
+        cells: new Map(),
+        roots: new Map(),
+        families: new Map(),
+        recorded: new Map(),
+        numericKeys: new WeakMap(),
+        literalReceiverBindings: new WeakMap()
+      })
+    )
   return state
 }
 
@@ -822,6 +877,91 @@ const KEYED_EDGES: ReadonlySet<ValueWrite['edge']> = new Set([
 /** Named stores whose value is the whole new content of the slot (or, for `||=`, one of its two contents). */
 const FIELD_ORIGIN_EDGES: ReadonlySet<ValueWrite['edge']> = new Set(['property-assignment', 'logical-assignment', 'index-assignment'])
 
+/** A bounded Number proof for computed keys, before opening any receiver families. */
+export const lexicalNumberKeyCannotName = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  expression: ts.Expression,
+  name: string
+): boolean => {
+  if (String(Number(name)) === name) return false
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  const cache = fieldStateOf(flow).numericKeys
+  const key = unwrapErasedExpression(expression)
+  const known = cache.get(key)
+  if (known) return known.length === 0 || ledger?.include(known) === true
+  const prove = (): boolean => {
+    let remaining = 24
+    return sourceNumberCompletion(
+      key,
+      (read) => {
+        if (--remaining < 0 || !ts.isIdentifier(read)) return null
+        const declaration = flow.targetOf(read)?.declaration
+        return declaration &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer &&
+          ts.findAncestor(declaration, ts.isFunctionLike) === ts.findAncestor(read, ts.isFunctionLike) &&
+          functionLocalBindingWritesAreComplete(flow, declaration) &&
+          variableInitializationPrecedesRead(checker, flow, declaration, read)
+          ? sourceBindingValuesOf(checker, flow, declaration, undefined, read)
+          : null
+      },
+      noAdditionalNumericOperators,
+      noAdditionalNumericOperators,
+      () => false,
+      (read) => {
+        if (--remaining < 0 || !ts.isPropertyAccessExpression(read) || read.name.text !== 'length') return false
+        const receiver = unwrapErasedExpression(read.expression)
+        if (ts.isArrayLiteralExpression(receiver)) return true
+        if (!ts.isIdentifier(receiver)) return false
+        const formal = flow.targetOf(receiver)?.declaration
+        if (!formal || !ts.isParameter(formal)) return false
+        const actuals = privateDirectArgumentSourcesOf(checker, flow, formal, receiver)
+        // An Array's own length is nonconfigurable and every completed
+        // length write leaves a Number. No member lookup receipt is needed.
+        return !!actuals?.length && actuals.every((actual) => ts.isArrayLiteralExpression(unwrapErasedExpression(actual)))
+      }
+    )
+  }
+  const proof = ledger ? captureAnswer(ledger, prove) : { value: prove(), requirements: [] }
+  if (!proof.value) return false
+  cache.set(key, proof.requirements)
+  return proof.requirements.length === 0 || ledger?.include(proof.requirements) === true
+}
+
+const noAdditionalNumericOperators: ReadonlySet<ts.SyntaxKind> = new Set()
+
+/** Exact literal identity cannot also be a class-family instance. The
+ * binding can be read before initialization only by failing the access. */
+export const receiverIsSeparateLiteral = (checker: ts.TypeChecker, flow: ValueFlowIndex, receiver: ts.Expression): boolean => {
+  const expression = unwrapErasedExpression(receiver)
+  const literal = (value: ts.Expression): boolean => ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)
+  if (literal(expression)) return true
+  if (!ts.isIdentifier(expression)) return false
+  const binding = flow.targetOf(expression)?.declaration
+  if (
+    !binding ||
+    !ts.isVariableDeclaration(binding) ||
+    binding.getSourceFile() !== expression.getSourceFile() ||
+    !binding.initializer ||
+    !literal(unwrapErasedExpression(binding.initializer)) ||
+    !hasClosedActivationScope(flow, expression.getSourceFile())
+  )
+    return false
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  const cache = fieldStateOf(flow).literalReceiverBindings
+  const known = cache.get(binding)
+  if (known) return known.length === 0 || ledger?.include(known) === true
+  const prove = (): boolean => {
+    const sources = sourceBindingValuesOf(checker, flow, binding)
+    return sources?.length === 1 && sources[0] === binding.initializer
+  }
+  const proof = ledger ? captureAnswer(ledger, prove) : { value: prove(), requirements: [] }
+  if (!proof.value) return false
+  cache.set(binding, proof.requirements)
+  return proof.requirements.length === 0 || ledger?.include(proof.requirements) === true
+}
+
 /**
  * The origins and aliasing mentions of a family's field, or `null` when some
  * store or read cannot be accounted for.
@@ -851,19 +991,23 @@ const computeFieldFacts = (
   const keyRequirements: KeyRequirement[] = []
   const typedHolding = (expression: ts.Expression): Holding => holdingOfType(checker, family, checker.getTypeAtLocation(expression))
   const activeHoldings = new Set<ts.Expression>()
+  const freshNonFamily = (expression: ts.Expression): boolean =>
+    ts.isObjectLiteralExpression(expression) ||
+    ts.isArrayLiteralExpression(expression) ||
+    ts.isFunctionExpression(expression) ||
+    ts.isArrowFunction(expression) ||
+    ts.isClassExpression(expression) ||
+    ts.isRegularExpressionLiteral(expression)
+  const receiverCannotHoldFamily = (receiver: ts.Expression): boolean =>
+    typedHolding(receiver) === 'no' ||
+    freshNonFamily(unwrapErasedExpression(receiver)) ||
+    receiverIsSeparateLiteral(checker, flow, receiver)
+
   /** One value `valueLeavesOf` reached: its syntax, its constructor, or another field's own origins sharpen its type. */
   const leafHolding = (leaf: ts.Expression): Holding => {
     const typed = typedHolding(leaf)
     if (typed === 'no') return typed
-    if (
-      ts.isObjectLiteralExpression(leaf) ||
-      ts.isArrayLiteralExpression(leaf) ||
-      ts.isFunctionExpression(leaf) ||
-      ts.isArrowFunction(leaf) ||
-      ts.isClassExpression(leaf) ||
-      ts.isRegularExpressionLiteral(leaf)
-    )
-      return 'no'
+    if (freshNonFamily(leaf)) return 'no'
     if (ts.isNewExpression(leaf)) {
       const constructed = checker.getTypeAtLocation(leaf)
       const owner = sourceClassOf(constructed)
@@ -925,9 +1069,30 @@ const computeFieldFacts = (
     keys = createPropertyKeyDomains(checker, flow, everyWriteReachable)
     state.keys = keys
   }
-  const keyMayName = (expression: ts.Expression | undefined): boolean => {
+  const watchedKey = process.env.GEA_DEBUG_ARRAY_FIELD_COMPUTED_KEY
+  const keyMayName = (expression: ts.Expression | undefined, receiver?: ts.Expression): boolean => {
     if (expression === undefined || ts.isSpreadElement(expression)) return true
-    if (numericType(checker, expression) || !keys.mayName(keys.of(expression), cell.key)) return false
+    if (!keys.mayName(keys.of(expression), cell.key)) return false
+    if (lexicalNumberKeyCannotName(checker, flow, expression, cell.key)) return false
+    // The full key query can require every caller of a key formal. A type
+    // or exact lexical allocation already disjoint from the family can
+    // rule out this access before that query. Keep deep receiver origin
+    // resolution in its original fallback position when neither suffices.
+    if (receiver && receiverCannotHoldFamily(receiver)) return false
+    if (watchedKey !== undefined && ts.isIdentifier(expression) && expression.text === watchedKey) {
+      console.error(
+        `[ARRAY-FIELD-COMPUTED-KEY] ${cell.root.name?.text ?? '(anonymous)'}.${cell.key}: ${receiver?.getText() ?? '<no receiver>'}[${expression.text}]`
+      )
+      const previousLimit = Error.stackTraceLimit
+      try {
+        Error.stackTraceLimit = Math.max(previousLimit, 40)
+        for (const frame of new Error().stack?.split('\n').slice(2, 40) ?? []) {
+          console.error(`[ARRAY-FIELD-COMPUTED-KEY] ${frame.trim()}`)
+        }
+      } finally {
+        Error.stackTraceLimit = previousLimit
+      }
+    }
     // An options-bag `setValues`: `this[ key ] = newValue` for `key` of
     // `for ( const key in values )`, a key set the program's own literals close.
     const requirements = keyRequirements
@@ -991,7 +1156,7 @@ const computeFieldFacts = (
       if (holdingOfValue(receiver) !== 'no') return refuse('keyed-store-unattributed', write.site)
       continue
     }
-    if (keyMayName(access.argumentExpression) && holdingOfValue(receiver) !== 'no') return refuse('keyed-store', write.site)
+    if (keyMayName(access.argumentExpression, receiver) && holdingOfValue(receiver) !== 'no') return refuse('keyed-store', write.site)
   }
 
   const syntax = programSyntaxOf(checker, flow)
@@ -1008,12 +1173,13 @@ const computeFieldFacts = (
   /** `key` is a computed key's expression; an absent one may spell anything. */
   const mention = (node: ts.Node, computed: boolean, key?: ts.Expression): boolean => {
     if (!visitedByFlow(checker, flow, node)) return true
-    if (computed && !keyMayName(key)) return true
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      if (holdingOfValue(node.expression) !== 'no') mentions.push(node)
+      if ((!computed || keyMayName(key, node.expression)) && holdingOfValue(node.expression) !== 'no') mentions.push(node)
       return true
     }
-    if (patternHolding(node) === 'no') return true
+    const typedPattern = ts.isBindingElement(node) ? patternHolding(node) : undefined
+    if (typedPattern === 'no' || (computed && !keyMayName(key))) return true
+    if ((typedPattern ?? patternHolding(node)) === 'no') return true
     refuse('destructuring-read', node)
     return false
   }
@@ -1088,15 +1254,172 @@ const VACUOUS: SeededOriginNode<OriginKey> = { seed: false, admitted: true, depe
 const SEED: SeededOriginNode<OriginKey> = { seed: true, admitted: true, dependencies: [] }
 const through = (dependencies: readonly OriginKey[]): SeededOriginNode<OriginKey> => ({ seed: false, admitted: true, dependencies })
 
+/** A push with values or a push access this inventory would refuse to follow. */
+const hasNonemptyPushUse = (flow: ValueFlowIndex, binding: ts.ParameterDeclaration | ts.VariableDeclaration): boolean =>
+  flow.referencesToDeclaration(binding).some((reference) => {
+    const access = reference.parent
+    if (!ts.isPropertyAccessExpression(access) || access.expression !== reference || access.name.text !== 'push') return false
+    const callee = outermostErasureOf(access)
+    const call = callee.parent
+    return !ts.isCallExpression(call) || call.expression !== callee || call.arguments.length > 0
+  })
+
+/** A simple assignment returns the same array it stores. Inspect each
+ * receiving binding before a shared binding pulls in unrelated writers. */
+const assignedArrayHasNonemptyPush = (flow: ValueFlowIndex, entry: ts.Expression): boolean => {
+  let value = outermostErasureOf(entry)
+  for (;;) {
+    const store = value.parent
+    if (!ts.isBinaryExpression(store) || store.right !== value || store.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false
+    const target = unwrapErasedExpression(store.left)
+    const binding = ts.isIdentifier(target) ? flow.targetOf(target)?.declaration : undefined
+    if (binding && (ts.isVariableDeclaration(binding) || ts.isParameter(binding)) && hasNonemptyPushUse(flow, binding)) return true
+    value = outermostErasureOf(store)
+  }
+}
+
+/** A stored array immediately read into an unchanged local and pushed to
+ * cannot prove empty. Check that continuation before inventorying every
+ * receiver and writer of the field across the program. */
+const storedFieldHasLocalNonemptyPush = (flow: ValueFlowIndex, store: ts.BinaryExpression): boolean => {
+  const target = unwrapErasedExpression(store.left)
+  if (!ts.isPropertyAccessExpression(target) || ts.isPropertyAccessChain(target) || target.expression.kind !== ts.SyntaxKind.ThisKeyword)
+    return false
+  let tail = outermostErasureOf(store)
+  for (;;) {
+    const enclosing = tail.parent
+    if (
+      !ts.isBinaryExpression(enclosing) ||
+      enclosing.right !== tail ||
+      (enclosing.operatorToken.kind !== ts.SyntaxKind.CommaToken && enclosing.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken)
+    )
+      break
+    tail = outermostErasureOf(enclosing)
+  }
+  const statement = tail.parent
+  if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent)) return false
+  const block = statement.parent
+  const next = block.statements[block.statements.indexOf(statement) + 1]
+  const alias = next && ts.isVariableStatement(next) ? next.declarationList.declarations[0] : undefined
+  const read = alias?.initializer && unwrapErasedExpression(alias.initializer)
+  const owner = flow.receiverOwnerOf(target.expression)
+  if (
+    !alias ||
+    !ts.isIdentifier(alias.name) ||
+    !owner ||
+    !read ||
+    !ts.isPropertyAccessExpression(read) ||
+    ts.isPropertyAccessChain(read) ||
+    read.name.text !== target.name.text ||
+    read.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+    flow.receiverOwnerOf(read.expression) !== owner ||
+    flow.writesToDeclaration(alias).some((write) => write.slot === 'whole' && write.site !== alias)
+  )
+    return false
+  return hasNonemptyPushUse(flow, alias)
+}
+
+const unchangedRelayParameter = (flow: ValueFlowIndex, parameter: ts.ParameterDeclaration): boolean =>
+  parameter.dotDotDotToken === undefined &&
+  parameter.initializer === undefined &&
+  flow.writesToDeclaration(parameter).every((write) => write.slot !== 'whole' || write.edge === 'call-argument')
+
+/** One actual payload and its callback belong to one invocation frame.
+ * Calls through a reused formal can otherwise mix unrelated payloads
+ * reaching different callback bodies before the array family is even known. */
+const forwardedCallbackDestinationOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  frame: readonly InvocationValueUses[],
+  entry: InvocationValueUses,
+  use: ts.Expression
+): ts.ParameterDeclaration | null => {
+  if (
+    !entry.parameter ||
+    entry.activation !== 'always' ||
+    entry.elementUses.length !== 0 ||
+    !unchangedRelayParameter(flow, entry.parameter) ||
+    ts.findAncestor(use, ts.isFunctionLike) !== entry.parameter.parent
+  )
+    return null
+  const operand = outermostErasureOf(use)
+  const call = operand.parent
+  if (!ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isIdentifier(call.expression) || call.arguments.some(ts.isSpreadElement))
+    return null
+  const position = call.arguments.findIndex((argument) => argument === operand)
+  if (position < 0) return null
+  const formal = flow.targetOf(call.expression)?.declaration
+  if (!formal || !ts.isParameter(formal) || formal.parent !== entry.parameter.parent || !unchangedRelayParameter(flow, formal)) return null
+  const supplied = frame.find((candidate) => candidate.parameter === formal && candidate.argumentPosition !== null)
+  const target = supplied && supplied.activation === 'always' ? sourceCallableObjectOf(checker, flow, supplied.value) : null
+  const destination = target && runtimeParametersOf(target)[position]
+  return destination && ts.isIdentifier(destination.name) && unchangedRelayParameter(flow, destination) ? destination : null
+}
+
+const forwardedCallbackParametersOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  fact: SourceInvocationFact,
+  source: ts.Expression
+): readonly ts.ParameterDeclaration[] | null => {
+  const found = new Set<ts.ParameterDeclaration>()
+  for (const frame of fact.frames) {
+    // A mapped arguments object or direct eval can change an otherwise
+    // unwritten formal before the callback invocation.
+    if (frame.forwarding.kind !== 'values' || !isStrictContext(frame.body, flow.buildIsStrict) || mayExposeBinding(frame.body)) return null
+    const entries = frame.forwarding.entries
+    const incoming = entries.filter((entry) => entry.value === source)
+    if (incoming.length === 0) return null
+    for (const entry of incoming) {
+      if (!entry.parameter || entry.activation !== 'always' || entry.elementUses.length > 0) return null
+      for (const use of entry.uses) {
+        const destination = forwardedCallbackDestinationOf(checker, flow, entries, entry, use)
+        if (destination === null) return null
+        found.add(destination)
+      }
+    }
+  }
+  return [...found]
+}
+
+/** A witnessed store is enough to reject emptiness, including a partial
+ * frame whose other uses have yet to be inventoried. */
+const forwardsToNonemptyPush = (checker: ts.TypeChecker, flow: ValueFlowIndex, fact: SourceInvocationFact, value: ts.Expression): boolean =>
+  fact.frames.some((frame) => {
+    if (frame.forwarding.kind !== 'values') return false
+    const entries = frame.forwarding.entries
+    return entries.some(
+      (entry) =>
+        entry.value === value &&
+        entry.uses.some((use) => {
+          const destination = forwardedCallbackDestinationOf(checker, flow, entries, entry, use)
+          return destination !== null && hasNonemptyPushUse(flow, destination)
+        })
+    )
+  })
+
+type ArrayStorageGoal = 'all' | 'empty' | 'single-allocation'
+type ArrayStorageTrace = (reason: string, site?: ts.Node) => void
+
 const computeInventory = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   entry: ts.Expression,
   authority: OriginAuthority,
-  emptyOnly: boolean
+  goal: ArrayStorageGoal,
+  trace?: ArrayStorageTrace
 ): ArrayInventory | null => {
+  const emptyOnly = goal === 'empty'
+  if (emptyOnly && assignedArrayHasNonemptyPush(flow, entry)) return null
   const original = unwrapErasedExpression
   const values = new Set<ts.Expression>()
+  const elementReads = new Set<ts.ElementAccessExpression | ts.CallExpression>()
+  const lengthReads = new Set<ts.PropertyAccessExpression>()
+  let hasLengthWrite = false
+  let hasIndexWriteOrDelete = false
+  let usesArrayPrototype = false
+  const allocations = new Set<ts.Expression>()
+  const intrinsicAllocations = new Set<ts.Expression>()
   const plans = new Set<NativeCollectionProtocolPlan>()
   const keys = new Set<ts.Expression>()
   const keyRequirements = new Set<KeyRequirement>()
@@ -1123,20 +1446,126 @@ const computeInventory = (
   // holds nothing the family does not: every store into that cell is already
   // in this inventory. Any other source is proven on its own.
   const copied = (source: ts.Expression): boolean => {
+    usesArrayPrototype = true
     const cell = cellNamedBy(checker, flow, source, authority)
     if (cell !== null && cells.has(cell)) return true
-    const inventory = inventoryOf(checker, flow, source, authority)
+    const inventory = inventoryOf(checker, flow, source, authority, emptyOnly ? 'empty' : 'all')
     if (!inventory) return false
     obligations(inventory)
     for (const value of inventory.values) values.add(value)
     return true
   }
+  const appendCopies = new Map<ts.CallExpression, ReturnType<typeof stockArrayPushApplySyntax>>()
+  const appendCopyOf = (call: ts.CallExpression): ReturnType<typeof stockArrayPushApplySyntax> => {
+    const known = appendCopies.get(call)
+    if (known !== undefined) return known
+    const syntax = stockArrayPushApplySyntax(call)
+    const proven = syntax && authority.stockArrayPushApplyOf?.(call) === true ? syntax : null
+    appendCopies.set(call, proven)
+    return proven
+  }
+  const appendCopiedValues = (source: ts.Expression): boolean => {
+    usesArrayPrototype = true
+    const inventory = inventoryOf(checker, flow, source, authority)
+    // apply materializes a donor's holes as own undefined entries. This
+    // expression inventory only identifies actual donor writers.
+    if (
+      !inventory ||
+      inventory.hasLengthWrite ||
+      inventory.hasIndexWriteOrDelete ||
+      inventory.allocations.some(
+        (array) =>
+          !ts.isArrayLiteralExpression(array) || array.elements.some((entry) => ts.isOmittedExpression(entry) || ts.isSpreadElement(entry))
+      )
+    )
+      return false
+    obligations(inventory)
+    for (const value of inventory.values) values.add(value)
+    return true
+  }
   const seed = (allocation: ts.Expression, stored: readonly ts.Expression[]): SeededOriginNode<OriginKey> => {
+    // The single-allocation consumer would reject this exact family. There
+    // is no need to finish walking either allocation's unrelated uses.
+    if (goal === 'single-allocation' && allocations.size > 0 && !allocations.has(allocation)) return REFUSED
+    allocations.add(allocation)
     for (const value of stored) values.add(value)
     if (anchor === null && arrayTyped(checker, allocation)) anchor = allocation
     pending.push(allocation)
     return SEED
   }
+  const lexicalArrayArgumentsOf = (parameter: ts.ParameterDeclaration): readonly ts.Expression[] | null => {
+    if (parameter.type || ts.getJSDocType(parameter) || ts.getJSDocParameterTags(parameter).length > 0) return null
+    // Omitted arguments are the undefined arm of this allocation inventory.
+    const sources = privateDirectArgumentSourcesOf(checker, flow, parameter, undefined, 'ignore-undefined')
+    if (sources === null) return null
+    const values: ts.Expression[] = []
+    for (const source of sources) {
+      let value = original(source)
+      // The array's identity follows the completion of a plain store or
+      // comma expression. Every other source still uses the shared graph.
+      while (
+        ts.isBinaryExpression(value) &&
+        (value.operatorToken.kind === ts.SyntaxKind.EqualsToken || value.operatorToken.kind === ts.SyntaxKind.CommaToken)
+      )
+        value = original(value.right)
+      if (ts.isIdentifier(value)) {
+        const binding = flow.targetOf(value)?.declaration
+        // Keep the callback formal in the origin graph. Its own expansion
+        // accounts for every paired entry, and its uses still share storage.
+        if (binding && ts.isParameter(binding) && namedCallbackArgumentSourcesOf(checker, flow, binding) !== null) {
+          values.push(value)
+          continue
+        }
+      }
+      if (!ts.isArrayLiteralExpression(value) && !isVacuousOrigin(flow, value)) return null
+      values.push(value)
+    }
+    return values
+  }
+  const relayUsesByParameter = new Map<ts.ParameterDeclaration, ReadonlyMap<ts.Identifier, readonly ts.Expression[]> | null>()
+  const relayUsesOf = (parameter: ts.ParameterDeclaration): ReadonlyMap<ts.Identifier, readonly ts.Expression[]> | null => {
+    const known = relayUsesByParameter.get(parameter)
+    if (known !== undefined) return known
+    relayUsesByParameter.set(parameter, null)
+    const owner = parameter.parent
+    if (
+      !ts.isIdentifier(parameter.name) ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      !isStrictContext(owner, flow.buildIsStrict) ||
+      mayExposeBinding(owner) ||
+      !flow.writesToDeclaration(parameter).some((write) => write.slot === 'whole' && write.edge === 'identifier-assignment')
+    )
+      return null
+    const destinations: ts.Identifier[] = []
+    for (const reference of flow.referencesToDeclaration(parameter)) {
+      if (reference === parameter.name || isTypePositionReference(reference)) continue
+      if (!ts.isIdentifier(reference) || ts.findAncestor(reference, ts.isFunctionLike) !== owner) return null
+      const positioned = outermostErasureOf(reference)
+      const parent = positioned.parent
+      if (ts.isBinaryExpression(parent) && parent.left === positioned && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) continue
+      // This read consumes the overwrite's result, not the incoming cell.
+      // If the original allocation reaches the RHS of that overwrite,
+      // the ordinary family walk follows that publication into the full
+      // parameter cell. It must not bypass the cell from an assignment.
+      if (localBindingOverwriteBefore(flow, parameter, reference) >= 0) continue
+      if (!ts.isCallExpression(parent) || !parent.arguments.some((argument) => argument === positioned)) return null
+      destinations.push(reference)
+    }
+    if (destinations.length === 0) return null
+    const uses = new Map<ts.Identifier, readonly ts.Expression[]>()
+    const arrayOrAbsent = (source: ts.Expression): boolean =>
+      ts.isArrayLiteralExpression(original(source)) || isVacuousOrigin(flow, original(source))
+    for (const reference of destinations) {
+      const direct = privateDirectArgumentSourcesOf(checker, flow, parameter, reference, 'ignore-undefined')
+      const sources = direct?.length && direct.every(arrayOrAbsent) ? direct : authority.graphValuesOf?.(reference)
+      if (!sources?.length || !sources.every(arrayOrAbsent)) return null
+      uses.set(reference, sources.map(original))
+    }
+    relayUsesByParameter.set(parameter, uses)
+    return uses
+  }
+  const admittedRecordReads = new Set<ts.Expression>()
   const expand = (node: OriginKey): SeededOriginNode<OriginKey> => {
     if (isFieldCell(node)) {
       const facts = fieldFactsOf(checker, flow, node, authority)
@@ -1146,6 +1575,22 @@ const computeInventory = (
       cells.add(node)
       pending.push(node)
       return through(facts.origins.map((origin): OriginKey => original(origin)))
+    }
+    if (
+      emptyOnly &&
+      (ts.isVariableDeclaration(node) || ts.isParameter(node)) &&
+      flow.referencesToDeclaration(node).some((reference) => {
+        const callee = outermostErasureOf(reference)
+        const invocation = callee.parent
+        return (
+          ((ts.isCallExpression(invocation) || ts.isNewExpression(invocation)) && invocation.expression === callee) ||
+          (ts.isTaggedTemplateExpression(invocation) && invocation.tag === callee)
+        )
+      })
+    ) {
+      // Every use of the shared binding must be closed. Using the array
+      // itself as a callable already fails, independently of its origins.
+      return REFUSED
     }
     if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) {
       if (isModuleExportedDeclaration(checker, node, checker.getSymbolAtLocation(node.name) ?? null)) return REFUSED
@@ -1162,7 +1607,11 @@ const computeInventory = (
       return through(origins)
     }
     if (ts.isParameter(node)) {
-      const values = authority.parameterValuesOf(node)
+      // The exact direct-call frame can already name the incoming
+      // allocations. Do not solve unrelated caller arguments to rediscover
+      // them. The pending use walk still verifies every alias and write.
+      const values =
+        lexicalArrayArgumentsOf(node) ?? namedCallbackArgumentSourcesOf(checker, flow, node) ?? authority.parameterValuesOf(node)
       if (!values) return REFUSED
       // No call binds it, so it never holds an array.
       if (values.length === 0) return VACUOUS
@@ -1173,13 +1622,26 @@ const computeInventory = (
     const value = node as ts.Expression
     if (isVacuousOrigin(flow, value)) return VACUOUS
     if (ts.isConditionalExpression(value)) return through([original(value.whenTrue), original(value.whenFalse)])
-    if (
-      ts.isBinaryExpression(value) &&
-      (value.operatorToken.kind === ts.SyntaxKind.BarBarToken || value.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
-    )
-      return through([original(value.left), original(value.right)])
+    if (ts.isBinaryExpression(value)) {
+      const operator = value.operatorToken.kind
+      // The assignment and sequence expressions produce their right-hand
+      // value. Follow the same allocation that the use walk publishes.
+      if (operator === ts.SyntaxKind.EqualsToken || operator === ts.SyntaxKind.CommaToken) return through([original(value.right)])
+      if (operator === ts.SyntaxKind.BarBarToken || operator === ts.SyntaxKind.QuestionQuestionToken)
+        return through([original(value.left), original(value.right)])
+    }
+    if (ts.isIdentifier(value)) {
+      const declaration = flow.targetOf(value)?.declaration
+      const relay = declaration && ts.isParameter(declaration) ? relayUsesOf(declaration)?.get(value) : undefined
+      if (relay) return through(relay)
+    }
     const cell = cellNamedBy(checker, flow, value, authority)
     if (cell) return through([cell])
+    if (admittedRecordReads.has(value) && (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))) {
+      const inputs = authority.slotValuesOf?.(value)
+      if (!inputs?.length || !inputs.every((input) => ts.isArrayLiteralExpression(input) || isVacuousOrigin(flow, input))) return REFUSED
+      return through(inputs)
+    }
     if (ts.isArrayLiteralExpression(value)) {
       const stored: ts.Expression[] = []
       for (const element of value.elements) {
@@ -1205,6 +1667,11 @@ const computeInventory = (
     // A mapping callback's results are not source expressions this inventory can name.
     if (isStaticArrayCall(checker, value, 'from'))
       return value.arguments.length === 1 && copied(value.arguments[0]!) ? seed(value, []) : REFUSED
+    const intrinsicElements = authority.initialArrayElementsOf?.(value)
+    if (intrinsicElements) {
+      intrinsicAllocations.add(value)
+      return seed(value, intrinsicElements)
+    }
     const method = callee.name.text
     if (method === 'slice' || method === 'concat') {
       // The receiver's own family proves it is a real array, so the method
@@ -1224,7 +1691,7 @@ const computeInventory = (
     }
     return REFUSED
   }
-  const solve: (key: OriginKey) => SeededOriginVerdict = seededOriginSolver(expand)
+  const solve: (key: OriginKey) => SeededOriginVerdict = seededOriginSolver(expand, goal === 'single-allocation')
   const adopt = (cell: Cell): boolean => {
     if (cells.has(cell)) return true
     // An admitted call forwards the array into this parameter. A successful
@@ -1232,31 +1699,52 @@ const computeInventory = (
     // direct push would either enter the inventory or make that use opaque.
     // Both answers rule out a proof of emptiness, even before expanding the
     // parameter's other callers and rebindings.
-    if (
-      emptyOnly &&
-      !isFieldCell(cell) &&
-      ts.isParameter(cell) &&
-      flow.referencesToDeclaration(cell).some((reference) => {
-        const access = reference.parent
-        if (!ts.isPropertyAccessExpression(access) || access.expression !== reference || access.name.text !== 'push') return false
-        const callee = outermostErasureOf(access)
-        const call = callee.parent
-        return ts.isCallExpression(call) && call.expression === callee && call.arguments.length > 0
-      })
-    )
-      return false
+    if (emptyOnly && !isFieldCell(cell) && ts.isParameter(cell) && hasNonemptyPushUse(flow, cell)) return false
     return solve(cell) !== 'refused'
   }
+  const callbackRelays = new Set<ts.ParameterDeclaration>()
   const seen = new Set<ts.Node>()
   /** Ordinary calls use the admitted frame. Construction still asks its
    * source constructor frame; checker selection alone never admits a method. */
   const bound = (call: ts.CallExpression | ts.NewExpression, reference: ts.Expression): boolean => {
     if (ts.isCallExpression(call) && call.expression.kind !== ts.SyntaxKind.SuperKeyword) {
+      const paired = pairedCallbackArgumentTargetsOf(checker, flow, call, reference)
+      if (paired !== null) return paired.every(adopt)
       const fact = authority.invocationFactOf(call)
       const forwarded = fact && invocationValueUsesOf(fact, reference)
-      if (forwarded === null) return false
+      if (forwarded === null) {
+        trace?.('open invocation forwarding', call)
+        return false
+      }
+      if (emptyOnly && fact && forwardsToNonemptyPush(checker, flow, fact, reference)) return false
+      const destinations = fact && forwardedCallbackParametersOf(checker, flow, fact, reference)
+      if (fact && destinations) {
+        for (const frame of fact.frames) {
+          if (frame.forwarding.kind !== 'values') continue
+          for (const entry of frame.forwarding.entries) {
+            if (entry.value === reference && entry.parameter && unchangedRelayParameter(flow, entry.parameter))
+              callbackRelays.add(entry.parameter)
+          }
+        }
+        return destinations.every(adopt)
+      }
       const parameters = new Set(forwarded.map((use) => flow.targetOf(use)?.declaration ?? null))
-      return [...parameters].every((parameter) => parameter !== null && ts.isParameter(parameter) && adopt(parameter))
+      return [...parameters].every((parameter) => {
+        if (parameter === null || !ts.isParameter(parameter)) {
+          trace?.('forwarded invocation value has no formal cell', call)
+          return false
+        }
+        const relay = relayUsesOf(parameter)
+        if (!relay) {
+          if (adopt(parameter)) return true
+          trace?.('open forwarded formal origins', parameter)
+          return false
+        }
+        // The relay parameter itself also holds later values with a different
+        // layout. Only its entry reads forward this array; the destination
+        // parameter still joins all other array allocations passed to it.
+        return [...relay.keys()].every(use)
+      })
     }
     const args: readonly ts.Expression[] = call.arguments ?? []
     if (args.some(ts.isSpreadElement)) return false
@@ -1281,10 +1769,19 @@ const computeInventory = (
     return accounted && adopt(parameter)
   }
   const use = (reference: ts.Expression): boolean => {
+    // A single stored value settles the emptiness question. The remaining
+    // references can still require expensive call-frame proofs.
+    if (emptyOnly && values.size > 0) return false
     if (seen.has(reference)) return true
     seen.add(reference)
     if (isTypePositionReference(reference)) return true
-    if (!writesNamedBy(flow, reference).every(namedWriteIsClosed)) return false
+    const writes = writesNamedBy(flow, reference)
+    const openWrite = writes.find((write) => !namedWriteIsClosed(write))
+    if (openWrite) {
+      trace?.('open named write', openWrite.site)
+      return false
+    }
+    usesArrayPrototype ||= writes.length !== 0
     const parent = reference.parent
     if (
       (ts.isParenthesizedExpression(parent) ||
@@ -1313,7 +1810,28 @@ const computeInventory = (
         // result aliases the array, so a used result is followed too.
         if (parent.left === reference) return ts.isExpressionStatement(parent.parent) || use(parent)
         const owner = cellNamedBy(checker, flow, parent.left, authority)
-        return owner !== null && adopt(owner) && (ts.isExpressionStatement(parent.parent) || use(parent))
+        if (owner !== null) {
+          if (emptyOnly && isFieldCell(owner) && operator === ts.SyntaxKind.EqualsToken && storedFieldHasLocalNonemptyPush(flow, parent))
+            return false
+          if (!adopt(owner)) {
+            trace?.('open assignment destination cell', parent.left)
+            return false
+          }
+        } else {
+          if (
+            operator !== ts.SyntaxKind.EqualsToken ||
+            (!ts.isElementAccessExpression(parent.left) && !ts.isPropertyAccessExpression(parent.left))
+          )
+            return false
+          const reads = authority.recordStoreReadsOf?.(parent.left)
+          if (!reads) {
+            trace?.('open ordinary record store observers', parent.left)
+            return false
+          }
+          for (const read of reads) admittedRecordReads.add(original(read))
+          if (!reads.every(use)) return false
+        }
+        return ts.isExpressionStatement(parent.parent) || use(parent)
       }
       if (EQUALITY.has(operator)) return true
       if (operator === ts.SyntaxKind.CommaToken) return parent.left === reference || use(parent)
@@ -1337,12 +1855,20 @@ const computeInventory = (
       if (ts.isBinaryExpression(context) && context.left === position) {
         const operator = context.operatorToken.kind
         if (operator === ts.SyntaxKind.EqualsToken || LOGICAL_ASSIGNMENTS.has(operator)) {
+          hasIndexWriteOrDelete = true
           values.add(context.right)
           return true
         }
         return !isAssignmentOperator(operator)
       }
-      return !isUpdate(context)
+      if (ts.isDeleteExpression(context)) {
+        hasIndexWriteOrDelete = true
+        return true
+      }
+      if (isUpdate(context)) return false
+      elementReads.add(parent)
+      usesArrayPrototype ||= !denseOwnElementRead(flow, parent)
+      return true
     }
     if (ts.isPropertyAccessExpression(parent) && parent.expression === reference) {
       if (ts.isPrivateIdentifier(parent.name)) return false
@@ -1352,16 +1878,35 @@ const computeInventory = (
       if (member?.declarations?.some((declaration) => !declaration.getSourceFile().isDeclarationFile)) return false
       const position = outermostErasureOf(parent)
       const context = position.parent
+      usesArrayPrototype ||= parent.name.text !== 'length'
+      if (parent.name.text === 'push' && ts.isPropertyAccessExpression(context) && context.expression === position) {
+        const apply = outermostErasureOf(context)
+        const call = apply.parent
+        if (ts.isCallExpression(call) && call.expression === apply && appendCopyOf(call)?.push === parent) return true
+      }
       if (parent.name.text === 'length') {
         if (ts.isBinaryExpression(context) && context.left === position) {
           const operator = context.operatorToken.kind
-          if (operator === ts.SyntaxKind.EqualsToken) return numericType(checker, context.right)
+          if (operator === ts.SyntaxKind.EqualsToken) {
+            hasLengthWrite = true
+            return numericType(checker, context.right)
+          }
           return !isAssignmentOperator(operator)
         }
-        return !ts.isDeleteExpression(context) && !isUpdate(context)
+        if (ts.isDeleteExpression(context)) {
+          usesArrayPrototype = true
+          return true
+        }
+        if (isUpdate(context)) return false
+        lengthReads.add(parent)
+        return true
       }
       if (!ts.isCallExpression(context) || context.expression !== position || context.arguments.some(ts.isSpreadElement)) return false
       const args = context.arguments
+      if (isArrayElementMethod(parent.name.text)) {
+        elementReads.add(context)
+        return true
+      }
       switch (parent.name.text) {
         case 'push':
         case 'unshift':
@@ -1379,9 +1924,6 @@ const computeInventory = (
         case 'sort':
         case 'copyWithin':
           return use(context)
-        case 'pop':
-        case 'shift':
-        case 'at':
         case 'indexOf':
         case 'lastIndexOf':
         case 'includes':
@@ -1396,7 +1938,13 @@ const computeInventory = (
     }
     if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === reference)) {
       if (parent.arguments.some(ts.isSpreadElement)) return false
-      if (isStaticArrayCall(checker, parent, 'from')) return parent.arguments.length === 1
+      const copy = appendCopyOf(parent)
+      if (copy?.receiver === reference) return appendCopiedValues(copy.argumentsArray)
+      if (copy?.argumentsArray === reference) return true
+      if (isStaticArrayCall(checker, parent, 'from')) {
+        usesArrayPrototype = true
+        return parent.arguments.length === 1
+      }
       const callee = original(parent.expression)
       if (!ts.isPropertyAccessExpression(callee)) return bound(parent, reference)
       // `x.concat( array )` only reads the argument -- when `x` is itself a
@@ -1420,8 +1968,10 @@ const computeInventory = (
     }
     // `new CompressedTexture( mipmaps, ... )`: the constructor's parameter joins the family.
     if (ts.isNewExpression(parent) && parent.arguments?.some((argument) => argument === reference)) return bound(parent, reference)
-    if (ts.isSpreadElement(parent)) return ts.isArrayLiteralExpression(parent.parent)
-    if (ts.isForOfStatement(parent)) return parent.expression === reference
+    if (ts.isSpreadElement(parent) || ts.isForOfStatement(parent)) {
+      usesArrayPrototype = true
+      return ts.isSpreadElement(parent) ? ts.isArrayLiteralExpression(parent.parent) : parent.expression === reference
+    }
     if (ts.isConditionalExpression(parent)) return parent.condition === reference || use(parent)
     if ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === reference)
       return true
@@ -1435,21 +1985,91 @@ const computeInventory = (
     return facts !== null && open === undefined
   }
   const root = cellNamedBy(checker, flow, entry, authority) ?? original(entry)
-  if (solve(root) !== 'allocated' || (emptyOnly && values.size > 0)) return null
+  // A formal queried directly has the same push use as one reached from an
+  // array argument. With no caller it has no allocation to prove empty.
+  if (emptyOnly && !isFieldCell(root) && ts.isParameter(root) && hasNonemptyPushUse(flow, root)) return null
+  if (solve(root) !== 'allocated' || (emptyOnly && values.size > 0)) {
+    trace?.('root origin inventory refused', entry)
+    return null
+  }
   for (let index = 0; index < pending.length; index += 1) {
     const item = pending[index]!
     const closed = isFieldCell(item)
       ? fieldMentionsClosed(item)
       : ts.isVariableDeclaration(item) || ts.isPropertyDeclaration(item) || ts.isParameter(item)
-        ? flow.referencesToDeclaration(item).every(use)
+        ? flow.referencesToDeclaration(item).every((reference) => {
+            if (use(reference)) return true
+            trace?.('open cell reference', reference)
+            return false
+          })
         : use(item)
-    if (!closed || (emptyOnly && values.size > 0)) return null
+    if (!closed || (emptyOnly && values.size > 0)) {
+      trace?.('open pending storage use', isFieldCell(item) ? item.declaration : item)
+      return null
+    }
   }
-  const held = anchor ?? flow.arrayLiterals.find((literal) => arrayTyped(checker, literal)) ?? null
-  const protocol = held ? nativeArrayProtocolPlanOf(checker, flow, held) : null
-  if (!protocol) return null
-  plans.add(protocol)
-  return { values: [...values], plans, keys, keyRequirements, requirements: [...requirements] }
+  const denseOwnDataOnly =
+    elementReads.size !== 0 &&
+    !usesArrayPrototype &&
+    !hasLengthWrite &&
+    !hasIndexWriteOrDelete &&
+    [...allocations].every((allocation) =>
+      ts.isArrayLiteralExpression(allocation)
+        ? !allocation.elements.some((item) => ts.isOmittedExpression(item) || ts.isSpreadElement(item))
+        : ts.isCallExpression(allocation) && intrinsicAllocations.has(allocation) && stockLiteralStringSplitOf(checker, allocation) !== null
+    )
+  if (!denseOwnDataOnly) {
+    const held = anchor ?? flow.arrayLiterals.find((literal) => arrayTyped(checker, literal)) ?? null
+    const protocol = held ? nativeArrayProtocolPlanOf(checker, flow, held) : null
+    if (!protocol) {
+      trace?.('missing native Array protocol', held ?? entry)
+      return null
+    }
+    plans.add(protocol)
+  }
+  const unchangedCallbackRelays = new Map<ts.ParameterDeclaration, ReadonlySet<'null' | 'undefined'>>()
+  for (const parameter of callbackRelays) {
+    // Following one invocation's callback proves its downstream uses.
+    // Its immutable relay cell needs a layout of its own only when *all*
+    // direct entries carry this family (or an actual absence).
+    const entries = lexicalArrayArgumentsOf(parameter)
+    if (!entries?.some((entry) => allocations.has(entry))) continue
+    const owner = parameter.parent
+    if (!ts.isFunctionDeclaration(owner)) continue
+    const position = runtimeParametersOf(owner).indexOf(parameter)
+    const calls = privateDirectCallSitesOf(checker, flow, owner)
+    if (position < 0 || !calls?.length) continue
+    const absences = new Set<'null' | 'undefined'>()
+    if (calls.some((call) => call.arguments[position] === undefined)) absences.add('undefined')
+    const complete = entries.every((entry) => {
+      if (allocations.has(entry)) return true
+      if (!isVacuousOrigin(flow, entry)) return false
+      absences.add(entry.kind === ts.SyntaxKind.NullKeyword ? 'null' : 'undefined')
+      return true
+    })
+    if (complete) unchangedCallbackRelays.set(parameter, absences)
+  }
+  const parameters = [...cells].filter((cell): cell is ts.ParameterDeclaration => !isFieldCell(cell) && ts.isParameter(cell))
+  return {
+    values: [...values],
+    hasIndexWriteOrDelete,
+    elementReads,
+    lengthReads,
+    allocations: [...allocations],
+    intrinsicAllocations,
+    hasLengthWrite,
+    parameters,
+    onlyParameterCells: parameters.length === cells.size,
+    unchangedCallbackRelays,
+    onlyUnstatedParameterCells: [...cells].every(
+      (cell) =>
+        !isFieldCell(cell) && ts.isParameter(cell) && !cell.type && !ts.getJSDocType(cell) && ts.getJSDocParameterTags(cell).length === 0
+    ),
+    plans,
+    keys,
+    keyRequirements,
+    requirements: [...requirements]
+  }
 }
 
 /** An origin key spelled for a cross-proof cache: its file and position. */
@@ -1463,13 +2083,15 @@ const inventoryOf = (
   flow: ValueFlowIndex,
   expression: ts.Expression,
   authority: OriginAuthority,
-  emptyOnly = false
+  goal: ArrayStorageGoal = 'all',
+  trace?: ArrayStorageTrace
 ): ArrayInventory | null => {
   const key: OriginKey = cellNamedBy(checker, flow, expression, authority) ?? unwrapErasedExpression(expression)
   const cache = scopedCache(authorityInventories, authority, flow, () => new Map<OriginKey, ArrayInventory | null>())
   if (cache.has(key)) {
     const cached = cache.get(key)!
-    if (emptyOnly && cached && cached.values.length > 0) return null
+    if (goal === 'empty' && cached && cached.values.length > 0) return null
+    if (goal === 'single-allocation' && cached && cached.allocations.length !== 1) return null
     if (cached && cached.requirements.length > 0 && deferredIntrinsicProtocolLedgerOf(flow)?.include(cached.requirements) !== true)
       return null
     return cached
@@ -1493,12 +2115,12 @@ const inventoryOf = (
   enterHypothesisGuard(key, true)
   try {
     const ledger = deferredIntrinsicProtocolLedgerOf(flow)
-    const compute = (): ArrayInventory | null => computeInventory(checker, flow, expression, authority, emptyOnly)
+    const compute = (): ArrayInventory | null => computeInventory(checker, flow, expression, authority, goal, trace)
     // Shared across proofs where the authority can (see `sharedAnswerOf`); a
     // tainted inventory answered from an incomplete view stays this proof's.
     const captured = authority.sharedAnswerOf
       ? authority.sharedAnswerOf(
-          `${emptyOnly ? 'empty-array-inventory' : 'array-inventory'}:${keyNameOf(key)}`,
+          `${goal === 'all' ? 'array-inventory' : `${goal}-array-inventory`}:${keyNameOf(key)}`,
           compute,
           () => !frame.tainted
         )
@@ -1519,8 +2141,8 @@ const inventoryOf = (
 }
 
 /**
- * Every expression whose value was ever stored into the array `array` names,
- * or `null` when that set is not closed.
+ * The closed array storage family, including every expression stored into it
+ * and the allocations that share its layout through caller frames and aliases.
  *
  * Origins are array literals, `new Array`/`Array()`/`Array.of`, and copies
  * (`slice`, `concat`, unmapped `Array.from`, literal spread) of arrays whose
@@ -1528,8 +2150,9 @@ const inventoryOf = (
  * fields, public fields of a closed class family (see `FieldCell`), and
  * native-map slots whose every write is proven the same way. Stored values
  * are literal elements, numeric-index stores, and
- * `push`/`unshift`/`splice`/`fill` arguments. An element read may also yield
- * `undefined` (a hole or a miss); that is the reader's own case to handle.
+ * `push`/`unshift`/`splice`/`fill` arguments, and entries from closed dense
+ * donors passed to authenticated `push.apply`. An element read may also
+ * yield `undefined` (a hole or a miss); that is the reader's own case to handle.
  *
  * The authority's `protocolClosed` is asked for the intrinsic Array plan, and for every
  * native-map plan the family passes through, on EVERY call. Its `numericKey`
@@ -1541,17 +2164,64 @@ const inventoryOf = (
  * parameter frame. No standalone frame inference or authority-free cache is
  * accepted.
  */
+export const arrayStorageFamilyOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  array: ts.Expression,
+  authority: OriginAuthority,
+  goal: ArrayStorageGoal = 'all',
+  trace?: ArrayStorageTrace
+): ArrayStorageFamily | null => {
+  const inventory = inventoryOf(checker, flow, array, authority, goal, trace)
+  if (!inventory) {
+    trace?.('no complete storage inventory', array)
+    return null
+  }
+  for (const plan of inventory.plans) {
+    if (authority.protocolClosed(plan)) continue
+    trace?.('native Array protocol not closed', array)
+    return null
+  }
+  const visiting = new Set<ts.Expression>()
+  const sameFamilyNumericKey = (expression: ts.Expression): boolean => {
+    const value = unwrapErasedExpression(expression)
+    if (ts.isPropertyAccessExpression(value) && inventory.lengthReads.has(value)) return true
+    // Both operators must complete as Number or throw. A checker Number for
+    // an erased arithmetic operand alone cannot rule out BigInt at runtime.
+    if (
+      ts.isNumericLiteral(value) ||
+      (ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.PlusToken) ||
+      (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken)
+    )
+      return true
+    if (!ts.isIdentifier(value) || visiting.has(value)) return false
+    const declaration = flow.targetOf(value)?.declaration
+    if (!declaration || !ts.isVariableDeclaration(declaration)) return false
+    visiting.add(value)
+    try {
+      const inputs = sourceBindingValuesOf(checker, flow, declaration, undefined, value)
+      return inputs !== null && inputs.length > 0 && inputs.every(sameFamilyNumericKey)
+    } finally {
+      visiting.delete(value)
+    }
+  }
+  for (const key of inventory.keys) {
+    if (authority.numericKey(key) || sameFamilyNumericKey(key)) continue
+    trace?.('computed element key unresolved', key)
+    return null
+  }
+  for (const requirement of inventory.keyRequirements) {
+    if (intrinsicHeld(flow, authority, requirement)) continue
+    trace?.('computed key receipt declined', requirement.location)
+    return null
+  }
+  return inventory
+}
+
 export const arrayStoredValuesOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   array: ts.Expression,
   authority: OriginAuthority,
   goal: 'all' | 'empty' = 'all'
-): readonly ts.Expression[] | null => {
-  const inventory = inventoryOf(checker, flow, array, authority, goal === 'empty')
-  if (!inventory) return null
-  for (const plan of inventory.plans) if (!authority.protocolClosed(plan)) return null
-  for (const key of inventory.keys) if (!authority.numericKey(key)) return null
-  for (const requirement of inventory.keyRequirements) if (!intrinsicHeld(flow, authority, requirement)) return null
-  return inventory.values
-}
+): readonly ts.Expression[] | null => arrayStorageFamilyOf(checker, flow, array, authority, goal)?.values ?? null

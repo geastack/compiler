@@ -96,9 +96,8 @@ const capturelessHostThunkText = (
  *    (`console.log(a, b)` prints one space-separated line), computed here from
  *    the formals with the same abstract operation `consoleArgumentsText` runs
  *    over a direct call's operands;
- *  - `'call-site'`, which by definition has no template: its C++ depends on
- *    the static types of a CALL this read does not have. That refuses, and
- *    the refusal is honest rather than a guess at which renderer applies.
+ *  - `'call-site'`, which needs a separately declared value overload that
+ *    agrees with the thunk's complete ABI.
  *
  * A `{receiver}` cannot be filled either: the member was reached off a
  * receiver expression whose value this read did not keep, and a thunk holding
@@ -112,7 +111,17 @@ export const hostMemberValueText = (representation: Representation, host: HostMe
       const parameter = abi.parameters[index]
       return parameter === undefined ? name : hostArgumentText(parameter.value, name)
     })
-    if (host.arity === 'call-site') return null
+    if (host.arity === 'call-site') {
+      const value = host.dynamicPredicateValue
+      return value &&
+        abi.restFrom === null &&
+        abi.parameters.length === value.arity &&
+        abi.parameters.every((parameter) => parameter.value.kind === 'dynamic') &&
+        abi.result.kind === 'scalar' &&
+        abi.result.domain === 'boolean'
+        ? fillHostTemplate(value.emit, null, crossed)
+        : null
+    }
     if (host.arity === 'pass-through') return fillHostTemplate(host.emit, null, [], crossed.join(', '))
     if (host.arity === 'variadic') {
       // A convention that PACKS its trailing arguments has no per-argument
@@ -264,6 +273,18 @@ const hostClassCallPaths: ReadonlyMap<string, string> = new Map([
 ])
 
 export const hostClassValueText = (representation: Representation, className: string): string | null => {
+  // A standard weak collection constructor has one identity of its own
+  // native protocol. Construction uses the selected site's keyed-collection
+  // carrier and needs no overload-erased invocation pointer in this handle.
+  if (
+    (className === 'WeakMap' || className === 'WeakSet') &&
+    representation.kind === 'native-handle' &&
+    representation.native === null &&
+    representation.protocol === `${className}Constructor` &&
+    representation.version === 1
+  )
+    return `${cppTypeOf(representation)}(0)`
+
   // A host class READ carries its own `native-handle`, whose `call` half is
   // the convention the class object is callable under -- the same shape
   // `function-value-dispatch` states for a function, one field deeper.

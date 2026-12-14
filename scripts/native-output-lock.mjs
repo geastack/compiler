@@ -3,10 +3,24 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
 
+// WSL restarts its PID sequence on boot. A lock on disk can outlive that
+// boot and its PID can already belong to a different process (or thread).
+const bootId = (() => {
+  if (process.platform !== 'linux') return
+  try {
+    return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+  } catch {
+    // Keep the PID check when procfs is unavailable.
+    return undefined
+  }
+})()
+
 const ownerAlive = (path) => {
   let owner
   try {
-    owner = JSON.parse(readFileSync(path, 'utf8')).pid
+    const lock = JSON.parse(readFileSync(path, 'utf8'))
+    if (bootId && lock.bootId && lock.bootId !== bootId) return false
+    owner = lock.pid
   } catch {
     // Unreadable or half-written: its owner is between open and write, alive.
     return true
@@ -24,7 +38,7 @@ const ownerAlive = (path) => {
 // and manufacture a failure (or a false pass) unrelated to either compiler.
 export async function lockNativeOutput(out, { timeoutMs = 120_000 } = {}) {
   const path = join(out, '.native-build.lock')
-  const identity = JSON.stringify({ pid: process.pid, token: randomUUID() })
+  const identity = JSON.stringify({ pid: process.pid, token: randomUUID(), bootId })
   const deadline = Date.now() + timeoutMs
   let announced = false
   for (;;) {

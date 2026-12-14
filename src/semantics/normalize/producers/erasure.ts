@@ -1,5 +1,8 @@
 import ts from '#typescript'
 
+// Keep the classification loop off the TypeScript module's property lookups.
+const { ParenthesizedExpression, NonNullExpression, AsExpression, SatisfiesExpression, TypeAssertionExpression } = ts.SyntaxKind
+
 /**
  * The wrappers that erase at compile time.
  *
@@ -23,11 +26,11 @@ export const unwrapErased = (node: ts.Node): ts.Node => {
   let current = node
   for (;;) {
     switch (current.kind) {
-      case ts.SyntaxKind.ParenthesizedExpression:
-      case ts.SyntaxKind.NonNullExpression:
-      case ts.SyntaxKind.AsExpression:
-      case ts.SyntaxKind.SatisfiesExpression:
-      case ts.SyntaxKind.TypeAssertionExpression:
+      case ParenthesizedExpression:
+      case NonNullExpression:
+      case AsExpression:
+      case SatisfiesExpression:
+      case TypeAssertionExpression:
         current = (current as ts.ParenthesizedExpression).expression
         continue
       default:

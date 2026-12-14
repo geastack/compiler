@@ -2,6 +2,10 @@ import { coreHostMembers } from '../targets/cpp/host/host-members.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolve } from 'node:path'
+import { regionId, type DeclarationId } from '../identity/ids.js'
+import { operandOf, resultOf } from '../semantics/model/operands.js'
+import { createIrBodyBuilder } from './build.js'
+import { shakeProgram } from './shake.js'
 import { compile, type CompilationResult } from '../compiler.js'
 import { nativeObjectDataSlotSchemasOf } from '../semantics/native-object-data-slots.js'
 import { nativeObjectDataStorageOf } from '../projection/native-object-data.js'
@@ -11,6 +15,7 @@ import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 import { nativeObjectSampleMatches } from './native-object-sample.js'
 import {
   nativeOwnAssignmentEffectFreeInterval,
+  nativeOwnAssignmentNestedAllocationOf,
   nativeOwnAssignmentRecipeOf,
   nativeOwnAssignmentRecipesMatch,
   nativeOwnAssignmentStoredValueConversionsOf,
@@ -26,6 +31,16 @@ const compileSource = (source?: string) =>
     includeIr: true,
     ...(source === undefined ? {} : { sourceOverlay: new Map([[entry, source]]) })
   })
+const compileJavaScript = (text: string) => {
+  const entry = resolve('test/fixtures/binding-composition.js')
+  return compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    javaScriptSources: true,
+    includeIr: true,
+    sourceOverlay: new Map([[entry, `// @ts-nocheck\nexport {};\n${text}`]])
+  })
+}
 const inputOf = (result: CompilationResult): NativeOwnAssignmentInputs => {
   const definitions = new Map(
     (result.irBodies ?? []).flatMap((body) =>
@@ -58,12 +73,48 @@ const inputOf = (result: CompilationResult): NativeOwnAssignmentInputs => {
       hostMethodAliasDeclarations: new Set()
     },
     definitionOf: (value) => definitions.get(value) ?? null,
-    bodyOf: (operation) => bodies.get(operation) ?? null
+    bodyOf: (operation) => bodies.get(operation) ?? null,
+    bodies: new Map((result.irBodies ?? []).map((body) => [body.owner, body]))
   }
 }
 const blocksOf = (result: CompilationResult) => (result.irBodies ?? []).flatMap((body) => [...body.blocks.values()])
 const details = (result: CompilationResult) =>
   JSON.stringify({ diagnostics: result.diagnostics.diagnostics, refusals: result.refusals, emission: result.emissionRefusals })
+
+test('own membership consults the installed descriptor for a recursive copy extension', () => {
+  const result = compileJavaScript(`
+    function Queue() { this.baseState = null; }
+    function run(queue, patch) {
+      var state = queue.baseState;
+      for (let i = 0; i < 2; ++i) state = Object.assign({}, state, patch);
+      return state;
+    }
+    const owner = new Queue();
+    const record = { n: 7 };
+    owner.baseState = { cache: record, step: 0 };
+    const present = run(owner, { step: 1 });
+    console.log(present.hasOwnProperty('cache'), present.hasOwnProperty('toString'));
+    owner.baseState = { cache: null, step: 0 };
+    const installedNull = run(owner, { step: 2 });
+    console.log(installedNull.hasOwnProperty('cache'));
+    owner.baseState = { step: 0 };
+    const absent = run(owner, { step: 3 });
+    console.log(absent.hasOwnProperty('cache'));
+  `)
+  assert.ok(result.source, details(result))
+  assert.ok(
+    blocksOf(result)
+      .flatMap(allOperationsOf)
+      .some(
+        (operation) =>
+          operation.kind === 'call' &&
+          operation.nativeOwnAssignment?.sources.some(({ fields }) =>
+            fields.some(({ key, destination }) => key === 'cache' && destination === 'extension')
+          )
+      )
+  )
+  assert.equal(result.source.match(/gea::nativeDynamicHas\([^\n]*?\.get<3>\(\)/g)?.length, 4)
+})
 
 for (const fixture of [
   'copy-into-narrower-record-follows-layout-or-keeps-order.runtime.ts',
@@ -361,6 +412,19 @@ test('an actual absent value writer cannot borrow the closed present bool copy p
   )
 })
 
+test('Object.assign evaluates a scalar source without copying fields from its temporary wrapper', () => {
+  const result = compileSource(`
+    export {};
+    function source() { console.log('SCALAR_SOURCE_EFFECT'); return 42; }
+    const target = { kept: 1 };
+    Object.assign(target, source());
+    console.log(Object.keys(target).join(','));
+  `)
+  assert.equal(result.diagnostics.clean, true, details(result))
+  assert.ok(result.source, details(result))
+  assert.match(result.source, /SCALAR_SOURCE_EFFECT/)
+})
+
 test('actual numeric writers fit fixed optional numeric storage through exact total recipes', () => {
   const result = compileSource(`
     export {};
@@ -393,6 +457,511 @@ test('actual numeric writers fit fixed optional numeric storage through exact to
   const stored = semantic.nativeOwnAssignment.targetSlots.flatMap((root) => root.slots).find((slot) => slot.key === 'count')?.values
   assert.ok(stored?.length && field)
   assert.equal(nativeOwnAssignmentStoredValueConversionsOf(stored, field.held, inputOf(result)) !== null, true)
+})
+
+test('a recursive erased copy result keeps its original native carrier in a mixed donor cell', () => {
+  const result = compileJavaScript(`
+    class Cache { entries = new Map(); n = 0 }
+    function Queue() { this.baseState = null }
+    function run(queue, patch) {
+      var state = queue.baseState;
+      for (let i=0; i<2; ++i) state = Object.assign({}, state, patch);
+      return state;
+    }
+    const owner = new Queue();
+    owner.baseState = Math.random() > 0.5 ? { cache: new Cache(), step: 0 } : { other: 1 };
+    const payload = run(owner, { step: 1 }).cache;
+    console.log(payload?.n);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const assignment = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined)
+  assert.ok(assignment?.nativeOwnAssignment && assignment.result)
+  assert.deepEqual(assignment.result.representation, assignment.arguments[0]!.representation)
+  assert.ok(assignment.nativeOwnAssignment.sources[0]?.roots.some((root) => root.allocation === assignment.nativeOwnAssignment?.allocation))
+  assert.ok(assignment.nativeOwnAssignment.sources[0]?.fields.some((field) => field.key === 'cache' && field.held.kind === 'class-ref'))
+})
+
+test('a guarded conditional donor copies the native values selected from distinct callers', () => {
+  const source = `
+    var assign = Object.assign;
+    function Queue(state) { this.baseState = state; }
+    function allocate(state) { return { memoizedState: state, updateQueue: new Queue(state) }; }
+    function run(owner, patch) {
+      var state = owner.updateQueue.baseState;
+      while (Math.random() > 0.5) {
+        var donor = Math.random() > 0.25 ? patch : Math.random() > 0.5 ? null : undefined;
+        if (donor == null) continue;
+        state = assign({}, state, donor);
+      }
+      owner.memoizedState = state;
+      owner.updateQueue.baseState = state;
+    }
+    const first = { n: 7 };
+    const second = { n: 9 };
+    const root = allocate({ element: 'start', cache: first });
+    const boundary = allocate({ parent: null, cache: second });
+    run(root, { element: 'next' });
+    run(boundary, { cache: first });
+    console.log(root.memoizedState.cache.n, boundary.memoizedState.cache.n);
+  `
+  const result = compileJavaScript(source)
+  assert.notEqual(result.source, null, details(result))
+  const assignment = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined)
+  assert.ok(assignment?.nativeOwnAssignment?.sources[1]?.roots.length)
+  assert.notEqual(assignment.arguments[2]?.representation.kind, 'dynamic')
+
+  const open = compileJavaScript(source.replace('? patch :', "? JSON.parse('{}') :"))
+  assert.ok(open.source === null)
+  assert.ok(
+    open.refusals.some(
+      ({ stage, key }) => stage === 'certify' && key.startsWith('conversion:dictionary(string,dynamic(') && key.includes('tagged-union')
+    ),
+    details(open)
+  )
+})
+
+test('a sealed conditional completion gives a recursive bulk donor its native local storage', () => {
+  const file = resolve('test/runtime/__inline_queue_copy.runtime.js')
+  const build = (extra: string) => {
+    const text = `
+    export {};
+    var assign = Object.assign;
+    function Cell(tag) { this.tag = tag; this.state = null; this.queue = null; }
+    function initialize(cell) { cell.queue = { baseState: cell.state, firstUpdate: null }; }
+    function createOwner() {
+      const owner = new Cell(3);
+      owner.state = { element: null, ready: false, cache: { controller: {}, count: 1 } };
+      initialize(owner);
+      return owner;
+    }
+    function createOther() {
+      const owner = new Cell(0);
+      owner.state = { memoizedState: null, baseQueue: null, queue: null, next: null };
+      return owner;
+    }
+    function cloneInto(owner, copy) {
+      const queue = owner.queue;
+      copy.queue = { baseState: queue.baseState, firstUpdate: queue.firstUpdate };
+    }
+    function updateOf(payload) { return { tag: 0, payload: payload, next: null }; }
+    function apply(owner, patch) {
+      const queue = owner.queue;
+      var state = queue.baseState;
+      var update = updateOf(patch);
+      for (let i = 0; i < 2; ++i) {
+        var candidate = update.payload;
+        switch (update.tag) {
+          case 1:
+            state = typeof candidate === 'function' ? candidate.call(null, state, patch) : candidate;
+            break;
+          case 0:
+            var value = typeof candidate === 'function' ? candidate.call(null, state, patch) : candidate;
+            if (value != null) state = assign({}, state, value);
+            break;
+        }
+      }
+      queue.baseState = state;
+      owner.state = state;
+    }
+    const owner = createOwner();
+    const other = createOther();
+    const copy = new Cell(3);
+    cloneInto(owner, copy);
+    apply(copy, Math.random() > 0.5 ? { element: 5 } : { cache: { controller: {}, count: 2 } });
+    ${extra}
+    console.log(copy.queue.baseState.cache?.count, other.state.next);
+  `
+    return compile({
+      rootFileNames: [file],
+      projectFileName: 'test/runtime/tsconfig.json',
+      closedScriptScope: true,
+      sourceOverlay: new Map([[file, text]]),
+      includeIr: true
+    })
+  }
+  const nativeCopy = (result: CompilationResult) =>
+    blocksOf(result)
+      .flatMap(allOperationsOf)
+      .find((operation) => operation.kind === 'call' && operation.nativeOwnAssignment)
+  const closed = build('')
+  assert.notEqual(closed.source, null, details(closed))
+  const copy = nativeCopy(closed)
+  assert.ok(copy?.kind === 'call' && copy.nativeOwnAssignment?.sources[1]?.roots.length === 2)
+  assert.equal(copy.arguments[2]?.representation.kind, 'tagged-union')
+  const opaque = build('apply(copy, () => JSON.parse("{\\"cache\\": 3}"));')
+  assert.equal(nativeCopy(opaque), undefined)
+  assert.equal(opaque.source, null)
+})
+
+test('a copied field keeps its descriptor observation through a stored record alias', () => {
+  const result = compileJavaScript(`
+    function Queue() { this.baseState = null }
+    function run(queue, patch) {
+      var state = queue.baseState;
+      for (let i=0; i<2; ++i) state = Object.assign({}, state, patch);
+      return state;
+    }
+    const owner = new Queue();
+    owner.baseState = { cache: {n: 7}, step: 0 };
+    const wrapper = { state: run(owner, { step: 1 }) };
+    const state = Math.random() > 0.5 ? wrapper.state : JSON.parse('{}');
+    console.log(state.cache?.n);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const assignment = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined)
+  const allocation = assignment?.nativeOwnAssignment?.allocation
+  assert.ok(allocation)
+  const slots = nativeObjectDataSlotSchemasOf(result.graph).schemas.get(allocation)
+  assert.ok(slots?.get('cache')?.observers.length)
+  assert.deepEqual(slots?.get('step')?.observers, [])
+  const cache = assignment.nativeOwnAssignment?.sources[0]?.fields.find(({ key }) => key === 'cache')
+  assert.ok(cache?.materialization)
+  const graph = result.graph
+  const copy = graph.operations.get(assignment.nativeOwnAssignment!.operation)
+  const readerId =
+    copy?.family === 'invocation' && copy.nativeOwnAssignment?.targetSlots[0]?.slots.find(({ key }) => key === 'cache')?.readers?.[0]
+  const reader = readerId && graph.operations.get(readerId)
+  const owner = operandOf(copy!, 'argument', 0)
+  assert.ok(reader && owner)
+  const operations = new Map(graph.operations).set(reader.id, {
+    ...reader,
+    operands: reader.operands.map((operand) => (operand.role === 'receiver' ? { ...operand, type: owner.type } : operand))
+  })
+  const body = blocksOf(result).find((block) => allOperationsOf(block).includes(assignment))
+  assert.ok(body)
+  const replay = nativeOwnAssignmentRecipeOf(assignment, allOperationsOf(body), { ...inputOf(result), graph: { ...graph, operations } })
+  assert.equal(replay?.sources[0]?.fields.find(({ key }) => key === 'cache')?.materialization, cache.materialization)
+})
+
+test('a recursive native copy joins a shared record and null without erasing donor storage', () => {
+  const result = compileJavaScript(`
+    function Queue() { this.baseState = null }
+    function run(queue, patch) {
+      var state = queue.baseState;
+      for (let i=0; i<2; ++i) state = Object.assign({}, state, patch);
+      return state;
+    }
+    const owner = new Queue();
+    owner.baseState = Math.random() > 0.5 ? { cache: {n: 7}, step: 0 } : { cache: null };
+    const payload = run(owner, { step: 1 }).cache;
+    console.log(payload?.n);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const assignment = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined)
+  const copy = assignment?.nativeOwnAssignment
+  assert.ok(copy)
+  const source = copy.sources.find((one) => one.roots.some((root) => root.allocation === copy.allocation))
+  const field = source?.fields.find(({ key }) => key === 'cache')
+  assert.ok(field?.held.kind === 'optional' && field.held.absence === 'null')
+  assert.equal(field.destination, 'extension')
+  assert.ok(field.donorReads?.some(({ source }) => source.kind === 'null'))
+  assert.ok(field.donorReads?.some(({ source }) => source.kind === 'record' || source.kind === 'native-record-ref'))
+  assert.ok(field.donorReads?.some(({ source }) => source.kind === 'optional' && source.absence === 'null'))
+  for (const { conversion } of field.donorReads ?? []) assert.ok(result.certificate?.conversionNodeIds.includes(conversion))
+  assert.match(result.source!, /nativeObjectDataSet/)
+  const schema = nativeObjectDataSlotSchemasOf(result.graph).schemas.get(copy.allocation)?.get('cache')
+  assert.ok(schema)
+  const { deriver } = result.representations
+  const conservative = nativeObjectDataStorageOf(schema, deriver)
+  assert.ok(conservative?.storage.kind === 'optional')
+  const originalPayload = conservative.storage.payload
+  const writer = schema.writers.find(({ mutation }) => mutation.copiedSlot?.fixedDonorTypes?.length)
+  const donor = writer?.mutation.copiedSlot?.fixedDonorTypes?.[0]
+  assert.ok(donor)
+  const carrier = deriver.deriveStored(donor.owner)
+  const layout = carrier.kind === 'native-record-ref' ? deriver.layoutOf(donor.owner) : carrier
+  assert.ok(layout.kind === 'record' && layout.ownership === 'shared-refcount')
+  const fieldKey = schema.key
+  const fixed = layout.fields.find(({ key }) => key === fieldKey)
+  assert.ok(fixed)
+  const donorEnvelope = {
+    kind: 'optional',
+    absence: 'undefined',
+    payload: {
+      kind: 'tagged-union',
+      arms: [
+        { tag: 'original', value: fixed.value, semanticType: donor.field, runtimeDiscriminator: { kind: 'carrier' } },
+        { tag: 'distinct', value: layout, semanticType: donor.owner, runtimeDiscriminator: { kind: 'carrier' } }
+      ]
+    }
+  } as const
+  const broadened = nativeObjectDataStorageOf(schema, {
+    ...deriver,
+    deriveStored: (type) =>
+      type === donor.owner
+        ? { ...layout, fields: layout.fields.map((field) => (field.key !== fieldKey ? field : { ...field, value: donorEnvelope })) }
+        : deriver.deriveStored(type)
+  })
+  assert.ok(broadened?.storage.kind === 'tagged-union')
+  assert.ok(broadened.storage.arms.some(({ value }) => value.kind === 'undefined'))
+  assert.ok(broadened.storage.arms.some(({ value }) => value.kind === 'null'))
+  const shapes = broadened.storage.arms.map(({ value }) => representationKeyOf(value))
+  assert.ok(shapes.includes(representationKeyOf(originalPayload)))
+  assert.ok(shapes.includes(representationKeyOf(layout)))
+  const conversion = result.conversionCensus.nodeFor(donorEnvelope, broadened.storage)
+  assert.ok(conversion.capability.kind === 'atom' && conversion.capability.materializer.nativePayloadTransport === 'preserved')
+  assert.equal(conversion.capability.materializer.allocates, false)
+  const operations = blocksOf(result).flatMap(allOperationsOf)
+  const payloadKeys = new Set(
+    operations.flatMap((operation) => (operation.kind === 'constant' && operation.text === 'n' ? [operation.result.id] : []))
+  )
+  const payloadRead = operations.find(
+    (operation): operation is GetOperation => operation.kind === 'get' && payloadKeys.has(operation.key.value)
+  )
+  assert.ok(payloadRead)
+  assert.ok(payloadRead.nativeFieldViewRead?.sources.every(({ source }) => source.kind !== 'dynamic') ?? true)
+  assert.equal(payloadRead.conversionRecipes?.some(({ source }) => source.kind === 'dynamic') ?? false, false)
+})
+
+test('a named read on the recursive copy retains its typed extension receipt', () => {
+  const result = compileJavaScript(`
+    function Queue() { this.baseState = null }
+    function run(queue, patch, label, expected) {
+      var state = queue.baseState;
+      for (let i=0; i<2; ++i) state = Object.assign({}, state, patch);
+      console.log(label, state.cache === expected, state.step);
+    }
+    const owner = new Queue();
+    const record = { n: 7 };
+    owner.baseState = { cache: record, step: 0 };
+    run(owner, { step: 1 }, 'present', record);
+    owner.baseState = { cache: null, step: 0 };
+    run(owner, { step: 2 }, 'null', null);
+    owner.baseState = { step: 0 };
+    run(owner, { step: 3 }, 'absent', undefined);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const read = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is GetOperation => operation.kind === 'get' && operation.nativeFieldViewRead?.key === 'cache')
+  assert.ok(read?.nativeFieldViewRead)
+  assert.ok(read.nativeFieldViewRead.sources.some(({ source }) => source.kind === 'optional' && source.absence === 'null'))
+  assert.ok(read.nativeFieldViewRead.sources.every(({ source }) => source.kind !== 'dynamic'))
+  assert.doesNotMatch(result.source!, /nativeDynamicGet[^\n]*literalPropertyKey<"cache">/)
+})
+
+test('a closed recursive copy distinguishes record, array, number, null and absent values', () => {
+  const build = (extra: string) =>
+    compileJavaScript(`
+    function Queue() { this.baseState = null }
+    function run(queue, patch, label, expected) {
+      var state = queue.baseState;
+      for (let i=0; i<2; ++i) state = Object.assign({}, state, patch);
+      console.log(label, state.hasOwnProperty('cache'), state.cache === expected, state.step);
+    }
+    const owner = new Queue();
+    const record = { n: 7 };
+    const array = [11, 12];
+    owner.baseState = { cache: record, step: 0 };
+    run(owner, { step: 1 }, 'present', record);
+    owner.baseState = { cache: array, step: 0 };
+    run(owner, { step: 4 }, 'array', array);
+    owner.baseState = { cache: 9, step: 0 };
+    run(owner, { step: 5 }, 'number', 9);
+    owner.baseState = { cache: null, step: 0 };
+    run(owner, { step: 2 }, 'null', null);
+    owner.baseState = { step: 0 };
+    run(owner, { step: 3 }, 'absent', undefined);
+    ${extra}
+  `)
+  const result = build('')
+  assert.notEqual(result.source, null, details(result))
+  const copiesOf = (one: CompilationResult) =>
+    blocksOf(one)
+      .flatMap(allOperationsOf)
+      .flatMap((operation) => (operation.kind === 'call' && operation.nativeOwnAssignment ? [operation.nativeOwnAssignment] : []))
+  const [copy] = copiesOf(result)
+  assert.ok(copy)
+  const donor = copy.sources.find((source) => source.roots.some((root) => root.allocation === copy.allocation))
+  const field = donor?.fields.find(({ key }) => key === 'cache')
+  assert.ok(field?.held.kind === 'tagged-union')
+  assert.equal(field.destination, 'extension')
+  assert.deepEqual(new Set(field.held.arms.map(({ value }) => value.kind)), new Set(['array-object', 'null', 'record', 'scalar']))
+  assert.deepEqual(
+    new Set(field.donorReads?.map(({ source }) => source.kind)),
+    new Set(['array-object', 'null', 'record', 'scalar', 'tagged-union'])
+  )
+  for (const { conversion } of field.donorReads ?? []) assert.ok(result.certificate?.conversionNodeIds.includes(conversion))
+  assert.doesNotMatch(result.source!, /nativeDynamicGet[^\n]*literalPropertyKey<"cache">/)
+
+  const open = build(`
+    const opaque = JSON.parse('9');
+    owner.baseState = { cache: opaque, step: 0 };
+    run(owner, { step: 6 }, 'opaque', opaque);
+  `)
+  assert.equal(copiesOf(open).length, 0)
+  assert.ok(open.refusals.length > 0)
+})
+
+test('a conditionally installed numeric field does not copy an undefined writer from its guarded prior read', () => {
+  const result = compileJavaScript(`
+    const root = { original: 1 };
+    function update(owner, candidate) {
+      const previous = owner.priority;
+      owner.priority = previous !== 0 && previous < candidate ? previous : candidate;
+    }
+    if (Math.random() > 0.5) update(root, 1);
+    console.log(Object.assign({}, root).priority);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const copy = [...result.graph.operations.values()].find((operation) => operation.family === 'invocation' && operation.nativeOwnAssignment)
+  assert.ok(copy?.family === 'invocation')
+  const field = copy.nativeOwnAssignment?.sources[0]?.roots[0]?.slots.find((slot) => slot.key === 'priority')
+  assert.equal(field?.copyPresent, false)
+  assert.deepEqual(
+    field?.values.map((value) => value.source),
+    [{ kind: 'constant', text: '1', literal: 'number' }]
+  )
+})
+
+test('a native copy finds a shared late writer on each exact donor only', () => {
+  const result = compileJavaScript(`
+    const root = Math.random() > 0.5 ? { element: 1 } : { other: 2 };
+    function wrap() { return { memoizedState: root }; }
+    function bump(owner, lane) {
+      owner = owner.memoizedState;
+      if (null !== owner && null !== owner.dehydrated) owner.retryLane = lane;
+    }
+    if (Math.random() > 0.5) bump(wrap(), 1);
+    const copy = Object.assign({}, { retryLane: 0 }, root);
+    const unrelated = { retryLane: 5 };
+    console.log(copy.retryLane, unrelated.retryLane);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const copy = [...result.graph.operations.values()].find((operation) => operation.family === 'invocation' && operation.nativeOwnAssignment)
+  assert.ok(copy?.family === 'invocation')
+  const donors = copy.nativeOwnAssignment?.sources[1]?.roots ?? []
+  assert.equal(donors.length, 2)
+  // The writer's standalone receiver may be open even when the copy can
+  // identify each original donor. Exercise the copy receipt on its own.
+  const operations = new Map(result.graph.operations)
+  for (const [id, operation] of operations) {
+    if (operation.family !== 'property') continue
+    const { nativeOwnSlot: _slot, nativeOwnSlots: _slots, ...withoutPointReceipt } = operation
+    operations.set(id, withoutPointReceipt)
+  }
+  const { schemas } = nativeObjectDataSlotSchemasOf({ ...result.graph, operations })
+  const donorIds = donors.map((donor) => result.graph.results.get(donor.allocation))
+  const lateWriterIds = donorIds.map((id) =>
+    id === undefined
+      ? undefined
+      : schemas
+          .get(id)
+          ?.get('retryLane')
+          ?.writers.map(({ mutation }) => mutation.operation.id)
+  )
+  assert.equal(lateWriterIds[0]?.length, 1)
+  assert.deepEqual(lateWriterIds[0], lateWriterIds[1])
+  const foreign = [...schemas].filter(
+    ([id, fields]) =>
+      !donorIds.includes(id) && fields.get('retryLane')?.writers.some(({ mutation }) => lateWriterIds[0]?.includes(mutation.operation.id))
+  )
+  assert.deepEqual(foreign, [])
+})
+
+test('a late opaque donor mutator prevents a closed copy writer inventory', () => {
+  const result = compileJavaScript(`
+    const root = { original: 1 };
+    if (Math.random() > 0.5) root.retryLane = 1;
+    JSON.parse('null')(root);
+    console.log(Object.assign({}, root));
+  `)
+  const copies = [...result.graph.operations.values()].filter(
+    (operation) => operation.family === 'invocation' && operation.intrinsicMutation === 'object-assign'
+  )
+  assert.equal(copies.length, 1)
+  assert.ok(
+    copies.every(
+      (operation) =>
+        operation.family === 'invocation' &&
+        !operation.nativeOwnAssignment?.sources.some((source) =>
+          source.roots.some((root) => root.slots.some((slot) => slot.writers?.length))
+        )
+    )
+  )
+})
+
+test('a native copy donor excludes an unentered callback write from its loop storage', () => {
+  const fixture = (payload: string) => `
+    class Cache { entries = new Map(); n = 0 }
+    function makeQueue() { return { baseState: null, n: 0 }; }
+    function cloneQueue(queue) { return { baseState: queue.baseState, n: queue.n }; }
+    function run(queue, patch, update) {
+      var state = queue.baseState;
+      for (let i = 0; i < 2; ++i) {
+        switch (update.tag) {
+          case 1:
+            var value = update.payload;
+            if (typeof value === 'function') { state = value.call(null, state, patch); break; }
+            state = value;
+            break;
+          case 0:
+            state = Object.assign({}, state, patch);
+        }
+      }
+      queue.baseState = state;
+      return state;
+    }
+    const owner = makeQueue();
+    owner.baseState = { cache: new Cache(), step: 0 };
+    const queue = cloneQueue(owner);
+    const update = Math.random() > 0.5 ? { tag: 0, payload: null } : { tag: 1, payload: ${payload} };
+    console.log(run(queue, { step: 1 }, update).cache?.n);
+  `
+  const plain = compileJavaScript(fixture('{ cache: new Cache(), step: 2 }'))
+  assert.notEqual(plain.source, null, details(plain))
+  assert.ok(
+    blocksOf(plain)
+      .flatMap(allOperationsOf)
+      .some((operation) => operation.kind === 'call' && operation.nativeOwnAssignment)
+  )
+
+  const callable = compileJavaScript(fixture('() => JSON.parse(\'{"step":2}\')'))
+  assert.ok(callable.source === null)
+  assert.ok(
+    callable.refusals.some(
+      ({ stage, key }) => stage === 'certify' && key.startsWith('conversion:dictionary(string,dynamic(') && key.includes('tagged-union')
+    ),
+    details(callable)
+  )
+})
+
+test('an inferred literal field keeps its native payload through a reused donor binding', () => {
+  const result = compileJavaScript(`
+    class Cache { entries = new Map(); n = 0 }
+    function makeUpdate(tag) { return { tag, payload: null } }
+    function install(update, derive) {
+      if (typeof derive === "function") update.payload = function () { return derive(); };
+    }
+    function run(queue, props) {
+      const state = queue.baseState;
+      const update = queue.pending;
+      let selected = update;
+      selected = update.payload;
+      const payload = typeof selected === 'function' ? selected.call(queue, state, props) : selected;
+      if (payload === null || payload === undefined) return state;
+      return Object.assign({}, state, payload);
+    }
+    const update = makeUpdate(0);
+    update.payload = Math.random() > 0.5 ? { cache: new Cache() } : { other: 1 };
+    install(update, null);
+    const result = run({ baseState: { step: 0 }, pending: update }, { step: 1 });
+    console.log(result.cache?.n);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const assignment = blocksOf(result)
+    .flatMap(allOperationsOf)
+    .find((operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined)
+  assert.ok(assignment?.nativeOwnAssignment)
+  assert.equal(assignment.nativeOwnAssignment.sources[1]?.protocol, 'native-record')
 })
 
 test('a genuine declared-any source dictionary copies checked entries into native extension storage', () => {
@@ -771,3 +1340,152 @@ test('a described source whose typed keys all have a target field keeps the open
 })
 
 const representationKeyOf = (value: unknown): string => JSON.stringify(value)
+
+test('native copy drops a final initializer witness only when its exact nested allocation retires', () => {
+  const result = compileSource(`
+    export {};
+    function copy(includeLast: boolean) {
+      const target = { fixed: 'kept' };
+      const merged = Object.assign(target, { depth: 1 }, includeLast ? { last: 'copied' } : null);
+      const nested = { unrelated: 5 };
+      nested.unrelated = 6;
+      console.log(merged.fixed, Object.keys(merged).join(','), nested.unrelated);
+    }
+    copy(true); copy(false);
+  `)
+  assert.notEqual(result.source, null, details(result))
+  const operations = blocksOf(result).flatMap(allOperationsOf)
+  const copy = operations.find(
+    (operation): operation is CallOperation => operation.kind === 'call' && operation.nativeOwnAssignment !== undefined
+  )
+  assert.ok(copy?.nativeOwnAssignment)
+  const input = inputOf(result)
+  const { calleeRendering } = input
+  assert.ok(calleeRendering)
+  const initializer = [...input.graph.operations.values()].find((operation) => {
+    if (operation.family !== 'property' || operation.internalMethod !== 'define-own-property') return false
+    const key = operandOf(operation, 'key')
+    return key?.source.kind === 'constant' && key.source.text === 'unrelated'
+  })
+  assert.ok(initializer)
+  const payload = resultOf(initializer, 'value')
+  assert.ok(payload)
+  const candidate = { type: payload.type, source: { kind: 'result', result: payload.id } } as const
+  const lineage = nativeOwnAssignmentNestedAllocationOf(input.graph, candidate)
+  assert.ok(lineage)
+  assert.notEqual(lineage, payload.id)
+  const record = input.deriver.derive(payload.type)
+  assert.ok((record.kind === 'record' || record.kind === 'native-record-ref') && record.ownership === 'shared-refcount')
+  const semanticId = input.graph.results.get(copy.lineage)!
+  const semantic = input.graph.operations.get(semanticId)!
+  assert.ok(semantic.family === 'invocation' && semantic.nativeOwnAssignment)
+  const graph = {
+    ...input.graph,
+    operations: new Map(input.graph.operations).set(semanticId, {
+      ...semantic,
+      nativeOwnAssignment: {
+        ...semantic.nativeOwnAssignment,
+        sources: semantic.nativeOwnAssignment.sources.map((source) => ({
+          ...source,
+          roots: source.roots.map((root) => ({
+            ...root,
+            slots: root.slots.map((slot) => (slot.key === 'depth' ? { ...slot, values: [...slot.values, candidate] } : slot))
+          }))
+        }))
+      }
+    })
+  }
+  const shake = (published: boolean) => {
+    const owner = regionId('test-nested-copy' as DeclarationId, 'module-body')
+    const builder = createIrBodyBuilder('test-nested-copy' as never, owner, null)
+    const entry = builder.openBlock()
+    const value = builder.allocateRecord(entry, lineage, [], record)
+    builder.return(entry, null, published ? { value, representation: record } : null)
+    const body = builder.seal()
+    return shakeProgram({
+      bodies: new Map([[body.owner, body]]),
+      placements: new Map(),
+      classes: new Map(),
+      deriver: input.deriver,
+      computedMethodCanFill: () => false,
+      trackedRecordAllocations: new Set([lineage])
+    })
+  }
+  const live = shake(true)
+  const retired = shake(false)
+  assert.equal(live.refused, null)
+  assert.equal(retired.refused, null)
+  assert.equal(live.retiredRecordAllocations?.has(lineage) ?? false, false)
+  assert.equal(retired.retiredRecordAllocations?.get(lineage)?.length, 1)
+  const block = blocksOf(result).find((block) => block.operations.includes(copy))!
+  const plan = (evidence: typeof retired.retiredRecordAllocations, proofGraph = graph) =>
+    nativeOwnAssignmentRecipeOf(copy, allOperationsOf(block), {
+      ...input,
+      graph: proofGraph,
+      calleeRendering: { ...calleeRendering, graph: proofGraph },
+      ...(evidence ? { retiredRecordAllocations: evidence } : {})
+    })
+  assert.equal(plan(live.retiredRecordAllocations), null)
+  assert.equal(nativeOwnAssignmentRecipesMatch(plan(retired.retiredRecordAllocations), copy.nativeOwnAssignment), true)
+
+  const withDonor = {
+    ...input.graph,
+    operations: new Map(input.graph.operations).set(semanticId, {
+      ...semantic,
+      nativeOwnAssignment: {
+        ...semantic.nativeOwnAssignment,
+        sources: semantic.nativeOwnAssignment.sources.map((source) =>
+          source.ordinal !== 1
+            ? source
+            : {
+                ...source,
+                roots: [...source.roots, { allocation: lineage, slots: [{ key: 'depth', values: [candidate], copyPresent: true }] }]
+              }
+        )
+      }
+    })
+  }
+  assert.equal(plan(live.retiredRecordAllocations, withDonor), null)
+  assert.equal(nativeOwnAssignmentRecipesMatch(plan(retired.retiredRecordAllocations, withDonor), copy.nativeOwnAssignment), true)
+
+  const originalArgument = copy.arguments[1]!
+  const originalSource = operandOf(semantic, 'argument', 1)
+  assert.ok(originalSource)
+  const widerCopy: CallOperation = {
+    ...copy,
+    arguments: copy.arguments.map((argument, index) =>
+      index !== 1
+        ? argument
+        : {
+            ...argument,
+            representation: {
+              kind: 'tagged-union',
+              arms: [
+                {
+                  tag: 'live',
+                  value: originalArgument.representation,
+                  semanticType: originalSource.type,
+                  runtimeDiscriminator: { kind: 'carrier' }
+                },
+                { tag: 'retired', value: record, semanticType: payload.type, runtimeDiscriminator: { kind: 'carrier' } }
+              ]
+            }
+          }
+    )
+  }
+  const withWider = (evidence: typeof retired.retiredRecordAllocations, proofGraph: typeof input.graph = withDonor) => {
+    const body = input.bodyOf!(copy)!
+    const edited = { ...block, operations: block.operations.map((operation) => (operation === copy ? widerCopy : operation)) }
+    return nativeOwnAssignmentRecipeOf(widerCopy, allOperationsOf(edited), {
+      ...input,
+      graph: proofGraph,
+      calleeRendering: { ...calleeRendering, graph: proofGraph },
+      bodyOf: () => ({ ...body, blocks: new Map(body.blocks).set(block.id, edited) }),
+      ...(evidence ? { retiredRecordAllocations: evidence } : {})
+    })
+  }
+  assert.equal(withWider(live.retiredRecordAllocations), null)
+  assert.equal(withWider(retired.retiredRecordAllocations, input.graph), null, 'unlisted retirement cannot cover a fresh physical arm')
+  const filtered = withWider(retired.retiredRecordAllocations)
+  assert.deepEqual(filtered?.sources[0]?.retiredReaders, [{ surface: record, allocation: lineage, conversion: null }])
+})

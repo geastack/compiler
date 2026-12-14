@@ -56,7 +56,24 @@ export const moduleNamespaceOf = (checker: ts.TypeChecker, expression: ts.Expres
     const binding = checker.getSymbolAtLocation(named)
     if (!binding || (binding.flags & ts.SymbolFlags.Alias) === 0) return null
     const module = resolveAlias(checker, binding)
-    return isSourceModuleSymbol(module) ? module : null
+    if (!isSourceModuleSymbol(module)) return null
+    // The checker also aliases a require result to its CommonJS module
+    // symbol. A runtime binding to module.exports holds an ordinary object,
+    // whose property assignments do not introduce module binding cells.
+    const holdsRuntimeValue = binding.declarations?.some(
+      (declaration) =>
+        ts.isVariableDeclaration(declaration) ||
+        (ts.isImportEqualsDeclaration(declaration) && ts.isExternalModuleReference(declaration.moduleReference))
+    )
+    if (
+      holdsRuntimeValue &&
+      module.declarations?.some(
+        (declaration) =>
+          ts.isSourceFile(declaration) && (declaration as ts.SourceFile & { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator
+      )
+    )
+      return null
+    return module
   }
   if (!ts.isPropertyAccessExpression(named) || !ts.isIdentifier(named.name)) return null
   if (moduleNamespaceOf(checker, named.expression) === null) return null

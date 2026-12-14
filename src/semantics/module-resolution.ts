@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { isBuiltin } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { createPackageSourceHost, type PackageSource } from './package-sources.js'
 
@@ -163,10 +164,14 @@ export const createModuleResolver = (
       // Relative imports inside declaration trees must continue to describe types.
       // They never cause executable files to be substituted into those trees.
       if (isDeclarationPath(containingFile)) {
+        // Node declarations refer to builtins by their bare names. A hoisted
+        // npm homonym is not the implementation of that ambient module.
+        // Explicit targets above and package subpaths still select source.
+        const builtin = typed?.isExternalLibraryImport && isBuiltin(specifier)
         return {
           typeDeclaration: declaration,
           declaration,
-          implementation: typed && !isDeclarationPath(typed.resolvedFileName) ? typed : undefined,
+          implementation: typed && !builtin && !isDeclarationPath(typed.resolvedFileName) ? typed : undefined,
           native
         }
       }

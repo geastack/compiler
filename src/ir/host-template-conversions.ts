@@ -13,7 +13,7 @@ import { storedCarrier } from '../representation/primitives.js'
 import { isNativeError } from '../representation/prototype-domains.js'
 import { hostReceiverProtocolOf } from '../representation/host-templates.js'
 import { isCanonicalNumberPropertyKeyText, representationKey, type RecordField, type Representation } from '../representation/model.js'
-import { hostMemberOf, type HostSpellings } from '../targets/cpp/host/host-members.js'
+import { fillHostTemplate, hostMemberOf, type HostSpellings } from '../targets/cpp/host/host-members.js'
 import { allOperationsOf, type CallOperation, type IrBody, type IrOperand, type IrOperation } from './model.js'
 import { operandsOfIrOperation } from './queries.js'
 import { indexedRecordViewOf } from './certify/carrier-keys.js'
@@ -69,6 +69,105 @@ const leavesOf = (value: Representation): readonly Representation[] =>
     : value.kind === 'tagged-union'
       ? value.arms.flatMap((arm) => leavesOf(arm.value))
       : [value]
+
+/** A named host getter on a union arm needs a known native result before it can join the Get result. */
+export const hostUnionGetterOf = (
+  hosts: Pick<HostSpellings, 'members'>,
+  receiver: Representation,
+  member: string,
+  published: Representation
+): { readonly protocol: string; readonly emit: string; readonly result: Representation } | null => {
+  const protocol = hostReceiverProtocolOf(receiver)?.protocol
+  if (protocol === undefined) return null
+  const row = hostMemberOf(hosts.members, protocol, member)
+  if (row?.kind !== 'property' || row.emit === null || row.sidecar || fillHostTemplate(row.emit, 'receiver', []) === null) return null
+  const matchingNativeRecords =
+    row.unionResultBacking === undefined
+      ? []
+      : leavesOf(published).filter((leaf) => leaf.kind === 'native-record-ref' && leaf.native === row.unionResultBacking)
+  const declared = row.unionResultRepresentation
+  const nativeArrayElement = declared?.kind === 'array-object' && declared.element.kind === 'native-handle' ? declared.element.native : null
+  const matchingNativeArrays = nativeArrayElement
+    ? leavesOf(published).filter(
+        (leaf) =>
+          leaf.kind === 'array-object' &&
+          leaf.extension === null &&
+          leaf.ownership === 'shared-refcount' &&
+          leaf.element.kind === 'native-record-ref' &&
+          leaf.element.ownership === 'owned' &&
+          leaf.element.native === nativeArrayElement
+      )
+    : []
+  const result =
+    row.resultRepresentation ??
+    (matchingNativeRecords.length === 1 ? matchingNativeRecords[0] : matchingNativeArrays.length === 1 ? matchingNativeArrays[0] : declared)
+  if (
+    result?.kind !== 'native-handle' &&
+    result?.kind !== 'native-record-ref' &&
+    result?.kind !== 'array-object' &&
+    result?.kind !== 'scalar' &&
+    result?.kind !== 'string' &&
+    result?.kind !== 'null' &&
+    result?.kind !== 'optional'
+  )
+    return null
+  const includes = (carrier: Representation, required: Representation, key = representationKey(required)): boolean =>
+    representationKey(carrier) === key ||
+    (carrier.kind === 'optional' && (carrier.absence === required.kind || includes(carrier.payload, required, key))) ||
+    (carrier.kind === 'tagged-union' && carrier.arms.some((arm) => includes(arm.value, required, key)))
+  if (
+    !includes(published, result) &&
+    !(result.kind === 'optional' && includes(published, result.payload) && includes(published, { kind: result.absence }))
+  )
+    return null
+  return { protocol, emit: row.emit, result }
+}
+
+export const hostUnionGettersOf = (hosts: Pick<HostSpellings, 'members'>, operation: import('./model.js').GetOperation, member: string) => {
+  let receiver = operation.receiver.representation
+  // The target checks each outer nullish layer at Get time and then
+  // dispatches the same tagged payload as a directly held union.
+  while (receiver.kind === 'optional') receiver = receiver.payload
+  if (receiver.kind !== 'tagged-union' || operation.normalResult === 'undefined') return []
+  return leavesOf(receiver).flatMap((leaf) => {
+    const getter = hostUnionGetterOf(hosts, leaf, member, operation.result.representation)
+    return getter === null ? [] : [getter]
+  })
+}
+
+/** Reuse the same provider result and conversion authority for each sealed key. */
+export const hostComputedCallbackGettersOf = (hosts: Pick<HostSpellings, 'members'>, operation: import('./model.js').GetOperation) => {
+  const keys = operation.provenKeyTexts
+  const proof = operation.nativeCallbackComputedKeys
+  if (!keys?.length || !proof?.length) return null
+  const kinds = new Map(proof.map(({ key, kind }) => [key, kind]))
+  const receiver = operation.receiver.representation
+  const protocol = hostReceiverProtocolOf(receiver)?.protocol
+  if (!protocol || (operation.key.representation.kind !== 'string' && operation.key.representation.kind !== 'dynamic')) return null
+  const result = operation.result.representation
+  const containsUndefined = (carrier: Representation): boolean =>
+    carrier.kind === 'undefined' ||
+    (carrier.kind === 'optional' && carrier.absence === 'undefined') ||
+    (carrier.kind === 'tagged-union' && carrier.arms.some((arm) => containsUndefined(arm.value)))
+  const arms: { readonly key: string; readonly protocol: string; readonly result: Representation; readonly emit: string | null }[] = []
+  for (const key of keys) {
+    const kind = kinds.get(key)
+    if (kind === undefined) return null
+    if (kind === 'absent') {
+      if (!containsUndefined(result)) return null
+      arms.push({ key, protocol, result: undefinedValue, emit: null })
+    } else {
+      const getter = hostUnionGetterOf(hosts, receiver, key, result)
+      if (
+        getter === null ||
+        (kind === 'array' ? getter.result.kind !== 'array-object' : getter.result.kind !== 'string' && getter.result.kind !== 'scalar')
+      )
+        return null
+      arms.push({ key, ...getter })
+    }
+  }
+  return arms
+}
 
 const knownFieldsOf = (deriver: RepresentationDeriver, value: Representation): readonly RecordField[] | null =>
   value.kind === 'record' || value.kind === 'record-with-index'

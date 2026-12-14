@@ -131,7 +131,7 @@ test('parameter census cannot discard an unresolved direct argument beside a typ
   assert.equal(census.unionArmsAt(parameter), null)
 })
 
-const intrinsicCallbacks = (source: string) => {
+const intrinsicCallbacks = (source: string, accepts?: Parameters<typeof createDeferredIntrinsicProtocolLedger>[0]) => {
   const entry = resolve('test/fixtures/intrinsic-callback-contracts.js')
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, allowJs: true, checkJs: true, strict: true, types: [] }
   const host = ts.createCompilerHost(options)
@@ -144,7 +144,7 @@ const intrinsicCallbacks = (source: string) => {
   const checker = program.getTypeChecker()
   const file = program.getSourceFile(entry)!
   const index = indexParameterBindingProgram(checker, [file], wholeProgram)
-  const ledger = createDeferredIntrinsicProtocolLedger()
+  const ledger = createDeferredIntrinsicProtocolLedger(accepts)
   attachDeferredIntrinsicProtocolLedger(index.valueFlow, ledger)
   const census = censusParameterBindings(checker, [file], wholeProgram, undefined, index)
   const functionNamed = (name: string): ts.FunctionDeclaration => {
@@ -168,6 +168,17 @@ const lightSource = `
   class Light { /** @param {number} id */ constructor(id) { this.id = id; this.castShadow = false; } }
   function byShadow(lightA, lightB) { return (lightB.castShadow ? 1 : 0) - (lightA.castShadow ? 1 : 0); }
 `
+
+test('a rejected Array callback requirement withholds argument inference', () => {
+  const source = `${lightSource}
+    const lights = [new Light(0), new Light(1)];
+    lights.sort(byShadow);
+  `
+  assert.equal(intrinsicCallbacks(source).typeOf('byShadow'), 'Light')
+  const replay = intrinsicCallbacks(source, (requirement) => !requirement.prototypeKeys?.names?.includes('sort'))
+  assert.equal(replay.typeOf('byShadow'), null)
+  assert.ok(!replay.ledger.requirements().some((requirement) => requirement.prototypeKeys?.names?.includes('sort')))
+})
 
 test('a named comparator handed only to an intrinsic sort receives the array elements', () => {
   const checked = intrinsicCallbacks(`${lightSource}

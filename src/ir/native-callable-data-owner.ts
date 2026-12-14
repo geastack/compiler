@@ -133,6 +133,17 @@ const createOwnerAuthority = (
     const semantic = semanticOf(operation)
     if (semantic === undefined) continue
     if (flow.closedCallableReturns.has(operation)) closedReturns.add(semantic.id)
+    if (
+      operation.kind === 'define-own-property' &&
+      semantic.family === 'property' &&
+      semantic.internalMethod === 'define-own-property' &&
+      flow.closedCallableFieldInstallations?.has(operation)
+    ) {
+      const source = operandOf(semantic, 'value')
+      const expected = source?.source.kind === 'result' ? callableOriginsOf(input.graph).get(source.source.result) : undefined
+      const installed = flow.callableIdentityOrigins.get(operation.value.value)
+      if (expected !== undefined && installed?.length === 1 && installed[0] === expected) closedInstallations.add(semantic.id)
+    }
     const target =
       operation.kind === 'set' || operation.kind === 'define-own-property' || operation.kind === 'delete'
         ? operation.receiver
@@ -474,6 +485,8 @@ const createOwnerAuthority = (
       )
     })
   }
+  const tracedOwner = process.env.GEA_DEBUG_NATIVE_CALLABLE_OWNER
+  const tracedWrites = new Set<OperationId>()
   const protocolAt: NativeCallableDataOwnerAuthority['protocolAt'] = (operation, semantic, receiver, key) => {
     if (semanticOf(operation) !== semantic) return null
     const evaluated =
@@ -491,6 +504,57 @@ const createOwnerAuthority = (
     )
       return null
     const sources = sourcesOf(receiver, semantic)
+    const sourceExpandoPublications = (source: FunctionId) =>
+      [...setValues(flow.callablePublications.get(source))].filter(
+        (publication) => publication === null || !nativeObservation(publication, source)
+      )
+    if (tracedOwner !== undefined && !tracedWrites.has(semantic.id)) {
+      const expected = operandOf(semantic, semantic.family === 'property' ? 'receiver' : 'argument', 0)
+      const id = expected?.source.kind === 'result' ? input.graph.results.get(expected.source.result) : undefined
+      const get = id === undefined ? undefined : input.graph.operations.get(id)
+      if (get?.family === 'property' && get.ordinaryLiteralCallableMember === tracedOwner) {
+        tracedWrites.add(semantic.id)
+        const rows = sources.map((source) => {
+          const owner = census.owners.get(source)
+          return {
+            source,
+            ordinary: ordinarySources.has(source),
+            unprovedPublications: sourceExpandoPublications(source)
+              .slice(0, 12)
+              .map((item) => (item === null ? null : [item.kind, item.lineage])),
+            blockers: [...(owner?.blockers ?? []), ...(owner?.sharedBlockers ?? [])]
+              .slice(0, 12)
+              .map((entry) => [entry.kind, entry.operation.id]),
+            totalBlockers: (owner?.blockers.length ?? 0) + (owner?.sharedBlockers.length ?? 0),
+            keyAbsence: semantic.family === 'property' ? semantic.ordinaryCallableDataWriteAbsent : undefined
+          }
+        })
+        process.stderr.write(`[NATIVE-CALLABLE-OWNER] ${semantic.id} ${JSON.stringify(rows)}\n`)
+      }
+    }
+    const fresh =
+      operation.kind === 'set' && semantic.family === 'property' && semantic.internalMethod === 'set'
+        ? semantic.freshLiteralCallableWriteOwner
+        : undefined
+    if (
+      fresh !== undefined &&
+      sources.length === 1 &&
+      sources[0] === fresh &&
+      ordinarySources.has(fresh) &&
+      semantic.family === 'property' &&
+      semantic.ordinaryCallableDataWriteAbsent === true
+    ) {
+      const expected = operandOf(semantic, 'key')
+      const actual = producers.get(key.value)
+      if (
+        expected?.source.kind === 'constant' &&
+        expected.source.literal === 'string' &&
+        actual?.kind === 'constant' &&
+        actual.literal === 'string' &&
+        actual.text === expected.source.text
+      )
+        return 'absent'
+    }
     if (
       sources.some((source) =>
         [...setValues(flow.callablePublications.get(source))].some(

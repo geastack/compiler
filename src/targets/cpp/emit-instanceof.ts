@@ -599,7 +599,7 @@ export const instanceofText = (ctx: EmitContext, left: IrOperand, right: IrOpera
     }
     return `gea::host::instanceOfDynamicConstructor(${operandText(ctx, left)}, ${operandText(ctx, right)})`
   }
-  if (constructor.kind === 'native-record-ref' && constructor.native !== null) {
+  if ((constructor.kind === 'native-record-ref' || constructor.kind === 'native-handle') && constructor.native !== null) {
     const spelling = ctx.hosts.instanceTests.get(constructor.native)
     if (spelling !== undefined) return hostInstanceTestText(ctx, left, spelling)
   }

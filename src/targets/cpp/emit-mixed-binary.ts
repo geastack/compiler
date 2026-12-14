@@ -4,6 +4,47 @@ import type { RepresentationDeriver } from '../../representation/derive.js'
 import type { Representation } from '../../representation/model.js'
 import { toNumberText } from './emit-tonumber.js'
 import { toStringText } from './emit-tostring.js'
+import { cppTypeOf } from './types.js'
+
+interface StringOrNumberAdditionResult {
+  readonly type: string
+  readonly string: (text: string) => string
+  readonly number: (text: string) => string
+}
+
+type AdditionOperand = { readonly text: string; readonly representation: Representation }
+
+export const stringOrNumberAdditionResultOf = (result: Representation): StringOrNumberAdditionResult | null => {
+  if (result.kind !== 'tagged-union' || result.arms.length !== 2) return null
+  const string = result.arms.findIndex(({ value }) => value.kind === 'string')
+  const number = result.arms.findIndex(({ value }) => value.kind === 'scalar' && value.domain === 'number')
+  if (string < 0 || number < 0) return null
+  const type = cppTypeOf(result)
+  return {
+    type,
+    string: (text) => `${type}::ofArm<${string}>(${text})`,
+    number: (text) => `${type}::ofArm<${number}>(${text})`
+  }
+}
+
+/** Census can settle both operands after the source result was published. */
+export const settledStringOrNumberAdditionText = (
+  result: StringOrNumberAdditionResult,
+  left: AdditionOperand,
+  right: AdditionOperand,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  deriver: RepresentationDeriver
+): string | null => {
+  if (left.representation.kind === 'string' && right.representation.kind === 'string') {
+    const a = toStringText(left.text, left.representation, classes, deriver)
+    const b = toStringText(right.text, right.representation, classes, deriver)
+    return a === null || b === null ? null : result.string(`std::string(${a}) + std::string(${b})`)
+  }
+  if (left.representation.kind !== 'scalar' || right.representation.kind !== 'scalar') return null
+  const a = toNumberText(left.text, left.representation)
+  const b = toNumberText(right.text, right.representation)
+  return a === null || b === null ? null : result.number(`(${a}) + (${b})`)
+}
 
 /**
  * `+` with exactly one `dynamic` side -- the one mixed-carrier operator the
@@ -23,15 +64,10 @@ import { toStringText } from './emit-tostring.js'
 
 /**
  * `+` when exactly one side is `dynamic` and the other is an ordinary typed
- * carrier this backend already converts (`toStringText`/`toNumberText`) --
- * `parsed + 1` where `parsed` came from `JSON.parse`, or either side a
- * declared `any` never narrowed. The checker's own published result is
- * `dynamic` here specifically BECAUSE it cannot rule out the dynamic side
- * turning out to hold a string at runtime -- if it *could* rule that out (the
- * typed side is provably `string`, so the result is `string` regardless of
- * the dynamic side), `emit.ts`'s own string branch answers it first, ahead of
- * this one, through `toStringText`'s existing `dynamic` case; what reaches
- * here is the genuinely ambiguous remainder.
+ * carrier this backend already converts (`toStringText`/`toNumberText`), such
+ * as `parsed + 1` where `parsed` came from `JSON.parse`. A published native
+ * Number/String sum owns both result arms; a declared dynamic result uses
+ * its dynamic carrier. Statically String results take `emit.ts`'s string path.
  *
  * The typed operand's ToPrimitive has no runtime choice to make -- it is
  * already the exact carrier `toStringText`/`toNumberText` name, computed once
@@ -52,7 +88,8 @@ export const mixedDynamicPlusText = (
   typedSide: { readonly text: string; readonly representation: Representation },
   dynamicIsLeft: boolean,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
-  deriver: RepresentationDeriver
+  deriver: RepresentationDeriver,
+  result: StringOrNumberAdditionResult | null = null
 ): string | null => {
   const typedAsString = toStringText(typedSide.text, typedSide.representation, classes, deriver)
   const typedAsNumber = toNumberText(typedSide.text, typedSide.representation)
@@ -63,11 +100,13 @@ export const mixedDynamicPlusText = (
   const added = dynamicIsLeft
     ? `gea::dynamicToNumber(__gea_dyn_prim) + (${typedAsNumber})`
     : `(${typedAsNumber}) + gea::dynamicToNumber(__gea_dyn_prim)`
+  const stringResult = result?.string(concatenated) ?? `gea::Value::box(gea::Value::Tag::String, (${concatenated}))`
+  const numberResult = result?.number(added) ?? `gea::Value::box(gea::Value::Tag::Number, (${added}))`
   return (
-    `([&]() -> gea::Value { ` +
+    `([&]() -> ${result?.type ?? 'gea::Value'} { ` +
     `const gea::Value __gea_dyn_prim = gea::dynamicToPrimitive(${dynamicSide.text}); ` +
-    `if (__gea_dyn_prim.tag() == gea::Value::Tag::String) return gea::Value::box(gea::Value::Tag::String, (${concatenated})); ` +
-    `return gea::Value::box(gea::Value::Tag::Number, (${added})); ` +
+    `if (__gea_dyn_prim.tag() == gea::Value::Tag::String) return ${stringResult}; ` +
+    `return ${numberResult}; ` +
     `}())`
   )
 }

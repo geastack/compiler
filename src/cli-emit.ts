@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compile } from './compiler.js'
 import { refusalSourceLocation } from './cli-refusal-location.js'
-import type { SemanticResultId } from './identity/ids.js'
+import type { OperationId, SemanticResultId } from './identity/ids.js'
 import { loadCliPlugins } from './plugins/load.js'
 import type { CompilerPlugin } from './plugins/model.js'
 import { readModuleGraph } from './cli-module-graph.js'
@@ -40,6 +40,8 @@ interface EmitRequest {
   readonly dynamicFallback: boolean
   /** Caller asserts this compilation is the complete classic-script realm. */
   readonly closedScriptScope: boolean
+  /** The input and its imports are the complete module set, as for a bundle. */
+  readonly statedModuleSet: boolean
   readonly input: string
   readonly outDir: string
   readonly entrySymbol: string | null
@@ -104,6 +106,7 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
   let noProject = false
   let dynamicFallback = false
   let closedScriptScope = false
+  let statedModuleSet = false
   let isolateSymbols = false
   let realmStorage = false
   let debugSource = false
@@ -142,6 +145,8 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
       dynamicFallback = true
     } else if (argument === '--closed-script-scope') {
       closedScriptScope = true
+    } else if (argument === '--stated-module-set') {
+      statedModuleSet = true
     } else if (argument === '--realm-storage') {
       realmStorage = true
     } else if (argument === '--isolate-symbols') {
@@ -188,6 +193,7 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
   return {
     dynamicFallback,
     closedScriptScope,
+    statedModuleSet,
     input,
     outDir,
     entrySymbol,
@@ -267,6 +273,7 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
     projectFileName,
     javaScriptSources: bundled,
     dynamicFallback: parsed.dynamicFallback,
+    ...(parsed.statedModuleSet ? { statedModuleSet: true } : {}),
     ...(parsed.closedScriptScope ? { closedScriptScope: true } : {}),
     plugins,
     pluginOptions: parsed.pluginOptions,
@@ -306,6 +313,7 @@ const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[])
     pluginOptions: parsed.pluginOptions,
     sourceOverlay: graph.overlay,
     moduleResolution: graph.imports,
+    requireModuleResolution: graph.requires,
     // The graph is the module set; the staged project beside the entry is not.
     statedModuleSet: true,
     ...(parsed.closedScriptScope ? { closedScriptScope: true } : {}),
@@ -406,9 +414,17 @@ const report = (result: CompileResult, outDirName: string): number => {
     // The owner is an ordinal into the TRANSFORMED source, which no reader can
     // walk back by hand once a source transform has added nodes; the cited
     // site's own location is the only readable answer.
+    const traceCertification = process.env['GEA_CERTIFY_TRACE'] === '1'
     const certifyLocation = (refusal: (typeof certifyRefusals)[number]): string => {
       const site = /\(first at (result\|[^)\s]+)\)/.exec(refusal.reason)?.[1]
-      if (site === undefined) return refusal.owner
+      if (site === undefined) {
+        if (!traceCertification || !refusal.owner.startsWith('op|')) return refusal.owner
+        const node = nodeOfOperationRt(refusal.owner as OperationId)
+        const location = result.locationOfNode(node)
+        if (!location) return refusal.owner
+        const source = result.textOfNode(node)?.replace(/\s+/g, ' ').slice(0, 180) ?? ''
+        return `${refusal.owner} @ ${location.file}:${location.line}:${location.column} ${source}`
+      }
       try {
         const where = `${refusal.owner} @ ${refusalSourceLocation(result, { owner: refusal.owner, lineage: site as SemanticResultId })}` // RTTEMP
         return `${where} TEXT<<${(result.textOfNode(nodeOfOperationRt(operationOfResultRt(site as SemanticResultId))) ?? '?').slice(0, 400)}>>` // RTTEMP
@@ -416,9 +432,10 @@ const report = (result: CompileResult, outDirName: string): number => {
         return refusal.owner
       }
     }
-    for (const refusal of certifyRefusals.slice(0, 80))
+    for (const refusal of traceCertification ? certifyRefusals : certifyRefusals.slice(0, 80))
       process.stderr.write(`  certify   ${certifyLocation(refusal)}: ${refusal.key}: ${refusal.reason}\n`)
-    if (certifyRefusals.length > 80) process.stderr.write(`  ... and ${certifyRefusals.length - 80} more capability refusal(s)\n`)
+    if (!traceCertification && certifyRefusals.length > 80)
+      process.stderr.write(`  ... and ${certifyRefusals.length - 80} more capability refusal(s)\n`)
     for (const refusal of result.emissionRefusals)
       process.stderr.write(`  emission  ${refusalSourceLocation(result, refusal)}: ${refusal.reason}\n`)
     // The location, when there is one. A build's log is where someone finds

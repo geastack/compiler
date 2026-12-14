@@ -73,6 +73,23 @@ test('completion summaries retain explicit values beside bare return and fallthr
   assert.equal(callableCompletionValuesOf(flow, throwsOnly), null)
 })
 
+test('a tail switch exits when every entry reaches a return and no jump can skip it', () => {
+  const { flow, declarations } = inspect(`
+    function exhaustive(tag: number) {
+      switch (tag) { default: case 0: return 1 }
+    }
+    function mayBreak(tag: number, stop: boolean) {
+      switch (tag) { default: if (stop) break; return 1 }
+    }
+    function noDefault(tag: number) {
+      switch (tag) { case 0: return 1 }
+    }
+  `)
+  assert.equal(callableCompletionSummaryOf(flow, declarations.get('exhaustive')!)?.mayCompleteUndefined, false)
+  assert.equal(callableCompletionSummaryOf(flow, declarations.get('mayBreak')!)?.mayCompleteUndefined, true)
+  assert.equal(callableCompletionSummaryOf(flow, declarations.get('noDefault')!)?.mayCompleteUndefined, true)
+})
+
 test('completion summaries preserve async and generator execution modes plus yielded values', () => {
   const { flow, file, declarations } = inspect(`
     async function asyncValue() { return { value: 1 } }

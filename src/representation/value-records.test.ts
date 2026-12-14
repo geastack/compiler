@@ -67,7 +67,7 @@ const fixture = () => {
     coverage: new Map(),
     results: new Map(operations.flatMap((operation) => operation.results.map((result) => [result.id, operation.id])))
   })
-  return { table, graph, original, view, getter }
+  return { table, graph, original, view, getter, string }
 }
 
 test('a narrower binding read remains shared when another view of its exact cell mutates the object', () => {
@@ -95,4 +95,27 @@ test('immutable primitive data aliases retain the by-value optimization', () => 
   const values = valueRecordTypesOf(graph(binding('view', 'view-cell', view, original), binding('chain', 'chain-cell', view, view)))
   assert.equal(values.has(original), true)
   assert.equal(values.has(view), true)
+})
+
+test('a runtime property key retains record identity through aliases', () => {
+  const { graph, original, view, string } = fixture()
+  const runtime: PropertyOperation = {
+    ...mutation(view),
+    internalMethod: 'get',
+    keyIsComputed: true,
+    operands: [
+      ...mutation(view).operands,
+      { role: 'key', ordinal: 1, type: string, source: { kind: 'parameter', ordinal: 1 }, evaluation: { kind: 'runtime' } }
+    ],
+    effects: pureEffects
+  }
+  const alias = binding('view', 'view-cell', view, original)
+  const shared = valueRecordTypesOf(graph(alias, runtime))
+  assert.equal(shared.has(original), false)
+  assert.equal(shared.has(view), false)
+  const constant: PropertyOperation = {
+    ...runtime,
+    operands: [runtime.operands[0]!, { ...runtime.operands[1]!, source: { kind: 'constant', text: 'shown', literal: 'string' } }]
+  }
+  assert.equal(valueRecordTypesOf(graph(alias, constant)).has(view), true)
 })

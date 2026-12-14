@@ -163,8 +163,12 @@ export const nativeSubsetSelectionRecipeOf = (source: Representation, target: Re
   const union = source.kind === 'optional' ? source.payload : source
   const selected = target.kind === 'optional' ? target.payload : target
   if (union.kind !== 'tagged-union') return null
-  const sourceKeys = new Set(union.arms.map((arm) => representationKey(arm.value)))
-  const targets = selected.kind === 'tagged-union' ? selected.arms.map((arm) => arm.value) : [selected]
+  // Nullish sums retain a nested present sum. Compare actual leaf carriers
+  // before constructing the checked dispatch over the original hierarchy.
+  const leaves = (value: Representation): readonly Representation[] =>
+    value.kind === 'tagged-union' ? value.arms.flatMap((arm) => leaves(arm.value)) : [value]
+  const sourceKeys = new Set(leaves(union).map(representationKey))
+  const targets = leaves(selected)
   if (!targets.every((arm) => sourceKeys.has(representationKey(arm)))) return null
   // A box is a home for every alternative: an omitted arm is boxed into it,
   // never rejected by tag (`double | any` returned as `any`).
@@ -177,6 +181,9 @@ export const nativeSubsetSelectionRecipeOf = (source: Representation, target: Re
   }
   const exact = (value: Representation): NativeSelectionStep | null => {
     if (representationKey(value) === representationKey(target)) return { kind: 'identity' }
+    // A shared handle stores null directly. Preserve the optional's null
+    // before a caller tests the selected handle for absence.
+    if (value.kind === 'null' && nullableHandle(target)) return { kind: 'null' }
     if (hasExactHome(value, target)) {
       const transfer = nativeSumPlan(value, target)
       if (transfer && nativeSumPreservesPayload(transfer)) return { kind: 'transfer', plan: transfer }

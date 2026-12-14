@@ -145,6 +145,20 @@ const bulkInsertText =
   (member: 'push' | 'unshift', clause: string, spelling: 'appendRange' | 'prependRange'): ArrayCallRenderer =>
   (ctx, receiverText, element, args): string => {
     const packed = args[0]
+    if (args.length > 1 || (args.length === 1 && packed && packed.representation.kind !== 'array-object')) {
+      const converted: string[] = [receiverText]
+      let complete = true
+      for (const arg of args) {
+        const text = operandText(ctx, arg)
+        const aligned =
+          elementKey(arg.representation) === elementKey(element)
+            ? text
+            : alignedValueText(ctx, 'prototype/emit-prototype-array.ts:155', arg.representation, element, text)
+        if (aligned === null) complete = false
+        else converted.push(aligned)
+      }
+      if (complete) return `gea::runtime::array::${member}(${converted.join(', ')})`
+    }
     if (args.length !== 1 || !packed) {
       throw createCppEmitBlockedError(
         `runtime-helper:element:${member}:${elementKey(element)}`,

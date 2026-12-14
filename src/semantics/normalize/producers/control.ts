@@ -9,6 +9,7 @@ import { familyOf, isFieldInitializerBody } from '../census.js'
 import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
 import { contributePlainLoop, contributeTailTestedLoop } from './control-loops.js'
+import { materializeConditionGuard } from './conditional-guard.js'
 import { resolveExpressionOperand } from './boundary.js'
 import { unsharedReturnedArray } from '../unshared-array-result.js'
 import { unwrapErasedExpression } from './erasure.js'
@@ -195,26 +196,46 @@ const blockedContribution = (candidate: CensusCandidate, reason: string): Candid
   blocker: blocked(candidate.id, 'control', reason, null)
 })
 
+const branchConditionId = (id: ReturnType<IdentityTable['nodeIdOf']>): OperationId => operationId(id, 'computation', 0)
+
+/** The statement's published guard, including a proven truthiness when available. */
+export const citeBranchCondition = (
+  id: ReturnType<IdentityTable['nodeIdOf']>,
+  operations: ReadonlyMap<OperationId, SemanticOperation>
+): SemanticResultId | null => {
+  const condition = branchConditionId(id)
+  return operations.has(condition) ? semanticResultId(condition, 'value') : null
+}
+
 const contributeBranch = (context: ProducerContext, candidate: CensusCandidate, node: ts.IfStatement): CandidateContribution => {
   const guard = resolveExpressionOperand(context, node.expression)
   if (!guard) return blockedContribution(candidate, 'no normalized operation identifies the if-condition value')
+  const truth = guard.source.kind === 'constant' ? null : (context.conditionTruthAt?.(node.expression) ?? null)
+  let condition = operand('condition', 0, guard.source, guard.type)
+  const operations: SemanticOperation[] = []
+  const edges: SemanticEdge[] = []
+  if (truth !== null || guard.source.kind === 'constant') {
+    const id = branchConditionId(candidate.id)
+    const materialized = materializeConditionGuard(context, candidate, id, guard.source, guard.type, truth)
+    operations.push(materialized)
+    edges.push(...valueEdgesInto(id, materialized.operands))
+    const result = materialized.results[0]!
+    condition = operand('condition', 0, { kind: 'result', result: result.id }, result.type)
+  }
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
   const operation: ControlOperation = {
     family: 'control',
     id,
     form: 'branch',
     caller: candidate.caller,
-    operands: [operand('condition', 0, guard.source, guard.type)],
+    operands: [condition],
     results: [],
     completion: normalCompletion,
     effects: pureEffects,
     evaluationOrdinal: candidate.evaluationOrdinal
   }
-  // Gating the then/else branch's own operations on this guard needs the
-  // identities of whatever those branches contain, which this producer -- one
-  // candidate at a time -- cannot see; no other producer file exposes a
-  // census-to-operation index either. Recorded as a known gap, not modelled.
-  return { kind: 'operations', operations: [operation], edges: [] }
+  // Subtree gating names the same result for every operation in either arm.
+  return { kind: 'operations', operations: [...operations, operation], edges }
 }
 
 /**
@@ -484,6 +505,14 @@ const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, 
   const operations: SemanticOperation[] = [operation]
   const edges: SemanticEdge[] = []
   const booleanType = context.table.intern({ kind: 'primitive', primitive: 'boolean' })
+  // A String case can only match a value that also contributes that exact
+  // string to its sealed property-key domain. Coercion may add possible
+  // spellings, so the domain can exclude matches but cannot prove one.
+  const matchingCases = context.matchingSwitchCasesOf?.(node) ?? null
+  const selectorKeys =
+    matchingCases === null && clauses.some((clause) => ts.isCaseClause(clause) && ts.isStringLiteralLike(clause.expression))
+      ? context.computedKeyTextsOf?.(node.expression)
+      : null
   // The guard a run of empty clauses has accumulated so far, or `null` outside
   // one. An empty clause continues its group; a clause with statements closes
   // it, and the next one starts a new group of its own.
@@ -500,12 +529,20 @@ const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, 
       operand('left', 0, discriminant.source, discriminant.type),
       operand('right', 0, tested.source, tested.type)
     ]
+    const neverMatches =
+      (matchingCases !== null && !matchingCases.has(clause)) ||
+      (ts.isStringLiteralLike(clause.expression) && !!selectorKeys?.length && !selectorKeys.includes(clause.expression.text))
+    if (neverMatches) {
+      // Keep the operands' evaluation edges. Only the strict comparison is
+      // folded. The ordinary guard chain still handles entry by fallthrough.
+      operands.push(operand('value', 0, { kind: 'constant', literal: 'boolean', text: 'false' }, booleanType))
+    }
     operations.push({
       id: testId,
       family: 'computation',
       caller: candidate.caller,
-      form: 'equality',
-      operator: '===',
+      form: neverMatches ? 'comma' : 'equality',
+      operator: neverMatches ? ',' : '===',
       operands,
       results: [mintResult(testId, 'value', booleanType)],
       completion: normalCompletion,
@@ -553,6 +590,8 @@ const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, 
   return { kind: 'operations', operations, edges }
 }
 
+const watchedReturnValue = process.env['GEA_DEBUG_RETURN_VALUE']
+
 const contributeReturn = (context: ProducerContext, candidate: CensusCandidate, node: ts.ReturnStatement): CandidateContribution => {
   let valueOperand: SemanticOperand
   if (node.expression) {
@@ -569,6 +608,18 @@ const contributeReturn = (context: ProducerContext, candidate: CensusCandidate, 
     valueOperand = operand('value', 0, { kind: 'absent' }, undefinedType)
   }
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
+  if (watchedReturnValue && node.expression && node.expression.getText() === watchedReturnValue) {
+    const file = node.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+    const describe = (type: typeof valueOperand.type, depth: number): unknown => {
+      if (!context.table.reusable(type) || context.table.isOpen(type)) return { type }
+      const shape = context.table.get(type).shape
+      if (depth > 0 && shape.kind === 'union') return { type, union: shape.members.map((arm) => describe(arm, depth - 1)) }
+      if (depth > 0 && shape.kind === 'array') return { type, element: describe(shape.element, depth - 1) }
+      return { type, kind: shape.kind === 'primitive' ? shape.primitive : shape.kind }
+    }
+    console.error(`[RETURN-VALUE] ${file.fileName}:${line} ${id}`, JSON.stringify(describe(valueOperand.type, 3)))
+  }
   const operation: ControlOperation = {
     family: 'control',
     id,

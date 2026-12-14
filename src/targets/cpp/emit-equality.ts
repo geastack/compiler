@@ -1,8 +1,10 @@
 import type { Representation } from '../../representation/model.js'
 import { absenceCarrier, carriesNativeUndefined, representationKey } from '../../representation/model.js'
 import { hasReferenceIdentity } from '../../representation/collections.js'
+import { nativeEqualityOf } from '../../ir/native-equality.js'
 import { absenceComparisonText } from './emit-presence.js'
 import { emptyArraySentinelText } from './emit-narrowing.js'
+import { nativeEqualityText } from './emit-native-equality.js'
 import { typeofAnswersFor, typeofTextFor } from './emit-typeof.js'
 import { nativeRecordBaseTransportKind } from './class-ref-transport.js'
 
@@ -68,8 +70,12 @@ const armComparesByValue = (representation: Representation): boolean => {
 const isAbsentArm = (representation: Representation): boolean => representation.kind === 'null' || representation.kind === 'undefined'
 
 /** These certified native carriers use Ref's allocation/origin identity protocol across layouts. */
-const nativeRecordIdentityCarrier = (value: Representation): boolean =>
-  (value.kind === 'class-ref' || value.kind === 'record' || value.kind === 'record-with-index' || value.kind === 'native-record-ref') &&
+const nativeRefIdentityCarrier = (value: Representation): boolean =>
+  (value.kind === 'class-ref' ||
+    value.kind === 'record' ||
+    value.kind === 'record-with-index' ||
+    value.kind === 'native-record-ref' ||
+    value.kind === 'array-object') &&
   value.ownership === 'shared-refcount'
 
 const callableIdentityCarrier = (representation: Representation): boolean =>
@@ -78,24 +84,34 @@ const callableIdentityCarrier = (representation: Representation): boolean =>
 const negate = (operator: string, text: string): string =>
   operator === '!==' ? (text === 'true' ? 'false' : text === 'false' ? 'true' : `!(${text})`) : text
 
-/** Only a host-declared owner identity permits comparison of native wrappers.
- * Two views must also name the same native carrier; no host protocol names or
- * C++ wrapper layout are inferred here. The runtime identity hook is the same
- * one used by native weak keys, and does not box or copy either operand.
+const hostIdentityCarrier = (value: Representation): boolean =>
+  (value.kind === 'native-handle' && hasReferenceIdentity(value)) ||
+  (value.kind === 'native-record-ref' && value.native !== null && value.referenceIdentity === true)
+
+/** Both carriers must expose the original owner's identity. The Ref
+ * identity hook also preserves that carrier's distinct null and undefined.
  */
-const nativeHandleIdentityText = (
+const hostIdentityEqualityText = (
   left: { readonly text: string; readonly representation: Representation },
   right: { readonly text: string; readonly representation: Representation }
 ): string | null => {
-  const a = left.representation
-  const b = right.representation
-  return a.kind === 'native-handle' &&
-    b.kind === 'native-handle' &&
-    a.native === b.native &&
-    hasReferenceIdentity(a) &&
-    hasReferenceIdentity(b)
-    ? `gea::weakCollectionIdentity(${left.text}) == gea::weakCollectionIdentity(${right.text})`
-    : null
+  if (!hostIdentityCarrier(left.representation) && !hostIdentityCarrier(right.representation)) return null
+  if (
+    left.representation.kind === 'native-handle' &&
+    right.representation.kind === 'native-handle' &&
+    left.representation.native !== right.representation.native &&
+    left.representation.protocol === right.representation.protocol
+  )
+    return null
+  const identity = ({ text, representation }: typeof left): string | null =>
+    hostIdentityCarrier(representation)
+      ? `gea::weakCollectionIdentity(${text})`
+      : nativeRefIdentityCarrier(representation)
+        ? `gea::detail::mapRefKeyIdentity(${text})`
+        : null
+  const a = identity(left)
+  const b = identity(right)
+  return a !== null && b !== null ? `${a} == ${b}` : null
 }
 
 /** One arm's comparison against a same-carrier value, or `null` when this backend cannot state it. */
@@ -136,7 +152,8 @@ const foldedCarrierMismatchText = (left: Representation, right: Representation):
 
 const armEqualityText = (arm: Representation, leftText: string, rightText: string, convert?: EqualityConversionRenderer): string | null => {
   if (isAbsentArm(arm)) return 'true'
-  const native = nativeHandleIdentityText({ text: leftText, representation: arm }, { text: rightText, representation: arm })
+  if (arm.kind === 'dynamic') return `gea::Value::strictEquals(${leftText}, ${rightText})`
+  const native = hostIdentityEqualityText({ text: leftText, representation: arm }, { text: rightText, representation: arm })
   if (native !== null) return native
   const callable = callableIdentityEqualityText('===', { text: leftText, representation: arm }, { text: rightText, representation: arm })
   if (callable !== null) return callable
@@ -393,23 +410,37 @@ const mixedSumEqualityText = (
   return negate(operator, `(${arms.join('')}false)`)
 }
 
+const hasDynamicEqualityArm = (value: Representation): boolean =>
+  value.kind === 'dynamic' ||
+  (value.kind === 'optional' && hasDynamicEqualityArm(value.payload)) ||
+  (value.kind === 'tagged-union' && value.arms.some((arm) => hasDynamicEqualityArm(arm.value)))
+
 export const strictEqualityText = (
   operator: string,
   left: { readonly text: string; readonly representation: Representation },
   right: { readonly text: string; readonly representation: Representation },
   convert?: EqualityConversionRenderer
 ): string | null => {
+  // Abstract equality agrees with strict equality for a string and
+  // a possibly absent string. Neither null nor undefined equals a string.
+  if (operator === '==' || operator === '!=') {
+    const other =
+      left.representation.kind === 'string' ? right.representation : right.representation.kind === 'string' ? left.representation : null
+    if (other?.kind !== 'optional' || other.payload.kind !== 'string') return null
+    return strictEqualityText(operator === '==' ? '===' : '!==', left, right, convert)
+  }
   if (operator !== '===' && operator !== '!==') return null
   const absent = absenceComparisonText(operator, left, right)
   if (absent !== null) return absent
-  const native = nativeHandleIdentityText(left, right)
+  const native = hostIdentityEqualityText(left, right)
   if (native !== null) return negate(operator, native)
+  // An intrinsic such as indexOf compares its native element against the
+  // argument; it never stores the argument or converts either value.
+  const nativePrimitive = nativeEqualityOf(operator, [left, right])
+  if (nativePrimitive !== null) return nativeEqualityText(nativePrimitive, [left.text, right.text])
 
-  // The box on either side. Answered before the sums below because a
-  // `dynamic` operand settles the comparison whatever the other side is: the
-  // tag `Value` carries IS 7.2.16's Type(x), so step 1 is a runtime test
-  // rather than a static one, and no carrier the other side could have makes
-  // that any less true.
+  // Compare a box with a concrete carrier. A native sum selects its live
+  // payload first, so that comparison can use the payload's native entry.
   //
   // A concrete operand is boxed to meet it, which is not a coercion: boxing
   // records the JavaScript type the carrier already had (`dynamicTagFor`), so
@@ -418,8 +449,9 @@ export const strictEqualityText = (
   // the language says. A carrier whose certified conversion cannot box has no
   // JavaScript type this backend can name, and refusing is then the only
   // answer that is not a guess.
-  const dynamicSide = left.representation.kind === 'dynamic' || right.representation.kind === 'dynamic'
-  if (dynamicSide) {
+  const dynamicSide = left.representation.kind === 'dynamic' ? left : right.representation.kind === 'dynamic' ? right : null
+  const concrete = dynamicSide === left ? right : left
+  if (dynamicSide && concrete.representation.kind !== 'tagged-union' && concrete.representation.kind !== 'optional') {
     // A native callable against a box is answered on the callable itself:
     // `fns[i] === fn` in an event emitter's `removeListener(name, fn: unknown)`
     // scans every stored listener, and boxing each one to meet the `unknown`
@@ -436,10 +468,12 @@ export const strictEqualityText = (
         (representation.kind === 'function-value-dispatch' && representation.recursive === undefined)
       return callable ? 'gea::Value::strictEqualsCallable' : null
     }
-    const concrete = left.representation.kind === 'dynamic' ? right : left
-    const boxed = left.representation.kind === 'dynamic' ? left : right
     const helper = callableHelper(concrete.representation)
-    if (helper !== null) return negate(operator, `${helper}(${boxed.text}, ${concrete.text})`)
+    if (helper !== null) return negate(operator, `${helper}(${dynamicSide.text}, ${concrete.text})`)
+    if (concrete.representation.kind === 'native-handle' && hostIdentityCarrier(concrete.representation))
+      return negate(operator, `gea::Value::strictEqualsNativeOwner(${dynamicSide.text}, ${concrete.text})`)
+    if (nativeRefIdentityCarrier(concrete.representation))
+      return negate(operator, `gea::Value::strictEqualsNativeReference(${dynamicSide.text}, ${concrete.text})`)
     const box = (side: typeof left, against: Representation): string | null =>
       side.representation.kind === 'dynamic' ? side.text : (convert?.(side.representation, against, side.text) ?? null)
     const leftText = box(left, right.representation)
@@ -556,7 +590,7 @@ export const strictEqualityText = (
     // Ref's cross-type equality asks each allocation's authenticated native
     // identity hook. A structural view therefore compares its original owner,
     // rather than converting either operand into the other's record layout.
-    if (nativeRecordIdentityCarrier(value) && nativeRecordIdentityCarrier(right.representation)) {
+    if (nativeRefIdentityCarrier(value) && nativeRefIdentityCarrier(right.representation)) {
       return negate(operator, `${left.text} == ${right.text}`)
     }
     // A class deriving in place from a native record (an `Error` subclass over
@@ -584,7 +618,7 @@ export const strictEqualityText = (
   // memcmp of the storage, which would compare padding, and rather than a
   // single `index()` test, which would call two different strings equal.
   if (leftUnion && rightUnion) {
-    if (representationKey(left.representation) !== representationKey(right.representation)) {
+    if (representationKey(left.representation) !== representationKey(right.representation) || hasDynamicEqualityArm(leftUnion)) {
       return mixedSumEqualityText(operator, { text: left.text, union: leftUnion }, { text: right.text, union: rightUnion }, convert)
     }
     const arms: string[] = []
@@ -592,13 +626,14 @@ export const strictEqualityText = (
       const compared = armEqualityText(arm.value, `${left.text}.get<${index}>()`, `${right.text}.get<${index}>()`, convert)
       if (compared === null) return null
       arms.push(`${left.text}.is<${index}>() && ${right.text}.is<${index}>() ? (${compared}) : `)
-      if (!nativeRecordIdentityCarrier(arm.value) && !callableIdentityCarrier(arm.value)) continue
+      const ownerIdentity = nativeRefIdentityCarrier(arm.value) || hostIdentityCarrier(arm.value)
+      if (!ownerIdentity && !callableIdentityCarrier(arm.value)) continue
       // Upcasting before storage can put the same object in a different
       // class arm of the same sum. Discriminant inequality is not identity.
       for (const [otherIndex, otherArm] of rightUnion.arms.entries()) {
         if (
           otherIndex === index ||
-          (!(nativeRecordIdentityCarrier(arm.value) && nativeRecordIdentityCarrier(otherArm.value)) &&
+          (!(ownerIdentity && (nativeRefIdentityCarrier(otherArm.value) || hostIdentityCarrier(otherArm.value))) &&
             !(callableIdentityCarrier(arm.value) && callableIdentityCarrier(otherArm.value)))
         )
           continue
@@ -623,9 +658,23 @@ export const strictEqualityText = (
   const otherKey = representationKey(other.representation)
   const index = union.arms.findIndex((arm) => representationKey(arm.value) === otherKey)
   const unionText = leftUnion ? left.text : right.text
-  // A union may retain both a base and a derived class arm. Matching the
-  // base's carrier key alone would miss that same object in the derived arm.
-  if (index < 0 || other.representation.kind === 'class-ref' || callableIdentityCarrier(other.representation)) {
+  if (other.representation.kind === 'dynamic') {
+    const arms: string[] = []
+    for (const [index, arm] of union.arms.entries()) {
+      const compared = armPairEqualityText({ text: `${unionText}.get<${index}>()`, representation: arm.value }, other, convert)
+      if (compared === null) return null
+      if (compared !== 'false') arms.push(`${unionText}.is<${index}>() ? (${compared}) : `)
+    }
+    return negate(operator, `(${arms.join('')}false)`)
+  }
+  // A shared allocation can inhabit both its original record and a live
+  // view arm. Matching one carrier key does not exclude the other identity.
+  if (
+    index < 0 ||
+    other.representation.kind === 'class-ref' ||
+    nativeRefIdentityCarrier(other.representation) ||
+    callableIdentityCarrier(other.representation)
+  ) {
     const nested: string[] = []
     for (const [nestedIndex, arm] of union.arms.entries()) {
       // An absent arm against a carrier that holds its own absence. `Ref<T>`
@@ -655,6 +704,7 @@ export const strictEqualityText = (
         arm.value.kind !== 'optional' &&
         arm.value.kind !== 'dynamic' &&
         !(arm.value.kind === 'class-ref' && other.representation.kind === 'class-ref') &&
+        !(nativeRefIdentityCarrier(arm.value) && nativeRefIdentityCarrier(other.representation)) &&
         !(callableIdentityCarrier(arm.value) && callableIdentityCarrier(other.representation))
       )
         continue

@@ -29,6 +29,34 @@ const sum = (values: Representation[]): Representation => ({
 })
 const union = sum([first, second])
 
+test('reordered nested sums compare native record and array references by origin', () => {
+  const record: Representation = { kind: 'record', shapeId: 'data', fields: [], accessors: [], ownership: 'shared-refcount' }
+  const array: Representation = { kind: 'array-object', element: number, extension: null, ownership: 'shared-refcount' }
+  const nil: Representation = { kind: 'null' }
+  const missing: Representation = { kind: 'undefined' }
+  const left = { text: 'left', representation: sum([nil, missing, sum([record, array, number])]) }
+  const right = { text: 'right', representation: sum([missing, nil, sum([number, array, record])]) }
+  const comparison = strictEqualityText('===', left, right)
+  assert.ok(comparison)
+  assert.ok(comparison.includes('left.get<2>().get<0>() == right.get<2>().get<1>()'))
+  assert.ok(comparison.includes('left.get<2>().get<1>() == right.get<2>().get<2>()'))
+  assert.ok(!comparison.includes('gea::Value'))
+})
+
+test('a nested union compares the same native object across its dynamic and native arms', () => {
+  const record: Representation = { kind: 'record', shapeId: 'data', fields: [], accessors: [], ownership: 'shared-refcount' }
+  const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  const representation = sum([{ kind: 'null' }, { kind: 'undefined' }, sum([dynamic, record, { kind: 'string' }])])
+  const output = strictEqualityText('!==', { text: 'left', representation }, { text: 'right', representation })
+  assert.ok(output)
+  assert.ok(output.startsWith('!('))
+  assert.ok(output.includes('gea::Value::strictEqualsNativeReference(left.get<2>().get<0>(), right.get<2>().get<1>())'))
+  assert.ok(output.includes('gea::Value::strictEqualsNativeReference(right.get<2>().get<0>(), left.get<2>().get<1>())'))
+  assert.ok(output.includes('gea::Value::strictEquals(left.get<2>().get<0>(), right.get<2>().get<0>())'))
+  assert.ok(output.includes('gea::strictEqualString'))
+  assert.ok(!output.includes('::box'))
+})
+
 test('callable union compares preserved identity against a different receiver ABI in either operand order', () => {
   for (const [left, right] of [
     [
@@ -115,6 +143,9 @@ test('a shared record and differently shaped native view compare their certified
     'original() == view()'
   )
   const union = sum([record, view])
+  const againstView = strictEqualityText('===', { text: 'left', representation: union }, { text: 'right', representation: view }, convert)
+  assert.ok(againstView?.includes('left.get<0>() == right'))
+  assert.ok(againstView?.includes('left.get<1>() == right'))
   const output = strictEqualityText('===', { text: 'left', representation: union }, { text: 'right', representation: union }, convert)
   assert.ok(output?.includes('left.is<0>() && right.is<1>()'))
   assert.ok(output?.includes('left.is<1>() && right.is<0>()'))
@@ -140,14 +171,16 @@ const hostHandle = (native: string, referenceIdentity = true): Representation =>
   construct: null
 })
 
-test('explicit native owner identity compares wrappers without boxing and rejects unstated contracts', () => {
+test('declared native owner identity compares across wrapper types without boxing', () => {
   const left = { text: 'left', representation: hostHandle('OwnedHandle') }
   const right = { text: 'right', representation: hostHandle('OwnedHandle') }
   const identity = 'gea::weakCollectionIdentity(left) == gea::weakCollectionIdentity(right)'
   assert.equal(strictEqualityText('===', left, right), identity)
   assert.equal(strictEqualityText('!==', left, right), `!(${identity})`)
   assert.equal(strictEqualityText('===', left, { ...right, representation: hostHandle('OwnedHandle', false) }), null)
+  const other = { ...hostHandle('OtherHandle'), protocol: 'OtherHost' }
   assert.equal(strictEqualityText('===', left, { ...right, representation: hostHandle('OtherHandle') }), null)
+  assert.equal(strictEqualityText('===', left, { ...right, representation: other }), identity)
   assert.equal(strictEqualityText('==', left, right), null)
 })
 
@@ -161,4 +194,27 @@ test('optional and union native owners keep identity checks inside presence and 
   const choice = strictEqualityText('===', { text: 'choice', representation: sum([value, number]) }, right)
   assert.ok(choice?.includes('choice.is<0>()'))
   assert.ok(choice?.includes('gea::weakCollectionIdentity(choice.get<0>())'))
+})
+
+test('a dynamic operand compares the live host owner inside a native sum without boxing', () => {
+  const native = hostHandle('OwnedHandle')
+  const source = sum([{ kind: 'null' }, sum([native, { kind: 'string' }])])
+  const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  const compared = strictEqualityText('!==', { text: 'source', representation: source }, { text: 'candidate', representation: dynamic })
+  assert.ok(compared)
+  assert.ok(compared.includes('gea::Value::strictEqualsNativeOwner(candidate, source.get<1>().get<0>())'))
+  assert.ok(compared.includes('(candidate).tag() == gea::Value::Tag::Null'))
+  assert.ok(compared.includes('gea::strictEqualString'))
+  assert.ok(!compared.includes('::box'))
+})
+
+test('loose equality with a definite string preserves the optional presence check', () => {
+  const string = { text: 's', representation: { kind: 'string' } } as const
+  for (const absence of ['undefined', 'null'] as const) {
+    const maybe = { text: 'v', representation: { kind: 'optional', payload: string.representation, absence } } as const
+    assert.ok(strictEqualityText('!=', maybe, string)?.includes('has_value'))
+    assert.equal(strictEqualityText('==', string, maybe), strictEqualityText('===', string, maybe))
+    assert.equal(strictEqualityText('==', maybe, { text: 'n', representation: number }), null)
+    assert.equal(strictEqualityText('==', maybe, maybe), null)
+  }
 })

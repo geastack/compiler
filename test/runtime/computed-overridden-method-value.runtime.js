@@ -3,6 +3,7 @@
 //! expect: pup
 //! expect: dog
 //! expect: true
+//! emitted-lacks: gea::Value::box(gea::Value::Tag::Function
 
 class Base {
   speak() {

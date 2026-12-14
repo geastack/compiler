@@ -368,6 +368,20 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       owned.set(functionId, keys)
     }
   }
+  let consumers: Map<SemanticResultId, SemanticOperation[]> | null = null
+  const consumersOf = (result: SemanticResultId): readonly SemanticOperation[] => {
+    if (consumers === null) {
+      consumers = new Map()
+      for (const operation of graph.operations.values())
+        for (const operand of operation.operands) {
+          if (operand.source.kind !== 'result') continue
+          const bucket = consumers.get(operand.source.result) ?? []
+          if (bucket[bucket.length - 1] !== operation) bucket.push(operation)
+          consumers.set(operand.source.result, bucket)
+        }
+    }
+    return consumers.get(result) ?? []
+  }
   const observations = new Map<FunctionId, CallableOwnDataObservation[]>()
   const exposures = new Map<FunctionId, SemanticOperation[]>()
   const observe = (functionId: FunctionId, observation: CallableOwnDataObservation): void => {
@@ -447,12 +461,20 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       if (operation.family === 'binding' && operation.external === undefined) continue
       if (operation.family === 'reference') continue
       if (identityOperandOf(operation) === target) continue
+      // These operators select an operand or test its truthiness without
+      // invoking it. With no use of the result, the operation cannot expose
+      // a selected Function. The operands' own effects are separate rows.
+      if (
+        operation.family === 'computation' &&
+        (operation.form === 'logical' || operation.form === 'conditional' || operation.form === 'comma') &&
+        operation.results.every((result) => consumersOf(result.id).length === 0)
+      )
+        continue
       if (operation.family === 'control' && operation.form === 'return' && native?.closedReturns.has(operation.id)) continue
       if (
-        operation.family === 'class-lifecycle' &&
-        operation.event === 'define-method' &&
-        target.role === 'method' &&
-        native?.closedInstallations?.has(operation.id)
+        native?.closedInstallations?.has(operation.id) &&
+        ((operation.family === 'class-lifecycle' && operation.event === 'define-method' && target.role === 'method') ||
+          (operation.family === 'property' && operation.internalMethod === 'define-own-property' && target.role === 'value'))
       )
         continue
       if (
@@ -487,20 +509,6 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
   // obligation is coinductive over the same origins every `exposure` blocker
   // already trusts: a read of a self-storing key either keeps the Function's
   // origin or is consumed only as a callee.
-  let consumers: Map<SemanticResultId, SemanticOperation[]> | null = null
-  const consumersOf = (result: SemanticResultId): readonly SemanticOperation[] => {
-    if (consumers === null) {
-      consumers = new Map()
-      for (const operation of graph.operations.values())
-        for (const operand of operation.operands) {
-          if (operand.source.kind !== 'result') continue
-          const bucket = consumers.get(operand.source.result) ?? []
-          if (bucket[bucket.length - 1] !== operation) bucket.push(operation)
-          consumers.set(operand.source.result, bucket)
-        }
-    }
-    return consumers.get(result) ?? []
-  }
   const calledOnly = (result: SemanticResultId): boolean =>
     consumersOf(result).every(
       (consumer) =>

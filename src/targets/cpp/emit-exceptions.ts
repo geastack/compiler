@@ -200,19 +200,22 @@ const collectPartBlocks = (
   join: IrBlockId | null,
   regionEntry: IrBlockId,
   rendering: RegionRendering,
-  enclosingLoopBlocks: readonly IrBlockId[] = []
+  externalTransferTargets: readonly IrBlockId[] = []
 ): ReadonlySet<IrBlockId> => {
   const owned = new Set<IrBlockId>()
   const pending: IrBlockId[] = [entry]
   while (pending.length > 0) {
     const current = pending.pop()
-    // An enclosing loop's header, latch or exit is where a `break`/`continue`
-    // leaves the statement to; like the join, it is never the statement's own.
-    if (current === undefined || current === join || owned.has(current) || enclosingLoopBlocks.includes(current)) continue
+    // A break or continue target outside the statement is never part of it.
+    if (current === undefined || current === join || owned.has(current) || externalTransferTargets.includes(current)) continue
     owned.add(current)
     const block = body.blocks.get(current)
     if (!block) throw new Error(`ir body ${body.owner} names block ${current} in a try region but has no matching block`)
     for (const successor of successorsOfTerminator(block.terminator)) pending.push(successor)
+    // A nested catch can complete normally even if the nested try cannot.
+    // Its continuation still belongs to the enclosing protected part.
+    const nested = current === regionEntry ? undefined : rendering.regionByTryEntry.get(current)
+    if (nested?.join) pending.push(nested.join)
   }
   const predecessors = controlFlowGraphOf(body).predecessors
   // Backwards from the region's own first block, over predecessors the walk
@@ -285,7 +288,7 @@ const blocksOfRegion = (body: IrBody, region: IrTryRegion, rendering: RegionRend
   const all = new Set<IrBlockId>()
   for (const entry of [region.tryEntry, region.catchEntry, region.finallyEntry]) {
     if (entry === null) continue
-    for (const id of collectPartBlocks(body, entry, region.join, region.tryEntry, rendering, region.enclosingLoopBlocks)) all.add(id)
+    for (const id of collectPartBlocks(body, entry, region.join, region.tryEntry, rendering, region.externalTransferTargets)) all.add(id)
   }
   for (const id of [...all]) {
     const nested = id === region.tryEntry ? undefined : rendering.regionByTryEntry.get(id)
@@ -431,7 +434,7 @@ const preparePart = (
   join: IrBlockId | null,
   describe: string
 ): { readonly owned: ReadonlySet<IrBlockId>; readonly order: readonly IrBlockId[] } => {
-  const reachable = collectPartBlocks(body, entry, join, region.tryEntry, rendering, region.enclosingLoopBlocks)
+  const reachable = collectPartBlocks(body, entry, join, region.tryEntry, rendering, region.externalTransferTargets)
   // A nested try statement's blocks -- all three parts, handlers included --
   // belong to this part for ownership and for the inbound-jump check, and are
   // rendered by the nested region itself rather than by this part's loop.

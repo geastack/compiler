@@ -572,12 +572,15 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
     if (role === 'new-target') return raw('provenance')
     if (role === 'specifier') return raw('constant-text')
     if (operation.commonJsRequire) return raw('provenance')
+    if (role === 'argument' && operation.nativeStringArgument === operand.ordinal) return coerce('ToString')
+    if (role === 'argument' && operation.checkedNativeArguments?.carriers.some(({ ordinal }) => ordinal === operand.ordinal))
+      return raw('host-overload')
     const calleeOperand = operandOf(operation, 'callee')
     const held = calleeOperand ? carrierOf(operation, calleeOperand) : null
     const callee = held ? calleeCarrierOf(held) : null
     const deferred = deferredCalleeOf(input, operation)
     if (deferred) {
-      if (role === 'receiver') return raw('provenance')
+      if (role === 'receiver') return deferred.appliedBindReceiver ? slot(deferred.appliedBindReceiver, 'receiver') : raw('provenance')
       if (role === 'spread-argument') return raw('spread-range')
       if (role !== 'argument') return unclassified(`role "${role}" on a Function.prototype.${deferred.member} call`)
       // A BOXED frame has no formals to convert against: the emitter renders

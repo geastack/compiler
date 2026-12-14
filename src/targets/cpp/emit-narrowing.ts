@@ -1027,11 +1027,15 @@ const nestedArmLoadText = (inner: Extract<Representation, { kind: 'tagged-union'
       )
     )
       return null
-    let dispatched = last.loaded
-    for (const candidate of candidates.slice(0, -1).reverse()) {
+    // A nested load can leave a source arm without a carrier conversion.
+    // Keep that arm out of the last candidate's load, including when that
+    // candidate builds a record without reading any fields of its input.
+    const exhaustive = candidates.length === held.arms.length
+    let dispatched = exhaustive ? last.loaded : `gea::host::unhomedUnionArm<${cppTypeOf(read)}>(${at}.index())`
+    for (const candidate of (exhaustive ? candidates.slice(0, -1) : candidates).reverse()) {
       dispatched = `${at}.is<${candidate.index}>() ? ${candidate.loaded} : (${dispatched})`
     }
-    return candidates.length > 1 ? `(${dispatched})` : dispatched
+    return exhaustive && candidates.length === 1 ? dispatched : `(${dispatched})`
   }
   const candidates: { readonly index: number; readonly text: string }[] = []
   let converted = false
@@ -1119,10 +1123,13 @@ export const dynamicTagFor = (representation: Representation): string | null => 
       return 'Symbol'
     case 'scalar':
       return representation.domain === 'boolean' ? 'Boolean' : representation.domain === 'bigint' ? 'BigInt' : 'Number'
+    // A recursive signature's back edge names its CallableObject
+    // wrapper. It has the same JS typeof and call table as its definition.
+    case 'native-record-ref':
+      return representation.recursive?.container === 'callable' ? 'Function' : 'Object'
     case 'class-ref':
     case 'record':
     case 'record-with-index':
-    case 'native-record-ref':
     case 'native-handle':
     case 'array-object':
     case 'dictionary':
@@ -1246,7 +1253,7 @@ const emptyOptionalText = (held: Extract<Representation, { kind: 'optional' }>, 
  * flag for `undefined`, so a handle carrier is never the destination of one.
  */
 const emptyHandleText = (held: Extract<Representation, { kind: 'native-handle' }>, written: Representation): string | null =>
-  written.kind === 'null' ? `${cppTypeOf(held)}()` : null
+  written.kind === 'null' && !held.nonNullableCarrier ? `${cppTypeOf(held)}()` : null
 
 /**
  * The parameter index a callable's trailing arguments pack into, or `null` for
@@ -3534,7 +3541,11 @@ export const assertedUnionText = (
           target,
           source.absence === 'null' ? 'nullptr' : 'gea::Undefined{}'
         )
-        return present === null || absent === null ? null : `(${operand}.has_value() ? ${present} : ${absent})`
+        if (present === null) return null
+        // An assertion can reject absence just as it rejects any other arm
+        // for which the target has no conversion.
+        const absenceHome = absent ?? `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${payload.arms.length})`
+        return `(${operand}.has_value() ? ${present} : ${absenceHome})`
       })
     )
   }
@@ -4276,6 +4287,38 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     const boxedArms = target.arms.filter((arm) => arm.value.kind === 'dynamic' && arm.value.reason !== 'untyped-callable')
     if (boxedArms.length > 1) return null
     const catchAll = target.arms.findIndex((arm) => arm.value.kind === 'dynamic' && arm.value.reason !== 'untyped-callable')
+    // A union of `function-value-dispatch` arms sharing the exact same call
+    // signature (params, rest, result) and differing only in whether `this` is
+    // passed (`null` vs `dynamic`) cannot be distinguished by a JS `Function`
+    // tag: any JS function accepts an optional `this`, so route a dynamic
+    // `Function` box into the `this`-receiving arm.
+    if (
+      catchAll < 0 &&
+      target.arms.length > 1 &&
+      target.arms.every((arm) => arm.value.kind === 'function-value-dispatch' && arm.runtimeDiscriminator.kind === 'unverifiable-callable')
+    ) {
+      const firstAbi = (target.arms[0]!.value as Extract<Representation, { kind: 'function-value-dispatch' }>).abi
+      const sameSig = target.arms.every((arm) => {
+        const abi = (arm.value as Extract<Representation, { kind: 'function-value-dispatch' }>).abi
+        return (
+          abi.restFrom === firstAbi.restFrom &&
+          abi.parameters.length === firstAbi.parameters.length &&
+          abi.parameters.every((p, i) => representationKey(p.value) === representationKey(firstAbi.parameters[i]!.value)) &&
+          representationKey(abi.result) === representationKey(firstAbi.result)
+        )
+      })
+      if (sameSig) {
+        const receiverIdx = target.arms.findIndex(
+          (arm) => (arm.value as Extract<Representation, { kind: 'function-value-dispatch' }>).abi.receiver !== null
+        )
+        const chosenIdx = receiverIdx >= 0 ? receiverIdx : 0
+        const chosenLoad = unboxedLoadText(target.arms[chosenIdx]!.value, text)
+        if (chosenLoad !== null) {
+          const targetType = cppTypeOf(target)
+          return `(${text}.tag() == gea::Value::Tag::Function ? ${targetType}::ofArm<${chosenIdx}>(${chosenLoad}) : ([]() -> ${targetType} { gea::detail::refusePayloadMismatch("a dynamic value admitted by no union arm"); }()))`
+        }
+      }
+    }
     const arms = target.arms.map((arm, index) => (index === catchAll ? [] : boxDiscriminantsOfArm(arm)))
     // One arm this backend cannot name a tag for: the box cannot say which
     // arm is live, and guessing would reinterpret bytes. Refuse, and let the
@@ -5723,6 +5766,16 @@ const expandedNamedRecords = (layouts: RecordLayoutPolicy, target: Representatio
     const element = expandedNamedRecords(layouts, target.element, open)
     return element === null ? null : { ...target, element }
   }
+  if (target.kind === 'tagged-union') {
+    let changed = false
+    const arms = target.arms.map((arm) => {
+      const expanded = expandedNamedRecords(layouts, arm.value, open)
+      if (expanded === null) return arm
+      changed = true
+      return { ...arm, value: expanded }
+    })
+    return changed ? { ...target, arms } : null
+  }
   if (target.kind !== 'native-record-ref' || target.native !== null || target.recursive || target.ownership !== 'shared-refcount')
     return null
   if (open.has(target.shapeId)) return null
@@ -5853,6 +5906,7 @@ const dynamicWrapperTextAt = (ctx: ConversionSite, plan: DynamicWrapperPlan, nod
     } else if (
       entry.classifier.id === 'gea::Value::tag' ||
       entry.classifier.id === 'gea::Value::tagAnyOf' ||
+      entry.classifier.id === 'gea::Value::payloadType' ||
       entry.classifier.id === 'gea::Value::tag+payloadType' ||
       entry.classifier.id === 'gea::Value::callableDeclarationIdentity' ||
       entry.classifier.id === 'gea::detail::classIdentityExtends'

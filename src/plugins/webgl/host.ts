@@ -3,6 +3,8 @@ import { createHostPackageLoader } from '../host-package.js'
 import type { PluginSourceFile } from '../model.js'
 
 const packageLoader = createHostPackageLoader(import.meta.url)
+export const webglUsesDefaultHostPackage = (): boolean =>
+  packageLoader.usesDefaultPackageResolution() && process.env.GEATSC2_WEBGL_PLUGIN === undefined
 
 /**
  * What the `@geastack/native-webgl-angle` package says about its own host.

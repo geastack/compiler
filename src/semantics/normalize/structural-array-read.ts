@@ -16,9 +16,12 @@ export const structuralArrayReadAt = (
   checker: ts.TypeChecker,
   table: StructuralTypeTable,
   source: StructuralTypeId | null,
-  node: ts.Node
+  node: ts.Node,
+  hasCensusedElement = false,
+  sourceOwnsElementStorage = false
 ): StructuralTypeId | null => {
-  if (!source || !ts.isElementAccessExpression(node) || node.questionDotToken) return null
+  if (!source || !ts.isElementAccessExpression(node)) return null
+  const optional = node.questionDotToken !== undefined
   const raw = checker.getTypeAtLocation(node)
   const key = node.argumentExpression
   const index = ts.isNumericLiteral(key) || ts.isStringLiteralLike(key) ? Number(key.text) : null
@@ -85,7 +88,14 @@ export const structuralArrayReadAt = (
         : { id: element.type, present: true }
     }
     if (shape.kind === 'union') {
-      const members = shape.members.map((member) => visit(member, next))
+      // Only a present receiver can complete an ordinary index read. An
+      // optional chain can also complete with undefined, accounted for below.
+      const inputs = shape.members.filter((member) => {
+        const arm = table.get(member).shape
+        return arm.kind !== 'primitive' || (arm.primitive !== 'null' && arm.primitive !== 'undefined')
+      })
+      if (inputs.length === 0) return null
+      const members = inputs.map((member) => visit(member, next))
       if (members.some((member) => member === null)) return null
       const answers = members as { id: StructuralTypeId; present: boolean }[]
       return {
@@ -106,7 +116,11 @@ export const structuralArrayReadAt = (
     return shape.kind === 'declared' && shape.body ? isNever(shape.body, next) : false
   }
   const staleNever = (raw.flags & ts.TypeFlags.Never) !== 0 && !isNever(result, new Set())
-  if (!containsUnstatedPosition(checker, node, raw) && !staleNever) return null
+  // The checker can treat a shared cell as permanently null across a call
+  // that installs a fresh array. Its optional read then has only the
+  // short-circuit result. A censused element also admits the normal read.
+  const staleOptionalAbsence = optional && hasCensusedElement && (raw.flags & ts.TypeFlags.Undefined) !== 0
+  if (!sourceOwnsElementStorage && !containsUnstatedPosition(checker, node, raw) && !staleNever && !staleOptionalAbsence) return null
   // `any | undefined` collapses to `any` in the checker, so recovering its
   // element must also recover the absence that erasure hid. No checker
   // narrowing proves this read present. Otherwise a valid out-of-range
@@ -122,10 +136,12 @@ export const structuralArrayReadAt = (
   // pins that it does not). A shape that says the position always exists is not
   // an erasure to recover from.
   const admitsUndefined =
-    !answer.present &&
-    (raw.isUnion() ? raw.types : [raw]).some(
-      (arm) => (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
-    )
+    optional ||
+    (!answer.present &&
+      (staleNever ||
+        (raw.isUnion() ? raw.types : [raw]).some(
+          (arm) => (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+        )))
   return admitsUndefined
     ? table.intern({ kind: 'union', members: [result, table.intern({ kind: 'primitive', primitive: 'undefined' })] })
     : result

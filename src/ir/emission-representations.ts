@@ -276,6 +276,7 @@ export const publishEmissionRepresentationsOf = (input: EmissionRepresentationIn
             }
             for (const field of source.fields) {
               citeConversion(field.conversion, operationOwnerOf(body, operation))
+              for (const donor of field.donorReads ?? []) citeConversion(donor.conversion, operationOwnerOf(body, operation))
               if (field.documentRead !== undefined) citeConversion(field.documentRead, operationOwnerOf(body, operation))
             }
           }

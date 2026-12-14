@@ -7,6 +7,7 @@ import test from 'node:test'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 import { compile } from '../dist/compiler.js'
+import { nodeOfOperation } from '../dist/identity/ids.js'
 import { noPluginCapabilities } from '../dist/plugins/model.js'
 import { createCommonJsWrapperIdentity } from '../dist/semantics/commonjs-wrapper.js'
 
@@ -200,6 +201,299 @@ const request = (sources = files) => ({
   plugins: [commonJsHost()]
 })
 
+test('absent properties of the CommonJS exports wrapper need no source allocation citation', () => {
+  const entry = 'checked-entry.cjs'
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    [entry]: `// @ts-nocheck
+      'use strict';
+      var callbacks = require('./checked-dependency.cjs');
+      console.log(callbacks.log, callbacks.disable);`,
+    'checked-dependency.cjs': `// @ts-nocheck
+      'use strict';
+      exports.schedule = function () { return 1; };`
+  }
+  const result = compile({
+    ...request(sources),
+    rootFileNames: [fixture(entry), fixture('host-wrapper.d.ts')],
+    javaScriptSources: true,
+    statedModuleSet: true
+  })
+  assert.deepEqual(result.diagnostics.diagnostics, [])
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  const reads = [...result.graph.operations.values()].filter(
+    (operation) =>
+      operation.family === 'property' &&
+      operation.internalMethod === 'get' &&
+      ['callbacks.log', 'callbacks.disable'].includes(result.textOfNode(nodeOfOperation(operation.id)))
+  )
+  assert.equal(reads.length, 2)
+  for (const read of reads) {
+    assert.equal(read.nativeOwnSlot, undefined)
+    assert.deepEqual(result.graph.structuralTypes.get(read.results[0].type)?.shape, { kind: 'primitive', primitive: 'undefined' })
+  }
+})
+
+test('a directly imported CommonJS callable uses its closed source argument frame', () => {
+  const entry = 'checked-entry.ts'
+  const check = (observer) => {
+    const sources = {
+      'host-wrapper.d.ts': hostWrapper,
+      [entry]: `import { build } from './checked-dependency.cjs'
+        ${observer}
+        console.log(build(42));`,
+      'checked-dependency.cjs': `// @ts-nocheck
+        'use strict';
+        exports.build = function (value) { return value; };`
+    }
+    return compile({
+      ...request(sources),
+      rootFileNames: [fixture(entry), fixture('host-wrapper.d.ts')],
+      javaScriptSources: true,
+      statedModuleSet: true
+    })
+  }
+  const closed = check('')
+  assert.ok(closed.certificate, JSON.stringify(closed.refusals))
+  const parameterRefusalOf = (result) =>
+    result.refusals.find((refusal) => refusal.stage === 'census' && refusal.owner.includes('build(value)'))
+  assert.equal(parameterRefusalOf(closed), undefined)
+  const escaped = check('declare function observe(value: unknown): void; observe(build);')
+  assert.match(parameterRefusalOf(escaped)?.key ?? '', /function-escapes/)
+})
+
+test('an unread CommonJS callable record leaves no argument writers in the retained program', () => {
+  const entry = 'checked-entry.ts'
+  const check = (read, member) => {
+    const sources = {
+      'host-wrapper.d.ts': hostWrapper,
+      [entry]: `import { build${read ? ', helpers' : ''} } from './checked-dependency.cjs'
+        console.log(build(42));
+        ${read ? "console.log(helpers.build('foreign'));" : ''}`,
+      'checked-dependency.cjs': `// @ts-nocheck
+        'use strict';
+        function call(value) { return value; }
+        function helper(value) { return call(value); }
+        var helpers = { build: ${member} };
+        exports.helpers = helpers;
+        exports.build = function (value) { return call(value); };`
+    }
+    return compile({
+      ...request(sources),
+      rootFileNames: [fixture(entry), fixture('host-wrapper.d.ts')],
+      javaScriptSources: true,
+      statedModuleSet: true
+    })
+  }
+  const helperPublication = (result) =>
+    [...result.graph.operations.values()].some((operation) => result.textOfNode(nodeOfOperation(operation.id)) === 'exports.helpers')
+  const forwardingCallCount = (result) =>
+    [...result.graph.operations.values()].filter(
+      (operation) => operation.family === 'invocation' && result.textOfNode(nodeOfOperation(operation.id)) === 'call(value)'
+    ).length
+  const closed = check(false, 'helper')
+  assert.ok(closed.certificate, JSON.stringify(closed.refusals))
+  assert.equal(helperPublication(closed), false)
+  assert.equal(forwardingCallCount(closed), 1)
+  const observed = check(true, 'helper')
+  assert.equal(helperPublication(observed), true)
+  assert.equal(forwardingCallCount(observed), 2)
+  assert.equal(helperPublication(check(false, 'observe(helper)')), true)
+})
+
+test('a checked require alias reads original CommonJS properties through the exports object', () => {
+  const entry = 'checked-entry.cjs'
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    [entry]: `// @ts-nocheck
+      'use strict';
+      var callbacks = require('./checked-dependency.cjs');
+      function dispatch(callback) { callbacks.schedule(1, callback); }
+      let calls = 0;
+      dispatch(function () { calls++; });
+      if (calls !== 1) throw Error('the required callback was not invoked exactly once');`,
+    'checked-dependency.cjs': `// @ts-nocheck
+      'use strict';
+      exports.schedule = function (priority, callback) { callback(); };`
+  }
+  const result = compile({
+    ...request(sources),
+    rootFileNames: [fixture(entry), fixture('host-wrapper.d.ts')],
+    javaScriptSources: true,
+    statedModuleSet: true
+  })
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.deepEqual(result.emissionRefusals, [])
+  assert.ok(result.source)
+  const exportedRead = [...result.graph.operations.values()].find(
+    (operation) =>
+      operation.family === 'property' &&
+      operation.internalMethod === 'get' &&
+      operation.operands.some(({ role, source }) => role === 'key' && source.kind === 'constant' && source.text === 'schedule')
+  )
+  assert.ok(exportedRead)
+  assert.equal(exportedRead.resolvedBinding, undefined)
+  compileAndRun(result, 'commonjs-checked-require-alias')
+})
+
+test('a stated module graph excludes unread CommonJS function exports from analysis', () => {
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    'entry.ts': `export {}; const dependency = require('./closed'); console.log(dependency.used);`,
+    'closed.js': `'use strict'; exports.used = 7; exports.neverReadCallableExport = function () { return new Proxy({}, {}); };`
+  }
+  const input = { ...request(sources), javaScriptSources: true }
+  const baseline = compile(input)
+  assert.match(baseline.source ?? '', /neverReadCallableExport/)
+  const result = compile({ ...input, statedModuleSet: true })
+  assert.ok(result.source, JSON.stringify(result.diagnostics.diagnostics))
+  assert.doesNotMatch(result.source, /neverReadCallableExport/)
+})
+
+test('revoking one CommonJS namespace pruning proof keeps an independent namespace pruned', () => {
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    'entry.ts': `export {};
+      const before = require('./before');
+      console.log(before.used);
+      Object.defineProperty(Object.prototype, "blockedHidden", { set(value) { console.log(typeof value); } });
+      const after = require('./after');
+      console.log(after.used);`,
+    'before.js': `'use strict'; exports.used = 1; exports.allowedHidden = function () { return 73; };`,
+    'after.js': `'use strict'; exports.used = 2; exports.blockedHidden = function () { return 89; };`
+  }
+  const result = compile({ ...request(sources), javaScriptSources: true, statedModuleSet: true })
+  const keys = [...result.graph.operations.values()]
+    .filter((operation) => operation.family === 'property' && operation.internalMethod === 'set')
+    .flatMap((operation) => operation.operands)
+    .filter((operand) => operand.role === 'key' && operand.source.kind === 'constant')
+    .map((operand) => operand.source.text)
+  assert.ok(keys.some((key) => key.includes('blockedHidden')))
+  assert.ok(!keys.some((key) => key.includes('allowedHidden')))
+})
+
+test('a closed named CommonJS export object keeps one native record across requires', () => {
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    'entry.ts': `export {}; const one = require('./closed'); const two = require('./closed');
+      if (one.value !== 3 || one.bump() !== 1 || two.bump() !== 2) throw new Error('module record');`,
+    'closed.js': `'use strict'; let calls = 0;
+      exports.value = 2;
+      exports.bump = function () { return ++calls; };
+      exports.value = 3;`
+  }
+  const input = { ...request(sources), javaScriptSources: true, statedModuleSet: true }
+  const result = compile(input)
+  const loads = staticRequiresOf(result)
+  assert.equal(loads.length, 2)
+  const carriers = loads.map((load) => {
+    assert.equal(load.commonJsRequire.nativeRecord, true)
+    const carrier = result.representations.plan.selected.get(load.results[0].id)
+    assert.equal(carrier?.kind, 'record')
+    return carrier
+  })
+  assert.deepEqual(carriers[0], carriers[1])
+  compileAndRun(result, 'commonjs-native-original-exports')
+
+  const escaping = new Map(input.sourceOverlay)
+  escaping.set(fixture('entry.ts'), `${sources['entry.ts']} declare function expose(value: unknown): void; expose(one);`)
+  const opaque = compile({ ...input, sourceOverlay: escaping })
+  assert.equal(
+    staticRequiresOf(opaque).some((load) => load.commonJsRequire.nativeRecord === true),
+    false
+  )
+})
+
+test('a same-key CommonJS copy receives the original native config records', () => {
+  const check = (otherEntries = '') => {
+    const sources = {
+      'host-wrapper.d.ts': hostWrapper,
+      'entry.ts': `export {};
+        const selected = require('./closed');
+        function clicked() { return 1; }
+        selected.copy();
+        selected.copy({ onClick: clicked, className: 'button' });
+        selected.copy({ className: 'group', 'aria-live': 'polite' });
+        ${otherEntries}`,
+      'closed.js': `// @ts-nocheck
+        'use strict';
+        exports.copy = function (config) {
+          var key, props = {}, identifier = null;
+          if (config != null)
+            for (key in (void 0 !== config.key && (identifier = '' + config.key), config))
+              config.hasOwnProperty(key) && key !== 'key' && (props[key] = config[key]);
+          props.children = 'nested';
+          return { identifier, props };
+        };`
+    }
+    return compile({ ...request(sources), javaScriptSources: true, statedModuleSet: true, includeIr: true })
+  }
+  const donorOf = (result) =>
+    result.irBodies
+      ?.flatMap((body) => [...body.blocks.values()].flatMap((block) => block.operations))
+      .find((one) => one.kind === 'get' && one.provenKeyTexts?.includes('onClick'))
+  const closed = check()
+  const donor = donorOf(closed)
+  assert.equal(donor?.receiver.representation.kind, 'optional')
+  assert.equal(donor?.receiver.representation.absence, 'undefined')
+  assert.equal(donor?.nativeFieldViewRead?.originalAllocationRead, true)
+  assert.deepEqual(closed.emissionRefusals, [])
+  assert.equal(donorOf(check('declare const opaque: unknown; selected.copy(opaque);'))?.nativeFieldViewRead, undefined)
+})
+
+test('native CommonJS slots separate earlier absent reads from later prototype mutation', () => {
+  const patch = `Object.defineProperty(Object.prototype, "laterValue", { get() { return 7; } });`
+  const inspectOrder = (beforeProbe) => {
+    const sources = {
+      'host-wrapper.d.ts': hostWrapper,
+      'entry.ts': `export {};
+        const api = require('./point-slots');
+        ${beforeProbe ? patch : ''}
+        const observed = api.laterValue;
+        ${beforeProbe ? '' : patch}
+        if (typeof observed !== "${beforeProbe ? 'number' : 'undefined'}" || api.ready !== 42)
+          throw new Error('module record timing');`,
+      'point-slots.js': "'use strict'; exports.ready = 42;"
+    }
+    return compile({ ...request(sources), javaScriptSources: true, statedModuleSet: true })
+  }
+  const late = inspectOrder(false)
+  const load = staticRequiresOf(late)[0]
+  assert.equal(load?.commonJsRequire.nativeRecord, true)
+  assert.equal(late.representations.plan.selected.get(load.results[0].id)?.kind, 'record')
+  assert.ok([...late.graph.operations.values()].some((op) => op.family === 'property' && op.normalResult === 'undefined'))
+  assert.equal(late.source, null)
+  assert.ok(late.certification.refusals.some((refusal) => refusal.key === 'call-abi:object-value-conversions'))
+
+  const early = inspectOrder(true)
+  assert.equal(
+    staticRequiresOf(early).some((load) => load.commonJsRequire.nativeRecord === true),
+    false
+  )
+  assert.ok(![...early.graph.operations.values()].some((op) => op.family === 'property' && op.normalResult === 'undefined'))
+})
+
+test('native CommonJS slots run through a later opaque export mutation', () => {
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    'entry.ts': `export {};
+      const api = require('./point-slots');
+      const observed = api.laterValue;
+      const opaque = require('./opaque-slots');
+      Reflect.set(opaque, "laterValue", 7);
+      if (typeof observed !== "undefined" || api.ready !== 42 || opaque.laterValue !== 7)
+        throw new Error('module record timing');`,
+    'point-slots.js': "'use strict'; exports.ready = 42;",
+    'opaque-slots.js': "'use strict'; exports.seed = 0;"
+  }
+  const result = compile({ ...request(sources), javaScriptSources: true, statedModuleSet: true })
+  assert.deepEqual(
+    staticRequiresOf(result).map((load) => load.commonJsRequire.nativeRecord === true),
+    [true, false]
+  )
+  compileAndRun(result, 'commonjs-native-timed-original-exports')
+})
+
 const compileRequireFixture = (name) =>
   compile(
     request({
@@ -253,6 +547,60 @@ const compileAndRun = (result, binaryName) => {
 
 const staticRequiresOf = (result) =>
   [...result.graph.operations.values()].filter((operation) => operation.family === 'invocation' && operation.commonJsRequire !== undefined)
+
+test('a mutable CommonJS record slot retains same-key callable layouts', () => {
+  const entry = fixture('dispatcher-entry.cjs')
+  const dependency = fixture('dispatcher-internal.cjs')
+  const result = compile({
+    rootFileNames: [entry, fixture('host-wrapper.d.ts')],
+    projectFileName: null,
+    javaScriptSources: true,
+    statedModuleSet: true,
+    requireModuleResolution: new Map([[entry, new Map([['./dispatcher-internal.cjs', dependency]])]]),
+    plugins: [commonJsHost()],
+    sourceOverlay: new Map([
+      [
+        dependency,
+        `// @ts-nocheck
+        'use strict';
+        var internals = { current: null, extra: null };
+        exports.shared = internals;
+        exports.observe = function () { return internals.current.use(3); };`
+      ],
+      [
+        entry,
+        `// @ts-nocheck
+        'use strict';
+        var runtime = require('./dispatcher-internal.cjs');
+        var internals = runtime.shared;
+        function inactive() { return 0; }
+        /** @param {number} state */
+        function mount(state) { return state + 10; }
+        /** @param {number} state */
+        function update(state, extra = 20) { return state + extra; }
+        var context = { use: inactive, effect: inactive };
+        var first = { use: mount, effect: mount };
+        var second = { use: update, effect: update };
+        function push() {
+          var previous = internals.current;
+          internals.current = context;
+          return previous === null ? context : previous;
+        }
+        function render(flag) {
+          var previous = push();
+          internals.current = flag ? first : second;
+          var result = runtime.observe();
+          internals.current = previous;
+          return result;
+        }
+        internals.current = context;
+        if (render(true) !== 13 || render(false) !== 23 || runtime.observe() !== 0) throw new Error('dispatcher selection');`
+      ]
+    ])
+  })
+  assert.ok(result.certificate)
+  compileAndRun(result, 'commonjs-native-mutable-callable-record-slot')
+})
 
 const reassignmentDiagnosticsOf = (result) =>
   result.diagnostics.diagnostics.filter((diagnostic) =>
@@ -357,6 +705,29 @@ test('a physical CommonJS JavaScript scoped-package require keeps exact host pro
   assert.equal(staticRequiresOf(result).length, 1)
   assert.doesNotMatch(JSON.stringify(result.manifest), /Require@1/)
   assert.ok(result.source, JSON.stringify(result.diagnostics.diagnostics))
+})
+
+test('an optional CommonJS export read folds only with an intact prototype', () => {
+  const run = (prefix = '') => {
+    const input = request({
+      'host-wrapper.d.ts': hostWrapper,
+      'optional-entry.js': `'use strict'; ${prefix}
+        const scheduler = require('./optional-scheduler.js')
+        if (typeof scheduler.log !== 'undefined') throw new Error('missing optional export is defined')`,
+      'optional-scheduler.js': "'use strict'; exports.priority = 1;"
+    })
+    return compile({ ...input, rootFileNames: [fixture('optional-entry.js'), fixture('host-wrapper.d.ts')], javaScriptSources: true })
+  }
+  const native = run()
+  assert.ok(
+    native.source,
+    JSON.stringify({ diagnostics: native.diagnostics.diagnostics, lowering: native.loweringBlockers, refusals: native.emissionRefusals })
+  )
+  const foldsMissing = (result) =>
+    [...result.graph.operations.values()].some((operation) => operation.family === 'property' && operation.normalResult === 'undefined')
+  assert.equal(foldsMissing(native), true)
+  assert.equal(foldsMissing(run('Object.defineProperty(Object.prototype, "log", {value: function () {}});')), false)
+  compileAndRun(native, 'commonjs-optional-export')
 })
 
 test('authenticated callable and constructor exports emit matching native records and run without boxing', () => {
@@ -1105,4 +1476,62 @@ int main() {
     }
   )
   execFileSync(binary, { stdio: ['ignore', 'pipe', 'inherit'] })
+})
+
+test('a returned scheduler record keeps its native ABI through a CommonJS alias', () => {
+  const entry = 'scheduler-record-entry.cjs'
+  const sources = {
+    'host-wrapper.d.ts': hostWrapper,
+    [entry]: `// @ts-nocheck
+      'use strict';
+      const scheduler = require('./scheduler-record-producer.cjs');
+      const schedule = scheduler.schedule;
+      const task = schedule(2, function () { console.log('ran'); }, 4);
+      task.callback();
+      const peek = scheduler.peek;
+      console.log(task === peek());
+      console.log(task.id, task.startTime, task.sortIndex);`,
+    'scheduler-record-producer.cjs': `// @ts-nocheck
+      'use strict';
+      const queue = [];
+      exports.peek = function () { return queue[0]; };
+      exports.schedule = function (priority, callback, options) {
+        let delay;
+        switch (priority) {
+          case 2: delay = 4; break;
+          default: delay = 5;
+        }
+        priority = { id: 1, callback: callback, priority: priority, startTime: options, sortIndex: -1 };
+        if (options > 0) priority.sortIndex = options + delay;
+        else priority.sortIndex = delay;
+        queue.push(priority);
+        return priority;
+      };`
+  }
+  const result = compile({
+    ...request(sources),
+    rootFileNames: [fixture(entry), fixture('host-wrapper.d.ts')],
+    javaScriptSources: true,
+    statedModuleSet: true,
+    includeIr: true
+  })
+  assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
+  assert.deepEqual(result.emissionRefusals, [])
+  const producer = result.irBodies.find((body) => body.abi?.parameters.length === 3)
+  assert.ok(producer?.abi)
+  assert.ok(['record', 'native-record-ref'].includes(producer.abi.result.kind))
+  const calls = result.irBodies.flatMap((body) => [...body.blocks.values()].flatMap((block) => block.operations))
+  assert.ok(
+    calls.some(
+      (operation) =>
+        operation.kind === 'call' && operation.result && ['record', 'native-record-ref'].includes(operation.result.representation.kind)
+    )
+  )
+  const binary = resolve(root, `measurements/scheduler-export-record-return${executableSuffix}`)
+  execFileSync(
+    'clang++',
+    ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+    { input: `${result.source}\nint main() { __gea_top_level(); }\n`, env: { ...process.env, TMPDIR: resolve(root, 'measurements') } }
+  )
+  assert.equal(execFileSync(binary, { encoding: 'utf8' }), 'ran\ntrue\n1 4 8\n')
 })

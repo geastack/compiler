@@ -3,6 +3,7 @@ import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-v
 import { nativeArrayViewIdentityTransportOf } from '../conversion/array-view.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
 import type { IrValueId } from '../identity/ids.js'
+import { domSidecarReceiverCarriersOf } from '../representation/native-data-properties.js'
 import { representationKey } from '../representation/model.js'
 import { evaluatedResultIdentityOf, identityOperandOf, operandOf, type OperandSource } from '../semantics/model/operands.js'
 import type { SemanticOperation } from '../semantics/model/operations.js'
@@ -36,6 +37,17 @@ export const nativePropertyPrototypeAbsenceMatches = (
   if (source === null) return false
   if (operation.kind === 'set') {
     if (operation.ordinaryObjectDataWriteAbsent !== true || source.family !== 'property' || source.ordinaryObjectDataWriteAbsent !== true)
+      return false
+    const owner = operation.receiver.representation
+    const usesSidecarArms =
+      typeof operation.nativeDomExtensionWrite === 'string' || owner.kind === 'optional' || owner.kind === 'tagged-union'
+    if (
+      operation.nativeDomExtensionWrite &&
+      (source.nativeDomExtensionWrite !== operation.nativeDomExtensionWrite ||
+        (usesSidecarArms
+          ? domSidecarReceiverCarriersOf(owner) === null
+          : (owner.kind !== 'native-handle' && owner.kind !== 'native-record-ref') || owner.native !== 'gea::embedded::ui::NodeHandle'))
+    )
       return false
   } else if (operation.ordinaryObjectPrototypeKeyAbsent !== true || source.ordinaryObjectPrototypeKeyAbsent !== true) return false
   const key = operandOf(source, operation.kind === 'has-property' ? 'left' : 'key')

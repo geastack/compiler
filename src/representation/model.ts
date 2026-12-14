@@ -504,6 +504,8 @@ export type Representation =
       readonly native: string | null
       /** Host promises identity() with an owner retained by native carrier copies. */
       readonly referenceIdentity?: boolean
+      /** The host value has no invalid state that could represent JavaScript null. */
+      readonly nonNullableCarrier?: true
       /**
        * Every host carrier this one derives from, transitively, as the host
        * states it (`PluginCapabilities.nativeBases`) -- nearest base first,
@@ -605,6 +607,8 @@ export type Representation =
        * carry refuses instead of reaching C++ as a member that is not there.
        */
       readonly native: string | null
+      /** Host promises identity() with an owner retained by native carrier copies. */
+      readonly referenceIdentity?: true
       /**
        * An indirection to a compiler-minted recursive container wrapper.
        * `native` is a non-null private marker in this case so record emission
@@ -1180,7 +1184,7 @@ const buildRepresentationKey = (representation: Representation): string => {
       // case `representationKey` exists to catch.
       return (
         `native-handle(${representation.protocol}@${representation.version}` +
-        `${representation.referenceIdentity === true ? ';identity=owner' : ''}` +
+        `${representation.referenceIdentity === true ? ';identity=owner' : ''}${representation.nonNullableCarrier ? ';non-nullable' : ''}` +
         `;call=${representation.call ? abiKey(representation.call) : '-'}` +
         `;construct=${representation.construct ? abiKey(representation.construct) : '-'})`
       )
@@ -1197,7 +1201,7 @@ const buildRepresentationKey = (representation: Representation): string => {
     case 'proxy-object':
       return `proxy-object(${nestedKey(representation.target)},${nestedKey(representation.handler)})`
     case 'native-record-ref':
-      return `native-record-ref(${representation.shapeId},${representation.ownership},${representation.native ?? ''})`
+      return `native-record-ref(${representation.shapeId},${representation.ownership},${representation.native ?? ''}${representation.referenceIdentity ? ';identity=owner' : ''})`
     case 'borrowed-ref':
       return `borrowed-ref(${nestedKey(representation.referent)})`
     case 'array-object':
@@ -1958,6 +1962,14 @@ export const containsUnresolved = (representation: Representation): boolean => {
   for (const found of walkRepresentation(representation)) if (found.kind === 'unresolved') return true
   return false
 }
+
+/** A carrier that cannot hold an ECMAScript object. */
+export const definitelyPrimitive = (representation: Representation): boolean =>
+  representation.kind === 'scalar' ||
+  representation.kind === 'string' ||
+  representation.kind === 'symbol' ||
+  representation.kind === 'null' ||
+  representation.kind === 'undefined'
 
 /**
  * The carrier every `throw` converts its value into: ECMAScript does not

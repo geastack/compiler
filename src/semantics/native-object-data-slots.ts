@@ -7,7 +7,7 @@ import {
 } from '../identity/ids.js'
 import { callableOriginsOf, callableWriteTargetsOf, type CallableWriteTarget } from './callable-origins.js'
 import type { CallableOwnDataValue } from './callable-own-data-slots.js'
-import type { SemanticGraph } from './model/graph.js'
+import { operationsExcludedBySealedGuards, type SemanticGraph } from './model/graph.js'
 import { identityOperandOf, operandOf, resultOf, type SemanticOperand } from './model/operands.js'
 import type { AllocationOperation, BindingOperation, InvocationOperation, SemanticOperation } from './model/operations.js'
 import type { NativeOwnAssignmentValue } from './native-own-assignment.js'
@@ -196,6 +196,7 @@ const exactCallTargetOf = (operation: SemanticOperation): FunctionId | null =>
 export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjectDataSlotCensus => {
   const known = censuses.get(graph)
   if (known) return known
+  const excluded = operationsExcludedBySealedGuards(graph)
   const allocations = [...graph.operations.values()].filter(
     (operation): operation is NativeObjectDataAllocation =>
       (operation.family === 'allocation' && operation.allocated === 'object-literal') ||
@@ -212,7 +213,8 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
   // types, and neither array converts natively to an array of this shape.
   const addStoredValues = <Slot extends { readonly key: string; readonly values: readonly NativeOwnAssignmentValue[] }>(
     allocation: SemanticResultId,
-    slots: readonly Slot[]
+    slots: readonly Slot[],
+    closesAllocation = true
   ): void => {
     const stored = bulkStoredValues.get(allocation) ?? new Map<string, NativeOwnAssignmentValue[]>()
     for (const slot of slots) {
@@ -221,38 +223,58 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
       stored.set(slot.key, values)
     }
     bulkStoredValues.set(allocation, stored)
-    closedBulkRoots.add(allocation)
+    if (closesAllocation) closedBulkRoots.add(allocation)
+  }
+  for (const allocation of allocations) {
+    const result = resultOf(allocation, 'value')
+    if (result) origins.set(result.id, allocation)
+  }
+  const addSlotWriters = (allocation: NativeObjectDataAllocation, key: string, sites: readonly OperationId[]): void => {
+    if (sites.length === 0) return
+    const slots = closedSlotWriters.get(allocation) ?? new Map<string, Set<OperationId>>()
+    const writers = slots.get(key) ?? new Set<OperationId>()
+    for (const site of sites) writers.add(site)
+    slots.set(key, writers)
+    closedSlotWriters.set(allocation, slots)
   }
   for (const operation of graph.operations.values())
     if (operation.family === 'invocation' && operation.intrinsicMutation === 'object-assign' && operation.nativeOwnAssignment) {
       for (const root of operation.nativeOwnAssignment.targetSlots) addStoredValues(root.allocation, root.slots)
       for (const source of operation.nativeOwnAssignment.sources)
-        for (const root of source.roots) addStoredValues(root.allocation, root.slots)
+        for (const root of source.roots) {
+          addStoredValues(root.allocation, root.slots)
+          const allocation = origins.get(root.allocation)
+          if (allocation === undefined) continue
+          for (const slot of root.slots) {
+            const exact = (slot.writers ?? []).filter((id) => {
+              const writer = graph.operations.get(id)
+              return writer?.family === 'property' && writer.internalMethod === 'set' && keyOf(operandOf(writer, 'key')) === slot.key
+            })
+            addSlotWriters(allocation, slot.key, exact)
+          }
+        }
     }
   const writes = new Map<DeclarationId, BindingOperation[]>()
-  for (const allocation of allocations) {
-    const result = resultOf(allocation, 'value')
-    if (result) origins.set(result.id, allocation)
-  }
   for (const operation of graph.operations.values()) {
     if (operation.family !== 'property') continue
     const receiver = operandOf(operation, 'receiver')
     const key = keyOf(operandOf(operation, 'key'))
     for (const slot of operation.nativeOwnSlot ? [operation.nativeOwnSlot] : (operation.nativeOwnSlots ?? [])) {
-      if (slot.roots.length !== 1 || receiver?.source.kind !== 'result') continue
+      if (slot.roots.length === 0 || receiver?.source.kind !== 'result') continue
       if (key !== null ? slot.key !== key : !operation.provenKeyTexts?.includes(slot.key)) continue
-      const root = slot.roots[0]!
-      const allocation = origins.get(root.allocation)
-      if (!allocation) continue
+      const allocations = slot.roots.map((root) => origins.get(root.allocation))
+      if (allocations.some((allocation) => allocation === undefined)) continue
       const known = origins.get(receiver.source.result)
-      if (known !== undefined && known !== allocation) continue
-      origins.set(receiver.source.result, allocation)
-      addStoredValues(root.allocation, [{ key: slot.key, values: root.values }])
-      const slots = closedSlotWriters.get(allocation) ?? new Map<string, Set<OperationId>>()
-      const writers = slots.get(slot.key) ?? new Set<OperationId>()
-      for (const writer of root.writers) writers.add(writer)
-      slots.set(slot.key, writers)
-      closedSlotWriters.set(allocation, slots)
+      if (known !== undefined && !allocations.includes(known)) continue
+      const singleton = allocations.length === 1
+      if (singleton) origins.set(receiver.source.result, allocations[0]!)
+      // These alternatives describe exact possible writers of one key.
+      // They do not prove a singleton receiver or close unrelated consumers.
+      for (const [index, root] of slot.roots.entries()) {
+        const allocation = allocations[index]!
+        addStoredValues(root.allocation, [{ key: slot.key, values: root.values }], singleton)
+        addSlotWriters(allocation, slot.key, root.writers)
+      }
     }
   }
   for (const operation of graph.operations.values())
@@ -449,7 +471,18 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
   const reads = new Map<NativeObjectDataAllocation, Map<string, SemanticOperation[]>>()
   const blockers = new Map<NativeObjectDataAllocation, NativeObjectDataSlotSchema['blockers'][number][]>()
   const observers = new Map<NativeObjectDataAllocation, SemanticOperation[]>()
-  const observe = (allocation: NativeObjectDataAllocation, operation: SemanticOperation): void => {
+  const keyedObservers = new Map<NativeObjectDataAllocation, Map<string, SemanticOperation[]>>()
+  const observe = (allocation: NativeObjectDataAllocation, operation: SemanticOperation, keys?: readonly string[]): void => {
+    if (keys?.length) {
+      const slots = keyedObservers.get(allocation) ?? new Map<string, SemanticOperation[]>()
+      for (const key of keys) {
+        const rows = slots.get(key) ?? []
+        if (!rows.includes(operation)) rows.push(operation)
+        slots.set(key, rows)
+      }
+      keyedObservers.set(allocation, slots)
+      return
+    }
     const rows = observers.get(allocation) ?? []
     if (!rows.includes(operation)) rows.push(operation)
     observers.set(allocation, rows)
@@ -500,6 +533,7 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
         ? mutation.operation.provenKeyTexts
         : null
   for (const mutation of mutations) {
+    if (excluded.has(mutation.operation.id)) continue
     const targets = new Set<NativeObjectDataAllocation>(aliasesOf(mutation.target) ?? [])
     const keys = mutationKeysOf(mutation)
     if (
@@ -720,11 +754,36 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
       return
     block(allocation, operation, 'exposure')
   }
-  for (const operation of graph.operations.values())
+  for (const operation of graph.operations.values()) {
+    if (excluded.has(operation.id)) continue
     for (const operand of operation.operands) {
       if (operand.evaluation.kind === 'provenance' && !(operation.family === 'invocation' && operand.role === 'receiver')) continue
       for (const allocation of aliasesOf(operand) ?? []) classify(operation, operand, allocation)
     }
+    if (operation.family !== 'invocation' || !operation.nativeOwnAssignment) continue
+    // The source closure follows uses through stored object fields and copied
+    // records. The SSA alias census above only follows local identity edges.
+    for (const target of operation.nativeOwnAssignment.targetSlots) {
+      const allocation = origins.get(target.allocation)
+      if (!allocation) continue
+      for (const slot of target.slots)
+        for (const id of slot.readers ?? []) {
+          if (excluded.has(id)) continue
+          const read = graph.operations.get(id)
+          const receiver = read && operandOf(read, 'receiver')
+          if (read?.family !== 'property' || read.internalMethod !== 'get' || !receiver) continue
+          const key = keyOf(operandOf(read, 'key'))
+          const keys = key === null ? read.provenKeyTexts : [key]
+          if (keys && !keys.includes(slot.key)) continue
+          const type = graph.structuralTypes.get(receiver.type)?.shape
+          if (
+            !keys?.length ||
+            (receiver.asserted !== true && type?.kind === 'primitive' && (type.primitive === 'any' || type.primitive === 'unknown'))
+          )
+            observe(allocation, read, [slot.key])
+        }
+    }
+  }
   const schemas = new Map<OperationId, ReadonlyMap<string, NativeObjectDataSlotSchema>>()
   for (const allocation of allocations) {
     const result = resultOf(allocation, 'value')
@@ -742,7 +801,9 @@ export const nativeObjectDataSlotSchemasOf = (graph: SemanticGraph): NativeObjec
             ...(stored?.has(key) === true ? { storedValues: stored.get(key)! } : {}),
             reads: reads.get(allocation)?.get(key) ?? noRows,
             blockers: blockers.get(allocation) ?? noRows,
-            observers: observers.get(allocation) ?? noRows
+            observers: keyedObservers.get(allocation)?.has(key)
+              ? [...new Set([...(observers.get(allocation) ?? noRows), ...keyedObservers.get(allocation)!.get(key)!])]
+              : (observers.get(allocation) ?? noRows)
           }
         ])
       )

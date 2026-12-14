@@ -1,5 +1,6 @@
 import { noHostNamespaces } from '../../targets/cpp/host/host-members.js'
 import type { CompilerPlugin, PluginInstance } from '../model.js'
+import { geaSourceEventRegistryDomain } from '../gea/dom-event-catalog.js'
 import {
   webglAbsentGlobals,
   webglAmbientTypeRealizations,
@@ -7,7 +8,8 @@ import {
   webglHostArraySnapshotFunctions,
   webglHostNativeArrayFunctions,
   webglHostPreambles,
-  webglSourceTransform
+  webglSourceTransform,
+  webglUsesDefaultHostPackage
 } from './host.js'
 
 /**
@@ -52,6 +54,11 @@ export const webglPlugin: CompilerPlugin = {
     transformSource: webglSourceTransform,
     lower: () => false,
     capabilities: {
+      // The default ANGLE bridge publishes graphics operations. Its source
+      // wrappers do not add a native Gea registry installer.
+      ...(webglUsesDefaultHostPackage()
+        ? { sourceEventRegistry: { domain: geaSourceEventRegistryDomain, role: 'isolated' } as const }
+        : {}),
       runtimeHelpers: new Set<string>(),
       propertyRecipes: new Set<string>(),
       // Protocols are derived from the carriers in `nativeTypes`, and this host

@@ -250,6 +250,23 @@ export const emitBindingRead = (ctx: EmitContext, lines: string[], operation: Bi
   // a missing host cell from a class object whose own declaration published no
   // binding. Reading that back from raw ids took a whole build.
   const cell = bindingReference(ctx, operation.declaration, `a binding read of ${representationKey(read)}`)
+  // Folding an unreachable assignment can leave a local with only reads.
+  // Its declared optional carrier still supplies the initial undefined.
+  if (
+    placement?.storage.kind === 'local' &&
+    placement.storage.owner === ctx.owner &&
+    cell.owned &&
+    !cell.boxed &&
+    !cell.frame &&
+    held?.kind === 'optional' &&
+    held.absence === 'undefined' &&
+    !ctx.bindingWriteCounts.has(operation.declaration) &&
+    !ctx.declaredBindings.has(operation.declaration) &&
+    !ctx.formalCells.has(operation.declaration)
+  ) {
+    declareCell(ctx, cell.name, cppTypeOf(held))
+    ctx.declaredBindings.add(operation.declaration)
+  }
   const cellText = cellValueText(cell)
   // A read whose OWN carrier has exactly one value needs no load: `undefined`
   // and `void` are storage-free (`representation/primitives.ts`), so whatever

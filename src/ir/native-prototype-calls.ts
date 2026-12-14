@@ -3,17 +3,43 @@ import type { ClassLayout } from '../projection/classes.js'
 import { classMemberOf } from '../projection/fields.js'
 import { regexpRoleOf } from '../projection/regexp-fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
-import type { Representation } from '../representation/model.js'
+import type { CallableAbi, Representation } from '../representation/model.js'
 import { nativePrototypeMethodOf, nativePrototypeShapeMethodOf, type NativePrototypeKind } from '../projection/native-prototype-methods.js'
 export { nativePrototypeMethodOf, nativePrototypeShapeMethodOf } from '../projection/native-prototype-methods.js'
 export type { NativePrototypeKind } from '../projection/native-prototype-methods.js'
-import type { CallOperation, IrOperation } from './model.js'
+import type { CallOperation, GetOperation, IrOperation } from './model.js'
 
 export interface NativePrototypeCallClaim {
   readonly kind: NativePrototypeKind
   readonly carrier: Representation
   readonly member: string
   readonly nativeReceiver?: Representation
+}
+
+/** The native bulk Array template owns its rest frame even when its ambient
+ * Get type is erased. Only that exact evaluated native receiver supplies it. */
+export const nativeArrayBulkRestAbiOf = (read: GetOperation, key: IrOperation | null): CallableAbi | null => {
+  if (read.hostMethod !== undefined || key?.kind !== 'constant' || key.literal !== 'string' || key.text !== 'push') return null
+  const receiver = read.receiver.representation.kind === 'optional' ? read.receiver.representation.payload : read.receiver.representation
+  if (
+    receiver.kind !== 'array-object' ||
+    nativePrototypeMethodOf(receiver, key.text) !== 'array-object' ||
+    receiver.ownership !== 'shared-refcount' ||
+    regexpRoleOf(receiver) !== null
+  )
+    return null
+  return {
+    parameters: [
+      {
+        value: { kind: 'array-object', element: receiver.element, ownership: 'shared-refcount', extension: null },
+        ownership: 'shared-refcount',
+        passing: 'by-value'
+      }
+    ],
+    result: { kind: 'scalar', domain: 'number' },
+    receiver: null,
+    restFrom: 0
+  }
 }
 
 /**

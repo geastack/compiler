@@ -8,6 +8,7 @@ import { nativeFieldPolicyType, staticKeyOrderText } from './records.js'
 import { tracksKeyOrder } from './key-order-tracking.js'
 import {
   cppTypeOf,
+  cppUndefinedIn,
   cppStringLiteral,
   cppRecordFieldAttributesName,
   cppRecordFieldKeyIsSymbol,
@@ -81,13 +82,16 @@ export const withFieldReceiver = (
   dynamic?: (carrier: Representation, text: string) => string,
   nativeData?: (carrier: Representation, text: string) => string,
   array?: (carrier: Representation, text: string) => string,
-  dictionary?: (carrier: Representation, text: string) => string
+  dictionary?: (carrier: Representation, text: string) => string,
+  absent?: (carrier: Representation) => string | undefined
 ): string => {
-  if (value.kind === 'borrowed-ref') return withFieldReceiver(value.referent, text, emit, dynamic, nativeData, array, dictionary)
+  const missing = absent?.(value)
+  if (missing !== undefined) return missing
+  if (value.kind === 'borrowed-ref') return withFieldReceiver(value.referent, text, emit, dynamic, nativeData, array, dictionary, absent)
   if (value.kind === 'optional')
     return (
       `if (!${text}.has_value()) gea::host::throwRuntimeError("TypeError", "Cannot access a nullish native view"); ` +
-      withFieldReceiver(value.payload, `(*${text})`, emit, dynamic, nativeData, array, dictionary)
+      withFieldReceiver(value.payload, `(*${text})`, emit, dynamic, nativeData, array, dictionary, absent)
     )
   // A `dynamic` arm is a `gea::Value` already; its own [[Get]] is the read.
   if (value.kind === 'dynamic' && dynamic !== undefined) return dynamic(value, text)
@@ -105,7 +109,7 @@ export const withFieldReceiver = (
         // templates are dependent names.
         .map(
           (arm, index) =>
-            `if (${text}.template is<${index}>()) { ${withFieldReceiver(arm.value, `${text}.template get<${index}>()`, emit, dynamic, nativeData, array, dictionary)} }`
+            `if (${text}.template is<${index}>()) { ${withFieldReceiver(arm.value, `${text}.template get<${index}>()`, emit, dynamic, nativeData, array, dictionary, absent)} }`
         )
         .join(' ') + ' gea::host::throwRuntimeError("TypeError", "No native field-view receiver arm");'
     )
@@ -163,10 +167,11 @@ export const nativeFieldViewReadForText = (
     carrier: Representation,
     key: string
   ) => { readonly source: Representation; readonly text: string; readonly accessor?: true; readonly absentReadsUndefined?: true } | null,
-  keyOperand?: IrOperand
+  keyOperand?: IrOperand,
+  absentMemberArms?: ReadonlySet<string>
 ): string => {
   const result = cppTypeOf(target)
-  const { adapter, accepted } = fieldViewRoutesText(ctx, receipt, result)
+  const defaultRoutes = fieldViewRoutesText(ctx, receipt, result)
   const dynamicRead =
     (key: string) =>
     (carrier: Representation, text: string): string => {
@@ -188,6 +193,15 @@ export const nativeFieldViewReadForText = (
   const arrayRead =
     (key: string) =>
     (carrier: Representation, text: string): string => {
+      if (absentMemberArms?.has(representationKey(carrier))) {
+        const absent = cppUndefinedIn(target)
+        if (absent === null)
+          throw createCppEmitBlockedError(
+            'property-access:tagged-union:get:false',
+            'the certified absent Array member lost its undefined result carrier'
+          )
+        return `return ${absent};`
+      }
       if (carrier.kind !== 'array-object' || canonicalIndexLiteral(key) === null)
         return 'gea::host::throwRuntimeError("TypeError", "an Array arm has no certified element route");'
       const source: Representation = { kind: 'optional', payload: carrier.element, absence: 'undefined' }
@@ -221,6 +235,8 @@ export const nativeFieldViewReadForText = (
       receiver.representation,
       'gea_field_input',
       (carrier) => {
+        const checked = receipt.receiverReads?.find((route) => route.receiver === representationKey(carrier))
+        const { adapter, accepted } = checked === undefined ? defaultRoutes : fieldViewRoutesText(ctx, receipt, result, checked)
         const actual = ordinaryReadOf(carrier, key)
         const ordinary = actual && receipt.sources.find((entry) => representationKey(entry.source) === representationKey(actual.source))
         // A getter is the plain allocation's whole answer: there is no own
@@ -243,10 +259,13 @@ export const nativeFieldViewReadForText = (
             : null
         const getterAnswer =
           ordinary && actual?.accessor === true ? `return ${renderedLeaf(ctx, ordinary.conversion, concrete)};` : memberAnswer
+        const missing = receipt.originalAbsent === true ? receipt.sources.find((entry) => entry.source.kind === 'undefined') : undefined
         const plain =
           ordinary && actual && (actual.source.kind === 'optional' || actual.absentReadsUndefined === true)
             ? `return ${renderedLeaf(ctx, ordinary.conversion, concrete)};`
-            : 'gea::host::throwRuntimeError("TypeError", "a native view receiver has no admitted plain allocation");'
+            : missing !== undefined
+              ? `return ${renderedLeaf(ctx, missing.conversion, 'gea::Undefined{}')};`
+              : 'gea::host::throwRuntimeError("TypeError", "a native view receiver has no admitted plain allocation");'
         // An optional declared member of a plain record that is present holds
         // its own value: the own-field protocol would find that same member by
         // comparing the key against every field name. Only an absent key (an
@@ -284,7 +303,21 @@ export const nativeFieldViewReadForText = (
       dynamicRead(key),
       nativeDataRead(key),
       arrayRead(key),
-      dictionaryRead(key)
+      dictionaryRead(key),
+      (carrier) => {
+        if (
+          (carrier.kind !== 'scalar' && carrier.kind !== 'string' && carrier.kind !== 'symbol') ||
+          !absentMemberArms?.has(representationKey(carrier))
+        )
+          return undefined
+        const absent = cppUndefinedIn(target)
+        if (absent === null)
+          throw createCppEmitBlockedError(
+            'property-access:tagged-union:get:false',
+            'the certified absent primitive member lost its undefined result carrier'
+          )
+        return `return ${absent};`
+      }
     )
   // The receiver is the statement-lambda's ARGUMENT, not a local bound inside
   // it: a withheld receiver can be `(*presentOrThrow(<element read>))`, a
@@ -312,14 +345,14 @@ export const nativeFieldViewReadForText = (
           receiver.representation,
           'gea_field_input',
           () =>
-            `return gea::record::readLiveField<${result}>(gea_field_receiver, gea_field_key, ${adapter}, ${accepted}, [&]() -> ${result} { ` +
-            `std::optional<${result}> gea_plain_answer; auto gea_plain_adapter = ${adapter}; ` +
+            `return gea::record::readLiveField<${result}>(gea_field_receiver, gea_field_key, ${defaultRoutes.adapter}, ${defaultRoutes.accepted}, [&]() -> ${result} { ` +
+            `std::optional<${result}> gea_plain_answer; auto gea_plain_adapter = ${defaultRoutes.adapter}; ` +
             `struct PlainRead { std::optional<${result}>* answer; decltype(gea_plain_adapter)* adapter; }; ` +
             'PlainRead gea_plain_context{&gea_plain_answer, &gea_plain_adapter}; ' +
             'gea::NativeFieldRead gea_plain_read(gea_plain_answer, ' +
             '+[](void* slot, const void* type, const void* policy, const void* value) -> bool { ' +
             'auto& context = *static_cast<PlainRead*>(slot); return (*context.adapter)(context.answer, type, policy, value); }, ' +
-            `${accepted}); gea_plain_read.slot = &gea_plain_context; ` +
+            `${defaultRoutes.accepted}); gea_plain_read.slot = &gea_plain_context; ` +
             'if (!gea_field_receiver->gea_matchesOwnField(gea_field_key) && ' +
             'gea::nativeObjectDataReadNative(gea_field_receiver, gea_field_key, gea_plain_read) && gea_plain_answer) ' +
             'return std::move(*gea_plain_answer); ' +
@@ -416,7 +449,10 @@ export const nativeFieldViewReadText = (
         operation.result.representation,
         operation.nativeFieldViewRead,
         ordinaryReadOf,
-        operation.key
+        operation.key,
+        operation.exactAbsentMemberArms === undefined
+          ? undefined
+          : new Set(operation.exactAbsentMemberArms.map((arm) => representationKey(ctx.deriver.derive(arm))))
       )
 
 export const nativeFieldViewWriteText = (
@@ -573,13 +609,39 @@ export const nativeHeldFieldViewReadText = (
  * were re-emitted for every read, every receiver arm and both the live and the
  * plain path of each.
  */
-const fieldViewRoutesText = (ctx: EmitContext, receipt: NativeFieldViewRead, result: string): { adapter: string; accepted: string } => {
-  const arms = receipt.sources.map(({ source, conversion }) => {
+const fieldViewRoutesText = (
+  ctx: EmitContext,
+  receipt: NativeFieldViewRead,
+  result: string,
+  checked?: NonNullable<NativeFieldViewRead['receiverReads']>[number]
+): { adapter: string; accepted: string } => nativeFieldReadRoutesText(ctx, receipt.sources, result, checked)
+
+export const nativeFieldReadRoutesText = (
+  ctx: EmitContext,
+  sources: NativeFieldViewRead['sources'],
+  result: string,
+  checked?: NonNullable<NativeFieldViewRead['receiverReads']>[number]
+): { adapter: string; accepted: string } => {
+  const routes = sources.map(({ source, conversion }) => {
     const native = `(*static_cast<const ${cppTypeOf(source)}*>(gea_native))`
-    const converted = heldEmptyArrayLeaf(ctx.conversions.nodeById(conversion), native) ?? renderedLeaf(ctx, conversion, native)
-    return `if (${routeTokenOf(source)}) { static_cast<std::optional<${result}>*>(gea_out)->emplace(${converted}); return true; }`
+    return {
+      guard: routeTokenOf(source),
+      value: heldEmptyArrayLeaf(ctx.conversions.nodeById(conversion), native) ?? renderedLeaf(ctx, conversion, native)
+    }
   })
-  const accepts = receipt.sources.map(({ source }) => `(${routeTokenOf(source)})`).join(' || ') || 'false'
+  if (checked !== undefined) {
+    const node = ctx.conversions.nodeById(checked.checked)
+    if (node === null) throw createCppEmitBlockedError(`conversion:${checked.checked}`, 'a native receiver has no certified entry check')
+    const native = `(*static_cast<const ${cppTypeOf(node.source)}*>(gea_native))`
+    routes.push({
+      guard: routeTokenOf(node.source),
+      value: renderedLeaf(ctx, checked.lift, renderedLeaf(ctx, checked.checked, native))
+    })
+  }
+  const arms = routes.map(
+    ({ guard, value }) => `if (${guard}) { static_cast<std::optional<${result}>*>(gea_out)->emplace(${value}); return true; }`
+  )
+  const accepts = routes.map(({ guard }) => `(${guard})`).join(' || ') || 'false'
   const adapterParameters = '(void* gea_out, const void* gea_type, const void* gea_policy, const void* gea_native)'
   const adapterBody = `${arms.join(' ')} return false;`
   const acceptedParameters = '(const void* gea_type, const void* gea_policy)'

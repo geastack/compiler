@@ -1,7 +1,7 @@
 import ts from '#typescript'
 import { isClassSpelledSourceClass, isConstructorFunction, type SourceClass, type ValueFlowIndex } from './model.js'
 import { ownedClassReceiverInventoryOf } from './owned-class-receivers.js'
-import { isSourceInstanceMethod } from './source-prototype-method-identity.js'
+import { deferredPrototypeWriteOf, isSourceInstanceMethod } from './source-prototype-method-identity.js'
 import type { ExactClassAllocationOrigins } from './member-call-forwarding.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from '../deferred-intrinsic-protocols.js'
 import { objectPrototypeMemberNames } from '../../../representation/record-fields.js'
@@ -534,23 +534,25 @@ export const sourceClassCallableMemberPlanOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   query: SourceClassFamilyQuery,
-  key: string
+  key: string,
+  exactAllocation = false
 ): SourceClassMemberPlan | null =>
   cachedByAnchorAndKey(
     callableMemberPlans,
     flow,
     query.kind === 'value' ? query.expression : query.receiver,
     query.receiver,
-    key,
+    exactAllocation ? `allocation:\0${key}` : key,
     query.kind === 'value',
-    () => sourceClassCallableMemberPlanUncached(checker, flow, query, key)
+    () => sourceClassCallableMemberPlanUncached(checker, flow, query, key, exactAllocation)
   )
 
 const sourceClassCallableMemberPlanUncached = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   query: SourceClassFamilyQuery,
-  key: string
+  key: string,
+  exactAllocation: boolean
 ): SourceClassMemberPlan | null => {
   if (key === '__proto__' || key === 'constructor') return null
   const roots = familyRootsOf(checker, query)
@@ -564,7 +566,9 @@ const sourceClassCallableMemberPlanUncached = (
   const inventory = ownedClassReceiverInventoryOf(checker, flow, roots)
   if (!inventory) return refuse('no-inventory')
   const declarations = new Set<ts.Declaration>()
-  for (const owner of inventory.classes) {
+  // The inventory authenticates the prototype family. A proven
+  // construction selects only its actual class within that family.
+  for (const owner of exactAllocation ? roots : inventory.classes) {
     const symbol = owner.name ? checker.getSymbolAtLocation(owner.name) : checker.getTypeAtLocation(owner).getSymbol()
     if (!symbol) return refuse('unnamed-owner')
     const member = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(symbol), key)
@@ -572,8 +576,23 @@ const sourceClassCallableMemberPlanUncached = (
     // Every declaration, on every class the receiver can be: one override that
     // is an accessor, a bodiless overload or an ambient member makes the whole
     // family's answer unknown rather than partly known.
-    if (!member.declarations.every(isSourceInstanceMethod)) return refuse('member-not-a-source-method', owner.name?.text)
-    for (const declaration of member.declarations) declarations.add(declaration)
+    const methods = member.declarations.filter(isSourceInstanceMethod)
+    if (
+      methods.length === 0 ||
+      !member.declarations.every((declaration) => {
+        if (isSourceInstanceMethod(declaration)) return true
+        // In a JavaScript file the checker adds the prototype assignment
+        // to the same member symbol as its synthesized layout declaration.
+        // Admit only the installation already authenticated for that method.
+        if (!ts.isClassLike(owner)) return false
+        const access = ts.isBinaryExpression(declaration) ? declaration.left : declaration
+        if (!ts.isPropertyAccessExpression(access) || !ts.isPropertyAccessExpression(access.expression)) return false
+        const installation = deferredPrototypeWriteOf(flow, access.expression.expression, owner)
+        return installation !== null && methods.includes(installation.method)
+      })
+    )
+      return refuse('member-not-a-source-method', owner.name?.text)
+    for (const method of methods) declarations.add(method)
   }
   return { declarations: [...declarations] }
 }

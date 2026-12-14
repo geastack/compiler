@@ -1,24 +1,26 @@
 import type { IrBlockId, IrPhiIncoming } from './model.js'
 import { narrowedOperandView } from '../conversion/operand-view.js'
+import { sharedNativeHostMethodOf } from '../projection/callee.js'
 import { callableOwnPrototypeAt } from '../semantics/callable-origins.js'
 import type { NamespaceKeyedBinding, PropertyOperation } from '../semantics/model/operations.js'
 import { resultOf } from '../semantics/model/operands.js'
+import { directCallMemberUsersOf } from './certify/function-source.js'
 import { IrLoweringBlockedError } from './lower-graph.js'
 import { pendingShortCircuitOf } from './lower-short-circuit.js'
 import { methodValueOriginOf } from '../projection/callee.js'
-import { propertyReadResultRepresentationOf } from '../projection/fields.js'
+import { declaredRecordFieldOf, propertyReadResultRepresentationOf } from '../projection/fields.js'
 import {
   computedPropertyKeyTextsOf,
   correlatedSourceFieldsOf,
   typedComputedReadRecipeOf,
   typedComputedWriteRecipeOf
 } from './typed-property-access.js'
-import { nativePropertyReadNeedsCoercibility } from './native-property-coercibility.js'
+import { nativePropertyReadNeedsCoercibility, staticNullishPropertyReceiverOf } from './native-property-coercibility.js'
 import { holdsProxyArm, lowerProxyAccess, lowerProxyUnionAccess } from './lower-proxy.js'
 import type { FlowController } from './lower-flow.js'
 import type { IrOperand } from './model.js'
 import type { IrValueId, SemanticResultId } from '../identity/ids.js'
-import type { Representation } from '../representation/model.js'
+import { representationKey, type Representation } from '../representation/model.js'
 import {
   namedOperand,
   optionalResultRepresentation,
@@ -101,6 +103,18 @@ export const lowerProperty = (ctx: LoweringContext, flow: FlowController, block:
     assertedClassReceiver(ctx, block, lineage, receiverOperand, incoming, view) ??
     convertOrDrift(ctx, block, lineage, operation.id, 'receiver', receiverOperand.ordinal, incoming, view, 'receiver-view')
   const method = operation.internalMethod
+  const traceSlot = process.env['GEA_TRACE_NATIVE_SLOT']
+  if (traceSlot && method === 'set') {
+    const key = namedOperand(operation, 'key').source
+    if (key.kind === 'constant' && key.literal === 'string' && traceSlot.split(',').includes(key.text)) {
+      const field = declaredRecordFieldOf(ctx.constantDeriver, viewed.representation, key.text, ctx.program.classes)
+      const describe = (representation: Representation): string => representationKey(representation).slice(0, 250)
+      process.stderr.write(
+        `[NATIVE-SLOT] ${operation.id} ${key.text} source=${receiverOperand.type} incoming=${describe(incoming.representation)} ` +
+          `view=${describe(viewed.representation)} field=${field ? describe(field.value) : 'unresolved'}\n`
+      )
+    }
+  }
   if (holdsProxyArm(viewed.representation) && (method === 'get' || method === 'set' || method === 'has-property' || method === 'delete')) {
     const key = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'key'))
     const stored = method === 'set' ? () => enterRequiredOperand(ctx, block, lineage, operation, namedOperand(operation, 'value')) : null
@@ -214,8 +228,49 @@ const lowerPropertyOn = (
     case 'get': {
       const keyOperand = namedOperand(operation, 'key')
       const key = resolveRequiredOperand(ctx, block, lineage, keyOperand)
+      if (
+        receiver.representation.kind === 'tagged-union' &&
+        !operation.keyIsComputed &&
+        keyOperand.source.kind === 'constant' &&
+        keyOperand.source.text === 'bind'
+      ) {
+        const published = resultOf(operation, 'value')
+        const uses = published ? directCallMemberUsersOf(ctx.graph, published.id) : []
+        if (
+          uses.length > 0 &&
+          uses.every((edge) => {
+            const call = ctx.graph.operations.get(edge.to)
+            return edge.role === 'callee' && call?.family === 'invocation' && call.finiteAppliedBindReceiver !== undefined
+          })
+        )
+          return null
+      }
       const representation = requireResultRepresentation(ctx, operation, 'value', 'a property get operation')
-      if (nativePropertyReadNeedsCoercibility(receiver.representation, representation, operation.methodPresenceTest === true))
+      const hostMethod =
+        (operation.nativeUnchangedHostMethod || operation.nativeConditionalHostMethod) &&
+        keyOperand.source.kind === 'constant' &&
+        keyOperand.source.literal === 'string'
+          ? (sharedNativeHostMethodOf(
+              receiver.representation,
+              keyOperand.source.text,
+              ctx.program.slots.input.hostMembers,
+              operation.nativeConditionalHostMethod === true
+            ) ?? operation.hostMethod)
+          : operation.hostMethod
+      if (operation.exactLiteralMemberAbsent === true && operation.normalResult === 'undefined' && representation.kind === 'undefined') {
+        // The exact source receipt excludes a Get accessor, while the
+        // evaluated receiver can still be nullish. Preserve its throw.
+        ctx.builder.compute(block, lineage, 'require-object-coercible', 'RequireObjectCoercible', [receiver], receiver.representation)
+        return ctx.builder.constant(block, lineage, 'undefined', 'undefined', representation)
+      }
+      if (
+        nativePropertyReadNeedsCoercibility(
+          receiver.representation,
+          representation,
+          operation.methodPresenceTest === true,
+          hostMethod?.sharedNativeReceiver === true
+        )
+      )
         // Preserve the original receiver identity used by call dispatch. This
         // throwing check is an effect at Get, even if the Function value is
         // later deferred or the method-presence result folds to a constant.
@@ -266,13 +321,19 @@ const lowerPropertyOn = (
         receiver,
         key,
         held ?? representation,
-        operation.hostMethod,
+        hostMethod,
         reactive,
         callableOwnPrototype,
         operation.normalResult,
         typedComputedRead ?? undefined,
         computedPropertyKeyTextsOf(ctx.graph, operation),
-        operation.ordinaryObjectPrototypeKeyAbsent
+        operation.ordinaryObjectPrototypeKeyAbsent,
+        operation.nativeDomExtensionRead,
+        operation.nativeReflectedStringRead,
+        operation.exactAbsentMemberArms,
+        operation.nativeCallbackComputedKeys,
+        operation.nativeHostNumericIndexRead,
+        operation.exactComputedPrototypeMethods
       )
       const value =
         held === null
@@ -293,7 +354,15 @@ const lowerPropertyOn = (
     }
     case 'delete': {
       const key = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'key'))
-      return ctx.builder.delete(block, lineage, receiver, key, operation.strict, optionalResultRepresentation(ctx, operation, 'value'))
+      return ctx.builder.delete(
+        block,
+        lineage,
+        receiver,
+        key,
+        operation.strict,
+        optionalResultRepresentation(ctx, operation, 'value'),
+        operation.nativeDomExtensionDelete
+      )
     }
     case 'set': {
       const key = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'key'))
@@ -301,7 +370,9 @@ const lowerPropertyOn = (
       // carrier. Its finalized readonly receipt independently authenticates
       // these operands before the printer can omit installation.
       const value =
-        operation.nativeCallableReadonlySet === undefined
+        staticNullishPropertyReceiverOf(receiver.representation) === null &&
+        operation.nativeCallableReadonlySet === undefined &&
+        operation.nativeDomExtensionWrite === undefined
           ? enterRequiredOperand(ctx, block, lineage, operation, namedOperand(operation, 'value'))
           : resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'value'))
       return ctx.builder.set(
@@ -312,11 +383,19 @@ const lowerPropertyOn = (
         value,
         operation.strict,
         optionalResultRepresentation(ctx, operation, 'value'),
-        typedComputedWriteRecipeOf(ctx.graph, operation, receiver.representation, ctx.constantDeriver, ctx.program.classes) ?? undefined,
+        typedComputedWriteRecipeOf(
+          ctx.graph,
+          operation,
+          receiver.representation,
+          ctx.constantDeriver,
+          ctx.program.classes,
+          key.representation
+        ) ?? undefined,
         computedPropertyKeyTextsOf(ctx.graph, operation),
         operation.ordinaryFunctionDataWrite,
         operation.ordinaryObjectDataWriteAbsent,
-        correlatedSourceFieldsOf(ctx.graph, operation, ctx.constantDeriver)
+        correlatedSourceFieldsOf(ctx.graph, operation, ctx.constantDeriver),
+        operation.nativeDomExtensionWrite
       )
     }
     case 'define-own-property': {

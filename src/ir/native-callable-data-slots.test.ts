@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { compile, type CompilationResult } from '../compiler.js'
-import { allOperationsOf, type IrOperation } from './model.js'
+import { allOperationsOf, type IrBody, type IrOperation } from './model.js'
 import { nativeCallableDataSlotInputOf, nativeCallableDataSlotMatches, nativeCallableDataSlotsOf } from './native-callable-data-slots.js'
 import { callableOwnDataWriterAt } from '../semantics/callable-own-data-slots.js'
 import { nodeOfOperation, type StructuralTypeId } from '../identity/ids.js'
@@ -208,6 +208,60 @@ test('a receipt cannot replace the source body, owner allocation, key or actual 
     })
   )
   assert.ok(![...expected.values()].some((receipt) => receipt.writer === row.receipt.writer))
+})
+
+test('physical copies of a function resolve their own data installations', () => {
+  const result = compileSource()
+  const rows = result.irBodies ?? []
+  const body = rows.find((candidate) =>
+    [...candidate.blocks.values()].some((block) =>
+      block.operations.some((operation) => operation.kind === 'get' && operation.nativeCallableDataSlot !== undefined)
+    )
+  )
+  assert.ok(body)
+  const owner = `${body.owner}:second-frame` as IrBody['owner']
+  const inSecondFrame = <T>(value: T): T => JSON.parse(JSON.stringify(value).replaceAll(body.owner, owner)) as T
+  const second: IrBody = {
+    ...body,
+    owner,
+    entry: inSecondFrame(body.entry),
+    values: new Map([...body.values].map(([value, carrier]) => [inSecondFrame(value), carrier])),
+    blocks: new Map([...body.blocks].map(([id, block]) => [inSecondFrame(id), inSecondFrame(block)]))
+  }
+  const bodies = new Map([second, ...rows].map((frame) => [frame.owner, frame]))
+  const receipts = nativeCallableDataSlotsOf(
+    nativeCallableDataSlotInputOf({
+      bodies,
+      graph: result.graph,
+      deriver: result.representations.deriver,
+      placements: result.projection.placements,
+      classes: result.projection.classes,
+      conversions: result.conversionCensus,
+      nativeCallableData: result.representations.nativeCallableData,
+      programConversions: null
+    })
+  )
+  for (const frame of [body, second]) {
+    const reads = [...frame.blocks.values()]
+      .flatMap(allOperationsOf)
+      .filter((operation) => operation.kind === 'get' && operation.nativeCallableDataSlot)
+    assert.ok(reads.length > 0)
+    for (const read of reads) assert.ok(receipts.get(read)?.ownerAllocation.startsWith(`ssa|${frame.owner}|`))
+  }
+})
+
+test('a discarded logical result does not publish an authenticated descriptor target', () => {
+  const result = compileSource(`
+    export {}
+    function owner(): void {}
+    Reflect.set(owner, 'label', 'installed')
+    const own = Object.getOwnPropertyDescriptor(owner, 'name')
+    own && own.configurable && Object.defineProperty(owner, 'name', { value: 'renamed' })
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.ok(operationsOf(result).some((operation) => operation.kind === 'call' && operation.nativeCallableDataWrite))
 })
 
 test('unsupported receiver entry, opaque publication, mutation and explicit Reflect Receiver cannot gain native storage', () => {

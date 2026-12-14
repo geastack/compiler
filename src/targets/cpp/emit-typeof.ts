@@ -71,9 +71,12 @@ const functionLike = new Set([
   'function-family',
   'function-value-family',
   'function-value-dispatch',
+  'callable-identity',
   'generic-function-set',
   'constructor-family',
   'constructor-value-dispatch',
+  'constructor-identity',
+  'error-constructor',
   'function-and-constructor'
 ])
 

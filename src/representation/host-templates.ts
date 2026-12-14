@@ -14,7 +14,8 @@ import type { Representation } from './model.js'
  * one side could drift from the other, and the frame would then describe C++
  * the printer no longer emits.
  */
-export type HostTemplate = 'object-assign' | 'object-create' | 'array-is-array' | 'array-from' | 'typed-array-set' | 'json-stringify'
+export type HostTemplate =
+  'object-assign' | 'object-create' | 'array-is-array' | 'array-from' | 'typed-array-set' | 'json-stringify' | 'native-factory-backing'
 
 /**
  * The host protocol a member read off this receiver is looked up on, or `null`.

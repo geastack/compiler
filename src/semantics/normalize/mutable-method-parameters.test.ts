@@ -7,6 +7,7 @@ import { wholeProgram } from './reachability.js'
 import { indexValueFlow } from './flow/value-flow.js'
 import { attachClosedScriptScope } from './flow/targets.js'
 import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from './deferred-intrinsic-protocols.js'
+import { compile } from '../../compiler.js'
 
 const infer = (
   extra: string,
@@ -479,4 +480,58 @@ test('constructor argument forwarding retains the complete callback-owner use bo
     const type = types[0]
     assert.equal(Boolean(type && checker.getPropertyOfType(type, 'amount')), closed, body)
   }
+})
+
+test('a deferred prototype method forwards the original record into an initialized payload slot', () => {
+  const entry = resolve('test/fixtures/mutable-method-parameters.js')
+  const run = (extra: string) =>
+    compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      statedModuleSet: true,
+      sourceOverlay: new Map([
+        [
+          entry,
+          `// @ts-nocheck
+      export {};
+      function Queue() { this.payload = null }
+      function makeQueue() { return new Queue() }
+      function update(element) {
+        const queue = makeQueue()
+        queue.payload = { element: element }
+        return queue
+      }
+      class Root {
+        /** @geaDeferredPrototypeInstall */
+        render(children) {}
+      }
+      class HydrationRoot {
+        /** @geaDeferredPrototypeInstall */
+        render(children) {}
+      }
+      HydrationRoot.prototype.render = Root.prototype.render = function (children) { return update(children) }
+      const root = new Root()
+      const original = { value: 7 }
+      ${extra}
+      const queue = root.render(original)
+      console.log(queue.payload.element === original)
+    `
+        ]
+      ])
+    })
+  const parameterKind = (result: ReturnType<typeof run>, name: string) => {
+    const body = result.irBodies?.find((candidate) => candidate.functionName === name)
+    const operation = body && [...body.blocks.values()].flatMap((block) => block.operations).find((op) => op.kind === 'parameter')
+    return operation?.kind === 'parameter' ? operation.result.representation.kind : undefined
+  }
+  const closed = run('')
+  assert.ok(closed.source, JSON.stringify([...closed.diagnostics.diagnostics, ...closed.refusals, ...closed.emissionRefusals]))
+  assert.equal(parameterKind(closed, 'update'), 'record')
+  assert.equal(parameterKind(closed, 'render'), 'record')
+  assert.equal(parameterKind(run('root.render(loadForeign())'), 'update'), 'dynamic')
+  assert.equal(parameterKind(run('globalThis.escape(root)'), 'render'), 'dynamic')
+  const replaced = run('if (Math.random() > 0.5) Root.prototype.render = function (children) { return children }')
+  assert.equal(parameterKind(replaced, 'render'), 'dynamic')
 })

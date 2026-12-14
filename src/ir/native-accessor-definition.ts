@@ -225,10 +225,11 @@ export const nativeAccessorDefinitionOf = (
   // read/write boundary receives its separately certified observation frame.
   const dictionaryKey =
     !literalKey &&
-    receiver.representation.kind === 'dictionary' &&
-    receiver.representation.key === 'string' &&
-    receiver.representation.value.kind === 'dynamic' &&
-    receiver.representation.value.reason === 'declared-any-never-narrowed' &&
+    ((receiver.representation.kind === 'dictionary' &&
+      receiver.representation.key === 'string' &&
+      receiver.representation.value.kind === 'dynamic' &&
+      receiver.representation.value.reason === 'declared-any-never-narrowed') ||
+      (receiver.representation.kind === 'dynamic' && receiver.representation.reason === 'declared-any-never-narrowed')) &&
     key.representation.kind === 'string' &&
     intrinsicCallArgumentMatches(operation, semantic, 1, definitionOf)
   if (descriptorSource?.source.kind !== 'result' || (!literalKey && !dictionaryKey)) return null

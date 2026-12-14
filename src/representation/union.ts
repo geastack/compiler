@@ -229,13 +229,18 @@ export const createUnionDeriver = (
     return member.primitive === 'undefined' || member.primitive === 'void' ? 'undefined' : null
   }
 
-  const absenceArms = (absent: readonly StructuralTypeId[]): readonly TaggedUnionArm[] =>
-    absent.flatMap((member): TaggedUnionArm[] => {
-      const absence = absenceOf(member)
-      if (absence === null) return []
-      const value: Representation = absence === 'null' ? { kind: 'null' } : { kind: 'undefined' }
-      return [armOf(absence, value, member)]
-    })
+  const absenceArms = (absent: readonly StructuralTypeId[]): readonly TaggedUnionArm[] => {
+    const byTag = new Map<'null' | 'undefined', StructuralTypeId>()
+    for (const member of absent) {
+      const tag = absenceOf(member)
+      if (tag === null) continue
+      const shape = shapeOf(member)
+      // An explicit undefined is the stored spelling of void. Prefer its
+      // semantic identity when both are present, without moving the arm.
+      if (!byTag.has(tag) || (shape?.kind === 'primitive' && shape.primitive === 'undefined')) byTag.set(tag, member)
+    }
+    return [...byTag].map(([tag, member]) => armOf(tag, { kind: tag }, member))
+  }
 
   /**
    * The fallback carrier for a union whose arms share no literal discriminant.

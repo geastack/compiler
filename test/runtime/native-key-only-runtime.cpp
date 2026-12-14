@@ -144,6 +144,18 @@ static_assert(gea::detail::NativeOwnFieldPresenceTable<KeyOnlyRecord>);
 static_assert(!gea::detail::NativeFieldTable<KeyOnlyRecord>);
 static_assert(gea::detail::NativeIndexFieldTable<IndexedRecord>);
 
+struct TestDomHandle {
+  std::shared_ptr<std::shared_ptr<void>> attachment;
+
+  bool valid() const { return bool(attachment); }
+
+  std::shared_ptr<void> propertyStorage(const std::shared_ptr<void>& initial = {}) const {
+    if (!attachment) return {};
+    if (!*attachment && initial) *attachment = initial;
+    return *attachment;
+  }
+};
+
 int main() {
   const auto record = gea::makeRef<KeyOnlyRecord>();
   const auto ownKeys = gea::nativeOwnPropertyKeys(record);
@@ -196,4 +208,39 @@ int main() {
   assert(gea::nativeDynamicDelete(indexed, gea::PropertyKey::string("extra")));
   assert(!gea::nativeDynamicHas(indexed, gea::PropertyKey::string("extra")));
   assert(gea::nativeDynamicDelete(indexed, gea::PropertyKey::string("missing")));
+
+  const auto appliedReceiver = gea::makeRef<gea::ArrayObject<double>>();
+  appliedReceiver->push(7.0);
+  const auto applyArguments = gea::makeRef<gea::ArrayObject<double>>();
+  applyArguments->pushHole();
+  applyArguments->pushUndefined();
+  applyArguments->push(3.0);
+  assert(gea::runtime::array::pushFromApplyArguments(appliedReceiver, applyArguments) == 4.0);
+  assert(appliedReceiver->present(1) && appliedReceiver->elementIsUndefined(1));
+  assert(appliedReceiver->present(2) && appliedReceiver->elementIsUndefined(2));
+  assert(appliedReceiver->readElement(0) == 7.0 && appliedReceiver->readElement(3) == 3.0);
+
+  bool nullishMembershipThrew = false;
+  try {
+    gea::runtime::object::hasOwnProperty(gea::Value{}, gea::PropertyKey::string("missing"));
+  } catch (...) {
+    nullishMembershipThrew = true;
+  }
+  assert(nullishMembershipThrew);
+
+  const TestDomHandle node{std::make_shared<std::shared_ptr<void>>()};
+  const TestDomHandle alias = node;
+  const auto sidecarKey = gea::PropertyKey::string("selectionStart");
+  assert(gea::host::element::hasKnownNativeProperty(node));
+  assert(!gea::host::element::hasOwnNativeProperty(node, sidecarKey));
+  assert(!node.propertyStorage());
+  assert(gea::host::element::setOwnNativeProperty<gea::NativeFieldLeafPolicy>(node, sidecarKey, gea::Undefined{}));
+  assert(gea::host::element::hasOwnNativeProperty(alias, sidecarKey));
+  bool threw = false;
+  try {
+    gea::host::element::hasOwnNativeProperty(TestDomHandle{}, sidecarKey);
+  } catch (...) {
+    threw = true;
+  }
+  assert(threw);
 }

@@ -10,6 +10,201 @@ import { compile } from '../dist/compiler.js'
 const root = resolve(import.meta.dirname, '..')
 const fixture = resolve(root, 'test/runtime/dynamic-fallback.js')
 
+test('a guarded reducer preserves its state through a closed loop and a private callable relay', () => {
+  const run = (action, throughFormal, updaterType = '') =>
+    compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      sourceOverlay: new Map([
+        [
+          fixture,
+          `// @ts-nocheck
+        export {};
+        function reduce(state, action) {
+          return typeof action === 'function' ? action(state) : action;
+        }
+        function run(actions${throughFormal ? ', reducer' : ''}) {
+          let state = 0;
+          for (let index = 0; index < actions.length; index++) {
+            state = ${throughFormal ? 'reducer' : 'reduce'}(state, actions[index]);
+          }
+          return state;
+        }
+        ${updaterType}
+        function increment(previous) { return previous + 1; }
+        const actions = [increment, ${action}, increment];
+        console.log(run(actions${throughFormal ? ', reduce' : ''}));
+      `
+        ]
+      ]),
+      includeIr: true,
+      javaScriptSources: true
+    })
+  const abiOf = (result, name) => result.irBodies.find((body) => body.functionName === name).abi
+  const leaves = (carrier) =>
+    carrier.kind === 'optional'
+      ? leaves(carrier.payload)
+      : carrier.kind === 'tagged-union'
+        ? carrier.arms.flatMap(({ value }) => leaves(value))
+        : [carrier]
+  const execute = (result, label) => {
+    assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
+    assert.deepEqual(result.emissionRefusals, [])
+    const binary = resolve(root, `measurements/native-reducer-${label}${executableSuffix}`)
+    execFileSync(
+      'clang++',
+      ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+      { input: `${result.source}\nint main() { __gea_top_level(); }\n`, env: { ...process.env, TMPDIR: resolve(root, 'measurements') } }
+    )
+    return execFileSync(binary, { encoding: 'utf8' })
+  }
+
+  const numeric = run('7', false, '/** @param {number} previous */')
+  assert.equal(abiOf(numeric, 'run').result.domain, 'number')
+  assert.equal(abiOf(numeric, 'increment').parameters[0].value.domain, 'number')
+  assert.doesNotMatch(numeric.source, /gea::Value::box\(gea::Value::Tag::Number/)
+  assert.equal(execute(numeric, 'number'), '8\n')
+
+  const mixed = run("'x'", true)
+  for (const carrier of [abiOf(mixed, 'reduce').parameters[0].value, abiOf(mixed, 'reduce').result, abiOf(mixed, 'run').result]) {
+    const arms = leaves(carrier)
+    assert.ok(arms.some(({ kind, domain }) => kind === 'scalar' && domain === 'number'))
+    assert.ok(arms.some(({ kind }) => kind === 'string'))
+    assert.ok(arms.every(({ kind }) => kind !== 'dynamic'))
+  }
+  assert.equal(execute(mixed, 'mixed'), 'x1\n')
+
+  const opaque = run(`JSON.parse('"x"')`, true)
+  assert.equal(abiOf(opaque, 'reduce').parameters[1].value.kind, 'dynamic')
+  assert.equal(abiOf(opaque, 'reduce').result.kind, 'dynamic')
+})
+
+test('a fresh returned array stores native field values alongside a callback', () => {
+  const run = (annotation = '', extra = '') =>
+    compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      sourceOverlay: new Map([
+        [
+          fixture,
+          `// @ts-nocheck
+        export {};
+        function make(value) {
+          const owner = { held: null };
+          owner.held = value;
+          return owner;
+        }
+        function callback() { console.log('callback'); }
+        const actions = {
+          execute: ${annotation} function () {
+            const owner = make(7);
+            return [owner.held, callback];
+          }
+        };
+        const pair = actions.execute();
+        ${extra}
+        console.log(pair.length);
+      `
+        ]
+      ]),
+      includeIr: true,
+      javaScriptSources: true
+    })
+  const leaves = (carrier) =>
+    carrier.kind === 'optional'
+      ? leaves(carrier.payload)
+      : carrier.kind === 'tagged-union'
+        ? carrier.arms.flatMap(({ value }) => leaves(value))
+        : [carrier]
+  const arrayResult = (result) => result.irBodies.find((body) => body.functionName === 'execute').abi.result
+  const actual = run()
+  assert.ok(actual.certificate, JSON.stringify(actual.refusals))
+  assert.deepEqual(actual.emissionRefusals, [])
+  const array = arrayResult(actual)
+  assert.equal(array.kind, 'array-object')
+  assert.ok(leaves(array.element).some(({ kind, domain }) => kind === 'scalar' && domain === 'number'))
+  assert.ok(leaves(array.element).some(({ kind }) => kind === 'function-value-dispatch'))
+  const mutated = arrayResult(run('', 'pair[0] = "later";'))
+  assert.equal(mutated.kind, 'array-object')
+  assert.equal(
+    leaves(mutated.element).some(({ kind, domain }) => kind === 'scalar' && domain === 'number'),
+    false
+  )
+  const authored = arrayResult(run('/** @returns {Array<null | (() => void)>} */'))
+  assert.equal(authored.kind, 'array-object')
+  assert.equal(
+    leaves(authored.element).some(({ kind, domain }) => kind === 'scalar' && domain === 'number'),
+    false
+  )
+})
+
+test('mixed Number addition keeps native Number and String results and performs the original coercion', () => {
+  const source = `// @ts-nocheck
+    export {};
+    function addOne(text) { return JSON.parse(text) + 1; }
+    console.log(addOne('2'), addOne('"x"'));
+    console.log(1 + JSON.parse('0', () => ({ valueOf() { console.log('once'); return 4; } })));
+    try { console.log(JSON.parse('2', () => BigInt('8')) + 1); } catch (error) { console.log(error.name); }
+    try { console.log(1 + JSON.parse('2', () => Symbol('x'))); } catch (error) { console.log(error.name); }
+  `
+  const result = compile({
+    rootFileNames: [fixture],
+    projectFileName: null,
+    sourceOverlay: new Map([[fixture, source]]),
+    javaScriptSources: true
+  })
+  assert.ok(result.source, JSON.stringify(result.refusals))
+  const additionLines = result.source.split('\n').filter((line) => line.includes('gea::dynamicToPrimitive(') && line.includes('::ofArm<'))
+  assert.equal(additionLines.length, 4)
+  assert.ok(additionLines.every((line) => !line.includes('gea::Value::box')))
+  const binary = resolve(root, `measurements/native-mixed-number-addition${executableSuffix}`)
+  execFileSync(
+    'clang++',
+    [
+      '-std=c++20',
+      ...nativeOptimization('correctness'),
+      '-fsanitize=address,undefined',
+      `-I${resolve(root, 'src/targets/cpp/runtime')}`,
+      '-x',
+      'c++',
+      '-',
+      '-o',
+      binary
+    ],
+    {
+      input: `${result.source}\nint main() { __gea_top_level(); }\n`,
+      stdio: ['pipe', 'pipe', 'inherit']
+    }
+  )
+  const expected = execFileSync(process.execPath, ['--input-type=module', '-'], { input: source, encoding: 'utf8' })
+  assert.equal(execFileSync(binary, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }), expected)
+})
+
+test('a fused own-key query over a dynamic receiver has a native Boolean result', () => {
+  const result = compile({
+    rootFileNames: [fixture],
+    projectFileName: null,
+    javaScriptSources: true,
+    statedModuleSet: true,
+    sourceOverlay: new Map([
+      [
+        fixture,
+        `// @ts-nocheck
+      export {};
+      function check(object, key) {
+        if (object.hasOwnProperty(key)) console.log('own');
+      }
+      check({present: 1}, 'present');
+      check({}, 'absent');
+    `
+      ]
+    ])
+  })
+  assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
+  assert.deepEqual(result.emissionRefusals, [])
+  assert.match(result.source, /bool (v\d+);[\s\S]*?\1 = gea::runtime::object::hasOwnProperty\(/)
+})
+
 test('negative-array source retains Proxy behavior and target identity in the C++ fallback', () => {
   const strict = compile({ rootFileNames: [fixture], javaScriptSources: true })
   // `ProxyConstructor` is claimed natively now (a handler literal's traps are
@@ -224,4 +419,239 @@ test('CLI ships the fallback runtime and links both C++ layouts', () => {
     )
     assert.equal(execFileSync(binary, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }), expected, layout)
   }
+})
+
+test('an optional native record sidecar store keeps its evaluated receiver', () => {
+  const cases = [
+    [
+      'absent',
+      `
+      /** @param {{ id: number } | null} root */
+      function update(root) { root.extra = null; return root; }
+      try { console.log(update(null)); } catch { console.log('caught'); }
+    `
+    ],
+    [
+      'present',
+      `
+      /** @type {{ id: number } | null} */
+      const root = JSON.parse('true') ? { id: 1 } : null;
+      const original = root;
+      root.extra = null;
+      console.log(root === original, root.extra === null);
+    `
+    ]
+  ]
+  for (const [label, body] of cases) {
+    const source = `// @ts-nocheck
+export {};
+${body}`
+    const result = compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      sourceOverlay: new Map([[fixture, source]]),
+      javaScriptSources: true
+    })
+    assert.deepEqual(result.refusals, [], label)
+    assert.ok(result.source, JSON.stringify(result.diagnostics.diagnostics))
+    const binary = resolve(root, `measurements/optional-native-record-sidecar-${label}${executableSuffix}`)
+    execFileSync(
+      'clang++',
+      ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+      {
+        input: `${result.source}\nint main() { __gea_top_level(); }\n`,
+        stdio: ['pipe', 'pipe', 'inherit']
+      }
+    )
+    const expected = execFileSync(process.execPath, ['--input-type=module', '-'], { input: source, encoding: 'utf8' })
+    assert.equal(execFileSync(binary, { encoding: 'utf8' }), expected, label)
+  }
+})
+
+test('constructor storage relays original records alongside caught payloads', () => {
+  const run = (extraWrite = '') =>
+    compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      javaScriptSources: true,
+      sourceOverlay: new Map([
+        [
+          fixture,
+          `// @ts-nocheck
+        export {};
+        function Frame(kind, pending) {
+          this.kind = kind;
+          this.pending = pending;
+          this.memo = null;
+          this.alternate = null;
+        }
+        function make(kind, pending) { return new Frame(kind, pending); }
+        function clone(current, pending) {
+          let next = current.alternate;
+          if (next === null) {
+            next = make(5, pending);
+            next.alternate = current;
+            current.alternate = next;
+          } else {
+            next.pending = pending;
+          }
+          next.memo = current.memo;
+          return next;
+        }
+        function commit(unit) { unit.memo = unit.pending; }
+        const props = {};
+        props.children = 'before';
+        function makeCaught() {
+          try { throw JSON.parse('42'); }
+          catch (reason) { return make(29, reason); }
+        }
+        const caught = makeCaught();
+        commit(caught);
+        console.log(caught.memo);
+        const current = make(5, props);
+        const next = clone(current, props);
+        commit(next);
+        props.children = 'after';
+        ${extraWrite}
+        const latest = clone(next, props);
+        console.log(latest.memo === props, latest.memo.children);
+      `
+        ]
+      ])
+    })
+
+  const mixed = run()
+  assert.ok(mixed.certificate, JSON.stringify(mixed.diagnostics.diagnostics))
+  assert.deepEqual(mixed.emissionRefusals, [])
+  assert.match(mixed.source, /gea_union_\d+ pending;/)
+  assert.match(mixed.source, /gea::Optional<gea_union_\d+> memo;/)
+  const binary = resolve(root, `measurements/caught-constructor-slot-fixture${executableSuffix}`)
+  execFileSync(
+    'clang++',
+    ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+    { input: `${mixed.source}\nint main() { __gea_top_level(); }\n`, env: { ...process.env, TMPDIR: resolve(root, 'measurements') } }
+  )
+  assert.equal(execFileSync(binary, { encoding: 'utf8' }), '42\ntrue after\n')
+
+  const caughtOwner = run(`
+    function writeThroughException(owner) {
+      try { throw owner; }
+      catch (reason) { reason.memo = JSON.parse('17'); }
+    }
+    writeThroughException(next);
+  `)
+  assert.ok(
+    !caughtOwner.source || !/gea::Optional<gea_union_\d+> memo;/.test(caughtOwner.source),
+    'an open write through a caught owner must preclude closed storage sizing'
+  )
+})
+
+test('a fresh returned array retains computed native values at erased positions', () => {
+  const run = (action, replace = '') =>
+    compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          fixture,
+          `// @ts-nocheck
+        export {};
+        const hook = { memoizedState: 5, queue: { dispatch: function (value) { console.log(value); } } };
+        function reduce(state, action) {
+          return typeof action === 'function' ? action(state) : action;
+        }
+        function get(hook, action) {
+          let value = hook.memoizedState;
+          const dispatch = hook.queue.dispatch;
+          value = reduce(value, action);
+          return [value, dispatch];
+        }
+        function relay(hook, action) { return get(hook, action); }
+        const dispatcher = { read: function () { return relay(hook, ${action}); } };
+        ${replace}
+        const pair = dispatcher.read();
+        console.log(pair[0]);
+      `
+        ]
+      ])
+    })
+
+  const result = run('value => value + 1')
+  const resultCarrier = (compiled, name = 'get') => compiled.irBodies.find((body) => body.functionName === name).abi.result
+  const leaves = (carrier) =>
+    carrier.kind === 'optional'
+      ? leaves(carrier.payload)
+      : carrier.kind === 'tagged-union'
+        ? carrier.arms.flatMap(({ value }) => leaves(value))
+        : [carrier]
+  const array = resultCarrier(result)
+  assert.equal(array.kind, 'array-object')
+  assert.deepEqual(resultCarrier(result, 'relay'), array)
+  assert.deepEqual(resultCarrier(result, 'read'), array)
+  const arms = leaves(array.element)
+  assert.ok(arms.some(({ kind, domain }) => kind === 'scalar' && domain === 'number'))
+  assert.ok(arms.some(({ kind }) => kind === 'function-value-dispatch'))
+  assert.ok(arms.every(({ kind }) => kind !== 'dynamic'))
+  assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
+  assert.deepEqual(result.emissionRefusals, [])
+  const binary = resolve(root, `measurements/fresh-erased-return-array${executableSuffix}`)
+  execFileSync(
+    'clang++',
+    ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+    { input: `${result.source}\nint main() { __gea_top_level(); }\n`, env: { ...process.env, TMPDIR: resolve(root, 'measurements') } }
+  )
+  assert.equal(execFileSync(binary, { encoding: 'utf8' }), '6\n')
+
+  const opaque = resultCarrier(run("JSON.parse('7')"))
+  assert.equal(opaque.kind, 'array-object')
+  assert.equal(opaque.element.kind, 'dynamic')
+
+  const replacement = run('value => value + 1', "dispatcher.read = function () { return [JSON.parse('8')]; };")
+  const caller = replacement.irBodies.find((body) => body.abi === null)
+  const invocation = [...caller.blocks.values()]
+    .flatMap((block) => block.operations)
+    .find((op) => op.kind === 'call' && op.result.representation.kind === 'array-object')
+  assert.equal(invocation?.result.representation.element.kind, 'dynamic')
+})
+
+test('a mutable native field retains its numeric arm at a private comparison', () => {
+  const run = (annotation = '') =>
+    compile({
+      rootFileNames: [fixture],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          fixture,
+          `// @ts-nocheck
+        export {};
+        const cursor = { current: null };
+        ${annotation}
+        function isOne(value) { return 1 === value; }
+        function run(next) {
+          cursor.current = next;
+          return isOne(cursor.current);
+        }
+        console.log(run(1), run(null), run(2));
+      `
+        ]
+      ])
+    })
+
+  const compiled = run()
+  const input = (result) => result.irBodies.find((body) => body.functionName === 'isOne').abi.parameters[0].value
+  assert.deepEqual(input(compiled), { kind: 'optional', payload: { kind: 'scalar', domain: 'number' }, absence: 'null' })
+  assert.ok(compiled.certificate, JSON.stringify(compiled.diagnostics.diagnostics))
+  assert.deepEqual(compiled.emissionRefusals, [])
+  const binary = resolve(root, `measurements/native-slot-formal-relay${executableSuffix}`)
+  execFileSync(
+    'clang++',
+    ['-std=c++20', ...nativeOptimization('correctness'), `-I${resolve(root, 'src/targets/cpp/runtime')}`, '-x', 'c++', '-', '-o', binary],
+    { input: `${compiled.source}\nint main() { __gea_top_level(); }\n`, env: { ...process.env, TMPDIR: resolve(root, 'measurements') } }
+  )
+  assert.equal(execFileSync(binary, { encoding: 'utf8' }), 'true false false\n')
+  assert.equal(input(run('/** @param {null} value */')).kind, 'null')
 })

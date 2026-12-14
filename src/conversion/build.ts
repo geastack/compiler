@@ -762,7 +762,10 @@ const callableResultArmSourcesOf = (target: Representation): readonly Representa
 const wideningSourcesOf = (target: Representation): readonly Representation[] => {
   // These carriers encode T | null in their own empty state, without an
   // optional wrapper. The backend must still license the actual store.
-  if (target.kind === 'native-handle' || (target.kind === 'class-ref' && target.ownership === 'shared-refcount')) {
+  if (
+    (target.kind === 'native-handle' && !target.nonNullableCarrier) ||
+    (target.kind === 'class-ref' && target.ownership === 'shared-refcount')
+  ) {
     return [{ kind: 'null' }]
   }
   const callablePrefixes = [...callablePrefixSourcesOf(target), ...callableResultArmSourcesOf(target)]

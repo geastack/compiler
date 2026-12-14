@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { nativeSidecarLogicalLocalTypeAt } from './properties.js'
 import { genericClassAliasTargetSymbol } from '../../class-alias.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
 import { enclosingCallIfCallee, flowNarrowsType, unwrapErasedExpression } from './erasure.js'
@@ -33,13 +34,13 @@ import type { IdentityTable } from '../identities.js'
 import type { ProducerContext } from '../producer-context.js'
 import { bindingKindOf } from './binding-kind.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
-import { valueSymbolAt } from '../unresolvable-names.js'
+import { isTypeofOperand, valueSymbolAt } from '../unresolvable-names.js'
 import type { UnresolvableNameCensus } from '../unresolvable-names.js'
 import { argumentsObjectValueAt } from './bindings.js'
 import { calleeAwareTypeAt, dynamicSpreadSourceTypeOf, isAssignmentOperatorKind } from './shared.js'
 import { enumMemberReference } from './enums.js'
 
-const literalConstantOf = (expression: ts.Expression): { text: string; literal: ConstantLiteral } | null => {
+export const literalConstantOf = (expression: ts.Expression): { text: string; literal: ConstantLiteral } | null => {
   if (ts.isStringLiteralLike(expression)) return { text: expression.text, literal: 'string' }
   if (ts.isNumericLiteral(expression)) return { text: expression.text, literal: 'number' }
   if (expression.kind === ts.SyntaxKind.BigIntLiteral)
@@ -115,6 +116,9 @@ const destinationPreservesDeclaredAbsence = (
       ? context.checker.getTypeAtLocation(declaration.name)
       : (context.parameters.preferredTypeAt?.(declaration) ?? null)
   if (!declared || !includesUndefined(declared)) return null
+  // The head initialized this key on every entry into the body. An
+  // optional destination cannot restore the pre-loop undefined value.
+  if (context.stableForInKeyRead?.(node, declaration)) return null
   const contextual = context.checker.getContextualType(node)
   if ((contextual === undefined || !holdsUndefined(contextual)) && !comparesItsOperand(node) && !testsItsOperand(node)) return null
   return context.types.typeAt(declaration)
@@ -478,30 +482,6 @@ const isPlainAssignmentTarget = (node: ts.Node): boolean => {
 }
 
 /**
- * Whether `node` sits directly in a `typeof` expression's operand position,
- * over any purely syntactic `(...)` wrapper (`dead-typeof-guards.ts`'s
- * `unwrapParens` strips the identical wrapper for the whole guard; this
- * strips it for the operand alone).
- *
- * ECMA-262 13.5.1.2 `typeof`: it evaluates its operand to a Reference Record
- * and only THEN asks `IsUnresolvableReference` -- and if that is true,
- * returns `"undefined"` directly, WITHOUT ever calling `GetValue`. That is a
- * carve-out `typeof` alone has: `x` with no cell anywhere still throws for
- * every other reader (an ordinary read, an argument, a callee), because
- * `GetValue` really does throw for them -- `typeof x` is the one shape the
- * spec defines a non-throwing answer for. `censusUnresolvableNames`'s own doc
- * comment is written about exactly this idiom (`typeof Float16Array !==
- * 'undefined'` feature detection), which is what makes skipping this carve-out a
- * silent miscompile rather than a missed optimization: `typeof Deno !==
- * 'undefined'` would abort where the language returns `false`.
- */
-const isTypeofOperand = (node: ts.Node): boolean => {
-  let current: ts.Node = node
-  while (ts.isParenthesizedExpression(current.parent)) current = current.parent
-  return ts.isTypeOfExpression(current.parent) && current.parent.expression === current
-}
-
-/**
  * Whether `const alias = subject` names a callable whose type is settled PER
  * CALL rather than once at the declaration.
  *
@@ -605,6 +585,27 @@ const buildReference = (
     (variable.parent.flags & ts.NodeFlags.Const) !== 0
       ? variable.initializer
       : null
+  const capturedMember = call && ts.isIdentifier(node) ? context.capturedStaticMemberAt?.(node) : null
+  const preservedInitializer = capturedMember ?? constInitializer
+  const overloadedIntrinsicAlias =
+    call &&
+    ts.isCallExpression(call) &&
+    ts.isIdentifier(node) &&
+    variable &&
+    ts.isVariableDeclaration(variable) &&
+    variable.initializer &&
+    (() => {
+      const initializer = unwrapErasedExpression(variable.initializer)
+      if (!ts.isPropertyAccessExpression(initializer) || ts.isPropertyAccessChain(initializer)) return false
+      const member = context.checker.getSymbolAtLocation(initializer.name)
+      if (
+        !member?.declarations?.length ||
+        !member.declarations.every((declaration) => context.isStandardLibraryDeclaration?.(declaration) === true)
+      )
+        return false
+      const declared = context.checker.getTypeAtLocation(initializer)
+      return declared.getCallSignatures().length > 1 && context.checker.getTypeAtLocation(node) === declared
+    })()
   // A const with no TypeScript or JSDoc annotation physically keeps exactly its initializer when
   // that initializer CHOOSES between callable values. A function expression
   // or arrow is itself the one callable allocation, and asking for the
@@ -617,7 +618,13 @@ const buildReference = (
   // still holds one original arm and [[Call]] dispatches through it. Publish
   // the initializer's structural type here so the existing tagged-union call
   // lowering sees the carrier the binding actually holds.
+  const exactRead = ts.isIdentifier(node) ? context.exactBindingReadAt?.(node) : null
+  const exactNullishRead = exactRead === 'number' ? null : exactRead
+  const truthyCallable = call && ts.isIdentifier(node) ? context.truthyCallableSnapshotTypeAt?.(node) : null
   const type =
+    (truthyCallable ? context.types.typeOf(truthyCallable) : null) ??
+    (exactRead ? context.table.intern({ kind: 'primitive', primitive: exactRead }) : null) ??
+    (ts.isIdentifier(node) ? nativeSidecarLogicalLocalTypeAt(context, node) : null) ??
     // An annotated alias (`const A: Ctor = Cls`) reads the class's own constructor object: the annotation types
     // the alias for the checker, but no cell holds a structural construct signature.
     (aliasedClass && annotatedAliasOf(namedSymbol)
@@ -625,9 +632,11 @@ const buildReference = (
       : null) ??
     dynamicSpreadSourceTypeOf(context, node as ts.Expression) ??
     (ts.isIdentifier(node) ? destinationPreservesDeclaredAbsence(context, node, declarationNode) : null) ??
-    (constInitializer
-      ? context.types.typeAt(constInitializer)
-      : call && !ts.isNewExpression(call)
+    (preservedInitializer
+      ? context.types.typeAt(preservedInitializer)
+      : // An overload picked for this invocation does not change the stored
+        // function object. An intact intrinsic call has a separate receipt.
+        call && !ts.isNewExpression(call) && !overloadedIntrinsicAlias
         ? calleeAwareTypeAt(context, node)
         : context.types.typeAt(node))
   if (ts.isIdentifier(node) && context.unresolvableNames.isIntrinsicGlobalThis(node)) {
@@ -771,12 +780,18 @@ const buildReference = (
   if (!declaration || isPlainAssignmentTarget(node)) return { kind: 'operations', operations: [operation], edges: [] }
 
   const { mutable, temporalDeadZone } = declarationNode ? bindingKindOf(declarationNode) : { mutable: true, temporalDeadZone: false }
+  const parameterArms = declarationNode && ts.isParameter(declarationNode) ? context.parameters.unionArmsAt(declarationNode) : null
+  const narrowedParameter = (parameterArms?.length ?? 0) > 1 && context.parameters.unionArmsAt(node)?.length === 1
+  const narrowedBinding = ts.isIdentifier(node) && context.types.bindingReadNarrowingAt(node) === type
+  const exactReadAlias = ts.isIdentifier(node) && context.capturedReadAliasOf?.(node)
   const readId = mintOperationId(context.ordinals, candidate.id, 'binding')
   const read: BindingOperation = {
     id: readId,
     family: 'binding',
     action: 'read',
     declaration,
+    ...(exactReadAlias ? { exactReadAlias: context.identities.declarationIdOf(exactReadAlias) } : {}),
+    ...(exactNullishRead ? { exactNullishRead } : {}),
     mutable,
     temporalDeadZone,
     ...(context.commonJsBindings.has(declaration)
@@ -784,7 +799,9 @@ const buildReference = (
           commonJs: {
             global: context.commonJsBindings.get(declaration) as 'require' | 'exports' | 'module',
             owner: regionId(context.identities.nodeIdOf(node.getSourceFile()), 'module-body'),
-            ...(context.commonJsModuleRecords.moduleExportExpressionAt(node) ? { nativeRecord: true as const } : {})
+            ...(context.commonJsModuleRecords.moduleExportExpressionAt(node) || context.commonJsModuleRecords.originalExportSlotsAt(node)
+              ? { nativeRecord: true as const }
+              : {})
           }
         }
       : {}),
@@ -792,7 +809,9 @@ const buildReference = (
     operands: [
       {
         ...operand('reference', 0, { kind: 'result', result: semanticResultId(id, 'reference') }, type, { kind: 'provenance' }),
-        ...(flowNarrowsType(node, context.checker) ? { asserted: true as const } : {})
+        ...(narrowedParameter || narrowedBinding || exactRead === 'number' || flowNarrowsType(node, context.checker)
+          ? { asserted: true as const }
+          : {})
       }
     ],
     results: [mintResult(readId, 'value', type)],

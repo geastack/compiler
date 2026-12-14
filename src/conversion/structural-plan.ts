@@ -301,6 +301,7 @@ export const certifiedRecordViewPlan = (
               case 'native-descriptor':
                 return nativeFieldViewPlanOf(plan, layouts) !== null
               case 'held':
+                if (read.nativeRecursive === true) return nativeFieldViewPlanOf(plan, layouts) !== null
                 return abiOfCallee(read.held.value) !== null && abiOfCallee(field.value) !== null
                   ? addMethod(read.held.value, field.value)
                   : add(read.held.value, field.value)

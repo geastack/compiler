@@ -1,13 +1,14 @@
-import { calleeRenderingOf, type CalleeRenderingInput } from '../projection/callee.js'
+import { calleeRenderingOf, plannedHostTemplateOf, type CalleeRenderingInput } from '../projection/callee.js'
 import { narrowedOperandView } from '../conversion/operand-view.js'
-import type { IrValueId, SemanticResultId } from '../identity/ids.js'
-import { hostReceiverProtocolOf, hostTemplateOfRead, type HostTemplate } from '../representation/host-templates.js'
+import type { DeclarationId, IrValueId, SemanticResultId } from '../identity/ids.js'
+import { hostMemberTemplateOf, hostReceiverProtocolOf, hostTemplateOfRead, type HostTemplate } from '../representation/host-templates.js'
 import { representationKey } from '../representation/model.js'
 import { operandOf, resultOf } from '../semantics/model/operands.js'
 import type { SemanticOperation } from '../semantics/model/operations.js'
 import { coreHostMembers, hostMemberOf, type HostMemberTable } from '../targets/cpp/host/host-members.js'
 import type { BindingReadOperation, CallOperation, ConstantOperation, GetOperation, IrOperation } from './model.js'
 import { authenticatedTemplateCallEntry } from './call-entry.js'
+import type { HostMethodAlias } from './host-method-aliases.js'
 
 /** A deferred method lookup names its evaluated source frame, rather than a
  * general claim that reads of a host carrier cannot execute code.
@@ -26,6 +27,51 @@ export interface AuthenticatedNativeHostMethodRead {
   readonly receiver: BindingReadOperation
   readonly key: ConstantOperation
   readonly receipt: NativeHostMethodRead
+}
+
+export const actualHostAliasTemplateOf = (
+  read: IrOperation | null,
+  aliases: ReadonlyMap<DeclarationId, HostMethodAlias> | undefined
+): HostTemplate | null => {
+  const captured = read?.kind === 'binding-read' ? aliases?.get(read.declaration) : undefined
+  return captured === undefined ? null : hostMemberTemplateOf(captured.protocol, captured.member)
+}
+
+/** A captured method was looked up at the initializer, so the call's actual
+ * SSA producer is a cell read. The semantic and physical alias indices must
+ * both replay the same host frame, and the original source proof orders the
+ * read after initialization. */
+export const authenticatedCapturedBulkAssignmentCall = (
+  operation: CallOperation,
+  semantic: SemanticOperation | null,
+  rendering: CalleeRenderingInput | undefined,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  aliases: ReadonlyMap<DeclarationId, HostMethodAlias> | undefined
+): boolean => {
+  if (
+    semantic?.family !== 'invocation' ||
+    semantic.intrinsicMutation !== 'object-assign' ||
+    semantic.optionalChain ||
+    rendering === undefined ||
+    operation.hostTemplate !== 'object-assign' ||
+    plannedHostTemplateOf(rendering, semantic, operation.callee.representation) !== 'object-assign' ||
+    !authenticatedTemplateCallEntry(operation, semantic, rendering, definitionOf)
+  )
+    return false
+  const callee = operandOf(semantic, 'callee')?.source
+  if (callee?.kind !== 'result') return false
+  const sourceId = rendering.graph.results.get(callee.result)
+  const source = sourceId === undefined ? undefined : rendering.graph.operations.get(sourceId)
+  const read = definitionOf(operation.callee.value)
+  if (
+    source?.family !== 'binding' ||
+    source.action !== 'read' ||
+    read?.kind !== 'binding-read' ||
+    read.declaration !== source.declaration ||
+    representationKey(read.result.representation) !== representationKey(operation.callee.representation)
+  )
+    return false
+  return actualHostAliasTemplateOf(read, aliases) === 'object-assign'
 }
 
 /** Only a method row defers this actual Get to its authenticated call. Native
@@ -171,6 +217,16 @@ export const intrinsicCallFlagsMatch = (
   rendering?: CalleeRenderingInput,
   definitionOf?: (value: IrValueId) => IrOperation | null
 ): boolean => {
+  if (
+    operation.hostTemplate === 'native-factory-backing' &&
+    (semantic?.family !== 'invocation' ||
+      rendering === undefined ||
+      definitionOf === undefined ||
+      plannedHostTemplateOf(rendering, semantic, operation.callee.representation) !== 'native-factory-backing' ||
+      !authenticatedTemplateCallEntry(operation, semantic, rendering, definitionOf) ||
+      (operation.result !== null && operation.result.representation.kind !== 'native-handle'))
+  )
+    return false
   if (
     operation.hostTemplate === 'object-assign' &&
     (definitionOf === undefined || !authenticatedTemplateCallEntry(operation, semantic, rendering, definitionOf))

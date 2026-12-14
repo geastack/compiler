@@ -1,4 +1,4 @@
-import type { DeclarationId, FunctionId, IrValueId, PhysicalBodyId, RegionId, StructuralTypeId } from '../identity/ids.js'
+import type { DeclarationId, FunctionId, IrValueId, PhysicalBodyId, RegionId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
 import { isRegionId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import type { ClassField, ClassLayout } from '../projection/classes.js'
@@ -8,7 +8,15 @@ import { restForwards } from '../conversion/record-view.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { classAllocationDomainOf } from './class-allocation-domain.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
-import { allOperationsOf, type IrBlock, type IrBlockId, type IrBody, type IrNonTerminatorOperation, type IrOperation } from './model.js'
+import {
+  allOperationsOf,
+  type AllocateRecordOperation,
+  type IrBlock,
+  type IrBlockId,
+  type IrBody,
+  type IrNonTerminatorOperation,
+  type IrOperation
+} from './model.js'
 import { arrayAllocationDrainsDynamicIterator, operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 import { verifyIrBody, type IrViolation } from './verify.js'
 import { hostTemplateMemberOf } from './host-template-conversions.js'
@@ -778,6 +786,10 @@ const receiverClassScopes = (
         ...(representation.native === null ? [] : [nativeLayoutScope(representation.native)]),
         ...(structuralViewScopes.get(representation.shapeId) ?? [])
       ]
+    case 'native-handle':
+      // The exact host ABI cannot dispatch a same-named method on an unrelated
+      // source layout. Preserve observers of classes sharing its native base.
+      return representation.native === null ? [anyClassScope] : [representation.native, ...representation.bases].map(nativeLayoutScope)
     case 'dictionary':
       return isOpenDocument(representation) ? (structuralViewScopes.get(documentViewScope) ?? []) : []
     case 'borrowed-ref':
@@ -1288,13 +1300,19 @@ export interface IrShakeInput {
   readonly bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   readonly placements: ReadonlyMap<DeclarationId, BindingPlacement>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
+  /** Private class identities with no source publication or construction after proven control. */
+  readonly unobservedClasses?: ReadonlySet<DeclarationId>
   /** The deriver the plan was built with, for the accessor list behind a shape reference. */
   readonly deriver: RepresentationDeriver
   /** Whether one method body can fill the callable carrier published by a computed class read. */
   readonly computedMethodCanFill: (callable: FunctionId, target: Representation) => boolean
   /** Admitted receiver transports used by the exact allocation census. Missing authority publishes no exclusion. */
   readonly conversions?: Pick<ConversionCensus, 'nodeById'>
+  /** Source allocation identities named by a sealed ordinary field read. */
+  readonly trackedRecordAllocations?: ReadonlySet<SemanticResultId>
 }
+
+export type RetiredRecordAllocations = ReadonlyMap<SemanticResultId, readonly AllocateRecordOperation[]>
 
 export interface IrShakeResult {
   readonly bodies: ReadonlyMap<PhysicalBodyId, IrBody>
@@ -1308,6 +1326,8 @@ export interface IrShakeResult {
   readonly unreferencedCells: ReadonlySet<DeclarationId>
   readonly droppedBodies: number
   readonly droppedOperations: number
+  /** Exact native variants removed by this verified shake, with no live variant of the source allocation. */
+  readonly retiredRecordAllocations?: RetiredRecordAllocations
   /**
    * Why the pass declined to shake anything, or `null` when it ran.
    *
@@ -1413,9 +1433,11 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
     for (const declaration of [...demand.classes, ...demand.evaluated]) if (demandConstruction(declaration)) fresh = true
     return fresh
   }
-  const isConstructible = (declaration: DeclarationId): boolean => anyConstruction || constructible.has(declaration)
+  const isConstructible = (declaration: DeclarationId): boolean =>
+    !input.unobservedClasses?.has(declaration) && (anyConstruction || constructible.has(declaration))
   const rootReachableMembers = (): void => {
     for (const [declaration, layout] of input.classes) {
+      if (input.unobservedClasses?.has(declaration)) continue
       const scopes = scopesOfClass.get(declaration) ?? [declaration]
       for (const owner of bodiesOfClass(
         layout,
@@ -1502,10 +1524,31 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   // keeping more can only add keys, never remove one.
   const shaken = new Map<PhysicalBodyId, IrBody>()
   const violations: IrViolation[] = []
+  const retired = new Map<SemanticResultId, AllocateRecordOperation[]>()
+  const retainedOrNonRecord = new Set<SemanticResultId>()
+  const recordAllocationRetirements = (body: IrBody, slice?: BodySlice): void => {
+    if (!input.trackedRecordAllocations?.size) return
+    for (const block of body.blocks.values())
+      for (const operation of block.operations) {
+        if (
+          (operation.kind !== 'allocate-record' && operation.kind !== 'allocate-ordinary-object') ||
+          !input.trackedRecordAllocations.has(operation.lineage)
+        )
+          continue
+        if (operation.kind !== 'allocate-record' || slice?.kept.has(operation)) {
+          retainedOrNonRecord.add(operation.lineage)
+          continue
+        }
+        let variants = retired.get(operation.lineage)
+        if (variants === undefined) retired.set(operation.lineage, (variants = []))
+        variants.push(operation)
+      }
+  }
   let droppedBodies = 0
   let droppedOperations = 0
   for (const [id, body] of input.bodies) {
     if (!liveOwners.has(body.sourceOwner)) {
+      recordAllocationRetirements(body)
       droppedBodies += 1
       for (const blockId of body.blockOrder) droppedOperations += body.blocks.get(blockId)?.operations.length ?? 0
       continue
@@ -1527,6 +1570,7 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
         refused: `body ${id} belongs to a reachable owner but was never sliced`
       }
     }
+    recordAllocationRetirements(body, slice)
     const pruned = prunedBody(body, slice)
     for (const blockId of body.blockOrder) {
       const before = body.blocks.get(blockId)?.operations.length ?? 0
@@ -1592,8 +1636,19 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
     const { allocationAbsent, ...unclassified } = prunedClass(layout, liveOwners, isConstructible(declaration))
     prunedClasses.set(declaration, {
       ...unclassified,
-      ...(allocationDomain !== null && !allocationDomain.has(declaration) ? { allocationAbsent: true as const } : {})
+      ...(input.unobservedClasses?.has(declaration) || (allocationDomain !== null && !allocationDomain.has(declaration))
+        ? { allocationAbsent: true as const }
+        : {})
     })
   }
-  return { bodies: shaken, classes: prunedClasses, unreferencedCells, droppedBodies, droppedOperations, refused: null }
+  for (const lineage of retainedOrNonRecord) retired.delete(lineage)
+  return {
+    bodies: shaken,
+    classes: prunedClasses,
+    unreferencedCells,
+    droppedBodies,
+    droppedOperations,
+    ...(retired.size > 0 && { retiredRecordAllocations: retired }),
+    refused: null
+  }
 }

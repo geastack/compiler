@@ -1,11 +1,19 @@
 import ts from '#typescript'
 import { checkerUnionOf } from '../checker-union.js'
 import {
+  sourceNativeGlobalOf,
+  sourceNativeGlobalSymbol,
+  sourceNativeOwningSingletonResultPropertyKnown,
+  sourceNativeSingletonAliasKnown
+} from '../host-declaration-provenance.js'
+import {
   annotationStatesNothing,
   exactEmptyObjectLiteralType,
   arrayPredicateNarrowedElementTypeOf,
   derivedExpressionType,
   disjointUnionMembersOf,
+  disjointUnionTypeOf,
+  indexedStorageUnionOf,
   indexedTypeOf,
   explicitThisCallReturnType,
   overloadInvariantReturnTypeAt,
@@ -27,6 +35,7 @@ import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './co
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { iteratorYieldTypesOf } from './producers/iteration-yield.js'
 import { testsItsOperand } from './producers/nullish.js'
+import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import {
   arrayAssignmentPatternSourceExpression,
   arrayAssignmentTargetOf,
@@ -35,12 +44,27 @@ import {
 } from './assignment-patterns.js'
 import type { ValueFlowIndex } from './flow/model.js'
 import { classFamilyMemberReadTypeOf } from './flow/class-family-member-read.js'
+import { sourceValueSessionOf } from './flow/source-value-session.js'
+import {
+  dominatingBindingValueOf,
+  functionLocalBindingWritesAreComplete,
+  sourceBindingValuesOf,
+  sourceBindingWritesAreComplete,
+  valueLeavesOf
+} from './flow/value-provenance.js'
+import { captureAnswer, deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement } from './deferred-intrinsic-protocols.js'
 import { forEachReachableStatement, type ProgramReachability } from './reachability.js'
 import { emptyCommonJsModuleRecordCensus, type CommonJsModuleRecordCensus } from './commonjs-module-record.js'
 import { censusRefusal, type CensusRefusal } from './census-refusal.js'
 import { assertedReceiverArmMayLackMember } from './asserted-arm-absence.js'
 import { contextTypedLiteralThisOf } from './structural-receiver.js'
 import { NullableMemo } from './nullable-memo.js'
+import {
+  privateDirectArgumentsOf,
+  privateDirectOrdinaryRecordOriginsOf,
+  sourcePrefixedPropertyKey,
+  variableInitializationPrecedesRead
+} from './property-key-domain.js'
 
 /**
  * The type an unannotated `let`/`var` cell holds, when the program never
@@ -251,6 +275,44 @@ const annotationIsGenuinelyStated = (checker: ts.TypeChecker, typeNode: ts.TypeN
   return (resolved.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
 }
 
+/** A reused key cell can hold other values outside the loop. Only a read
+ * reached from the matching for-in head with no intervening write sees string. */
+export const isStableForInKeyRead = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  read: ts.Identifier,
+  declaration: ts.VariableDeclaration
+): boolean => {
+  const symbol = checker.getSymbolAtLocation(declaration.name)
+  if (!symbol) return false
+  for (let child: ts.Node = read; child.parent && !ts.isFunctionLike(child); child = child.parent) {
+    const loop = child.parent
+    if (!ts.isForInStatement(loop) || loop.statement !== child) continue
+    if (!ts.isIdentifier(loop.initializer) || checker.getSymbolAtLocation(loop.initializer) !== symbol) continue
+    const ownerOf = (node: ts.Node): ts.Node | undefined => ts.findAncestor(node.parent, ts.isFunctionLike)
+    const owner = ownerOf(loop)
+    const file = loop.getSourceFile()
+    if (!owner && !ts.isExternalModule(file)) return false
+    if (
+      flow.calls.some(
+        ({ call, operands }) =>
+          call.getSourceFile() === file && ts.isCallExpression(call) && ts.isIdentifier(operands.callee) && operands.callee.text === 'eval'
+      )
+    )
+      return false
+    return flow.writesToDeclaration(declaration).every((write) => {
+      if (write.slot !== 'whole') return true
+      if (write.edge === 'iteration-binding' && write.naming === loop.initializer) return true
+      return (
+        write.site.getSourceFile() === file &&
+        ownerOf(write.site) === owner &&
+        ts.findAncestor(write.site, (ancestor) => ancestor === loop) === undefined
+      )
+    })
+  }
+  return false
+}
+
 const isCandidate = (checker: ts.TypeChecker, declaration: ts.VariableDeclaration, flow: ValueFlowIndex): boolean => {
   if (declaration.type && annotationIsGenuinelyStated(checker, declaration.type)) return false
   if (!ts.isIdentifier(declaration.name)) return false
@@ -264,10 +326,26 @@ const isCandidate = (checker: ts.TypeChecker, declaration: ts.VariableDeclaratio
       if (!ts.isVariableDeclarationList(declarationList) || (declarationList.flags & ts.NodeFlags.Const) !== 0) return false
       const symbol = checker.getSymbolAtLocation(declaration.name)
       if (!symbol) return false
+      const emptyHolder = isEmptyObjectType(declared) ? exactEmptyObjectLiteralType(checker, declaration.initializer) : null
       const hasDivergentAssignment = flow.writesToSymbol(symbol).some((write) => {
-        if (write.slot !== 'whole' || write.edge !== 'identifier-assignment' || write.value === null) return false
+        if (write.slot !== 'whole') return false
+        if (
+          write.edge === 'iteration-binding' &&
+          write.naming &&
+          ts.isForInStatement(write.naming.parent) &&
+          write.naming.parent.initializer === write.naming &&
+          (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0
+        )
+          return !checker.isTypeAssignableTo(checker.getStringType(), declared)
+        if (write.edge !== 'identifier-assignment' || write.value === null) return false
         const assigned = checker.getTypeAtLocation(write.value)
-        return !isUnusableEvidence(assigned) && !checker.isTypeAssignableTo(assigned, declared)
+        // An allocated empty record cannot store a distinct native object
+        // just because the checker makes both assignable to `{}`.
+        return (
+          !isUnusableEvidence(assigned) &&
+          (!checker.isTypeAssignableTo(assigned, declared) ||
+            (emptyHolder !== null && widestOf(checker, [emptyHolder, assigned]) !== emptyHolder))
+        )
       })
       if (!hasDivergentAssignment) return false
     }
@@ -480,8 +558,10 @@ export const censusLocalBindings = (
    */
   prior: ParameterBindingCensus = emptyParameterBindingCensus,
   /** Exact, authenticated `module.exports = callable` proofs for this program's CommonJS modules. */
-  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus
+  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus,
+  deferUnresolvedSnapshotProofs = false
 ): LocalBindingCensus => {
+  const capturedStaticMemberAt = (expression: ts.Expression) => sourceValueSessionOf(checker, flow).capturedStaticMemberAt(expression)
   /**
    * Every `symbol = expr` write this program makes (its own declaration's
    * initializer included), read from the shared value-flow index. Used to be
@@ -515,6 +595,7 @@ export const censusLocalBindings = (
     readonly resolvedType?: ts.Type
   }
 
+  const reusedForInCells = new Set<ts.Node>()
   const identifierWritesOf = (symbol: ts.Symbol): readonly CellWrite[] => {
     const writes: CellWrite[] = []
     for (const write of flow.writesToSymbol(symbol)) {
@@ -557,7 +638,10 @@ export const censusLocalBindings = (
       // `forOfElementType`'s declared-in-loop binding.
       if (write.edge === 'iteration-binding' && write.value === null && write.naming) {
         const elementType = forOfBareIdentifierElementTypeAt(write.naming)
-        if (elementType) writes.push({ node: write.naming, resolvedType: elementType })
+        if (elementType) {
+          writes.push({ node: write.naming, resolvedType: elementType })
+          if (ts.isForInStatement(write.naming.parent) && symbol.valueDeclaration) reusedForInCells.add(symbol.valueDeclaration)
+        }
       }
       // `catch (err) { ... }` -- the binding's value is the thrown exception,
       // never an expression this program wrote, exactly as a for-of/for-in
@@ -659,10 +743,665 @@ export const censusLocalBindings = (
   }
 
   const bound = new Map<ts.VariableDeclaration, ts.Type>()
+  const completeForInStorage = new Map<ts.VariableDeclaration, ts.Type>()
+  const correctedSnapshotTypes = new Map<ts.Node, ts.Type>()
+  const snapshotRequirements: IntrinsicProtocolRequirement[] = []
+  const cursorRequirements: IntrinsicProtocolRequirement[] = []
+  const snapshotLedger = deferredIntrinsicProtocolLedgerOf(flow)
+  const capturedCopyRequirements: IntrinsicProtocolRequirement[] = []
+  const capturedCopyTypes = new WeakMap<ts.CallExpression, ts.Type | null>()
+  let capturedCopiesSettled = false
+  const capturedCopyTypeOf = (node: ts.Node): ts.Type | null => {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(unwrapErasedExpression(node.expression)) || !snapshotLedger) return null
+    const cached = capturedCopyTypes.get(node)
+    if (cached !== undefined) return cached
+    if (capturedCopiesSettled) return null
+    const proof = captureAnswer(snapshotLedger, () => {
+      const type = objectAssignTargetType(checker, node, capturedStaticMemberAt)
+      return type && !isUnusableEvidence(type) && !annotationStatesNothing(checker, node, type) ? type : null
+    })
+    if (proof.value !== null) capturedCopyRequirements.push(...proof.requirements)
+    capturedCopyTypes.set(node, proof.value)
+    return proof.value
+  }
+  const absenceFlags = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Never
+  const absenceOnly = (type: ts.Type): boolean => (type.isUnion() ? type.types.every(absenceOnly) : (type.flags & absenceFlags) !== 0)
+  const nativeSnapshotAbsenceFlags = (type: ts.Type): number =>
+    (type.isUnion() ? type.types : [type]).reduce((flags, arm) => flags | (arm.flags & absenceFlags), 0)
+  const nativeSnapshots = new WeakSet<ts.Expression>()
+  const sourceSnapshotTypeOf = (expression: ts.Expression, reusedInitializer = false, exactScalar = false): ts.Type | null => {
+    if (ts.isPropertyAccessExpression(expression) && !ts.isPropertyAccessChain(expression) && expression.name.text === 'length') {
+      // Array and string length is an own data property. Its carrier does
+      // not depend on the elements or on how many writes changed the length.
+      let remaining = 64
+      const origins = valueLeavesOf(
+        flow,
+        expression.expression,
+        {
+          parameterValuesOf: (parameter) => privateDirectArgumentsOf(checker, flow, parameter),
+          bindingValuesOf: (binding) => sourceBindingValuesOf(checker, flow, binding)
+        },
+        () => --remaining < 0
+      )
+      if (
+        remaining >= 0 &&
+        origins?.length &&
+        origins.every((origin) => ts.isArrayLiteralExpression(origin) || ts.isStringLiteralLike(origin))
+      )
+        return checker.getNumberType()
+    }
+    if (deferUnresolvedSnapshotProofs) return null
+    const session = sourceValueSessionOf(checker, flow)
+    const values = session.valuesOf(expression)
+    if (!values?.length || !values.every(ts.isExpression)) return null
+    if (
+      reusedInitializer &&
+      values.some((value) => ts.isCallExpression(value) || ts.isPropertyAccessExpression(value) || ts.isIdentifier(value))
+    ) {
+      const native = snapshotLedger?.guard(
+        () => {
+          const origins: ts.Type[] = []
+          let authenticated = false
+          let expected = 0
+          for (const value of values) {
+            let type: ts.Type
+            if (value.kind === ts.SyntaxKind.NullKeyword) type = checker.getNullType()
+            else if (ts.isVoidExpression(value)) type = checker.getUndefinedType()
+            else {
+              const recovered = session.authenticatedNativeStorageSourceTypeOf(value)
+              const stated = checker.getTypeAtLocation(value)
+              if (!recovered && !session.nativeOrdinaryPropertyRead(value)) return null
+              const usableStated = !isUnusableEvidence(stated) && (stated.flags & ts.TypeFlags.Unknown) === 0
+              type =
+                usableStated &&
+                (!recovered ||
+                  (checker.isTypeAssignableTo(stated, recovered) &&
+                    nativeSnapshotAbsenceFlags(stated) === nativeSnapshotAbsenceFlags(recovered)))
+                  ? stated
+                  : (recovered ?? stated)
+              if (isUnusableEvidence(type) || (type.flags & ts.TypeFlags.Unknown) !== 0) return null
+              authenticated = true
+            }
+            expected |= nativeSnapshotAbsenceFlags(type)
+            origins.push(type)
+          }
+          if (!authenticated) return null
+          const joined = checkerUnionOf(checker, origins)
+          return joined && nativeSnapshotAbsenceFlags(joined) === expected ? joined : null
+        },
+        (type) => type !== null
+      )
+      if (native) {
+        nativeSnapshots.add(expression)
+        return native
+      }
+    }
+    const types = values.map((value) => {
+      if (value.kind === ts.SyntaxKind.NullKeyword) return checker.getNullType()
+      if (ts.isVoidExpression(value)) return checker.getUndefinedType()
+      if (
+        ts.isObjectLiteralExpression(value) &&
+        ts.isVariableDeclaration(value.parent) &&
+        value.parent.initializer === value &&
+        !value.parent.type &&
+        !ts.getJSDocType(value.parent)
+      )
+        // The literal's type omits properties installed through its
+        // owning binding, which is the record the snapshot observes.
+        return checker.getTypeAtLocation(value.parent)
+      return checker.getTypeAtLocation(value)
+    })
+    if (types.some((type) => isUnusableEvidence(type) || (type.flags & ts.TypeFlags.Unknown) !== 0)) return null
+    if (exactScalar) {
+      const accepted =
+        ts.TypeFlags.StringLike |
+        ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BigIntLike |
+        ts.TypeFlags.BooleanLike |
+        ts.TypeFlags.Null |
+        ts.TypeFlags.Undefined
+      const arms = types.flatMap((type) => (type.isUnion() ? type.types : [type]))
+      if (arms.some((type) => (type.flags & accepted) === 0)) return null
+      const joined = sharedJoinOfWrites(checker, arms) ?? disjointUnionTypeOf(checker, arms)
+      const absence = arms.reduce((flags, type) => flags | nativeSnapshotAbsenceFlags(type), 0)
+      return joined && nativeSnapshotAbsenceFlags(joined) === absence ? joined : null
+    }
+    if (!reusedInitializer) return sharedJoinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)
+    const primitive = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+    if (types.every((type) => (type.flags & primitive) !== 0))
+      return sharedJoinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)
+    // Keep distinct record layouts even when the checker considers one
+    // payload assignable to another. Other object origins need a shape proof.
+    if (!values.some((value) => ts.isObjectLiteralExpression(value) || ts.isNewExpression(value))) return null
+    const storedObjectsOrAbsent = values.every(
+      (value) =>
+        value.kind === ts.SyntaxKind.NullKeyword ||
+        ts.isVoidExpression(value) ||
+        (ts.isNewExpression(value) && (checker.getTypeAtLocation(value).flags & ts.TypeFlags.Object) !== 0) ||
+        (ts.isObjectLiteralExpression(value) &&
+          value.properties.every(
+            (property) => ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) && property.name.text !== '__proto__'
+          ))
+    )
+    if (!storedObjectsOrAbsent) return null
+    const members = [...new Set(types)]
+    const joined =
+      members.filter((type) => !absenceOnly(type)).length === 1 ? checkerUnionOf(checker, members) : indexedStorageUnionOf(checker, members)
+    if (!joined) return null
+    const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+    const expected = types.reduce((flags, type) => flags | (type.flags & absence), 0)
+    const actual = (joined.isUnion() ? joined.types : [joined]).reduce((flags, type) => flags | (type.flags & absence), 0)
+    return expected === actual ? joined : null
+  }
+  // A nullable cursor may be a recursive join of its own class fields and
+  // several frame arguments. An untyped intermediate expression cannot size
+  // that cell. Use the complete normal origins of every whole write, or keep
+  // the existing inference if any writer is still open.
+  const registerClosedConstructorCursor = (declaration: ts.VariableDeclaration): void => {
+    if (
+      !snapshotLedger ||
+      !ts.isIdentifier(declaration.name) ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !declaration.initializer ||
+      declaration.initializer.kind !== ts.SyntaxKind.NullKeyword ||
+      ts.findAncestor(declaration, ts.isFunctionLike)
+    )
+      return
+    const reads = flow.referencesToDeclaration(declaration).filter(ts.isIdentifier)
+    const nullableLoopTest = reads.some((reference) => {
+      const location = outermostErasureOf(reference)
+      const compare = location.parent
+      if (!ts.isBinaryExpression(compare) || compare.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) return false
+      const other = compare.left === location ? compare.right : compare.left
+      if (unwrapErasedExpression(other).kind !== ts.SyntaxKind.NullKeyword) return false
+      const condition = outermostErasureOf(compare)
+      const loop = condition.parent
+      if (ts.isForStatement(loop)) return loop.condition === condition
+      return (ts.isWhileStatement(loop) || ts.isDoStatement(loop)) && loop.expression === condition
+    })
+    if (!nullableLoopTest) return
+    const proof = snapshotLedger.capture(() => {
+      if (!sourceBindingWritesAreComplete(checker, flow, declaration)) return null
+      const stores = sourceBindingValuesOf(checker, flow, declaration)
+      if (!stores || stores.length < 2) return null
+      const session = sourceValueSessionOf(checker, flow)
+      const expressions = new Map<ts.Expression, ts.Type>()
+      let constructed: ts.Type | undefined
+      const makeType = (origins: readonly ts.Node[]): ts.Type | null => {
+        const types: ts.Type[] = []
+        for (const origin of origins) {
+          if (origin.kind === ts.SyntaxKind.NullKeyword) types.push(checker.getNullType())
+          else if (ts.isVoidExpression(origin)) types.push(checker.getUndefinedType())
+          else {
+            if (!ts.isNewExpression(origin) || (origin.flags & ts.NodeFlags.Synthesized) !== 0) return null
+            const callee = unwrapErasedExpression(origin.expression)
+            const nominal = ts.isIdentifier(callee) ? flow.targetOf(callee)?.declaration : undefined
+            if (
+              !nominal ||
+              nominal.getSourceFile().isDeclarationFile ||
+              (!ts.isClassDeclaration(nominal) && !ts.isFunctionDeclaration(nominal))
+            )
+              return null
+            const type = checker.getTypeAtLocation(origin)
+            if (
+              (type.flags & ts.TypeFlags.Object) === 0 ||
+              type.getSymbol()?.declarations?.includes(nominal) !== true ||
+              (constructed && type !== constructed)
+            )
+              return null
+            constructed = type
+            types.push(type)
+          }
+        }
+        if (types.length === 0) return null
+        const joined = checkerUnionOf(checker, types)
+        const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+        const flags = (items: readonly ts.Type[]): number => items.reduce((all, type) => all | (type.flags & absence), 0)
+        return joined && flags(joined.isUnion() ? joined.types : [joined]) === flags(types) ? joined : null
+      }
+      const all: ts.Node[] = []
+      for (const store of stores) {
+        const origins = session.valuesOf(store)
+        if (!origins) return null
+        if (origins.length === 0) continue
+        const part = makeType(origins)
+        if (!part) return null
+        expressions.set(store, part)
+        all.push(...origins)
+      }
+      const storage = constructed && makeType(all)
+      return storage ? { storage, expressions } : null
+    })
+    if (!proof.value) return
+    bound.set(declaration, proof.value.storage)
+    correctedSnapshotTypes.set(declaration, proof.value.storage)
+    correctedSnapshotTypes.set(declaration.name, proof.value.storage)
+    for (const [expression, type] of proof.value.expressions) {
+      if (isAnyType(checker.getTypeAtLocation(expression))) correctedSnapshotTypes.set(expression, type)
+    }
+    for (const read of reads) {
+      if (isAnyType(checker.getTypeAtLocation(read))) correctedSnapshotTypes.set(read, proof.value.storage)
+    }
+    cursorRequirements.push(...proof.requirements)
+  }
+  const registerNativeChoiceSnapshot = (declaration: ts.VariableDeclaration, initializer: ts.BinaryExpression): void => {
+    if (
+      !snapshotLedger ||
+      initializer.operatorToken.kind !== ts.SyntaxKind.BarBarToken ||
+      !ts.isIdentifier(unwrapErasedExpression(initializer.right)) ||
+      !functionLocalBindingWritesAreComplete(flow, declaration)
+    )
+      return
+    const reads = flow.referencesToDeclaration(declaration).filter((reference) => reference !== declaration.name)
+    if (reads.some((read) => !ts.isIdentifier(read) || !variableInitializationPrecedesRead(checker, flow, declaration, read))) return
+    const proof = snapshotLedger.capture(() => {
+      const session = sourceValueSessionOf(checker, flow)
+      const storage = session.nativeLogicalChoiceTypeOf(initializer)
+      if (!storage) return null
+      for (const write of flow.writesToDeclaration(declaration)) {
+        if (write.slot !== 'whole' || write.site === declaration) continue
+        if (write.edge !== 'identifier-assignment' || !ts.isBinaryExpression(write.site)) return null
+        const operand = outermostErasureOf(write.site)
+        const guard = operand.parent
+        if (
+          !ts.isBinaryExpression(guard) ||
+          guard.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken ||
+          guard.right !== operand ||
+          session.conditionTruthAt(guard.left) !== false
+        )
+          return null
+      }
+      const selectedReceivers = new Map<ts.Node, ts.Type>()
+      const arms = storage.isUnion() ? storage.types : [storage]
+      for (const reference of reads) {
+        const access = reference.parent
+        if (!ts.isPropertyAccessExpression(access) || access.expression !== reference) continue
+        const type = session.selectedNativePropertyReceiverTypeOf(access)
+        if (type && arms.includes(type)) selectedReceivers.set(reference, type)
+      }
+      return { storage, selectedReceivers }
+    })
+    if (!proof.value) return
+    const { storage, selectedReceivers } = proof.value
+    for (const node of [initializer, declaration, declaration.name, ...reads]) {
+      correctedSnapshotTypes.set(node, selectedReceivers.get(node) ?? storage)
+    }
+    snapshotRequirements.push(...proof.requirements)
+  }
+  const registerEnumeratedScalarSnapshot = (declaration: ts.VariableDeclaration, initializer: ts.ElementAccessExpression): void => {
+    if (
+      !snapshotLedger ||
+      ts.isElementAccessChain(initializer) ||
+      !isAnyType(checker.getTypeAtLocation(initializer)) ||
+      (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0
+    )
+      return
+    const receiver = unwrapErasedExpression(initializer.expression)
+    const key = unwrapErasedExpression(initializer.argumentExpression)
+    const loop = ts.findAncestor(initializer, ts.isForInStatement)
+    if (!ts.isIdentifier(receiver) || !ts.isIdentifier(key) || !loop) return
+    const formal = flow.targetOf(receiver)?.declaration
+    const keyBinding = flow.targetOf(key)?.declaration
+    if (
+      !formal ||
+      !ts.isParameter(formal) ||
+      flow.targetOf(unwrapErasedExpression(loop.expression))?.declaration !== formal ||
+      !keyBinding ||
+      !ts.isVariableDeclaration(keyBinding) ||
+      !flow.writesToDeclaration(keyBinding).some((write) => write.iterationOrigin?.source === loop.expression) ||
+      !functionLocalBindingWritesAreComplete(flow, declaration)
+    )
+      return
+    const reads = flow.referencesToDeclaration(declaration).filter((reference) => reference !== declaration.name)
+    if (reads.some((read) => !ts.isIdentifier(read) || dominatingBindingValueOf(flow, read, declaration) !== initializer)) return
+    const proof = snapshotLedger.capture(() => {
+      // The lexical bound is only a nomination. The source session still
+      // admits the normal Gets with the actual receiver/key correlation.
+      if (!privateDirectOrdinaryRecordOriginsOf(checker, flow, formal, receiver)) return null
+      const storage = sourceSnapshotTypeOf(initializer, false, true)
+      if (!storage || absenceOnly(storage)) return null
+      const observed = new Map<ts.Node, ts.Type>([
+        [declaration, storage],
+        [declaration.name, storage],
+        [initializer, storage]
+      ])
+      for (const reference of reads) {
+        if (!ts.isIdentifier(reference)) return null
+        const type = sourceSnapshotTypeOf(reference, false, true)
+        if (!type) return null
+        observed.set(reference, type)
+      }
+      return observed
+    })
+    if (!proof.value) return
+    for (const [node, type] of proof.value) correctedSnapshotTypes.set(node, type)
+    snapshotRequirements.push(...proof.requirements)
+  }
+  const registerCorrectedSnapshot = (declaration: ts.VariableDeclaration): void => {
+    const initializer = declaration.initializer
+    if (
+      !snapshotLedger ||
+      !initializer ||
+      !ts.isIdentifier(declaration.name) ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.findAncestor(declaration, ts.isFunctionLike)
+    )
+      return
+    if (ts.isBinaryExpression(initializer)) {
+      registerNativeChoiceSnapshot(declaration, initializer)
+      return
+    }
+    if (ts.isElementAccessExpression(initializer)) {
+      registerEnumeratedScalarSnapshot(declaration, initializer)
+      return
+    }
+    const memberInitializer = ts.isPropertyAccessExpression(initializer) && !ts.isPropertyAccessChain(initializer)
+    if (!memberInitializer && !ts.isConditionalExpression(initializer)) return
+    const checkerType = checker.getTypeAtLocation(initializer)
+    const laterWrites = flow.writesToDeclaration(declaration).filter((write) => write.slot === 'whole' && write.site !== declaration)
+    if (laterWrites.length > 0) {
+      if (!memberInitializer || (checkerType.flags & ts.TypeFlags.Any) === 0) return
+      const publishSnapshot = (expression: ts.Expression): boolean => {
+        const proof = snapshotLedger.capture(() => sourceSnapshotTypeOf(expression, true))
+        if (proof.value === null) return false
+        correctedSnapshotTypes.set(expression, proof.value)
+        snapshotRequirements.push(...proof.requirements)
+        return true
+      }
+      if (!publishSnapshot(initializer)) return
+      const statement = declaration.parent.parent
+      const block = ts.isVariableStatement(statement) && ts.isBlock(statement.parent) ? statement.parent : null
+      if (nativeSnapshots.has(initializer) && block !== null) {
+        const type = correctedSnapshotTypes.get(initializer)!
+        const owner = ts.findAncestor(block, ts.isFunctionLike)
+        for (const reference of flow.referencesToDeclaration(declaration)) {
+          if (!ts.isIdentifier(reference) || reference === declaration.name) continue
+          // A hoisted var is undefined if control bypasses its initializer.
+          // Require a following read in the same activation and block.
+          if (
+            reference.pos < statement.end ||
+            ts.findAncestor(reference, (node) => node === block) === undefined ||
+            ts.findAncestor(reference, ts.isFunctionLike) !== owner
+          )
+            continue
+          const position = outermostErasureOf(reference)
+          const member = position.parent
+          if ((!ts.isPropertyAccessExpression(member) && !ts.isElementAccessExpression(member)) || member.expression !== position) continue
+          const reaching = sourceBindingValuesOf(checker, flow, declaration, undefined, reference)
+          if (reaching?.length === 1 && reaching[0] === initializer) correctedSnapshotTypes.set(reference, type)
+        }
+      }
+      // Reusing the same cell for several property snapshots does not make
+      // later silent writes disappear from its layout.
+      for (const write of laterWrites) {
+        if (
+          write.edge === 'identifier-assignment' &&
+          write.value &&
+          ts.isPropertyAccessExpression(write.value) &&
+          !ts.isPropertyAccessChain(write.value) &&
+          isAnyType(checker.getTypeAtLocation(write.value))
+        )
+          publishSnapshot(write.value)
+      }
+      if (
+        ts.isForStatement(statement) &&
+        statement.initializer === declaration.parent &&
+        nativeSnapshots.has(initializer) &&
+        functionLocalBindingWritesAreComplete(flow, declaration)
+      ) {
+        const initialized = correctedSnapshotTypes.get(initializer)!
+        const present = checker.getNonNullableType(initialized)
+        const snapshots = [initialized]
+        for (const write of laterWrites) {
+          const value = write.value
+          const snapshot = value && nativeSnapshots.has(value) ? correctedSnapshotTypes.get(value) : undefined
+          if (!snapshot || checker.getNonNullableType(snapshot) !== present) return
+          snapshots.push(snapshot)
+        }
+        const storage = snapshots.every((snapshot) => snapshot === initialized) ? initialized : checkerUnionOf(checker, snapshots)
+        const absent = snapshots.reduce((flags, snapshot) => flags | nativeSnapshotAbsenceFlags(snapshot), 0)
+        if (!storage || nativeSnapshotAbsenceFlags(storage) !== absent) return
+        const owner = ts.findAncestor(statement, ts.isFunctionLike)
+        const reads = flow.referencesToDeclaration(declaration).filter((reference) => reference !== declaration.name)
+        // The loop initializer completes before the first test or body entry.
+        // Every writer must establish the same authenticated present carrier.
+        // The loop's slot also keeps each absence a writer can actually store.
+        // Hoisted reads outside this loop or in another activation do not qualify.
+        if (
+          reads.every(
+            (reference) =>
+              ts.isIdentifier(reference) &&
+              ts.findAncestor(reference, ts.isFunctionLike) === owner &&
+              ts.findAncestor(
+                reference,
+                (node) => node === statement.condition || node === statement.statement || node === statement.incrementor
+              )
+          )
+        ) {
+          correctedSnapshotTypes.set(declaration, storage)
+          correctedSnapshotTypes.set(declaration.name, storage)
+          for (const reference of reads) correctedSnapshotTypes.set(reference, storage)
+        }
+      }
+      return
+    }
+    if (!isAnyType(checkerType) && !absenceOnly(checkerType)) return
+    const reads = flow.referencesToDeclaration(declaration).filter((reference) => reference !== declaration.name)
+    const immutableSnapshot = (): boolean =>
+      functionLocalBindingWritesAreComplete(flow, declaration) &&
+      reads.every((reference) => ts.isIdentifier(reference) && dominatingBindingValueOf(flow, reference, declaration) === initializer)
+    if (parameters.guardedNativeFieldTypeAt && isAnyType(checkerType) && memberInitializer && reads.length > 0 && immutableSnapshot()) {
+      // The argument census already authenticates a native result reached
+      // through a selected ordinary field. An immutable local storing the
+      // same completed Get must retain that carrier before it can forward it.
+      const proof = snapshotLedger.capture(() => parameters.guardedNativeFieldTypeAt?.(initializer) ?? null)
+      if (proof.value && !absenceOnly(proof.value)) {
+        for (const node of [declaration, declaration.name, initializer, ...reads]) correctedSnapshotTypes.set(node, proof.value)
+        snapshotRequirements.push(...proof.requirements)
+        return
+      }
+    }
+    const immutableNativeField = isAnyType(checkerType)
+      ? reads.flatMap((reference) => {
+          if (!ts.isIdentifier(reference)) return []
+          const operand = outermostErasureOf(reference)
+          const access = operand.parent
+          if (!ts.isPropertyAccessExpression(access) || ts.isPropertyAccessChain(access) || access.expression !== operand) return []
+          const key = access.name.text
+          const fields = parameters.monomorphicNativeConstructorFields?.get(key)
+          return fields ? [{ key, fields }] : []
+        })[0]
+      : undefined
+    const nativeHolder = immutableNativeField !== undefined && immutableSnapshot()
+    // A strict null test on a completed immutable snapshot can distinguish
+    // null from undefined even when the checker has erased the property Get.
+    const erasedNullGuard =
+      isAnyType(checkerType) &&
+      reads.some((reference) => {
+        const operand = outermostErasureOf(reference)
+        const test = operand.parent
+        return (
+          ts.isBinaryExpression(test) &&
+          (test.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            test.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+          ((test.left === operand && test.right.kind === ts.SyntaxKind.NullKeyword) ||
+            (test.right === operand && test.left.kind === ts.SyntaxKind.NullKeyword))
+        )
+      }) &&
+      immutableSnapshot()
+    // Both a native owning-singleton Get and a prefixed sidecar Set need
+    // their original native receiver. The use only nominates the snapshot;
+    // every completed producer must authenticate that native value below.
+    const erasedNativeReceiver =
+      !erasedNullGuard &&
+      reads.some((reference) => {
+        const operand = outermostErasureOf(reference)
+        const access = operand.parent
+        if (ts.isPropertyAccessExpression(access) && access.expression === operand) {
+          return (
+            isAnyType(checkerType) &&
+            (sourceNativeOwningSingletonResultPropertyKnown(flow, access.name.text) ||
+              (memberInitializer &&
+                sourceNativeOwningSingletonResultPropertyKnown(flow, initializer.name.text) &&
+                sourceNativeSingletonAliasKnown(flow, access.name.text)))
+          )
+        }
+        if (!ts.isElementAccessExpression(access) || ts.isOptionalChain(access) || access.expression !== operand) return false
+        const target = outermostErasureOf(access)
+        const assignment = target.parent
+        return (
+          ts.isBinaryExpression(assignment) &&
+          assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          assignment.left === target &&
+          sourcePrefixedPropertyKey(checker, flow, access.argumentExpression) !== null
+        )
+      }) &&
+      immutableSnapshot()
+    const fromCapturedRecord = (() => {
+      if (!memberInitializer || !isAnyType(checkerType)) return false
+      const base = unwrapErasedExpression(initializer.expression)
+      if (!ts.isIdentifier(base)) return false
+      const alias = flow.targetOf(base)?.declaration
+      if (!alias || !ts.isVariableDeclaration(alias)) return false
+      const reaching = dominatingBindingValueOf(flow, base, alias)
+      if (!reaching) return false
+      const source = unwrapErasedExpression(reaching)
+      if (!ts.isIdentifier(source)) return false
+      const captured = flow.targetOf(source)?.declaration
+      if (!captured || !ts.isVariableDeclaration(captured) || ts.findAncestor(captured, ts.isFunctionLike)) return false
+      // One own literal field nominates this snapshot. The value closure below
+      // still has to admit every actual writer, alias and nullable outcome.
+      return (
+        flow.writesToDeclaration(captured).some(({ slot, value }) => {
+          if (slot !== 'whole' || !value) return false
+          const record = unwrapErasedExpression(value)
+          return (
+            ts.isObjectLiteralExpression(record) &&
+            record.properties.some(
+              (property) =>
+                (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
+                staticPropertyName(property.name) === initializer.name.text
+            )
+          )
+        }) && immutableSnapshot()
+      )
+    })()
+    const nativeTernaryFallback =
+      isAnyType(checkerType) &&
+      ts.isConditionalExpression(initializer) &&
+      [initializer.whenTrue, initializer.whenFalse].some((branch) => {
+        const fallback = unwrapErasedExpression(branch)
+        if (ts.isPropertyAccessExpression(fallback) && !ts.isPropertyAccessChain(fallback))
+          return (
+            sourceNativeSingletonAliasKnown(flow, fallback.name.text) ||
+            sourceNativeOwningSingletonResultPropertyKnown(flow, fallback.name.text)
+          )
+        if (!ts.isIdentifier(fallback)) return false
+        const global = sourceNativeGlobalOf(flow, fallback)
+        return global?.nativeCarrierHasSingletonIdentity && !!sourceNativeGlobalSymbol(checker, fallback, global)
+      }) &&
+      immutableSnapshot()
+    if (!nativeHolder && !erasedNullGuard && !erasedNativeReceiver && !fromCapturedRecord && !nativeTernaryFallback) {
+      if (!memberInitializer) return
+      if (!absenceOnly(checkerType)) return
+      if (
+        reads.some((reference) => !ts.isIdentifier(reference) || !absenceOnly(checker.getTypeAtLocation(reference))) ||
+        !reads.some((reference) => (checker.getTypeAtLocation(reference).flags & ts.TypeFlags.Never) !== 0)
+      )
+        return
+    }
+
+    const proof = snapshotLedger.capture(() => {
+      const observedHolder =
+        nativeHolder && immutableNativeField
+          ? sourceValueSessionOf(checker, flow).nativeConstructorFieldHolderTypeOf(
+              initializer,
+              immutableNativeField.key,
+              immutableNativeField.fields,
+              true
+            )
+          : null
+      const storage = nativeHolder
+        ? observedHolder === 'abrupt'
+          ? null
+          : observedHolder
+        : sourceSnapshotTypeOf(initializer, erasedNullGuard || erasedNativeReceiver || fromCapturedRecord || nativeTernaryFallback)
+      if (
+        !storage ||
+        absenceOnly(storage) ||
+        ((erasedNativeReceiver || fromCapturedRecord || nativeTernaryFallback) && !nativeSnapshots.has(initializer))
+      )
+        return null
+      const result = new Map<ts.Node, ts.Type>([
+        [declaration, storage],
+        [declaration.name, storage],
+        [initializer, storage]
+      ])
+      for (const reference of reads) {
+        // An ordinary read takes the snapshot's full storage type. A
+        // checker-never read needs the source solver's exact surviving arms.
+        const observed =
+          erasedNullGuard || (checker.getTypeAtLocation(reference).flags & ts.TypeFlags.Never) !== 0
+            ? sourceSnapshotTypeOf(reference)
+            : storage
+        if (!observed) return null
+        result.set(reference, observed)
+        // The checker may have assigned `any` to the first property on its
+        // impossible receiver. Use the same source graph for that [[Get]].
+        const member = reference.parent
+        if (
+          (checker.getTypeAtLocation(reference).flags & ts.TypeFlags.Never) !== 0 &&
+          ts.isPropertyAccessExpression(member) &&
+          member.expression === reference &&
+          !ts.isPropertyAccessChain(member) &&
+          isAnyType(checker.getTypeAtLocation(member))
+        ) {
+          const position = outermostErasureOf(member)
+          const use = position.parent
+          if (
+            flow.writesAtSite(use).some((write) => write.propertyAccess === member) ||
+            ts.isDeleteExpression(use) ||
+            (ts.isBinaryExpression(use) &&
+              use.left === position &&
+              use.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+              use.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+          )
+            continue
+          const memberType = sourceSnapshotTypeOf(member)
+          if (memberType) result.set(member, memberType)
+        }
+      }
+      return result
+    })
+    if (!proof.value) return
+    for (const [node, type] of proof.value) correctedSnapshotTypes.set(node, type)
+    snapshotRequirements.push(...proof.requirements)
+  }
+
   /** The synthesized union arms for a cell whose writes disagree but disjointly -- see `resolveDeclaration`. */
   const unionArms = new Map<ts.VariableDeclaration, readonly ts.Type[]>()
   const refusalOf = new Map<ts.VariableDeclaration, string>()
   const resolvingDeclarations = new Set<ts.VariableDeclaration>()
+  const isCapturedCellRestore = (declaration: ts.VariableDeclaration, expression: ts.Expression): boolean => {
+    const snapshot = unwrapErasedExpression(expression)
+    if (!ts.isIdentifier(snapshot)) return false
+    const binding = flow.targetOf(snapshot)?.declaration
+    if (
+      !binding ||
+      binding === declaration ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.getSourceFile() !== declaration.getSourceFile() ||
+      !functionLocalBindingWritesAreComplete(flow, binding)
+    )
+      return false
+    const value = dominatingBindingValueOf(flow, snapshot, binding)
+    const source = value && unwrapErasedExpression(value)
+    return !!source && ts.isIdentifier(source) && flow.targetOf(source)?.declaration === declaration
+  }
   /** Whether resolution is in the relaxed retry phase, where a silent write is an absence rather than a veto. See `resolveDeclaration`. */
   let lenientPhase = false
 
@@ -676,8 +1415,12 @@ export const censusLocalBindings = (
    * asks both halves of the question; a census asking only one is drift.
    */
   const known = (node: ts.Node): ts.Type | null => {
+    const correctedSnapshot = correctedSnapshotTypes.get(node)
+    if (correctedSnapshot) return correctedSnapshot
     const exported = moduleRecords.exportExpressionAt(node) ?? moduleRecords.requiredExportExpressionAt(node)
-    const type = exported ? checker.getTypeAtLocation(exported) : (objectAssignTargetType(checker, node) ?? checker.getTypeAtLocation(node))
+    const type = exported
+      ? checker.getTypeAtLocation(exported)
+      : (objectAssignTargetType(checker, node) ?? capturedCopyTypeOf(node) ?? checker.getTypeAtLocation(node))
     return isUnusableEvidence(type) || annotationStatesNothing(checker, node, type) ? null : type
   }
 
@@ -982,6 +1725,34 @@ export const censusLocalBindings = (
    * in the constructor and filled in later is exactly the shape this landed
    * for; see that function's own comment.
    */
+  // A minified local may start as a field read and later hold a
+  // record that copies that field. The latter is not evidence that
+  // the field itself contains a record.
+  const unresolvedPropertyReusedInRecord = (declaration: ts.VariableDeclaration, values: readonly ts.Node[]): boolean => {
+    const initial = declaration.initializer
+    if (
+      !initial ||
+      !ts.isPropertyAccessExpression(initial) ||
+      nodeMemo.get(initial) !== null ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      (declaration.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return false
+    return values.some(
+      (value) =>
+        ts.isObjectLiteralExpression(value) &&
+        value.properties.some(
+          (prop) =>
+            ts.isPropertyAssignment(prop) &&
+            ts.isPropertyAccessExpression(prop.initializer) &&
+            prop.initializer.name.text === initial.name.text &&
+            ts.isIdentifier(initial.expression) &&
+            ts.isIdentifier(prop.initializer.expression) &&
+            checker.getSymbolAtLocation(initial.expression) === checker.getSymbolAtLocation(prop.initializer.expression)
+        )
+    )
+  }
   const joinOfWrites = (types: readonly ts.Type[]): ts.Type | null => sharedJoinOfWrites(checker, types)
 
   /**
@@ -1009,7 +1780,18 @@ export const censusLocalBindings = (
       // later assignment rather than answering alone, so a cell that starts
       // `null` and is filled in later carries what it actually holds -- and
       // two writes that do not agree refuse the cell instead of picking one.
-      const writes = identifierWritesOf(symbol)
+      const wholeWrites = identifierWritesOf(symbol)
+      // Saving an inferred module cell in a private local and later writing
+      // that same value back creates no alternative in the module cell. Keep
+      // the runtime evaluations and write; only drop its type feedback edge.
+      const writes =
+        (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+        !declaration.type &&
+        ts.getJSDocType(declaration) === undefined &&
+        !ts.findAncestor(declaration, ts.isFunctionLike) &&
+        sourceBindingWritesAreComplete(checker, flow, declaration)
+          ? wholeWrites.filter((write) => !isCapturedCellRestore(declaration, write.node))
+          : wholeWrites
       if (writes.length === 0) {
         // No assignment anywhere -- the ordinary "nothing ever writes it"
         // refusal, UNLESS this declaration is itself a `for (const x of xs)`
@@ -1044,7 +1826,7 @@ export const censusLocalBindings = (
           // expression for `known`/`resolveExpr` to re-type, since the value
           // comes from the loop's own iteration rather than any expression
           // the program wrote.
-          const declared = write.resolvedType ?? known(write.node)
+          const declared = write.resolvedType ?? exactEmptyObjectLiteralType(checker, write.node) ?? known(write.node)
           // Settled synthesized source arms outrank a fresh derivation from
           // narrower caller/write samples, just as upstream typeAt does.
           const sourceArms = declared ? null : unionArmsForResolution(write.node)
@@ -1069,6 +1851,28 @@ export const censusLocalBindings = (
             break
           } else silent += 1
         }
+        if (
+          refused === null &&
+          silent === 0 &&
+          reusedForInCells.has(declaration) &&
+          (declaration.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+          !declaration.type &&
+          !ts.getJSDocType(declaration) &&
+          functionLocalBindingWritesAreComplete(flow, declaration) &&
+          flow.writesToSymbol(symbol).filter((write) => write.slot === 'whole').length === writes.length
+        ) {
+          // A concrete checker seed does not describe the storage of the
+          // iteration writes. Publish the entire resolved writer domain,
+          // including the hoisted undefined state for a seedless cell.
+          const members = declaration.initializer ? types : [...types, checker.getUndefinedType()]
+          const storage = checkerUnionOf(checker, members)
+          if (
+            storage &&
+            (declaration.initializer ||
+              (storage.isUnion() ? storage.types : [storage]).some((arm) => (arm.flags & ts.TypeFlags.Undefined) !== 0))
+          )
+            completeForInStorage.set(declaration, storage)
+        }
         // EVIDENCE EXHAUSTED -- the same rule, the same order, as
         // `parameter-bindings.ts`'s `skipSilentSites` phase and
         // `field-bindings.ts`'s twin of this loop: a write that states
@@ -1078,7 +1882,13 @@ export const censusLocalBindings = (
         // `writes-disagree` still fires over what remains, and a cell whose
         // every write is silent still asks `declaredReturnEvidenceFor` and
         // then refuses, exactly as before.
+        const priorType = refused === null && silent > 0 ? prior.typeAt(declaration) : null
         if (refused) attribute(declaration, refused)
+        // A silent write cannot retract an already proven dynamic input.
+        // Keep that evidence until the current census accounts for every
+        // write. Otherwise a recursive group can alternate between a
+        // dynamic carrier and a narrower answer from a subset of its writes.
+        else if (priorType && (priorType.flags & DYNAMIC_FLAGS) !== 0) result = priorType
         else if (silent > 0 && (!lenientPhase || types.length === 0)) {
           // Some write failed the ordinary route -- try the one remaining
           // authority before giving up: the enclosing function's own STATED
@@ -1156,7 +1966,30 @@ export const censusLocalBindings = (
             }
             attribute(declaration, 'write-unresolved')
           }
-        } else if (silent > 0 && types.every((type) => (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0)) {
+        } else if (
+          silent > 0 &&
+          (unresolvedPropertyReusedInRecord(
+            declaration,
+            writes.map((write) => write.node)
+          ) ||
+            types.every((type) => (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0) ||
+            (types.every((type) => (type.flags & ts.TypeFlags.Object) === 0) &&
+              writes.some((write) => {
+                const expr = write.node
+                return (
+                  nodeMemo.get(expr) === null &&
+                  ts.isCallExpression(expr) &&
+                  // A later scalar assignment cannot describe the result
+                  // of an unresolved initializer call. The same applies
+                  // when an object literal enters the unresolved call.
+                  ((declaration.initializer === expr &&
+                    (declaration.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+                    !declaration.type &&
+                    !ts.getJSDocType(declaration)) ||
+                    (expr.arguments.length >= 1 && ts.isObjectLiteralExpression(expr.arguments[0]!)))
+                )
+              })))
+        ) {
           // AN ABSENCE IS NOT EVIDENCE.
           //
           // The relaxed phase above joins the writes that DO speak, and that
@@ -1211,6 +2044,66 @@ export const censusLocalBindings = (
       }
     }
     resolvingDeclarations.delete(declaration)
+    if (result && symbol) {
+      const primitiveOnlyFlags =
+        ts.TypeFlags.NumberLike |
+        ts.TypeFlags.StringLike |
+        ts.TypeFlags.BooleanLike |
+        ts.TypeFlags.BigIntLike |
+        ts.TypeFlags.ESSymbolLike |
+        ts.TypeFlags.Null |
+        ts.TypeFlags.Undefined |
+        ts.TypeFlags.Void |
+        ts.TypeFlags.Never
+      const isPrimitiveOnly = (t: ts.Type): boolean =>
+        t.isUnion() ? t.types.every((arm) => (arm.flags & primitiveOnlyFlags) !== 0) : (t.flags & primitiveOnlyFlags) !== 0
+      const isNonCallable = (t: ts.Type): boolean => {
+        const arms = t.isUnion() ? t.types : [t]
+        return arms.every(
+          (arm) =>
+            (arm.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
+            arm.getCallSignatures().length === 0 &&
+            arm.getConstructSignatures().length === 0
+        )
+      }
+      if (isPrimitiveOnly(result) || isNonCallable(result)) {
+        const primitiveOnly = isPrimitiveOnly(result)
+        const nonCallable = isNonCallable(result)
+        const scope = ts.findAncestor(declaration, ts.isFunctionLike) ?? declaration.getSourceFile()
+        let contradicted = false
+        const scanWrites = (node: ts.Node): void => {
+          if (contradicted) return
+          if (
+            primitiveOnly &&
+            ts.isPropertyAccessExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            checker.getSymbolAtLocation(node.expression) === symbol &&
+            node.parent &&
+            ts.isBinaryExpression(node.parent) &&
+            node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            node.parent.left === node
+          ) {
+            contradicted = true
+            return
+          }
+          if (
+            nonCallable &&
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            checker.getSymbolAtLocation(node.expression) === symbol
+          ) {
+            contradicted = true
+            return
+          }
+          ts.forEachChild(node, scanWrites)
+        }
+        scanWrites(scope)
+        if (contradicted) {
+          result = null
+          attribute(declaration, 'writes-disagree')
+        }
+      }
+    }
     if (result) bound.set(declaration, result)
     return result
   }
@@ -1703,6 +2596,8 @@ export const censusLocalBindings = (
       return propertyTypeOf(receiver, node.name.text, node) ?? bags.slotTypeAt(node) ?? prior.typeAt(node)
     }
     if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      const exact = collections.arrayReadTypeAt(node)
+      if (exact) return exact
       const upstream = parameters.typeAt(node)
       if (upstream) return upstream
       // `Array.isArray(pattern) ? pattern[0] : p` reads the tuple the
@@ -1760,7 +2655,6 @@ export const censusLocalBindings = (
       if (!isAnyType(returned) && !isEmptyObjectType(returned)) return returned
       return keyedCollectionRead(node)
     }
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) return knownOrResolve(node.right)
     if (ts.isConditionalExpression(node) || ts.isBinaryExpression(node) || ts.isTemplateExpression(node)) {
       return derivedExpressionType(checker, node, (operand) => knownOrResolve(operand))
     }
@@ -1866,12 +2760,14 @@ export const censusLocalBindings = (
     if (reachable.memberIsPruned(node)) return
     if (ts.isVariableDeclaration(node)) {
       registerObservedIndexedAbsence(node)
+      registerCorrectedSnapshot(node)
       if (isCandidate(checker, node, flow)) candidates.push(node)
     }
     if (ts.isBindingElement(node) && isElementCandidate(checker, node)) elementCandidates.push(node)
     ts.forEachChild(node, visit)
   }
   for (const file of files) forEachReachableStatement(reachable, file, visit)
+  snapshotLedger?.replace('local-property-snapshots', snapshotRequirements)
   for (const candidate of candidates) resolveDeclaration(candidate)
   for (const element of elementCandidates) resolveBindingElement(element)
   // The relaxed phase, run only once the strict pass has settled -- so every
@@ -1890,12 +2786,16 @@ export const censusLocalBindings = (
     for (const candidate of retry) resolveDeclaration(candidate)
     if (bound.size === before) break
   }
+  for (const candidate of candidates) registerClosedConstructorCursor(candidate)
+  snapshotLedger?.replace('local-nullable-constructor-cursors', cursorRequirements)
   for (const { declaration, nodes } of untypedObservedAbsence) {
     const cell = bound.get(declaration)
     if (!cell) continue
     const optional = checker.getNullableType(cell, ts.TypeFlags.Undefined)
     for (const node of nodes) observedIndexedAbsence.set(node, optional)
   }
+  capturedCopiesSettled = true
+  snapshotLedger?.replace('local-captured-copy-types', capturedCopyRequirements)
 
   // `root` is the same stable, hand-written reason string this census always
   // keyed its old count map by (`no-symbol`, `write-unresolved`, one of
@@ -1928,14 +2828,58 @@ export const censusLocalBindings = (
       return resolveExpr(node)
     },
     preferredTypeAt: (node) => {
+      const correctedSnapshot = correctedSnapshotTypes.get(node)
+      if (correctedSnapshot) return correctedSnapshot
       const observedAbsence = observedIndexedAbsence.get(node)
       if (observedAbsence) return observedAbsence
+      if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.argumentExpression)) {
+        const key = node.argumentExpression
+        const keyDeclaration = declarationOf(key)
+        if (keyDeclaration && unionArms.has(keyDeclaration) && isStableForInKeyRead(checker, flow, key, keyDeclaration)) {
+          const receiver = knownOrResolve(node.expression)
+          const result = receiver && indexedTypeOf(checker, receiver, checker.getStringType(), node, flow, parameters)
+          if (result) return result
+        }
+      }
       const element = ts.isBindingElement(node) ? node : ts.isIdentifier(node) ? bindingElementDeclarationOf(node) : null
       if (element?.dotDotDotToken && ts.isObjectBindingPattern(element.parent)) {
         const rest = boundElements.get(element)
         if (rest) return rest
       }
       const declaration = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? declarationOf(node) : null
+      const complete = declaration && completeForInStorage.get(declaration)
+      if (complete) {
+        if (
+          node === declaration ||
+          node === declaration.name ||
+          (ts.isIdentifier(node) && ts.isForInStatement(node.parent) && node.parent.initializer === node)
+        )
+          return complete
+        if (ts.isIdentifier(node) && isStableForInKeyRead(checker, flow, node, declaration)) return checker.getStringType()
+      }
+      if (
+        declaration &&
+        reusedForInCells.has(declaration) &&
+        declaration.type === undefined &&
+        ts.getJSDocType(declaration) === undefined &&
+        (declaration.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+        (checker.getTypeAtLocation(declaration).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
+      ) {
+        const storage = bound.get(declaration)
+        const arms = storage?.isUnion() ? storage.types : storage ? [storage] : []
+        if (storage && arms.some((arm) => (arm.flags & ts.TypeFlags.StringLike) !== 0)) {
+          // A chained initializer can leave the checker believing the whole
+          // cell holds only its nullish input. The settled writer census
+          // already has the carrier that admits both that input and the key.
+          if (
+            node === declaration ||
+            node === declaration.name ||
+            (ts.isIdentifier(node) && ts.isForInStatement(node.parent) && node.parent.initializer === node)
+          )
+            return storage
+          if (ts.isIdentifier(node) && isStableForInKeyRead(checker, flow, node, declaration)) return checker.getStringType()
+        }
+      }
       // `const o = Object.assign({ $ref, $id }, fields)` holds the TARGET,
       // not the checker's `T & U`: ECMA-262 returns the first argument, whose
       // extra keys live in its dynamic-property sidecar, and the invocation
@@ -1944,7 +2888,7 @@ export const censusLocalBindings = (
       // conversion of one object into another carrier (a `toJSON` that
       // returns such an assignment), which no backend can spell without a copy that would
       // sever the returned object from the one assigned into.
-      const assigned = objectAssignCellTargetType(checker, declaration ?? undefined)
+      const assigned = objectAssignCellTargetType(checker, declaration ?? undefined, capturedStaticMemberAt)
       if (assigned) return assigned
       // One call removed -- `const json = ref.toJSON()` -- is not answered
       // here: the cell holds the call's stated-narrowed result, which
@@ -1959,7 +2903,14 @@ export const censusLocalBindings = (
       // conversion explicitly selects the proven array arm.
       return normalizedArrayConditionalType(checker, declaration.initializer, (operand) => checker.getTypeAtLocation(operand))
     },
-    unionArmsAt: (node) => synthesizedUnionArmsAt(checker, node, unionArms, ts.isVariableDeclaration),
+    unionArmsAt: (node) => {
+      if (ts.isIdentifier(node)) {
+        const declaration = declarationOf(node)
+        if (declaration && unionArms.has(declaration) && isStableForInKeyRead(checker, flow, node, declaration))
+          return [checker.getStringType()]
+      }
+      return synthesizedUnionArmsAt(checker, node, unionArms, ts.isVariableDeclaration)
+    },
     boundCount: bound.size + unionArms.size + boundElements.size,
     refusals,
     refusalOf: (declaration) => refusalOf.get(declaration) ?? null
@@ -1993,9 +2944,21 @@ export const withLocalBindings = (
   bags: ObjectBagCensus = emptyObjectBagCensus,
   /** The prior outer view carrying this domain's own arm facts. */
   prior: ParameterBindingCensus = emptyParameterBindingCensus,
-  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus
+  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus,
+  deferUnresolvedSnapshotProofs = false
 ): ParameterBindingCensus => {
-  const locals = censusLocalBindings(checker, files, reachable, parameters, collections, flow, bags, prior, moduleRecords)
+  const locals = censusLocalBindings(
+    checker,
+    files,
+    reachable,
+    parameters,
+    collections,
+    flow,
+    bags,
+    prior,
+    moduleRecords,
+    deferUnresolvedSnapshotProofs
+  )
   // `parameters.refusals` is already `ParameterBindingCensus`'s own
   // `readonly CensusRefusal[]` -- both lists are the SAME vocabulary
   // (`census-refusal.ts`), each entry self-namespaced by its own `key`

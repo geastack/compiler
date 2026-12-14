@@ -3,6 +3,7 @@ import { allOperationsOf, type IrBody, type IrOperation } from './model.js'
 import { resultOfIrOperation } from './queries.js'
 
 export interface BodyOperationPosition {
+  readonly body: IrBody
   readonly block: object
   readonly index: number
 }
@@ -32,7 +33,7 @@ export const bodyOperationIndexOf = (bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   for (const body of bodies.values())
     for (const block of body.blocks.values())
       for (const [index, operation] of allOperationsOf(block).entries()) {
-        positions.set(operation, { block, index })
+        positions.set(operation, { body, block, index })
         operations.push(operation)
         const result = resultOfIrOperation(operation)
         if (result) definitions.set(result.id, operation)

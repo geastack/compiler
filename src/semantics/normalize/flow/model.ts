@@ -351,6 +351,13 @@ const computeIsConstructorFunction = (node: ts.Node): boolean => {
   if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node)) return false
   const body = node.body
   if (!body) return false
+  if (
+    body.statements.length === 0 &&
+    ts.getJSDocClassTag(node) !== undefined &&
+    node.asteriskToken === undefined &&
+    !node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)
+  )
+    return true
   let writesThis = false
   for (const statement of body.statements) {
     if (ts.isReturnStatement(statement) && statement.expression !== undefined && statement.expression.kind !== ts.SyntaxKind.ThisKeyword)
@@ -421,8 +428,12 @@ export interface ValueFlowIndex {
    * whoever remembers to look for patterns.
    */
   readonly bindingPatternReads: readonly ts.BindingElement[]
+  /** Reachable object spreads, which read source own keys and values. */
+  readonly objectSpreads: readonly ts.SpreadAssignment[]
   /** Literal Array allocations in the same reachable discovery walk, including discarded and direct-call values. */
   readonly arrayLiterals: readonly ts.ArrayLiteralExpression[]
+  /** Reachable object literals indexed by the entry names they spell. */
+  readonly recordLiteralsByKey: ReadonlyMap<string, readonly ts.ObjectLiteralExpression[]>
   /** Reachable source classes, including classes with no visible construction. */
   readonly classDeclarations: readonly SourceClass[]
   /**
@@ -498,9 +509,11 @@ export const emptyValueFlowIndex: ValueFlowIndex = {
   writesAtSite: () => NO_WRITES,
   propertyAccesses: [],
   bindingPatternReads: [],
+  objectSpreads: [],
   classDeclarations: [],
   arrayLiterals: [],
-  accessorNames: new Set<string>(),
+  recordLiteralsByKey: new Map(),
+  accessorNames: new Set(),
   hasComputedAccessorName: false,
   memberReferencesToSymbol: () => [],
   targetOf: () => null,

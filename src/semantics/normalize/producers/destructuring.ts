@@ -25,6 +25,7 @@ import {
   isFixedArityTupleType,
   isGeneratorType,
   isStrictContext,
+  presentIterationArm,
   resultEdge,
   unwrapErased,
   valueEdgesInto
@@ -536,7 +537,8 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
    * indexes out of the same value are interned once, not twice.
    */
   const arrayPatternSourceElementOf = (pattern: ts.ArrayBindingPattern): StructuralTypeId | null => {
-    const shape = context.table.get(context.types.typeAt(pattern)).shape
+    const source = context.types.typeAt(pattern)
+    const shape = context.table.get(presentIterationArm(context, source) ?? source).shape
     return shape.kind === 'array' ? shape.element : null
   }
 
@@ -630,6 +632,7 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
 
   const extractedArrayTypeOf = (element: ts.BindingElement, pattern: ts.ArrayBindingPattern): StructuralTypeId => {
     const bound = context.types.typeAt(element)
+    if (context.types.freshReturnedArrayBindingAt(element) !== null) return reconciledWithSourceElement(bound, pattern)
     // The census's own answer first: a parameter's pattern has no single raw
     // source type when the census settled its callers as union arms.
     const censused = context.types.patternReadTypeAt(element)
@@ -657,14 +660,14 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       // the cursor may be exhausted before this position, and the name's
       // bound type (bare `number` for `var [a, b] = g()`) has no arm for it.
       const yielded = iteratorYieldStructuralType(context, base, pattern)
-      if (yielded === null) return bound
+      if (yielded === null) return reconciledWithSourceElement(bound, pattern)
       return context.table.intern({
         kind: 'union',
         members: [yielded, context.table.intern({ kind: 'primitive', primitive: 'undefined' })]
       })
     }
     if ((indexed.flags & ts.TypeFlags.Never) !== 0) return absent()
-    if (isUnusableEvidence(indexed)) return bound
+    if (isUnusableEvidence(indexed)) return reconciledWithSourceElement(bound, pattern)
     return context.types.typeOf(context.checker.getNullableType(indexed, ts.TypeFlags.Undefined))
   }
 
