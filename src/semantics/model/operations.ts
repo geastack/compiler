@@ -125,9 +125,28 @@ export interface PropertyOperation extends SemanticOperationBase {
   readonly nativeOwnSlot?: import('../native-own-assignment.js').NativeOwnSlot
   /** Every admitted finite key retains its own complete source slot closure. */
   readonly nativeOwnSlots?: readonly import('../native-own-assignment.js').NativeOwnSlot[]
+  /** The evaluated RHS is an ordinary computed Get using this Set's unchanged string key. */
+  readonly nativeSameKeyDataCopy?: SemanticResultId
+  /** The closed receiver and payload domain for this exact store. */
+  readonly nativePairedStore?: import('../native-own-assignment.js').NativePairedStore
   /** The authenticated ordinary prototype lacks this exact static key. Own
    * descriptor absence still requires the original native allocation proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
+  /** Immediate call of an authenticated inherited own-property lookup. */
+  readonly inheritedOwnMembership?: true
+  /** Immediate stock bind lookup on this exact closed source Function object. */
+  readonly ordinaryDirectBindTarget?: FunctionId
+  readonly ordinaryLiteralCallableMember?: FunctionId
+  readonly exactLiteralMemberAbsent?: true
+  /** Exact receiver alternatives whose static named Get has no own or inherited descriptor. */
+  readonly exactAbsentMemberArms?: readonly StructuralTypeId[]
+  /** One source-proven allocation class and its complete computed method dispatch. */
+  readonly exactComputedPrototypeMethods?: {
+    readonly owner: DeclarationId
+    readonly methods: readonly { readonly key: string; readonly callable: FunctionId | null }[]
+  }
+  /** First custom data Set on an unpublished Function born in the preceding literal. */
+  readonly freshLiteralCallableWriteOwner?: FunctionId
   /** A host getter produces its declared carrier before use-site flow narrowing. */
   readonly hostReadType?: StructuralTypeId
   /** The checker-resolved ambient member's implementation, independent of the receiver's storage layout. */
@@ -151,6 +170,8 @@ export interface PropertyOperation extends SemanticOperationBase {
    * for exactly that reason -- see `GetOperation.provenKeyTexts` there.
    */
   readonly provenKeyTexts?: readonly string[]
+  /** Source-proven finite native callback property reads. */
+  readonly nativeCallbackComputedKeys?: readonly { readonly key: string; readonly kind: 'scalar' | 'array' | 'absent' }[]
   /**
    * The existing cell a read through an ESM namespace object or the intrinsic
    * global object names.
@@ -199,6 +220,33 @@ export interface PropertyOperation extends SemanticOperationBase {
    * The receiver's plain allocation, own descriptor and all writers remain
    * independent obligations of a native extension slot schema. */
   readonly ordinaryObjectDataWriteAbsent?: true
+  /** A declared native DOM carrier and an undeclared constant name or a disjoint computed-key prefix. */
+  readonly nativeDomExtensionWrite?: true | string
+  readonly nativeDomExtensionDelete?: string
+  /** Source-owned DOM sidecar slot and every value-installing write. */
+  readonly nativeDomExtensionRead?: {
+    readonly prefix: string
+    /** A literal access owns exactly this key, not the prefix family. */
+    readonly exactKey?: string
+    /** Exact receiver at an inactive-only named sidecar read. */
+    readonly receiverProjection?: StructuralTypeId
+    readonly payload: StructuralTypeId
+    readonly writers: readonly OperationId[]
+    /** Closed native receivers without a matching own or inherited key. */
+    readonly absentReceiverTypes?: readonly StructuralTypeId[]
+    /** Original ordinary allocation layouts proven absent for this computed prefix. */
+    readonly absentAllocationTypes?: readonly StructuralTypeId[]
+    /** A typed sum read decodes the actual data carrier of each corresponding writer. */
+    readonly mixedWriterTypes?: readonly StructuralTypeId[]
+    /** These source writes cannot complete evaluation of their right-hand side. */
+    readonly abruptWriters?: readonly OperationId[]
+  }
+  /** Complete native result ownership and a stable reflecting tag at this exact Get. */
+  readonly nativeReflectedStringRead?: import('../../plugins/model.js').HostReflectedStringRead
+  /** Exact live host index receiver and closed numeric property lookup. */
+  readonly nativeHostNumericIndexRead?: true
+  readonly nativeUnchangedHostMethod?: true
+  readonly nativeConditionalHostMethod?: true
   readonly family: 'property'
   readonly internalMethod: 'get' | 'set' | 'delete' | 'has-property' | 'own-property-keys' | 'define-own-property'
   /** `PutValue` throws when this `[[Set]]` answers false in strict code. */
@@ -210,6 +258,8 @@ export interface PropertyOperation extends SemanticOperationBase {
   readonly keyIsComputed: boolean
   /** Normal completion is known to return absence; receiver evaluation may still throw. */
   readonly normalResult?: 'undefined'
+  /** Sealed source input for an ordinary Get that cannot complete normally. */
+  readonly abruptGetReceiver?: 'null' | 'undefined' | 'nullish'
   /**
    * A read of a declared host method whose value only a truthiness test
    * consumes (`buf.equals && buf.equals(x)`): the method is always present, so
@@ -231,6 +281,10 @@ export interface BindingOperation extends SemanticOperationBase {
   readonly family: 'binding'
   readonly action: 'initialize' | 'read' | 'write' | 'declare'
   readonly declaration: DeclarationId
+  /** Local cell containing the exact value at an independently proven shared binding read. */
+  readonly exactReadAlias?: DeclarationId
+  /** The source reaching-value proof selected one nullish value at this parameter read. */
+  readonly exactNullishRead?: 'null' | 'undefined'
   readonly mutable: boolean
   /** A read before initialization is a TDZ throw, which is observable behavior. */
   readonly temporalDeadZone: boolean
@@ -283,12 +337,18 @@ export interface CallBuiltinModuleLookup {
 
 /** Evaluated `[[Call]]` and `[[Construct]]`, plus tagged-template application. */
 export interface InvocationOperation extends SemanticOperationBase {
+  /** Exact host declaration and evaluated argument carriers accepted by its runtime validator. */
+  readonly checkedNativeArguments?: CheckedNativeArguments
+  /** The exact provider consumes its only positional argument through ECMAScript ToString. */
+  readonly nativeStringArgument?: 0
   /** Actual unmodified standard Object()/new Object(), with no arguments. */
   readonly freshOrdinaryObject?: true
   readonly family: 'invocation'
   readonly internalMethod: 'call' | 'construct'
   readonly optionalChain: boolean
   readonly selectedSignature: SelectedSignature | null
+  /** Shared applied callable frame for a proven finite stock bind. */
+  readonly finiteAppliedBindReceiver?: StructuralTypeId
   readonly resultDivergence: InvocationResultDivergence
   readonly target: SemanticTargetProof
   /**
@@ -318,6 +378,11 @@ export interface InvocationOperation extends SemanticOperationBase {
   readonly nativeOwnAssignment?: import('../native-own-assignment.js').NativeOwnAssignment
   /** A checker-authenticated intrinsic that only queries its first argument's own keys. */
   readonly intrinsicOwnKeys?: true
+  /** A closed capture of Object.prototype.hasOwnProperty converts the key before ToObject. */
+  readonly borrowedOwnKeyCall?: true
+  /** This exact source push.apply forwards the same closed array receiver. */
+  readonly stockArrayPushApply?: true
+  readonly stockArrayPush?: true
   /** An intact standard intrinsic that observes its first argument without
    * publishing it: `values`/`entries`/`stringify` read every own enumerable
    * value (the argument itself reaches no source code, though a value's own
@@ -326,6 +391,15 @@ export interface InvocationOperation extends SemanticOperationBase {
   readonly intrinsicObservation?: 'values' | 'entries' | 'stringify' | 'isFrozen' | 'isSealed' | 'isExtensible'
   /** Authenticated Reflect operation: a native ABI still observes this property protocol. */
   readonly intrinsicReflection?: 'get' | 'set' | 'has' | 'deleteProperty' | 'getOwnPropertyDescriptor'
+  /** Intact Reflect.construct with its own dense, literal argument list. */
+  readonly intrinsicConstructList?: 'observed' | 'discarded'
+  /** Exact ordinary constructor entry when only the target body's effects are observed. */
+  readonly discardedOrdinaryReflectConstruct?: {
+    readonly targetSource: SemanticResultId
+    readonly target: FunctionId
+    readonly newTargetSource: SemanticResultId
+    readonly newTarget: FunctionId
+  }
   /** Complete actual keys of this intact descriptor query, discharged against
    * the final source census. The result is this operation's evaluated key;
    * a public string/symbol type or another invocation cannot borrow it. */
@@ -385,9 +459,9 @@ export interface InvocationOperation extends SemanticOperationBase {
    */
   readonly freshIntrinsicArrayResult?: true
   /**
-   * The call is the intact intrinsic `Array.from(...)` or `Array.of(...)`,
-   * which answers an array it just created (ECMA-262 ArrayCreate) and holds
-   * no reference to: unshared exactly as `freshIntrinsicArrayResult`'s
+   * The call is an intact intrinsic factory, including `Array.from(...)`,
+   * `Array.of(...)` and string splitting with a proven literal separator.
+   * It returns a newly allocated array and retains no reference to it: unshared exactly as `freshIntrinsicArrayResult`'s
    * result is. `Array.from({ length }, () => [])` typed `never[][]` entering
    * a `T[][]` binding is the case.
    */
@@ -404,6 +478,11 @@ export interface InvocationOperation extends SemanticOperationBase {
    * all. Only ever a statement, so its result has no reader.
    */
   readonly deadEventRegistration?: true
+}
+
+export interface CheckedNativeArguments {
+  readonly declaration: DeclarationId
+  readonly carriers: readonly { readonly ordinal: number; readonly native: string; readonly validator?: string }[]
 }
 
 /** A runtime target an invocation can reach. */
@@ -540,6 +619,8 @@ export interface AllocationOperation extends SemanticOperationBase {
    * exists.
    */
   readonly ownPrototypeProperty?: boolean
+  /** The source builder added a constructor frame from an authenticated Reflect target use. */
+  readonly reflectedConstructorDemand?: true
   /**
    * For a `class-constructor-object` allocation, the class whose constructor
    * object this is. A memberless class expression publishes no
@@ -622,6 +703,8 @@ export interface ClassLifecycleOperation extends SemanticOperationBase {
    * misses it and continues to the base.
    */
   readonly abstractMember?: true
+  /** A synthetic signature anchor whose slot is filled by a later source assignment. */
+  readonly deferredPrototypeInstall?: true
   /** A layout demand, not evaluation or allocation of this class's constructor. */
   readonly classLayoutOnly?: boolean
   /** Definition effects remain; constructor/instance initializer execution is absent. */
@@ -638,6 +721,8 @@ export interface PropertyDescriptorShape {
 /** Operators and coercions. */
 export interface ComputationOperation extends SemanticOperationBase {
   readonly family: 'computation'
+  /** Both operands select the same intact ordinary constructor prototype. */
+  readonly ordinaryConstructorInstance?: true
   /** The exact static `in` key is absent from the authenticated standard
    * Object.prototype. Own allocation descriptors remain a separate proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true

@@ -31,7 +31,7 @@ import {
   setOwnCallableText,
   setOwnText
 } from './object-protocol.js'
-import { hostIntrinsicLengthOf, hostMemberOf } from './host-members.js'
+import { hasIntrinsicSidecarAccess, hostIntrinsicLengthOf, hostMemberOf } from './host-members.js'
 import { hostFunctionValueText, hostPrototypeMethodValueText } from './emit-host-value.js'
 import { armAt, armIs } from '../emit-union-properties.js'
 import { constructorStateText, constructorViewFieldFor } from '../class-properties/emit-class-properties.js'
@@ -58,7 +58,8 @@ import {
   isNativeCallableCarrier,
   ownershipOfGeneratedCarrier,
   propertyKeyText as propertyKeyOperandText,
-  stringKeyPreludeText
+  stringKeyPreludeText,
+  generatedNativeSidecarReceiver
 } from '../emit-dynamic-properties.js'
 import { regexpRoleOf } from '../prototype/emit-prototype-regexp.js'
 import { ownPropertySymbolsText } from './emit-host-reflect.js'
@@ -248,6 +249,11 @@ const overCarrierAt = (
 /** `Object.keys` / `Object.getOwnPropertyNames` -- primitive 1 alone, because a record has no non-enumerable member for the two to differ over. */
 const keysText = (ctx: EmitContext, member: string, operation: CallOperation): string => {
   const target = targetOf(ctx, member, operation)
+  if (member === 'keys' && target.representation.kind === 'native-handle' && ctx.hostClassReads.has(target.value)) {
+    const protocol = target.representation.native ?? target.representation.protocol
+    if (hasIntrinsicSidecarAccess(ctx.hosts.members, protocol))
+      return `gea::host::ObjectConstructor::staticKeys(gea::detail::hostIntrinsicSidecar(${cppStringLiteral(protocol)}).enumerableStringKeys())`
+  }
   const keysOf = (representation: Representation, receiver: string): string => {
     if (representation.kind === 'scalar' || representation.kind === 'symbol') {
       return `((void)(${receiver}), gea::host::ObjectConstructor::staticKeys({}))`
@@ -263,6 +269,8 @@ const keysText = (ctx: EmitContext, member: string, operation: CallOperation): s
       // (`ctx.hosts.intrinsicMembers`), never a hand-listed name.
       const protocol = representation.native ?? representation.protocol
       const names = member === 'keys' ? [] : (ctx.hosts.intrinsicMembers.get(protocol) ?? []).map((found) => found.name)
+      if (member === 'keys' && hasIntrinsicSidecarAccess(ctx.hosts.members, protocol))
+        return `((void)(${receiver}), gea::host::ObjectConstructor::staticKeys(gea::detail::hostIntrinsicSidecar(${cppStringLiteral(protocol)}).enumerableStringKeys()))`
       return `((void)(${receiver}), gea::host::ObjectConstructor::staticKeys({${names.map((name) => cppStringLiteral(name)).join(', ')}}))`
     }
     if (representation.kind === 'array-object') {
@@ -1160,6 +1168,79 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
   const key = operation.arguments[1]
   if (key === undefined)
     throw createCppEmitBlockedError('host-member-call:Object.hasOwn', '"Object.hasOwn" takes a property key, and this call passes none')
+  const carrier = target.representation
+  if (carrier.kind === 'tagged-union' || (carrier.kind === 'optional' && carrier.payload.kind === 'tagged-union')) {
+    const render = (carrier: Representation, receiver: string): string => {
+      if (carrier.kind === 'optional') {
+        const selected = render(carrier.payload, `(*${receiver})`)
+        return `(${receiver}.has_value() ? ${selected} : gea::host::throwGetPropertyOfNullish<bool>("${carrier.absence}"))`
+      }
+      if (carrier.kind === 'tagged-union') {
+        const arms = carrier.arms.map((arm, index) => render(arm.value, armAt(receiver, index)))
+        const dispatched = arms.reduceRight<string | null>(
+          (rest, text, index) => (rest === null ? text : `${armIs(receiver, index)} ? ${text} : (${rest})`),
+          null
+        )
+        if (dispatched !== null) return `(${dispatched})`
+      }
+      if (carrier.kind === 'null' || carrier.kind === 'undefined') return `gea::host::throwGetPropertyOfNullish<bool>("${carrier.kind}")`
+      const owner = generatedRecordReceiver(carrier, receiver)
+      if (owner !== null) {
+        const converted = operation.borrowedOwnKeyCall ? 'gea_own_key' : propertyKeyText(ctx, 'hasOwn', key)
+        const membership = `gea::nativeDynamicHas(${owner}, ${converted}, /* includeExpandoPrototype */ false)`
+        return `(${owner} ? ${membership} : gea::host::throwGetPropertyOfNullish<bool>(${owner}.isUndefined() ? "undefined" : "null"))`
+      }
+      throw createCppEmitBlockedError(
+        'host-member-call:Object.hasOwn',
+        `"${representationKey(carrier)}" has no native own property presence route`
+      )
+    }
+    return evaluatedOnce(ctx, target, (receiver) => {
+      const dispatch = render(carrier, receiver)
+      if (!operation.borrowedOwnKeyCall) return dispatch
+      return `([&]() { const auto gea_own_key = ${propertyKeyText(ctx, 'hasOwn', key)}; return ${dispatch}; })()`
+    })
+  }
+  if (operation.borrowedOwnKeyCall) {
+    const carrier = target.representation
+    // The intrinsic singleton table is not the own-key table of a provider
+    // instance. Keep the actual native instance operation outside this path
+    // until the provider supplies an own-member/absence contract.
+    if (carrier.kind === 'native-handle' && carrier.native !== null)
+      throw createCppEmitBlockedError(
+        'host-member-call:Object.hasOwn',
+        'borrowed own membership on a native instance has no exact own-key projection'
+      )
+    if (
+      carrier.kind === 'optional' &&
+      key.representation.kind === 'dynamic' &&
+      !ctx.constantTexts.has(key.value) &&
+      !(carrier.payload.kind === 'dictionary' && carrier.payload.key === 'string' && carrier.payload.ownership === 'shared-refcount')
+    )
+      throw createCppEmitBlockedError(
+        'host-member-call:Object.hasOwn',
+        'borrowed own membership needs key coercion before checking the optional receiver'
+      )
+    // Shared record views carry null and undefined directly in Ref.
+    // The descriptor helper reports absence for an empty Ref, so perform
+    // the borrowed method's ToObject check after coercing the key.
+    if (
+      carrier.kind === 'class-ref' ||
+      carrier.kind === 'record' ||
+      carrier.kind === 'record-with-index' ||
+      (carrier.kind === 'native-record-ref' && carrier.native === null)
+    ) {
+      if (carrier.ownership === 'shared-refcount') {
+        const receiver = operandText(ctx, target)
+        const converted = propertyKeyText(ctx, 'hasOwn', key)
+        return (
+          `([&]() { const auto gea_own_key = ${converted}; const auto& gea_own_receiver = ${receiver}; ` +
+          'if (!gea_own_receiver) return gea::host::throwGetPropertyOfNullish<bool>(gea_own_receiver.isUndefined() ? "undefined" : "null"); ' +
+          'return gea::nativeOwnPropertyDescriptor(gea_own_receiver, gea_own_key).has_value(); })()'
+        )
+      }
+    }
+  }
   if (regexpRoleOf(target.representation) === 'pattern') {
     return `gea::nativeDynamicHas(${operandText(ctx, target)}, ${propertyKeyText(ctx, 'hasOwn', key)})`
   }
@@ -1169,7 +1250,11 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
     return callableShapeCallText(ctx, 'hasOwnProperty', operandText(ctx, target), [key])
   if (target.representation.kind === 'array-object') return arrayHasOwnText(ctx, target.representation, operandText(ctx, target), key)
   const view = objectViewOf(ctx, 'hasOwn', target, 'object')
-  if (view.kind === 'dynamic') return `gea::host::ObjectConstructor::hasOwn(${view.receiver}, ${propertyKeyText(ctx, 'hasOwn', key)})`
+  if (view.kind === 'dynamic') {
+    const converted = propertyKeyText(ctx, 'hasOwn', key)
+    if (operation.borrowedOwnKeyCall) return `gea::runtime::object::hasOwnProperty(${view.receiver}, ${converted})`
+    return `gea::host::ObjectConstructor::hasOwn(${view.receiver}, ${converted})`
+  }
   if (view.kind === 'dictionary') {
     // A dictionary answers membership itself, and for ANY key rather than only
     // a constant one: `has` is the table's own lookup, which is what
@@ -1184,6 +1269,23 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
         ? key.representation.kind === 'scalar' && key.representation.domain === 'number'
         : key.representation.kind === view.representation.key
     if (!matches) {
+      if (view.representation.key === 'string' && view.representation.ownership === 'shared-refcount') {
+        const receiver = operandText(ctx, target)
+        const held = target.representation
+        const table =
+          held.kind === 'optional'
+            ? `(${receiver}.has_value() ? *${receiver} : gea::host::throwGetPropertyOfNullish<${cppTypeOf(view.representation)}>("${held.absence}"))`
+            : receiver
+        // The borrowed intrinsic converts the key first. The Object static
+        // first coerces its receiver to an object.
+        const converted = `const auto gea_own_key = ${propertyKeyText(ctx, 'hasOwn', key)}; `
+        return (
+          `([&]() { ${operation.borrowedOwnKeyCall ? converted : ''}const auto& gea_own_table = ${table}; ` +
+          'if (!gea_own_table) return gea::host::throwGetPropertyOfNullish<bool>(gea_own_table.isUndefined() ? "undefined" : "null"); ' +
+          (operation.borrowedOwnKeyCall ? '' : converted) +
+          'return gea::dictionary::hasOwnDocumentField(gea_own_table, gea_own_key); })()'
+        )
+      }
       return refuseDictionaryArm(
         'hasOwn',
         view,
@@ -1199,14 +1301,19 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
   // key text `constantTexts` only holds because the render minted it (e.g. a
   // folded `typeof` result reaching here as the tested key).
   const spelled = ctx.staticKeyTexts.get(key.value)
-  // A key only known at runtime is a search over the struct's own key set,
-  // which is finite and declared: the same switch `hasOwnProperty` renders
-  // for it, so the two spellings of one question give one answer.
+  const field = view.fields.find((candidate) => candidate.key === spelled)
+  if (field !== undefined) return ownKeyPresenceText('hasOwn', view, field) ?? 'true'
+  // Generated receivers can own extra properties outside their fixed layout.
+  // Query that same native table instead of concluding absence from the type.
+  const receiver = generatedNativeSidecarReceiver(ctx, target, 'Object.hasOwn')
+  if (receiver !== null) return `gea::nativeOwnPropertyDescriptor(${receiver}, ${propertyKeyText(ctx, 'hasOwn', key)}).has_value()`
   if (spelled === undefined)
     return runtimeOwnKeyText(ctx, 'Object.hasOwn', key, view.fields, (field) => ownKeyPresenceText('hasOwn', view, field) ?? 'true')
-  const field = view.fields.find((candidate) => candidate.key === spelled)
-  if (field === undefined) return 'false'
-  return ownKeyPresenceText('hasOwn', view, field) ?? 'true'
+  // An absent fixed key still observes ToObject. The false fold cannot
+  // discard an optional receiver's otherwise unused unwrap and TypeError.
+  return target.representation.kind === 'optional'
+    ? `(${operandText(ctx, target)}.has_value() ? false : gea::host::throwGetPropertyOfNullish<bool>())`
+    : 'false'
 }
 
 /**
@@ -1642,7 +1749,7 @@ const nativeHandleDescriptorText = (ctx: EmitContext, protocol: string, key: IrO
     const fixed = intrinsicMemberValueOf(ctx, protocol, named, site)
     if (!fixed.configurable && !fixed.writable) return descriptorOf(named)
   }
-  if (members.length === 0) return absent
+  if (members.length === 0 && !hasIntrinsicSidecarAccess(ctx.hosts.members, protocol)) return absent
   const sidecarDescriptor = someText(
     aggregateOf(
       {
@@ -2776,10 +2883,18 @@ const nativeErrorSourceText = (targetView: ObjectView, source: Representation, r
   )
 }
 
-/** Copy one source, including the spec's null/undefined skip and a union's live arm. */
+/** Object.assign skips nullish sources. The other non-string primitives
+ * would produce wrapper objects with no own enumerable keys. */
+const assignSourceHasNoKeys = (value: Representation): boolean => {
+  if (value.kind === 'optional') return assignSourceHasNoKeys(value.payload)
+  if (value.kind === 'tagged-union') return value.arms.every((arm) => assignSourceHasNoKeys(arm.value))
+  return value.kind === 'null' || value.kind === 'undefined' || value.kind === 'scalar' || value.kind === 'symbol'
+}
+
+/** Copy one source using the live arm of a union. Arguments have been evaluated before copying begins. */
 const assignOperandText = (ctx: EmitContext, targetView: ObjectView, source: IrOperand): string => {
   const representation = source.representation
-  if (representation.kind === 'null' || representation.kind === 'undefined') return ''
+  if (assignSourceHasNoKeys(representation)) return ''
   const nativeError = nativeErrorSourceText(targetView, representation, operandText(ctx, source))
   if (nativeError !== null) return nativeError
   if (representation.kind === 'optional') {
@@ -2792,11 +2907,10 @@ const assignOperandText = (ctx: EmitContext, targetView: ObjectView, source: IrO
   }
   const receiver = operandText(ctx, source)
   const branches = representation.arms.map((arm, index) => {
-    const body =
-      arm.value.kind === 'null' || arm.value.kind === 'undefined'
-        ? ''
-        : (nativeErrorSourceText(targetView, arm.value, armAt(receiver, index)) ??
-          assignSourceText(ctx, targetView, objectViewFrom(ctx, 'assign', arm.value, armAt(receiver, index), 'source')))
+    const body = assignSourceHasNoKeys(arm.value)
+      ? ''
+      : (nativeErrorSourceText(targetView, arm.value, armAt(receiver, index)) ??
+        assignSourceText(ctx, targetView, objectViewFrom(ctx, 'assign', arm.value, armAt(receiver, index), 'source')))
     return `${index === 0 ? 'if' : 'else if'} (${armIs(receiver, index)}) { ${body} }`
   })
   return branches.join(' ')
@@ -2829,6 +2943,7 @@ const assignIntoCallableText = (ctx: EmitContext, operation: CallOperation, targ
     )
   }
   const copies = operation.arguments.slice(1).map((source, sourceIndex) => {
+    if (assignSourceHasNoKeys(source.representation)) return ''
     const sourceView = objectViewOf(ctx, 'assign', source, 'source')
     if (sourceView.kind !== 'known')
       return refuseObjectCarrier(
@@ -2915,7 +3030,7 @@ const assignIntoNativeErrorText = (ctx: EmitContext, operation: CallOperation, t
   }
   const copies = operation.arguments.slice(1).map((source, sourceIndex) => {
     const representation = source.representation
-    if (representation.kind === 'null' || representation.kind === 'undefined') return ''
+    if (assignSourceHasNoKeys(representation)) return ''
     if (representation.kind !== 'optional') return copyText(objectViewOf(ctx, 'assign', source, 'source'), sourceIndex, representation)
     const receiver = operandText(ctx, source)
     const payload = objectViewFrom(ctx, 'assign', representation.payload, `(*(${receiver}))`, 'source')

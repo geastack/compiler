@@ -1,7 +1,12 @@
 import ts from '#typescript'
+import { containsArrayOperandArm, projectTextOperand } from './text-operand-view.js'
 import { staticRequireOutcomeOf } from '../commonjs-require.js'
+import { isTransformedOwnKeyCaptureCall } from '../../source-transform-capture.js'
+import { dynamicObjectPrototypeBooleanResults } from '../../../representation/prototype-domains.js'
+import { stockArrayEffectMemberOf, stockArrayPushApplySyntax } from '../stock-array-operation.js'
 import { isNullBlindParameter } from '../null-blind-parameter.js'
 import { intrinsicPropertyCallOf } from '../intrinsic-property-call.js'
+import { outermostErasureOf } from './erasure.js'
 import { intrinsicObjectReturnIdentityOf } from '../intrinsic-return-identity.js'
 import { nativeOwnAssignmentOf } from './native-own-assignment.js'
 import { freshOrdinaryObjectOf } from '../fresh-ordinary-object.js'
@@ -15,7 +20,7 @@ import {
 import { contributeObjectTag } from './object-tag.js'
 import { isIntrinsicAccessorGetterPart } from '../intrinsic-accessor-getter.js'
 import { bagShapeTypeAt } from '../object-bag-bindings.js'
-import { isFabricatedSignatureShape, structuralCallSignatures } from '../structural-callable.js'
+import { isFabricatedSignatureShape, structuralCallCompletionResult, structuralCallSignatures } from '../structural-callable.js'
 import { contextualArrayConstructTypeAt, contextualCollectionTypeAt, statedCollectionTypeAt } from '../structural-array-element.js'
 import { implementationSignatureOf } from '../structural-declarations.js'
 import { physicalGeneratorOverloadResultAt, physicalInheritedCallableReturnAt } from '../physical-overload-result.js'
@@ -67,6 +72,7 @@ import {
 import type { SemanticEdge } from '../../model/edges.js'
 import type {
   BindingOperation,
+  CheckedNativeArguments,
   ClassLifecycleOperation,
   ConversionRoleTarget,
   InvocationOperation,
@@ -96,7 +102,6 @@ import {
 import { evaluatedClassHeritage } from '../../class-alias.js'
 import { scriptGlobalValueRedefinitionOf } from '../script-global-redefinition.js'
 import { mentionsTypeParameter } from '../return-bindings.js'
-import { jsonStringifyMayHaveNoJsonForm } from '../structural.js'
 
 type FunctionLikeSourceDeclaration =
   | ts.FunctionDeclaration
@@ -243,12 +248,16 @@ const minimumArityOf = (context: ProducerContext, signature: ts.Signature): numb
  */
 const argumentConversionRolesOf = (
   selected: SelectedSignature | null,
-  operands: readonly SemanticOperand[]
+  operands: readonly SemanticOperand[],
+  checked: CheckedNativeArguments | null,
+  nativeStringArgument: 0 | undefined
 ): readonly ConversionRoleTarget[] => {
   if (!selected || selected.typeArguments.kind !== 'none') return []
   const roles: ConversionRoleTarget[] = []
   for (const argument of operands) {
     if (argument.role !== 'argument') continue
+    if (argument.ordinal === nativeStringArgument) continue
+    if (checked?.carriers.some(({ ordinal }) => ordinal === argument.ordinal)) continue
     const parameter = selected.parameters[argument.ordinal]
     // A rest argument is range-packed into the rest ARRAY by a different
     // operation. Its element target is not the parameter slot itself, so this
@@ -257,6 +266,68 @@ const argumentConversionRolesOf = (
     roles.push({ role: 'argument', ordinal: argument.ordinal, owner: 'parameter-slot', type: parameter.slot })
   }
   return roles
+}
+
+const nativeStringArgumentOf = (context: ProducerContext, call: ts.CallExpression, operands: readonly SemanticOperand[]): 0 | undefined => {
+  const argument = operands.find((operand) => operand.role === 'argument' && operand.ordinal === 0)
+  if (!argument) return undefined
+  const types = new Set([argument.type])
+  let needsCoercion = false
+  for (const type of types) {
+    const shape = context.table.get(type)?.shape
+    if (shape?.kind === 'union') {
+      for (const arm of shape.members) types.add(arm)
+    } else if (
+      (shape?.kind !== 'primitive' && shape?.kind !== 'literal') ||
+      !['undefined', 'null', 'string', 'number', 'boolean', 'bigint'].includes(shape.primitive)
+    )
+      return undefined
+    else if (shape.primitive !== 'string') needsCoercion = true
+  }
+  return needsCoercion && context.nativeStringArgumentAt?.(call) === true ? 0 : undefined
+}
+
+const checkedNativeHostArgumentsOf = (
+  context: ProducerContext,
+  node: ts.CallExpression,
+  operands: readonly SemanticOperand[]
+): CheckedNativeArguments | null => {
+  if (ts.isCallChain(node) || node.arguments.some(ts.isSpreadElement)) return null
+  const callee = unwrapErased(node.expression)
+  if (!ts.isIdentifier(callee)) return null
+  const host = context.checkedNativeHostArgumentsAt?.(callee)
+  if (!host) return null
+  const carriers: CheckedNativeArguments['carriers'][number][] = []
+  for (const [ordinal, native] of host.carriers) {
+    const argument = operands.find((operand) => operand.role === 'argument' && operand.ordinal === ordinal)
+    if (!argument) continue
+    const validator = host.validators?.get(ordinal)
+    const actual = context.table.get(argument.type)?.shape
+    // Validate erased binding and property reads only. A producer result
+    // must independently establish that it can supply the native carrier.
+    const input = unwrapErased(node.arguments[ordinal]!)
+    const erasedRead = ts.isIdentifier(input) || ts.isPropertyAccessExpression(input) || ts.isElementAccessExpression(input)
+    if (validator && erasedRead && actual?.kind === 'primitive' && (actual.primitive === 'any' || actual.primitive === 'unknown')) {
+      carriers.push({ ordinal, native, validator })
+      continue
+    }
+    const pending = new Set([argument.type])
+    let hasNative = false
+    let incompatible = false
+    for (const type of pending) {
+      const shape = context.table.get(type)?.shape
+      if (shape?.kind === 'union') {
+        for (const arm of shape.members) pending.add(arm)
+      } else if (shape?.kind === 'declared' && context.hostProtocols.get(shape.declaration)?.native === native) {
+        hasNative = true
+      } else if (shape?.kind !== 'primitive' || (shape.primitive !== 'null' && shape.primitive !== 'undefined')) {
+        incompatible = true
+        break
+      }
+    }
+    if (hasNative && !incompatible) carriers.push({ ordinal, native })
+  }
+  return carriers.length ? { declaration: host.declaration, carriers } : null
 }
 
 /**
@@ -426,7 +497,8 @@ const buildSelectedSignature = (
   }
   // `host.readFile.bind(host)`: the mapper states the bound callable's
   // convention, receiver-less; the checker's own return type is the method's.
-  const nativeResult = context.types.boundCallResultAt(node) ?? context.types.constructResultAt(node)
+  const nativeResult =
+    context.types.closedRecordCallResultAt(node) ?? context.types.boundCallResultAt(node) ?? context.types.constructResultAt(node)
   if (nativeResult !== null) {
     return {
       declaration: declarationId,
@@ -486,6 +558,21 @@ const buildSelectedSignature = (
   const substituted = context.absentGlobals.substituteAbsentType(
     censusReturn ?? writerReturn ?? (siteReturnIsUsable ? siteReturn : returnType)
   )
+  const defaultReturn = censusReturnArms
+    ? context.table.intern({
+        kind: 'union',
+        members: censusReturnArms.map((arm) => context.types.typeOf(context.absentGlobals.substituteAbsentType(arm)))
+      })
+    : context.types.typeOf(substituted)
+  const inferredCollectionReturn = (() => {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return null
+    const symbolName = substituted.getSymbol()?.getName()
+    if (symbolName !== 'Map' && symbolName !== 'Set' && symbolName !== 'WeakMap' && symbolName !== 'WeakSet') return null
+    const calls = structuralCallSignatures(context.table, context.types.typeAt(node.expression))
+    if (calls?.length !== 1) return null
+    const shape = context.table.get(calls[0]!.result).shape
+    return shape.kind === 'declared' ? calls[0]!.result : null
+  })()
   return {
     declaration: declarationId,
     provenance,
@@ -496,13 +583,14 @@ const buildSelectedSignature = (
     // A synthesized union has no public ts.Type. Its declaration and call
     // result still share the return census's exact alternatives.
     returnType:
+      context.types.erasedArrayPatternCallResultAt(node)?.type ??
       context.types.indexedStorageResultAt(declaration) ??
-      (censusReturnArms
-        ? context.table.intern({
-            kind: 'union',
-            members: censusReturnArms.map((arm) => context.types.typeOf(context.absentGlobals.substituteAbsentType(arm)))
-          })
-        : context.types.typeOf(substituted))
+      context.types.inferredArrayCallResultAt(node) ??
+      context.types.freshCopyCallResultAt(node) ??
+      context.types.nativeStringCallResultAt(node) ??
+      context.types.typeofCallableChoiceCallResultAt(node) ??
+      inferredCollectionReturn ??
+      defaultReturn
   }
 }
 
@@ -644,9 +732,12 @@ const readOnlyArrayArgumentsOf = (
   const formalOf = argumentFormalOf(context)
   return operands.map((entry) => {
     const argument = entry.role === 'argument' ? args[entry.ordinal] : undefined
-    return argument !== undefined && readOnlyArrayArgumentAt(context.checker, argument, formalOf)
-      ? { ...entry, readOnlyArrayArgument: true as const }
-      : entry
+    if (!argument) return entry
+    const readonly = readOnlyArrayArgumentAt(context.checker, argument, formalOf)
+    const shape = context.table.reusable(entry.type) && !context.table.isOpen(entry.type) ? context.table.get(entry.type).shape : null
+    const guarded = shape?.kind === 'union' && context.hasArrayGuardAt?.(argument) === true
+    if (!readonly && !guarded) return entry
+    return { ...entry, ...(readonly && { readOnlyArrayArgument: true as const }), ...(guarded && { guardedArrayArgument: true as const }) }
   })
 }
 
@@ -713,11 +804,10 @@ const freshIntrinsicArrayResultFactOf = (
 }
 
 /**
- * `Array.from(...)` / `Array.of(...)`: the standard library's own static
- * factories, which answer an array they just created (ECMA-262 ArrayCreate on
- * the intrinsic `%Array%` receiver) and hold no reference to it. Only while
- * neither the `Array` binding nor the member was replaced
- * (`intrinsicStaticMemberIsIntact`). See `InvocationOperation.freshIntrinsicArrayFactory`.
+ * An intrinsic factory returns an array it just created and retains no
+ * reference to it. The source allocation proof carries the protocol for
+ * string splitting. The static Array branches authenticate the constructor
+ * and member here. See `InvocationOperation.freshIntrinsicArrayFactory`.
  */
 const freshIntrinsicArrayFactoryFactOf = (
   context: ProducerContext,
@@ -725,9 +815,10 @@ const freshIntrinsicArrayFactoryFactOf = (
 ): { freshIntrinsicArrayFactory?: true } => {
   if (!ts.isCallExpression(node) || ts.isOptionalChain(node)) return {}
   const callee = node.expression
-  if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.name) || !ts.isIdentifier(callee.expression)) return {}
-  if (callee.expression.text !== 'Array' || (callee.name.text !== 'from' && callee.name.text !== 'of')) return {}
-  if (!context.checker.isArrayType(context.checker.getTypeAtLocation(node))) return {}
+  if (!ts.isPropertyAccessExpression(callee) || !context.checker.isArrayType(context.checker.getTypeAtLocation(node))) return {}
+  if (context.sourceArrayAllocationIsUnshared?.(node)) return { freshIntrinsicArrayFactory: true }
+  if (!ts.isIdentifier(callee.expression) || callee.expression.text !== 'Array') return {}
+  if (callee.name.text !== 'from' && callee.name.text !== 'of') return {}
   const member = context.checker.getSymbolAtLocation(callee.name)
   const owner = context.checker.getSymbolAtLocation(callee.expression)
   const statics = (member?.declarations ?? []).every((declaration) => {
@@ -1309,11 +1400,28 @@ const objectFromEntriesResultOverride = (
 const objectAssignTargetOverride = (
   context: ProducerContext,
   node: ts.CallExpression,
-  _calleeUnwrapped: ts.Node
+  intrinsicMutation: InvocationOperation['intrinsicMutation'] | null
 ): StructuralTypeId | null => {
-  const targetType = objectAssignTargetType(context.checker, node)
-  return targetType === null ? null : context.types.typeOf(targetType)
+  const targetType = objectAssignTargetType(
+    context.checker,
+    node,
+    intrinsicMutation === 'object-assign' ? context.capturedStaticMemberAt : undefined
+  )
+  if (targetType === null) return null
+  const target = node.arguments[0]
+  if (
+    target &&
+    ts.isObjectLiteralExpression(target) &&
+    target.properties.length === 0 &&
+    node.arguments.slice(1).some((arg) => (context.checker.getTypeAtLocation(arg).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+  ) {
+    return context.types.typeAt(target)
+  }
+  return context.types.typeOf(targetType)
 }
+
+export const objectAssignResultOverride = (context: ProducerContext, node: ts.CallExpression): StructuralTypeId | null =>
+  objectAssignTargetOverride(context, node, intrinsicMutationOf(context, node, unwrapErased(node.expression)))
 
 /**
  * The seven ambient error constructors, by the name a program spells them.
@@ -1530,14 +1638,22 @@ const intrinsicMutationOf = (
   node: ts.CallExpression | ts.NewExpression,
   calleeUnwrapped: ts.Node
 ): InvocationOperation['intrinsicMutation'] | null => {
-  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(calleeUnwrapped)) return null
-  const member = calleeUnwrapped.name.text
-  const owner = calleeUnwrapped.expression
+  if (!ts.isCallExpression(node)) return null
+  const direct = ts.isPropertyAccessExpression(calleeUnwrapped)
+  const captured = direct || ts.isIdentifier(calleeUnwrapped) ? context.capturedStaticMemberAt?.(calleeUnwrapped) : null
+  const read = captured ?? (direct ? calleeUnwrapped : null)
+  if (!read) return null
+  const member = read.name.text
+  const owner = read.expression
+  if (!direct && member !== 'assign') return null
+  if (member !== 'assign' && member !== 'defineProperty' && member !== 'defineProperties' && member !== 'set') return null
   if (
+    direct &&
+    !captured &&
     !intrinsicStaticMemberIsIntact(
       context,
       context.checker.getSymbolAtLocation(owner),
-      context.checker.getSymbolAtLocation(calleeUnwrapped.name),
+      context.checker.getSymbolAtLocation(read.name),
       owner
     )
   )
@@ -1796,7 +1912,10 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
         }
         const targetFile = outcome.file
         const target = regionId(context.identities.nodeIdOf(targetFile), 'module-body')
-        const nativeRecord = context.commonJsModuleRecords.requiredExportExpressionAt(node) !== null
+        const builtinModule = context.builtinModuleNameOf(argument.text)
+        const nativeRecord =
+          context.commonJsModuleRecords.requiredExportExpressionAt(node) !== null ||
+          (builtinModule === null && context.commonJsModuleRecords.originalExportSlotsAt(node) !== null)
         // A module record is the one deliberately dynamic host boundary
         // (`publish.ts`'s `commonJsBoundaryOf`), and its structural type has to
         // say so too: in checked JavaScript the checker types `require('./m')`
@@ -1817,7 +1936,7 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
           commonJsRequire: {
             owner,
             target,
-            builtinModule: context.builtinModuleNameOf(argument.text),
+            builtinModule,
             ...(nativeRecord ? { nativeRecord: true as const } : {})
           },
           operands: [],
@@ -2114,7 +2233,20 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     }
     const expansions = argumentList.operations
     const expansionEdges = argumentList.edges
-    operands.push(...readOnlyArrayArgumentsOf(context, node, args, argumentList.operands))
+    for (const argument of readOnlyArrayArgumentsOf(context, node, args, argumentList.operands)) {
+      const guarded =
+        argument.role === 'argument' &&
+        argument.ordinal === 0 &&
+        ts.isCallExpression(node) &&
+        !argument.asserted &&
+        !argument.jsdocAsserted &&
+        context.table.reusable(argument.type) &&
+        !context.table.isOpen(argument.type) &&
+        context.table.get(argument.type).shape.kind === 'union' &&
+        containsArrayOperandArm(context, argument.type) &&
+        context.nativeStringSnapshotExcludesArrayAt?.(node) === true
+      operands.push(guarded ? projectTextOperand(context, argument, { kind: 'non-array' }) : argument)
+    }
 
     // This call's own published result stays the checker's real, un-awaited
     // type -- an un-awaited async call yields a genuine `Promise<T>` value
@@ -2174,9 +2306,10 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       jsonParseAssertedType === null && objectCreateAnnotatedType === null && ts.isCallExpression(node)
         ? objectFromEntriesResultOverride(context, node, calleeUnwrapped)
         : null
+    const intrinsicMutation = intrinsicMutationOf(context, node, calleeUnwrapped)
     const objectAssignTargetType =
       objectCreateAnnotatedType === null && objectFromEntriesAnnotatedType === null && ts.isCallExpression(node)
-        ? objectAssignTargetOverride(context, node, calleeUnwrapped)
+        ? objectAssignTargetOverride(context, node, intrinsicMutation)
         : null
     // `Object.getOwnPropertyDescriptor(receiver, key)` -- the fifth override
     // of the same "checker publishes an ambient `any`-carrying signature"
@@ -2234,7 +2367,7 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     // the two types are the one `{ kind: 'symbol' }` carrier physically and
     // there is nothing for a consumer to choose between.
     else if (isUniqueSymbolFreshType(context.checker, node, signature)) resultDivergence = { kind: 'unique-symbol-fresh-type' }
-    else if (ts.isCallExpression(node) && jsonStringifyMayHaveNoJsonForm(context.checker, node))
+    else if (ts.isCallExpression(node) && context.types.jsonStringifyMayHaveNoJsonFormAt(node))
       resultDivergence = { kind: 'json-stringify-without-json-form' }
     // `Array.of.call(Pack, ...)` / `Array.prototype.map.call(arrayLike, fn)`:
     // no type is substituted here either -- `resultType` below already falls
@@ -2286,16 +2419,48 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     // the checker's disagrees. Only when the checker selected nothing, so the
     // two can never be published disagreeing; and only for a CALL, since a
     // `new` names construct signatures these are not.
-    const carriedReturnType =
-      selectedSignature === null && ts.isCallExpression(node)
-        ? (structuralCallSignatures(context.table, calleeType)?.[0]?.result ?? null)
-        : null
+    const carriedSignatures =
+      selectedSignature === null && ts.isCallExpression(node) ? structuralCallSignatures(context.table, calleeType) : null
+    const carriedReturnType = carriedSignatures && structuralCallCompletionResult(context.table, carriedSignatures)
     const censusedCandidate = selectedSignature !== null ? selectedSignature.returnType : carriedReturnType
     const censusedReturnType =
       censusedCandidate !== null && !shortCircuit && publishesNothing(checkerResultType) && !publishesNothing(censusedCandidate)
         ? censusedCandidate
         : null
+    const undefinedResult =
+      !shortCircuit && ts.isCallExpression(node) && context.voidCallReturnsUndefinedAt?.(node)
+        ? context.table.intern({ kind: 'primitive', primitive: 'undefined' })
+        : null
+    const nativeBacking = !shortCircuit && ts.isCallExpression(node) ? context.untypedNativeFactoryBackingTypeOf?.(node) : null
+    const nativeBackingResult = nativeBacking ? context.types.typeOf(nativeBacking) : null
+    const nativeStringResult = !shortCircuit && ts.isCallExpression(node) ? context.nativeStringPrototypeResultAt?.(node) : null
+    const nativeStringResultType = nativeStringResult ? context.types.typeOf(nativeStringResult) : null
+    const intrinsicPropertyCall = intrinsicPropertyCallOf(context, node, calleeUnwrapped)
+    const borrowedOwnKeyCall = intrinsicPropertyCall === 'own-keys' && ts.isCallExpression(node) && isTransformedOwnKeyCaptureCall(node)
+    const dynamicObjectPredicate =
+      !ownInvocation &&
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(calleeUnwrapped) &&
+      dynamicObjectPrototypeBooleanResults.has(calleeUnwrapped.name.text) &&
+      publishesNothing(calleeAwareTypeAt(context, calleeUnwrapped.expression))
+    const nativeOwnKeyResult =
+      (borrowedOwnKeyCall || dynamicObjectPredicate) &&
+      !shortCircuit &&
+      publishesNothing(checkerResultType) &&
+      (selectedSignature === null || publishesNothing(selectedSignature.returnType))
+        ? context.types.typeOf(context.checker.getBooleanType())
+        : null
+    // Both fused own-key entries return the native Boolean predicate result.
+    // An erased checker return contributes no competing result contract.
+    if (nativeOwnKeyResult !== null && selectedSignature !== null)
+      selectedSignature = { ...selectedSignature, returnType: nativeOwnKeyResult }
+    // The intrinsic allocates in the element carrier selected for all its
+    // indexed writers. Publish that allocation as the call's own ABI.
+    const sizedArray = ts.isCallExpression(node) ? (context.types.sizedArrayAllocationTypeAt?.(node) ?? null) : null
+    if (sizedArray !== null && selectedSignature !== null) selectedSignature = { ...selectedSignature, returnType: sizedArray }
     const resultType =
+      undefinedResult ??
+      sizedArray ??
       jsonParseAssertedType ??
       arrayConstructAssertedType ??
       errorConstructAssertedType ??
@@ -2308,7 +2473,12 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       collectionMemberInferredType ??
       bagInferredType ??
       arrayFromCopyType ??
+      context.types.closedRecordCallResultAt(node) ??
+      context.types.nativeStringCallResultAt(node) ??
       ownInvocation?.observedResult ??
+      nativeBackingResult ??
+      nativeStringResultType ??
+      nativeOwnKeyResult ??
       censusedReturnType ??
       checkerResultType
     // `a?.b()` is typed `T | undefined` by the checker, and both halves are
@@ -2348,16 +2518,20 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     // an ambient `JSON.parse` receiver, neither of which can be an optional
     // chain. So at most one of the three reasons is ever recorded for one call.
     if (shortCircuit) resultDivergence = { kind: 'optional-call-short-circuit' }
+    if (undefinedResult !== null) resultDivergence = { kind: 'source-call-undefined-result' }
+    else if (nativeBackingResult !== null) resultDivergence = { kind: 'native-factory-backing-result' }
     if (selectedSignature) {
       if (ownInvocation)
         validateInvocationResult({ ...selectedSignature, returnType: ownInvocation.observedResult }, resultType, { kind: 'none' })
       validateInvocationResult(selectedSignature, resultType, resultDivergence)
     }
 
-    const intrinsicMutation = intrinsicMutationOf(context, node, calleeUnwrapped)
     const nativeOwnAssignment =
       intrinsicMutation === 'object-assign' && ts.isCallExpression(node) ? nativeOwnAssignmentOf(context, node, operands) : null
-    const intrinsicPropertyCall = intrinsicPropertyCallOf(context, node, calleeUnwrapped)
+    const stockArrayPushApply =
+      ts.isCallExpression(node) && stockArrayPushApplySyntax(node) !== null && context.stockArrayPushApplyAt?.(node) === true
+    const stockArrayPush =
+      ts.isCallExpression(node) && stockArrayEffectMemberOf(node)?.name.text === 'push' && context.stockArrayPushAt?.(node) === true
     const descriptorProtocol =
       intrinsicMutation === 'object-define-property' && ts.isCallExpression(node) ? context.descriptorOwnProtocolAt?.(node) : null
     const descriptorArgument = operands.find((value) => value.role === 'argument' && value.ordinal === 2)
@@ -2371,15 +2545,44 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
         ? { descriptor: descriptorArgument.source.result, ownNames: descriptorProtocol.ownNames, prototype: descriptorProtocol.prototype }
         : null
     const reflectedKey = operands.find((value) => value.role === 'argument' && value.ordinal === 1)
+    const reflectedArgumentList =
+      intrinsicPropertyCall === 'construct' && (args.length === 2 || args.length === 3) ? unwrapErased(args[1]!) : null
+    const intrinsicConstructList =
+      reflectedArgumentList !== null &&
+      ts.isCallExpression(node) &&
+      !ts.isOptionalChain(node) &&
+      !args.some(ts.isSpreadElement) &&
+      ts.isArrayLiteralExpression(reflectedArgumentList) &&
+      reflectedArgumentList.elements.every((element) => !ts.isSpreadElement(element) && !ts.isOmittedExpression(element))
+        ? ts.isExpressionStatement(outermostErasureOf(node).parent)
+          ? 'discarded'
+          : 'observed'
+        : undefined
     const descriptorKeys =
       intrinsicPropertyCall === 'getOwnPropertyDescriptor' && ts.isCallExpression(node) && node.arguments[1] !== undefined
         ? context.computedKeyTextsOf?.(node.arguments[1])
         : null
+    const discardedConstruct =
+      intrinsicConstructList === 'discarded' &&
+      ts.isCallExpression(node) &&
+      args.length === 3 &&
+      reflectedArgumentList !== null &&
+      ts.isArrayLiteralExpression(reflectedArgumentList) &&
+      reflectedArgumentList.elements.length === 0
+        ? context.discardedOrdinaryReflectConstructAt?.(node)
+        : null
+    const constructTarget = operands.find((operand) => operand.role === 'argument' && operand.ordinal === 0)?.source
+    const constructNewTarget = operands.find((operand) => operand.role === 'argument' && operand.ordinal === 2)?.source
     const callableBuiltinDataWrite =
       intrinsicPropertyCall === 'set' && reflectedKey?.source.kind === 'constant' && reflectedKey.source.literal === 'string'
         ? ordinaryCallableBuiltinDataWriteOf(reflectedKey.source.text, node, context)
         : null
+    const checkedNativeArguments = ts.isCallExpression(node) ? checkedNativeHostArgumentsOf(context, node, operands) : null
+    const nativeStringArgument = ts.isCallExpression(node) ? nativeStringArgumentOf(context, node, operands) : undefined
+    const finiteAppliedBindReceiver = ts.isCallExpression(node) ? context.types.finiteAppliedBindReceiverAt(node) : null
     const operation: InvocationOperation = {
+      ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
+      ...(nativeStringArgument === undefined ? {} : { nativeStringArgument }),
       ...(reflectedKey?.source.kind === 'result' && descriptorKeys?.length
         ? { intrinsicDescriptorKeys: { key: reflectedKey.source.result, names: descriptorKeys } }
         : {}),
@@ -2408,14 +2611,24 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       internalMethod: ts.isNewExpression(node) ? 'construct' : 'call',
       optionalChain: isOptionalChain,
       selectedSignature,
+      ...(finiteAppliedBindReceiver === null ? {} : { finiteAppliedBindReceiver }),
       resultDivergence,
       target: buildTarget(context, node, signature),
       ...(builtinModuleLookup?.kind === 'lookup' ? { builtinModuleLookup: builtinModuleLookup.value } : {}),
       ...(intrinsicMutation ? { intrinsicMutation } : {}),
       ...(nativeOwnAssignment === null ? {} : { nativeOwnAssignment }),
       ...(freshOrdinaryObjectOf(context, node) ? { freshOrdinaryObject: true as const } : {}),
-      ...intrinsicObjectReturnIdentityOf(context, node, calleeUnwrapped),
+      ...intrinsicObjectReturnIdentityOf(
+        context,
+        node,
+        intrinsicMutation === 'object-assign' && ts.isIdentifier(calleeUnwrapped)
+          ? (context.capturedStaticMemberAt?.(calleeUnwrapped) ?? calleeUnwrapped)
+          : calleeUnwrapped
+      ),
       ...(intrinsicPropertyCall === 'own-keys' ? { intrinsicOwnKeys: true as const } : {}),
+      ...(stockArrayPushApply ? { stockArrayPushApply: true as const } : {}),
+      ...(stockArrayPush ? { stockArrayPush: true as const } : {}),
+      ...(borrowedOwnKeyCall ? { borrowedOwnKeyCall: true as const } : {}),
       ...(intrinsicPropertyCall === 'define-property' ? { intrinsicDataDefinition: true as const } : {}),
       ...(descriptorOwnProtocol === null ? {} : { descriptorOwnProtocol }),
       ...(intrinsicPropertyCall === 'carrier-predicate' ? { intrinsicCarrierPredicate: true as const } : {}),
@@ -2439,9 +2652,20 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       intrinsicPropertyCall === 'getOwnPropertyDescriptor'
         ? { intrinsicReflection: intrinsicPropertyCall }
         : {}),
+      ...(intrinsicConstructList === undefined ? {} : { intrinsicConstructList }),
+      ...(discardedConstruct && constructTarget?.kind === 'result' && constructNewTarget?.kind === 'result'
+        ? {
+            discardedOrdinaryReflectConstruct: {
+              targetSource: constructTarget.result,
+              target: context.identities.functionIdOf(discardedConstruct.target),
+              newTargetSource: constructNewTarget.result,
+              newTarget: context.identities.functionIdOf(discardedConstruct.newTarget)
+            }
+          }
+        : {}),
       operands,
       conversionRoles: [
-        ...argumentConversionRolesOf(selectedSignature, operands),
+        ...argumentConversionRolesOf(selectedSignature, operands, checkedNativeArguments, nativeStringArgument),
         ...exactArmArgumentRolesOf(context, node, resolvedSignature, implementationSignature, operands)
       ],
       // Two results, and they are different values. `value` is what the call

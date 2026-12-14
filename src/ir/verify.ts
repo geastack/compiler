@@ -53,6 +53,11 @@ const terminatorGuard = (body: IrBody): readonly IrViolation[] => {
     if (!block.terminator || !known.has(block.terminator.kind)) {
       violations.push(violation('block-missing-terminator', null, blockId, `block ${blockId} has no valid terminator`))
     }
+    if (
+      block.terminator?.kind === 'unreachable' &&
+      (body.abi === null || body.blockOrder.length !== 1 || blockId !== body.entry || block.operations.length !== 0)
+    )
+      violations.push(violation('unentered-body-shape', null, blockId, 'a source-unentered thunk must contain only its entry trap'))
     block.operations.forEach((operation, index) => {
       // `operations` is typed to exclude terminator kinds, so this can only fire against a body that
       // reached here through an unsafe cast rather than `createIrBodyBuilder` -- exactly the case this
@@ -99,6 +104,7 @@ const jumpTargetGuard = (body: IrBody): readonly IrViolation[] => {
         break
       case 'return':
       case 'throw':
+      case 'unreachable':
         break
     }
     for (const operation of block.operations) {

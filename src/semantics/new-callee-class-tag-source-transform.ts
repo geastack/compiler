@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import type { SourceTransform } from './source-transform-protocol.js'
 
 /**
  * A plain JavaScript function the program constructs with `new`, tagged
@@ -83,9 +84,102 @@ const constructibleFunctionsIn = (file: ts.SourceFile): ReadonlyMap<string, ts.F
   return found
 }
 
-const candidatesIn = (file: ts.SourceFile): readonly Candidate[] => {
+/** Marks checker-only construction demand introduced by reflection. */
+export const reflectedConstructorDemandTag = 'geaReflectedConstructorDemand'
+export const hasReflectedConstructorDemand = (node: ts.Node): boolean =>
+  ts.getJSDocTags(node).some((tag) => tag.tagName.text === reflectedConstructorDemandTag)
+
+const reflectedTargetsIn = (
+  file: ts.SourceFile,
+  functions: ReadonlyMap<string, ts.FunctionDeclaration | ts.FunctionExpression>
+): ReadonlySet<string> => {
+  const uses = new Map<string, ts.Identifier[]>()
+  const declarations = new Map<string, ts.Node[]>()
+  let dynamicLookup = false
+  const visit = (node: ts.Node): void => {
+    if (ts.isWithStatement(node) || (ts.isIdentifier(node) && (node.text === 'eval' || node.text === 'Function'))) dynamicLookup = true
+    if (
+      ts.isIdentifier(node) &&
+      'name' in node.parent &&
+      node.parent.name === node &&
+      !ts.isPropertyAccessExpression(node.parent) &&
+      !ts.isPropertyAssignment(node.parent)
+    ) {
+      let bindings = declarations.get(node.text)
+      if (!bindings) declarations.set(node.text, (bindings = []))
+      bindings.push(node.parent)
+    }
+    if (
+      ts.isCallExpression(node) &&
+      !ts.isCallChain(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      !ts.isPropertyAccessChain(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'Reflect' &&
+      node.expression.name.text === 'construct' &&
+      (node.arguments.length === 2 || node.arguments.length === 3) &&
+      node.arguments.every((argument) => !ts.isSpreadElement(argument))
+    ) {
+      const [target, args] = node.arguments
+      if (
+        target &&
+        ts.isIdentifier(target) &&
+        args &&
+        ts.isArrayLiteralExpression(args) &&
+        args.elements.every((element) => !ts.isOmittedExpression(element) && !ts.isSpreadElement(element))
+      ) {
+        let sites = uses.get(target.text)
+        if (!sites) uses.set(target.text, (sites = []))
+        sites.push(target)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  if (dynamicLookup || declarations.has('Reflect')) return new Set()
+  const reflects = new Set<string>()
+  for (const [name, sites] of uses) {
+    const fn = functions.get(name)
+    const binding = fn && ts.isFunctionExpression(fn) ? fn.parent : fn
+    const entries = declarations.get(name)
+    if (
+      !fn ||
+      !binding ||
+      entries?.length !== 1 ||
+      entries[0] !== binding ||
+      fn.asteriskToken ||
+      (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async) !== 0
+    )
+      continue
+    const scope = ts.isVariableDeclaration(binding) ? binding.parent.parent.parent : binding.parent
+    if (
+      (!ts.isSourceFile(scope) && !ts.isBlock(scope)) ||
+      !sites.some((site) => scope.pos <= site.pos && site.end <= scope.end && (ts.isFunctionDeclaration(fn) || fn.end <= site.pos))
+    )
+      continue
+    const conventionalConstructor = (node: ts.Node): boolean =>
+      ts.isFunctionLike(node)
+        ? false
+        : (ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isPropertyAccessExpression(node.left) &&
+            node.left.expression.kind === ts.SyntaxKind.ThisKeyword) ||
+          ts.forEachChild(node, conventionalConstructor) === true
+    const explicitResult = (node: ts.Node): boolean =>
+      ts.isFunctionLike(node)
+        ? false
+        : (ts.isReturnStatement(node) && node.expression !== undefined) || ts.forEachChild(node, explicitResult) === true
+    if (!fn.body || ts.forEachChild(fn.body, explicitResult) === true || ts.forEachChild(fn.body, conventionalConstructor) === true)
+      continue
+    reflects.add(name)
+  }
+  return reflects
+}
+
+const candidatesIn = (file: ts.SourceFile): { candidates: readonly Candidate[]; needsReflect: boolean } => {
   const functions = constructibleFunctionsIn(file)
-  if (functions.size === 0) return []
+  if (functions.size === 0) return { candidates: [], needsReflect: false }
+  const reflected = file.text.includes('Reflect') ? reflectedTargetsIn(file, functions) : new Set<string>()
   const constructed = new Set<string>()
   const called = new Set<string>()
   const visit = (node: ts.Node): void => {
@@ -95,27 +189,31 @@ const candidatesIn = (file: ts.SourceFile): readonly Candidate[] => {
   }
   visit(file)
   const found: Candidate[] = []
+  let needsReflect = false
   for (const [name, fn] of functions) {
-    if (!constructed.has(name) || called.has(name)) continue
+    if ((!constructed.has(name) && !reflected.has(name)) || called.has(name)) continue
     if (!fn.body || returnsAValue(fn.body) || alreadyTagged(fn)) continue
     // Into an existing JSDoc block, never beside it: a second block placed
     // between a `@param` block and its function detached the first one's
     // parameter types (the checker read the parameters as implicit `any`).
     const docs = ts.getJSDocCommentsAndTags(fn).filter(ts.isJSDoc)
     const last = docs[docs.length - 1]
-    found.push(last ? { at: last.end - 2, text: ' @class ' } : { at: fn.getStart(file), text: '/** @class */ ' })
+    const reflectedOnly = !constructed.has(name)
+    needsReflect ||= reflectedOnly
+    const tag = reflectedOnly ? `@class @${reflectedConstructorDemandTag}` : '@class'
+    found.push(last ? { at: last.end - 2, text: ` ${tag} ` } : { at: fn.getStart(file), text: `/** ${tag} */ ` })
   }
-  return found.sort((a, b) => a.at - b.at)
+  return { candidates: found.sort((a, b) => a.at - b.at), needsReflect }
 }
 
-export const newCalleeClassTagSourceTransform = (input: { readonly fileName: string; readonly text: string }): string | null => {
-  if (!isJavaScriptFile(input.fileName) || !input.text.includes('new ')) return null
+export const newCalleeClassTagSourceTransform: SourceTransform = (input) => {
+  if (!isJavaScriptFile(input.fileName) || (!input.text.includes('new ') && !input.text.includes('Reflect'))) return null
   const file = ts.createSourceFile(input.fileName, input.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
-  const candidates = candidatesIn(file)
+  const { candidates, needsReflect } = candidatesIn(file)
   if (candidates.length === 0) return null
   let rewritten = input.text
   for (const candidate of [...candidates].reverse()) {
     rewritten = `${rewritten.slice(0, candidate.at)}${candidate.text}${rewritten.slice(candidate.at)}`
   }
-  return rewritten
+  return needsReflect ? { protocolVersion: 1, text: rewritten, protocols: [{ intrinsic: 'Reflect', member: 'construct' }] } : rewritten
 }

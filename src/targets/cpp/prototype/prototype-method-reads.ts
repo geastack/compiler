@@ -60,6 +60,13 @@ export const prototypeMethodReadsOf = (ctx: EmitContext, body: IrBody): Readonly
       if (operation.kind !== 'get') continue
       if (ctx.hostMemberReads.has(operation.result.id)) continue
       const receiver = presentView(operation.receiver)
+      if (ctx.staticKeyTexts.get(operation.key.value) === 'apply') {
+        const prior = reads.get(operation.receiver.value)
+        if (prior?.receiverKind === 'array-object' && prior.member === 'push') {
+          reads.set(operation.result.id, { ...prior, member: 'push.apply' })
+          continue
+        }
+      }
       const claim = claimOf(ctx, receiver, operation) ?? mixedUnionClaimOf(ctx, receiver, operation)
       if (claim !== null) reads.set(operation.result.id, claim)
     }

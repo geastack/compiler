@@ -36,6 +36,25 @@ const sum = (...values: Representation[]): Representation => ({
   }))
 })
 
+test('subset selection preserves null in a shared record handle and still rejects other tags', () => {
+  const record: Representation = { kind: 'record', shapeId: 'item', ownership: 'shared-refcount', fields: [], accessors: [] }
+  const payload = sum({ kind: 'scalar', domain: 'boolean' }, record)
+  for (const absence of ['null', 'undefined'] as const) {
+    const source: Representation = { kind: 'optional', payload, absence }
+    const recipe = nativeSubsetSelectionRecipeOf(source, record)
+    assert.ok(recipe?.step.kind === 'optional')
+    assert.deepEqual(recipe.step.absent, absence === 'null' ? { kind: 'null' } : null)
+    assert.deepEqual(recipe.step.present, { kind: 'dispatch', arms: [null, { kind: 'identity' }] })
+    const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    const { capability } = conversions.nodeFor(source, record)
+    assert.ok(capability.kind === 'atom')
+    assert.deepEqual(capability.materializer.nativeSelection, recipe)
+    const body: string = nativeSelectionBody(recipe, source, record) ?? ''
+    assert.match(body, /refusePayloadMismatch/)
+    assert.equal(body.includes('return GeaSelectionTarget{};'), absence === 'null')
+  }
+})
+
 test('an open Document conversion retains both native record and dictionary alternatives', () => {
   const document: Representation = {
     kind: 'dictionary',

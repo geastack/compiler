@@ -1,3 +1,4 @@
+import { discardedReflectDispatchMatches, nativeExplicitNewTargetSupported } from '../../ir/construct-entry.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { operationNativeCallReceiverText } from './emit-native-method.js'
 import { genericNativeLogicalReceiverOf, hostConstructFrameOf, receivableArguments } from '../../ir/call-entry.js'
@@ -79,7 +80,7 @@ import { hostCallText, nativeHandleInvocationText } from './host/emit-host-invok
 import { nativeReflectCallText } from './host/emit-host-reflect.js'
 import { jsonStringifyFillLines } from './emit-json.js'
 import { withheldCellOf } from './deferral-safety.js'
-import { nativeBaseMethodCallText, prototypeMethodCallText } from './prototype/emit-prototype-invoke.js'
+import { exactBorrowedArrayReceiverOf, nativeBaseMethodCallText, prototypeMethodCallText } from './prototype/emit-prototype-invoke.js'
 import { mutatingArrayMembers } from './prototype/emit-prototype-array.js'
 import { regexpRoleOf, regExpConstructionFromObject } from './prototype/emit-prototype-regexp.js'
 import { cppConstructPatternEntry, cppRegExpNativeTypes } from './regexp-types.js'
@@ -209,7 +210,7 @@ const guardedBindLines = (ctx: EmitContext, operation: BindCallableOperation, so
   const thisArgument = operation.thisArgument ?? operation.receiver
   const boxedArguments = [
     thisArgument === null ? 'gea::Value()' : boxedValueText(ctx, thisArgument, `${described} thisArg`),
-    ...operation.bound.map((value) => boxedValueText(ctx, value, `${described} argument`))
+    ...[...operation.bound, ...(operation.shadowArguments ?? [])].map((value) => boxedValueText(ctx, value, `${described} argument`))
   ]
   const dynamicCarrier: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
   let receiver: string
@@ -571,15 +572,29 @@ export const receiverArgumentText = (ctx: EmitContext, abi: CallableAbi, receive
  * direct call to a known symbol is a devirtualization to attach later, on top
  * of this, not instead of it.
  */
+const nullishInvocationText = (
+  ctx: EmitContext,
+  operation: CallOperation | ConstructOperation,
+  absence: 'undefined' | 'null' | 'void'
+): { readonly arguments: readonly string[]; readonly invocation: string } => {
+  // A single-use argument may still be deferred. Evaluate it before the
+  // callable check, without parameter conversions for a nonexistent frame.
+  const result = operation.result
+  const target = result && result.representation.kind !== 'void' ? cppTypeOf(result.representation) : 'void'
+  return {
+    arguments: operation.arguments.map((argument) => `(void)(${operandText(ctx, argument)});`),
+    invocation: `gea::host::throwNullishInvocation<${target}>("${absence === 'null' ? 'null' : 'undefined'}", "${operation.kind === 'construct' ? 'constructor' : 'function'}")`
+  }
+}
+
 const emitNullishInvocation = (ctx: EmitContext, lines: string[], operation: CallOperation | ConstructOperation): boolean => {
   const kind = operation.callee.representation.kind
   if (kind !== 'undefined' && kind !== 'null' && kind !== 'void') return false
-  // Argument expressions have already evaluated in the IR. There is no call
-  // frame or parameter conversion for a value with no [[Call]]/[[Construct]].
+  const { arguments: evaluate, invocation } = nullishInvocationText(ctx, operation, kind)
+  lines.push(...evaluate)
   const result = operation.result
   const target = result && result.representation.kind !== 'void' ? cppTypeOf(result.representation) : 'void'
-  const call = `gea::host::throwNullishInvocation<${target}>("${kind === 'null' ? 'null' : 'undefined'}", "${operation.kind === 'construct' ? 'constructor' : 'function'}")`
-  lines.push(result && target !== 'void' ? `${defineValue(ctx, result)} = ${call};` : `${call};`)
+  lines.push(result && target !== 'void' ? `${defineValue(ctx, result)} = ${invocation};` : `${invocation};`)
   if (result?.representation.kind === 'void') defineValueAlias(ctx, result, '(void)0')
   return true
 }
@@ -1212,6 +1227,16 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     else lines.push(`${expression};`)
     return
   }
+  if (
+    operation.result?.representation.kind === 'array-object' &&
+    operation.callee.representation.kind === 'native-handle' &&
+    operation.callee.representation.protocol === 'ArrayConstructor'
+  ) {
+    // Calling Array uses the same ArrayCreate and length validation as
+    // constructing it. Even an unused result does not suppress validation.
+    emitArrayConstruct(ctx, lines, { result: operation.result, arguments: operation.arguments }, operation.result.representation)
+    return
+  }
   if (operation.result !== null && ctx.unreadValues.has(operation.result.id)) {
     emitCall(ctx, lines, { ...operation, result: null })
     return
@@ -1306,8 +1331,10 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     // A call that CHANGED a reactive array's contents ticks its revision cell,
     // so a list rendered from it updates. `push`/`splice`/`sort` mutate;
     // `slice`/`concat`/`map` build a new array and owe nothing.
-    const mutated = ctx.reactiveOrigins.get(operation.callee.value)
-    const member = ctx.prototypeMethodReads.get(operation.callee.value)?.member
+    const read = ctx.prototypeMethodReads.get(operation.callee.value)
+    const borrowed = read && exactBorrowedArrayReceiverOf(read, operation)
+    const mutated = ctx.reactiveOrigins.get(borrowed?.value ?? operation.callee.value)
+    const member = read?.member
     const ticks = mutated !== undefined && member !== undefined && mutatingArrayMembers.has(member)
     const change = ticks ? listChangeOf(ctx, mutated, member, operation.arguments) : null
     if (change) lines.push(change.begin)
@@ -1399,6 +1426,11 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     const voidResult = operation.result?.representation.kind === 'void'
     const branches = callee.arms.map((arm, index) => {
       const selected = `gea_union_callee.get<${index}>()`
+      if (arm.value.kind === 'null' || arm.value.kind === 'undefined' || arm.value.kind === 'void') {
+        const { arguments: evaluate, invocation } = nullishInvocationText(ctx, operation, arm.value.kind)
+        const body = `${evaluate.join(' ')} return ${invocation};`
+        return index === callee.arms.length - 1 ? body : `if (gea_union_callee.is<${index}>()) { ${body} }`
+      }
       // A bare `Function` arm genuinely has no static frame. Keep that arm's
       // dynamic invocation local to the union branch while fixed native arms
       // retain their direct convention. Middleware selection is the
@@ -1426,11 +1458,11 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
         }
         return index === callee.arms.length - 1 ? body : `if (gea_union_callee.is<${index}>()) { ${body} }`
       }
-      const abi = callableObjectAbi(arm.value)
+      const abi = arm.value.kind === 'function-and-constructor' ? arm.value.call : callableObjectAbi(arm.value)
       if (!abi || abi.receiver !== null || abi.restFrom !== null) {
         throw createCppEmitBlockedError(
           'call-abi:tagged-union-call',
-          'a native callable union arm needs a fixed, receiver-free calling convention'
+          `native callable union arm ${index} carries "${representationKey(arm.value)}"; it needs a fixed, receiver-free calling convention`
         )
       }
       const args = receivableArguments(abi, operation.arguments).map((argument, position) => argumentText(ctx, abi, position, argument))
@@ -1624,6 +1656,12 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
         ? [{ text: receiverArgumentText(ctx, abi, operation.receiver), representation: abi.receiver ?? operation.receiver.representation }]
         : []),
       ...receivableArguments(abi, operation.arguments).map((argument, position) => {
+        const checked = operation.checkedNativeArguments?.carriers.find(({ ordinal }) => ordinal === position)
+        if (checked) {
+          const value = operandText(ctx, argument)
+          const text = checked.validator ? `${checked.validator}<${checked.native}>(${value})` : value
+          return { text, representation: argument.representation, required: true }
+        }
         if (hostFunction.arguments === 'dynamic')
           return {
             text: boxedValueText(ctx, argument, 'dynamic host argument'),
@@ -2036,10 +2074,13 @@ const hostPayloadIdentity = (source: Representation, target: Representation): bo
 
 // Generic in the argument record so a caller's richer `{ text, representation }` array
 // is read as itself rather than converted to this narrower element.
-const trailingOptionalCount = <A extends { readonly representation: Representation }>(args: readonly A[]): number => {
+const trailingOptionalCount = <A extends { readonly representation: Representation; readonly required?: boolean }>(
+  args: readonly A[]
+): number => {
   let count = 0
   for (let index = args.length - 1; index >= 0; index -= 1) {
-    if (args[index]?.representation.kind !== 'optional') break
+    const argument = args[index]
+    if (argument?.representation.kind !== 'optional' || argument.required) break
     count += 1
   }
   return count
@@ -2768,7 +2809,7 @@ const emitTypedArrayConstruct = (
 const emitArrayConstruct = (
   ctx: EmitContext,
   lines: string[],
-  operation: ConstructOperation,
+  operation: Pick<ConstructOperation, 'result' | 'arguments'>,
   result: Extract<Representation, { kind: 'array-object' }>
 ): void => {
   if (result.ownership !== 'shared-refcount') {
@@ -3275,6 +3316,27 @@ const emitTaggedUnionConstruct = (ctx: EmitContext, lines: string[], operation: 
   return true
 }
 
+/** A normal `new` through a possibly absent value still evaluates arguments before its TypeError. */
+const emitOptionalConstruct = (ctx: EmitContext, lines: string[], operation: ConstructOperation): boolean => {
+  const callee = operation.callee.representation
+  if (callee.kind !== 'optional') return false
+  const abi = constructConventionOf(callee.payload)
+  if (!abi || abi.receiver !== null || abi.restFrom !== null) return false
+  const argumentsText = receivableArguments(abi, operation.arguments).map((argument, position) =>
+    argumentText(ctx, abi, position, argument, 'optional construct')
+  )
+  const invoked = `(*gea_optional_constructor).construct(${paddedArguments(abi, argumentsText, 'optional construct').join(', ')})`
+  const target = operation.result.representation
+  const converted = convertedConstructInvocationText(ctx, abi.result, target, invoked)
+  if (!converted) return false
+  const { arguments: evaluate, invocation } = nullishInvocationText(ctx, operation, callee.absence)
+  const dispatch =
+    `[&]() -> ${cppTypeOf(target)} { const auto& gea_optional_constructor = ${operandText(ctx, operation.callee)}; ` +
+    `if (!gea_optional_constructor.has_value()) { ${evaluate.join(' ')} return ${invocation}; } return ${converted}; }()`
+  lines.push(`${defineValue(ctx, operation.result)} = ${dispatch};`)
+  return true
+}
+
 /** Invoke the call entry already selected by the IR's constructor-entry census. */
 const emitExplicitObjectReturnConstruct = (ctx: EmitContext, lines: string[], operation: ConstructOperation): boolean => {
   const entry = operation.entry
@@ -3305,7 +3367,26 @@ const emitExplicitObjectReturnConstruct = (ctx: EmitContext, lines: string[], op
  */
 export const emitConstruct = (ctx: EmitContext, lines: string[], operation: ConstructOperation): void => {
   const callee = operation.callee.representation
-  if (operation.newTarget.value !== operation.callee.value) {
+  const entry = operation.entry
+  if (entry?.kind === 'discarded-ordinary-reflect') {
+    if (
+      operation.arguments.length !== 0 ||
+      operation.result.representation.kind !== 'void' ||
+      !discardedReflectDispatchMatches(callee, operation.newTarget.representation, entry.abi)
+    )
+      throw createCppEmitBlockedError('call-abi:construct', 'discarded reflected construction has no matching native call entry')
+    // The alternate's own prototype is data, and the closure cannot observe
+    // the receiver that would have used it. Keep the evaluated alternate in
+    // this operation and enter the actual held function object.
+    lines.push(`(void)${operandText(ctx, operation.newTarget)};`)
+    lines.push(`(void)${operandText(ctx, operation.callee)}.call();`)
+    return
+  }
+  const explicitNewTarget = operation.newTarget.value !== operation.callee.value
+  if (
+    explicitNewTarget &&
+    !nativeExplicitNewTargetSupported(callee, operation.newTarget.representation, operation.reflectedNewTargetPrototype !== undefined)
+  ) {
     throw createCppEmitBlockedError(
       'call-abi:construct',
       'a construction whose new-target differs from its callee needs new-target transport, which is not installed'
@@ -3313,6 +3394,7 @@ export const emitConstruct = (ctx: EmitContext, lines: string[], operation: Cons
   }
   if (emitNullishInvocation(ctx, lines, operation)) return
   if (emitTaggedUnionConstruct(ctx, lines, operation)) return
+  if (emitOptionalConstruct(ctx, lines, operation)) return
   if (emitExplicitObjectReturnConstruct(ctx, lines, operation)) return
   // `new TextEncoder()` / `new TextDecoder(...)`, dispatched on the RESULT and
   // therefore ahead of every callee-shaped branch below: their class objects
@@ -3458,12 +3540,14 @@ export const emitConstruct = (ctx: EmitContext, lines: string[], operation: Cons
   // the inlining, which is worse than either (41.9ms to 44.5ms).
   const cell = ctx.bindingReadDeclarations.get(operation.callee.value)
   const repeated = cell === undefined ? undefined : ctx.repeatedConstructors.get(cell)
-  const invocation =
-    repeated === undefined
-      ? `${operandText(ctx, operation.callee)}.construct(${paddedArguments(abi, args, 'construct').join(', ')})`
+  const physicalArguments = paddedArguments(abi, args, 'construct')
+  const invocation = explicitNewTarget
+    ? `${operandText(ctx, operation.callee)}.constructWithNewTarget(${[operandText(ctx, operation.newTarget), ...physicalArguments].join(', ')})`
+    : repeated === undefined
+      ? `${operandText(ctx, operation.callee)}.construct(${physicalArguments.join(', ')})`
       : `${cppConstructName(repeated)}(${[
           `static_cast<gea::NativeClassMethodState*>(${operandText(ctx, operation.callee)}.environment)`,
-          ...paddedArguments(abi, args, 'construct')
+          ...physicalArguments
         ].join(', ')})`
   const name = defineValue(ctx, operation.result)
   lines.push(`${name} = ${invocation};`)

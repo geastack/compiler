@@ -1,6 +1,7 @@
 // The emitted-set gate, as one command.
 //
 //   npm run gate            compare both sets against the tracked baselines
+//   npm run gate -- --strict fail on any difference for an output-preserving refactor
 //   npm run gate -- --write rewrite the baselines from this build
 //   npm run gate -- --review also diff available baseline-matched old output
 //   npm run gate -- --only=corpus   the corpus half, for iterating (never a landing gate)
@@ -45,6 +46,7 @@
 // `drift.txt`, `printer-drift.txt` and `uncertified.txt` are reports, not
 // programs; they move when the set gains or loses a program.
 
+import { compareEmitted } from './compare-emitted.mjs'
 import { spawn } from 'node:child_process'
 import { availableParallelism, freemem } from 'node:os'
 import { enableCompileCache } from 'node:module'
@@ -57,6 +59,8 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(dirname(fileURLToPath(import.meta.url)))
 const write = process.argv.includes('--write')
+const strict = process.argv.includes('--strict')
+if (strict && write) throw new Error('--strict and --write are incompatible')
 const measurements = join(here, 'measurements')
 mkdirSync(measurements, { recursive: true })
 // The corpus compiles thousands of programs; a shared system TMPDIR is how
@@ -257,13 +261,14 @@ const rowsFor = async (set) => {
       reset: set.name === 'corpus'
     })
   }
+  const uncertified = readFileSync(join(directory, 'uncertified.txt'), 'utf8')
   rmSync(directory, { recursive: true, force: true })
-  return rows
+  return { rows, uncertified }
 }
 
-let failed = false
+let differences = false
 for (const set of sets) {
-  const rows = await rowsFor(set)
+  const { rows, uncertified } = await rowsFor(set)
   if (process.argv.includes('--rows')) process.stdout.write(`[gate rows] ${JSON.stringify({ set: set.name, rows })}\n`)
   if (write) {
     writeFileSync(set.baseline, `${rows.join('\n')}\n`)
@@ -280,26 +285,20 @@ for (const set of sets) {
       .map((line) => [line.slice(0, line.lastIndexOf(' ')), line.slice(line.lastIndexOf(' ') + 1)])
   )
   const after = new Map(rows.map((line) => [line.slice(0, line.lastIndexOf(' ')), line.slice(line.lastIndexOf(' ') + 1)]))
-  const moved = [...after].filter(([file, hash]) => before.has(file) && before.get(file) !== hash).map(([file]) => file)
-  const gained = [...after.keys()].filter((file) => !before.has(file))
-  const lost = [...before.keys()].filter((file) => !after.has(file))
-  if (moved.length === 0 && gained.length === 0 && lost.length === 0) {
+  const { moved, gained, lost, errors, changed, failed } = compareEmitted(before, after, uncertified, strict)
+  for (const error of errors) console.error(`${set.name}: emission failed: ${error}`)
+  if (failed) process.exitCode = 1
+  if (!changed) {
     process.stdout.write(`${set.name}: ${after.size} programs, byte-identical to the baseline\n`)
     continue
   }
-  failed = true
+  differences = true
   process.stdout.write(`${set.name}: ${moved.length} MOVED, ${gained.length} gained, ${lost.length} lost (of ${after.size})\n`)
   for (const file of moved) process.stdout.write(`  moved   ${file}\n`)
   for (const file of gained) process.stdout.write(`  gained  ${file}\n`)
   for (const file of lost) process.stdout.write(`  lost    ${file}\n`)
 }
 
-if (failed) {
-  process.stdout.write(
-    '\nThe emitted set moved. Say which of the two this is:\n' +
-      '  1. the change you are making -- name these programs in the commit and say why they move\n' +
-      '  2. a regression -- you have just found it, before the suite did\n' +
-      'Once (1) is established, re-take the baselines with `npm run gate -- --write` IN THE SAME COMMIT.\n'
-  )
-  process.exitCode = 1
+if (differences) {
+  console.log(strict ? 'Strict comparison failed. Review the differences above.' : 'Output differences reported for review.')
 }

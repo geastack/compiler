@@ -25,6 +25,7 @@ export type NativeLogicalReceiverProtocol =
         }
       >
     }
+  | { readonly kind: 'boxed-object'; readonly representation: Extract<Representation, { kind: 'native-handle' | 'promise' }> }
   | { readonly kind: 'optional'; readonly payload: NativeLogicalReceiverProtocol; readonly absence: 'null' | 'undefined' }
   | { readonly kind: 'union'; readonly arms: readonly NativeLogicalReceiverProtocol[] }
   | { readonly kind: 'unsupported'; readonly carrier: Representation['kind'] }
@@ -42,6 +43,7 @@ export const nativeLogicalReceiverProtocolOf = (representation: Representation):
       representation.kind === 'array-buffer' ||
       representation.kind === 'shared-array-buffer' ||
       representation.kind === 'array-object' ||
+      representation.kind === 'keyed-collection' ||
       (representation.kind === 'dictionary' && representation.key !== 'symbol')) &&
     representation.ownership === 'shared-refcount'
   )
@@ -81,6 +83,9 @@ export const nativeLogicalReceiverProtocolOf = (representation: Representation):
       return representation.construct.receiver === null && representation.construct.restFrom === null
         ? { kind: 'callable', representation }
         : { kind: 'unsupported', carrier: representation.kind }
+    case 'native-handle':
+    case 'promise':
+      return { kind: 'boxed-object', representation }
     case 'optional':
       return { kind: 'optional', payload: nativeLogicalReceiverProtocolOf(representation.payload), absence: representation.absence }
     case 'tagged-union':

@@ -36,12 +36,30 @@ export interface GeaMemberBinding {
    * literal string `"void"`: see `geaHostMemberVoidResults`, members.ts.
    */
   readonly returnType?: string
+  readonly resultDeclaration?: string
+  readonly resultArrayElementDeclaration?: string
+  readonly optionalResultAbsence?: 'null' | 'undefined'
+  readonly nullableNativeResult?: { readonly backing: string; readonly emit: string }
+  readonly checkedNativeArguments?: Readonly<Record<number, string>>
+  readonly nullableNativeArguments?: readonly number[]
+  readonly nativeArgumentBrandChecks?: readonly number[]
+  readonly stringArguments?: readonly number[]
+  /** Source-visible method is present only when this native receiver test holds. */
+  readonly receiverPresenceTest?: string
+  readonly perNativeReceiver?: true
+  readonly storeArgument?: 'nullable-dom-string'
+  /** The native Set itself does not install or replace an own descriptor. */
+  readonly preservesOwnDescriptor?: true
+  readonly returnsAmbientEventSnapshot?: true
+  readonly doesNotPublishReceiver?: true
 }
 
 interface GeaHostShimSlice {
   readonly commonJsGlobals?: Readonly<Record<string, CommonJsWrapperDeclaration>>
   readonly nativeTypes: Readonly<Record<string, string>>
+  readonly hostInstanceTests?: Readonly<Record<string, string>>
   readonly nativeReferenceIdentities?: readonly string[]
+  readonly nativeNonNullableCarriers?: readonly string[]
   readonly nativeIterableProviders?: Readonly<Record<string, NativeIterableProvider>>
   readonly nativeViews?: Readonly<Record<string, Readonly<Record<string, string>>>>
   /**
@@ -55,7 +73,18 @@ interface GeaHostShimSlice {
   readonly nativeMemberMethods?: Readonly<Record<string, readonly GeaMemberBinding[]>>
   readonly nativeMemberPropertyGetters?: Readonly<Record<string, readonly GeaMemberBinding[]>>
   readonly nativeMemberPropertySetters?: Readonly<Record<string, readonly GeaMemberBinding[]>>
-  readonly nativeDocumentMethods?: Readonly<Record<string, { readonly emit?: string }>>
+  readonly nativeDocumentMethods?: Readonly<
+    Record<
+      string,
+      {
+        readonly emit?: string
+        readonly returnType?: string
+        readonly untypedResultDeclaration?: string
+        readonly ignoredTrailingArguments?: number
+        readonly stringArguments?: readonly number[]
+      }
+    >
+  >
   /** Intrinsic tags whose single-text-run form is a text node -- see `geaElementTextLeafTags`. */
   readonly elementTextLeafTags?: readonly string[]
   /**
@@ -980,7 +1009,8 @@ export const geaProtocolCarriers = (): ReadonlyMap<string, string> => {
 /**
  * The globals this host holds one instance of and reaches by name.
  *
- * `document` is derived, not written: the package ships `nativeDocumentMethods`
+ * A package exposing a value for `document` uses its native global-object
+ * bindings. The legacy receiverless form is derived from `nativeDocumentMethods`
  * -- a member table with no receiver list, every spelling going through
  * `gea::embedded::ui::Document::instance()` -- and a receiverless member table
  * for an object IS the statement that the object is reached by name. A package
@@ -991,10 +1021,25 @@ export const geaProtocolCarriers = (): ReadonlyMap<string, string> => {
  * type whose default constructor is private.
  */
 export const geaHostSingletons = (): ReadonlySet<string> => {
+  if (geaHasNativeDocumentValue()) return new Set()
   const methods = geaMemberTables()?.nativeDocumentMethods
   const stated = methods !== undefined && Object.keys(methods).length > 0
   return stated ? new Set<string>(['document']) : new Set<string>()
 }
+
+export const geaNativeGlobalValueCarrier = (name: string): string | undefined => {
+  const shims = geaShims()
+  return shims?.hostGlobalObjects?.[name] ? shims.hostGlobalObjectTypes?.[name] : undefined
+}
+
+export const geaNativeGlobalValueExpression = (name: string): string | undefined =>
+  geaNativeGlobalValueCarrier(name) ? geaShims()?.hostGlobalObjects?.[name] : undefined
+
+export const geaHostInstanceTests = (): ReadonlyMap<string, string> => flatTable(geaShims()?.hostInstanceTests)
+
+export const geaHasNativeGlobalValue = (name: string): boolean => Boolean(geaNativeGlobalValueCarrier(name))
+
+export const geaHasNativeDocumentValue = (): boolean => geaHasNativeGlobalValue('document')
 
 /**
  * What `<>...</>` builds on this host, read from the package rather than named
@@ -1047,6 +1092,16 @@ export const geaNativeReferenceIdentities = (): ReadonlySet<string> => {
   if (values === undefined) return new Set()
   if (!Array.isArray(values) || !values.every((value) => typeof value === 'string' && value.length > 0)) {
     throw new Error('gea nativeReferenceIdentities must be a string array')
+  }
+  return new Set(values)
+}
+
+/** Value carriers with no invalid state are declared by their owning native provider. */
+export const geaNativeNonNullableCarriers = (): ReadonlySet<string> => {
+  const values = geaShims()?.nativeNonNullableCarriers
+  if (values === undefined) return new Set()
+  if (!Array.isArray(values) || !values.every((value) => typeof value === 'string' && value.length > 0)) {
+    throw new Error('gea nativeNonNullableCarriers must be a string array')
   }
   return new Set(values)
 }

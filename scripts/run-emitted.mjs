@@ -120,8 +120,16 @@ writeFileSync(join(out, 'main_shim.cpp'), 'extern void __gea_top_level();\nint m
 // Checked BEFORE the link: a shape assertion is about what the compiler wrote,
 // and it should fail by name even when the program also fails to link or run.
 const emitted = units.map((unit) => readFileSync(unit, 'utf8')).join('\n')
+// Ambient declarations change the compiler's source file ordinals. A
+// fixture can pin the complete function while requiring every {{file}}
+// in its assertion to refer to the same emitted declaration file.
+const hasShape = (text) => {
+  if (!text.includes('{{file}}')) return emitted.includes(text)
+  const files = new Set(Array.from(emitted.matchAll(/_decl_(f[0-9]+)_/g), (match) => match[1]))
+  return [...files].some((file) => emitted.includes(text.replaceAll('{{file}}', file)))
+}
 const shapeProblems = [
-  ...emittedHas.filter((text) => !emitted.includes(text)).map((text) => `emitted C++ lacks ${JSON.stringify(text)}`),
+  ...emittedHas.filter((text) => !hasShape(text)).map((text) => `emitted C++ lacks ${JSON.stringify(text)}`),
   ...emittedLacks
     .filter((text) => emitted.includes(text))
     .map((text) => `emitted C++ contains ${JSON.stringify(text)} (${emitted.split(text).length - 1} time(s))`),

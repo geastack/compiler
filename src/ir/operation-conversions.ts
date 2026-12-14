@@ -32,7 +32,7 @@ import { hostPromiseConversionInputsOf } from './host-promise-conversions.js'
 import { nativePrototypeCallClaimsOf } from './native-prototype-calls.js'
 import { nativePrototypeConversionInputsOf } from './native-prototype-conversions.js'
 import { virtualDispatchFor } from '../projection/dispatch.js'
-import { hostTemplateConversionInputsOf } from './host-template-conversions.js'
+import { hostComputedCallbackGettersOf, hostTemplateConversionInputsOf, hostUnionGettersOf } from './host-template-conversions.js'
 import { nativeConstructorGetInputsOf } from './native-constructor-reads.js'
 import type { HostSpellings } from '../targets/cpp/host/host-members.js'
 import { propertyReadConversionInputsOf } from './property-read-conversions.js'
@@ -161,6 +161,7 @@ export const operationConversionInputsOf = (
       role === 'field-write'
     )
       return
+    if (operation.kind === 'set' && operation.nativeObjectDataSlot?.writesByKey !== undefined && role === 'dynamic-write') return
     if (representationKey(source) === representationKey(target)) return
     const key = `${role}:${representationKey(source)}->${representationKey(target)}`
     if (role === 'prototype-argument' && operation.kind === 'call' && definitionOf && abis) {
@@ -215,6 +216,11 @@ export const operationConversionInputsOf = (
   if (operation.kind === 'get') {
     for (const conversion of propertyReadConversionInputsOf(operation, keyText, deriver, classes, abis, virtualFrames, wellKnownSymbols))
       add(conversion.role, conversion.source, conversion.target)
+    if (hosts !== undefined && keyText !== null)
+      for (const getter of hostUnionGettersOf(hosts, operation, keyText)) add('field-read', getter.result, operation.result.representation)
+    if (hosts !== undefined && operation.nativeCallbackComputedKeys !== undefined)
+      for (const getter of hostComputedCallbackGettersOf(hosts, operation) ?? [])
+        add('field-read', getter.result, operation.result.representation)
     if (abis)
       for (const conversion of nativeConstructorGetInputsOf(operation, keyText, classes, abis))
         add(conversion.role, conversion.source, conversion.target)
@@ -442,6 +448,10 @@ export const operationConversionInputsOf = (
                 add('call-argument', arm.value, abi.receiver)
         }
         for (const [position, argument] of receivableArguments(abi, operation.arguments).entries()) {
+          // A checked host overload consumes the evaluated operand itself.
+          // Its provider check is certified against the source call, and
+          // never requests a conversion to the ambient signature's slot.
+          if (operation.checkedNativeArguments?.carriers.some(({ ordinal }) => ordinal === position)) continue
           const target = abi.restFrom !== null && position >= abi.restFrom ? null : abi.parameters[position]?.value
           if (target) add('call-argument', argument.representation, target)
         }
@@ -451,7 +461,7 @@ export const operationConversionInputsOf = (
   }
   if (operation.kind === 'construct') {
     const frames =
-      operation.entry?.kind === 'explicit-object-return'
+      operation.entry !== undefined
         ? [operation.entry.abi]
         : leavesOf(operation.callee.representation).flatMap((callee) => constructAbiOfCallee(callee) ?? [])
     for (const abi of frames) {
@@ -459,7 +469,7 @@ export const operationConversionInputsOf = (
         const target = abi.restFrom !== null && position >= abi.restFrom ? null : abi.parameters[position]?.value
         if (target) add('construct-argument', argument.representation, target)
       }
-      add('construct-result', abi.result, operation.result.representation)
+      if (operation.entry?.kind !== 'discarded-ordinary-reflect') add('construct-result', abi.result, operation.result.representation)
     }
     const target = operation.result.representation
     if (target.kind === 'keyed-collection' && (target.family === 'map' || target.family === 'set')) {
@@ -502,7 +512,8 @@ export const operationConversionInputsOf = (
     const receiver = operation.thisArgument ?? operation.receiver
     if (receiver) add('dynamic-write', receiver.representation, dynamic)
     add('dynamic-write', operation.source.representation, dynamic)
-    for (const argument of operation.bound) add('dynamic-write', argument.representation, dynamic)
+    for (const argument of [...operation.bound, ...(operation.shadowArguments ?? [])])
+      add('dynamic-write', argument.representation, dynamic)
     add('call-result', dynamic, operation.result.representation)
   }
   if (operation.kind === 'bind-callable') {

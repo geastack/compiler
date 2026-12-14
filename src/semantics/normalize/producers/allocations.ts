@@ -1,3 +1,4 @@
+import { hasReflectedConstructorDemand } from '../../new-callee-class-tag-source-transform.js'
 import ts from '#typescript'
 import { operationId, semanticResultId, type OperationId, type SemanticResultId, type StructuralTypeId } from '../../../identity/ids.js'
 import type { CensusCandidate } from '../census.js'
@@ -904,6 +905,7 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
             generatorFunction: 'asteriskToken' in node && node.asteriskToken !== undefined,
             ...(isAsyncCallableNode(node) ? { asyncFunction: true as const } : {}),
             ...(declaresExactArms(node) ? { exactArms: true } : {}),
+            ...(hasReflectedConstructorDemand(node) ? { reflectedConstructorDemand: true as const } : {}),
             ...(ownPrototypePropertyOf(node) === null ? {} : { ownPrototypeProperty: ownPrototypePropertyOf(node) === true })
           }
         : {}),

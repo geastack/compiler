@@ -122,6 +122,7 @@ const argumentsOf = (
 /** Discover from actual SSA aliases and dominating stores, never from public nil ABI or structural signature equality. */
 export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): ReadonlyMap<IrOperation, NativeCallableDataSlot> => {
   const { definitions, positions, writes, operations } = bodyOperationIndexOf(input.bodies)
+  const installations = new Map<OperationId, (SetOperation | CallOperation)[]>()
   const semanticWrites = new Map<DeclarationId, Extract<SemanticOperation, { family: 'binding' }>[]>()
   for (const operation of input.graph.operations.values()) {
     if (operation.family !== 'binding' || (operation.action !== 'initialize' && operation.action !== 'write')) continue
@@ -145,6 +146,14 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
       current = identity?.source.kind === 'result' ? identity.source.result : null
     }
     return aliases
+  }
+  for (const operation of operations) {
+    if (operation.kind !== 'set' && !(operation.kind === 'call' && operation.intrinsicReflection === 'set')) continue
+    const semantic = semanticOf(input.graph, operation.lineage)
+    if (semantic === null) continue
+    const candidates = installations.get(semantic.id) ?? []
+    candidates.push(operation)
+    installations.set(semantic.id, candidates)
   }
   const roots = new Map<IrValueId, IrValueId | null>()
   const identityOf = (producer: Extract<IrOperation, { kind: 'convert' }>): boolean => {
@@ -175,9 +184,9 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
     ) {
       const semantic = semanticOf(input.graph, producer.lineage)
       if (semantic?.family !== 'binding' || semantic.action !== 'read' || semantic.declaration !== producer.declaration) return null
-      const actual = writes.get(producer.declaration)
-      const write = actual?.length === 1 ? actual[0] : undefined
       const at = positions.get(producer)
+      const actual = writes.get(producer.declaration)?.filter((write) => positions.get(write)?.body === at?.body)
+      const write = actual?.length === 1 ? actual[0] : undefined
       const before = write === undefined ? undefined : positions.get(write)
       if (write && at && before && at.block === before.block && before.index < at.index) root = rootOf(write.value.value)
     } else if (producer?.kind === 'set' && ordinaryFunctionStoreResultMatches(producer, semanticOf(input.graph, producer.lineage)))
@@ -240,11 +249,13 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
     )
       continue
     const writer = storage.writers[0]!.writer
-    const installation = operations.find(
-      (candidate) =>
-        (candidate.kind === 'set' || candidate.kind === 'call') &&
-        semanticOf(input.graph, candidate.lineage)?.id === writer.mutation.operation.id
-    ) as SetOperation | CallOperation | undefined
+    // Specialized frames can share this source writer. The installation has
+    // to be the one performed on this allocation in this frame.
+    const position = positions.get(operation)!
+    const installation = installations.get(writer.mutation.operation.id)?.find((candidate) => {
+      const actual = argumentsOf(candidate)
+      return positions.get(candidate)?.block === position.block && actual !== null && rootOf(actual.receiver.value) === ownerAllocation
+    })
     if (!installation) continue
     const installed = argumentsOf(installation)
     const installedSemantic = semanticOf(input.graph, installation.lineage)
@@ -259,7 +270,6 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
     )
       continue
     if (installation.kind === 'set' && !ordinaryFunctionStoreResultMatches(installation, installedSemantic)) continue
-    const position = positions.get(operation)!
     const installedPosition = positions.get(installation)!
     const ownerPosition = positions.get(owner)!
     if (

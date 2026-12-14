@@ -1,13 +1,224 @@
 import type { CallableAbi, Representation } from '../representation/model.js'
 import { abiKey, representationKey } from '../representation/model.js'
 import type { ClassLayout } from '../projection/classes.js'
-import type { ConstructOperation, IrBody } from './model.js'
+import type { ConstructOperation, IrBody, IrOperation } from './model.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { nativeArgumentsMatch, type CallFrameMatch } from './call-entry.js'
+import type { FunctionId, IrValueId, SemanticResultId } from '../identity/ids.js'
+import { operationOfResult } from '../identity/ids.js'
+import { callableOriginsOf, callableOwnPrototypeOf } from '../semantics/callable-origins.js'
+import type { SemanticGraph } from '../semantics/model/graph.js'
+import { operandOf } from '../semantics/model/operands.js'
+import type { SemanticOperation } from '../semantics/model/operations.js'
+import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
+import { abiOfCallee } from '../projection/callee.js'
 
-// Not a type guard on purpose: narrowing `abi.result` by its `kind` would hand
-// the later `Representation` consumers a void-less sub-union of the carrier.
+export interface ReflectedNewTargetPrototype {
+  readonly source: SemanticResultId
+  readonly owner: FunctionId
+}
+
+export const discardedReflectReceiptOf = (graph: SemanticGraph, operation: SemanticOperation | null) => {
+  if (operation?.family !== 'invocation' || operation.intrinsicConstructList !== 'discarded') return null
+  const receipt = operation.discardedOrdinaryReflectConstruct
+  if (!receipt || receipt.target === receipt.newTarget) return null
+  const target = operandOf(operation, 'argument', 0)?.source
+  const args = operandOf(operation, 'argument', 1)?.source
+  const newTarget = operandOf(operation, 'argument', 2)?.source
+  if (
+    target?.kind !== 'result' ||
+    target.result !== receipt.targetSource ||
+    newTarget?.kind !== 'result' ||
+    newTarget.result !== receipt.newTargetSource ||
+    args?.kind !== 'result' ||
+    operandOf(operation, 'argument', 3)
+  )
+    return null
+  const list = graph.operations.get(operationOfResult(args.result))
+  if (
+    list?.family !== 'allocation' ||
+    list.allocated !== 'array-literal' ||
+    operandOf(list, 'element') ||
+    operandOf(list, 'spread') ||
+    callableOwnPrototypeOf(graph, receipt.target) !== true ||
+    callableOwnPrototypeOf(graph, receipt.newTarget) !== true
+  )
+    return null
+  return receipt
+}
+
+const ordinaryCallableCarrier = (value: Representation): boolean =>
+  value.kind === 'function' ||
+  value.kind === 'function-and-constructor' ||
+  (value.kind === 'function-value-dispatch' && value.recursive === undefined)
+
+/** Entry into the evaluated closure is valid only when construction's receiver
+ * is unobservable and the source frame has exactly the ordinary empty ABI. */
+export const discardedReflectDispatchMatches = (callee: Representation, newTarget: Representation, abi: CallableAbi): boolean => {
+  const held = abiOfCallee(callee)
+  return (
+    ordinaryCallableCarrier(callee) &&
+    ordinaryCallableCarrier(newTarget) &&
+    held !== null &&
+    abi.parameters.length === 0 &&
+    abi.receiver === null &&
+    abi.restFrom === null &&
+    abi.argumentsFrame === undefined &&
+    abiKey(held) === abiKey(abi)
+  )
+}
+
+export const discardedReflectConstructMatches = (
+  operation: ConstructOperation,
+  graph: SemanticGraph,
+  semantic: SemanticOperation | null,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  bodies: Iterable<IrBody>
+): boolean => {
+  const receipt = discardedReflectReceiptOf(graph, semantic)
+  const entry = operation.entry
+  const target = operation.target
+  if (
+    receipt === null ||
+    entry?.kind !== 'discarded-ordinary-reflect' ||
+    entry.functionId !== receipt.target ||
+    operation.newTarget.value === operation.callee.value ||
+    operation.hostFrame !== undefined ||
+    operation.reflectedNewTargetPrototype !== undefined ||
+    target.kind !== 'exact' ||
+    target.target.kind !== 'function' ||
+    !target.target.constructable ||
+    target.target.functionId !== entry.functionId ||
+    !discardedReflectDispatchMatches(operation.callee.representation, operation.newTarget.representation, entry.abi) ||
+    !constructMatchesAbi(operation, entry.abi)
+  )
+    return false
+  const actualTarget = definitionOf(operation.callee.value)?.lineage
+  const actualNewTarget = definitionOf(operation.newTarget.value)?.lineage
+  return (
+    actualTarget != null &&
+    actualNewTarget != null &&
+    nativeCallableSourceAliasesOf(graph, receipt.targetSource).has(actualTarget) &&
+    nativeCallableSourceAliasesOf(graph, receipt.newTargetSource).has(actualNewTarget) &&
+    [...bodies].some((body) => body.sourceOwner === entry.functionId && body.abi !== null && abiKey(body.abi) === abiKey(entry.abi))
+  )
+}
+
+export const reflectedNewTargetPrototypeOf = (
+  graph: SemanticGraph,
+  operation: SemanticOperation | null
+): ReflectedNewTargetPrototype | null => {
+  if (operation?.family !== 'invocation' || operation.intrinsicConstructList === undefined) return null
+  const operand = operandOf(operation, 'argument', 2)
+  if (operand?.source.kind !== 'result') return null
+  const source = operand.source.result
+  const owner = callableOriginsOf(graph).get(source)
+  return owner !== undefined && callableOwnPrototypeOf(graph, owner) === true ? { source, owner } : null
+}
+
+export const reflectedNewTargetPrototypeMatches = (
+  operation: ConstructOperation,
+  graph: SemanticGraph,
+  semantic: SemanticOperation | null,
+  definitionOf: (value: IrValueId) => IrOperation | null
+): boolean => {
+  const receipt = operation.reflectedNewTargetPrototype
+  const expected = reflectedNewTargetPrototypeOf(graph, semantic)
+  const actual = definitionOf(operation.newTarget.value)?.lineage
+  return (
+    receipt !== undefined &&
+    expected !== null &&
+    receipt.source === expected.source &&
+    receipt.owner === expected.owner &&
+    actual !== undefined &&
+    actual !== null &&
+    nativeCallableSourceAliasesOf(graph, expected.source).has(actual) &&
+    callableOriginsOf(graph).get(actual) === expected.owner
+  )
+}
+
+const reflectedConstructorEffects = new WeakMap<
+  SemanticGraph,
+  { readonly demands: ReadonlySet<FunctionId>; readonly prototypeDescriptors: ReadonlySet<FunctionId> }
+>()
+
+const reflectedConstructorEffectsOf = (graph: SemanticGraph) => {
+  const known = reflectedConstructorEffects.get(graph)
+  if (known !== undefined) return known
+  const demands = new Set<FunctionId>()
+  const prototypeDescriptors = new Set<FunctionId>()
+  for (const candidate of graph.operations.values()) {
+    if (candidate.family === 'allocation' && candidate.reflectedConstructorDemand && candidate.callable !== null) {
+      demands.add(candidate.callable)
+      continue
+    }
+    if (
+      candidate.family !== 'invocation' ||
+      (candidate.intrinsicMutation !== 'object-define-property' && candidate.intrinsicMutation !== 'object-define-properties')
+    )
+      continue
+    const target = operandOf(candidate, 'argument', 0)
+    if (target?.source.kind !== 'result') continue
+    for (const source of nativeCallableSourceAliasesOf(graph, target.source.result)) {
+      const id = graph.results.get(source)
+      const read = id === undefined ? undefined : graph.operations.get(id)
+      if (read?.family !== 'property' || read.internalMethod !== 'get') continue
+      const key = operandOf(read, 'key', 0)?.source
+      const callable = operandOf(read, 'receiver', 0)?.source
+      if (key?.kind !== 'constant' || key.text !== 'prototype' || callable?.kind !== 'result') continue
+      const owner = callableOriginsOf(graph).get(callable.result)
+      if (owner !== undefined) prototypeDescriptors.add(owner)
+    }
+  }
+  const effects = { demands, prototypeDescriptors }
+  reflectedConstructorEffects.set(graph, effects)
+  return effects
+}
+
+/** A receiver-sensitive reflected target cannot take a newly admitted
+ * newTarget until its constructor entry handles inherited descriptors.
+ */
+export const reflectedConstructorReceiverSupported = (
+  callee: Representation,
+  newTarget: Representation,
+  graph: SemanticGraph,
+  operation: SemanticOperation | null
+): boolean => {
+  if (operation?.family !== 'invocation' || operation.intrinsicConstructList === undefined) return true
+  const ignoresAllocatedReceiver = callee.kind === 'function-and-constructor' && callee.call.receiver === null
+  const safeNewRoute = ignoresAllocatedReceiver && operation.intrinsicConstructList === 'discarded'
+  if (newTarget.kind !== 'function-and-constructor') return safeNewRoute
+  const { demands, prototypeDescriptors } = reflectedConstructorEffectsOf(graph)
+  if (demands.size === 0 && prototypeDescriptors.size === 0) return true
+  const operand = operandOf(operation, 'argument', 2)
+  const owner = operand?.source.kind === 'result' ? callableOriginsOf(graph).get(operand.source.result) : undefined
+  if (owner !== undefined && prototypeDescriptors.has(owner) && !ignoresAllocatedReceiver) return false
+  if (demands.size === 0) return owner !== undefined || ignoresAllocatedReceiver
+  return owner !== undefined && !demands.has(owner) ? true : safeNewRoute
+}
+
 const returnsVoid = (abi: CallableAbi): boolean => abi.result.kind === 'void'
+
+/** A distinct NewTarget needs an ordinary instance that retains its prototype table. */
+export const nativeExplicitNewTargetSupported = (
+  callee: Representation,
+  newTarget: Representation,
+  prototypeOwnerProved = false
+): boolean => {
+  if (callee.kind !== 'function-and-constructor') return false
+  if (
+    newTarget.kind !== 'function-and-constructor' &&
+    !(prototypeOwnerProved && newTarget.kind === 'function-value-dispatch' && newTarget.recursive === undefined)
+  )
+    return false
+  const instance = callee.construct.result
+  return (
+    (instance.kind === 'record' ||
+      instance.kind === 'record-with-index' ||
+      (instance.kind === 'native-record-ref' && instance.native === null)) &&
+    instance.ownership === 'shared-refcount'
+  )
+}
 
 /** The allocation owns the receiver; explicit arguments and result use its construct ABI. */
 export const constructMatchesAbi = (
@@ -17,7 +228,9 @@ export const constructMatchesAbi = (
   match: CallFrameMatch = 'value-identity'
 ): boolean =>
   abi.receiver === null &&
-  representationKey(operation.result.representation) === representationKey(abi.result) &&
+  (operation.entry?.kind === 'discarded-ordinary-reflect'
+    ? operation.result.representation.kind === 'void' && operation.arguments.length === 0 && abiKey(operation.entry.abi) === abiKey(abi)
+    : representationKey(operation.result.representation) === representationKey(abi.result)) &&
   nativeArgumentsMatch(abi, operation.arguments, conversions, match)
 
 /** The class allocation supplies this receiver before entering the source constructor. */

@@ -1,17 +1,18 @@
 import ts from '#typescript'
 import type { ValueFlowIndex } from './model.js'
-import { unwrapErasedExpression } from '../producers/erasure.js'
+import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
 import { nodePathToken } from './node-path-token.js'
 import { arrayStoredValuesOf } from './array-element-continuation.js'
 import { collectionStoredValuesOf } from './collection-value-continuation.js'
 import { isVacuousOrigin, seededOriginSolver, type SeededOriginNode } from './seeded-origins.js'
-import { isStandardInterfaceType } from '../derived-expression-type.js'
+import { isStandardGlobalValue, isStandardInterfaceType } from '../derived-expression-type.js'
 import { objectLiteralEntryKeyOf, recordAllocationAliasesClosed } from './record-alias-closure.js'
 import { callableCompletionValuesOf, constructionYieldsCompletionOf } from './callable-completions.js'
 import { resolveFlowSymbolAlias } from './targets.js'
 import { originAuthorityIdentity, type OriginAuthority } from './origin-authority.js'
 import { enterHypothesisGuard, exitHypothesisGuard, noteHypothesis } from './proof-hypotheses.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from '../deferred-intrinsic-protocols.js'
+import { sourceObjectPrototypeAbsenceOf } from '../source-object-prototype-absence.js'
 
 export interface SourceRecordDataWritePlan {
   /** Every allocation whose descriptors and publications the caller must close. */
@@ -28,6 +29,55 @@ export type { SourceRecordOriginAuthority } from './origin-authority.js'
 /** A source callable a record slot can hold, independent of completion support. */
 export type RecordMethodTarget = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction
 export { callableCompletionValuesOf }
+
+/** Nominate a factory returning its input state or a fresh record. */
+export const returnedRecordBindingOf = (flow: ValueFlowIndex, owner: ts.FunctionDeclaration): ts.ParameterDeclaration | null => {
+  if ((owner.flags & ts.NodeFlags.JavaScriptFile) === 0 || !owner.body || owner.type || ts.getJSDocReturnType(owner)) return null
+  const tail = owner.body.statements.at(-1)
+  if (!tail || !ts.isReturnStatement(tail) || !tail.expression) return null
+  const returned = unwrapErasedExpression(tail.expression)
+  if (!ts.isIdentifier(returned)) return null
+  const binding = flow.targetOf(returned)?.declaration
+  if (
+    !binding ||
+    !ts.isParameter(binding) ||
+    binding.parent !== owner ||
+    binding.type ||
+    ts.getJSDocType(binding) ||
+    binding.initializer ||
+    binding.dotDotDotToken ||
+    ts.getJSDocParameterTags(binding).length
+  )
+    return null
+  const completions = callableCompletionValuesOf(flow, owner)
+  if (!completions?.length) return null
+  const rebinds = flow
+    .writesToDeclaration(binding)
+    .some(
+      (write) =>
+        write.slot === 'whole' &&
+        write.edge === 'identifier-assignment' &&
+        write.value !== null &&
+        ts.findAncestor(write.site, ts.isFunctionLike) === owner &&
+        ts.isObjectLiteralExpression(unwrapErasedExpression(write.value))
+    )
+  // The source live-range split may have made the fresh record a separate
+  // local. Read its initializer through binding identities, not its spelling.
+  const returnsFreshRecord = completions.some((value) => {
+    if (ts.isObjectLiteralExpression(value)) return true
+    const local = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : undefined
+    return (
+      !!local &&
+      ts.isVariableDeclaration(local) &&
+      !local.type &&
+      !ts.getJSDocType(local) &&
+      ts.findAncestor(local, ts.isFunctionLike) === owner &&
+      !!local.initializer &&
+      ts.isObjectLiteralExpression(unwrapErasedExpression(local.initializer))
+    )
+  })
+  return rebinds || returnsFreshRecord ? binding : null
+}
 
 // `GEA_INVOCATION_REFUSALS` names why `recordMethodCallTargetsOf` and the
 // write-plan it depends on returned null -- the same env var and message
@@ -63,6 +113,7 @@ const recordRefusal = (node: ts.Node, reason: () => string): null => {
 // run explains a refusal that crosses all three rather than stopping at
 // whichever one happened to be instrumented already.
 const watchedRecordOrigins = process.env['GEA_ORIGINS_DEBUG']
+const watchedEnumeration = process.env['GEA_DEBUG_ENUMERATION_ORIGIN']
 const refuseWritePlanOrigin = (node: ts.Node, reason: string): void => {
   if (watchedRecordOrigins === undefined) return
   const text = node.getText().slice(0, 60).replace(/\s+/g, ' ')
@@ -228,6 +279,50 @@ const activeSlotReads = new Set<ts.PropertyAccessExpression | ts.ElementAccessEx
  */
 const arrayRemovingReadNames = new Set(['pop', 'shift'])
 
+export const recordMemberMayHaveReceiver = (checker: ts.TypeChecker, flow: ValueFlowIndex, key: string): boolean => {
+  const roots = flow.recordLiteralsByKey.get(key)
+  if (!roots?.length) return false
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  return (
+    ledger?.guard(
+      () =>
+        roots.every((root) => {
+          const descriptor = outermostErasureOf(root)
+          const call = descriptor.parent
+          if (
+            !ts.isCallExpression(call) ||
+            ts.isCallChain(call) ||
+            call.arguments[2] !== descriptor ||
+            call.arguments.some(ts.isSpreadElement)
+          )
+            return false
+          const callee = unwrapErasedExpression(call.expression)
+          if (
+            !ts.isPropertyAccessExpression(callee) ||
+            ts.isPropertyAccessChain(callee) ||
+            callee.name.text !== 'defineProperty' ||
+            !isStandardGlobalValue(checker, callee.expression, 'Object') ||
+            !checker.getSymbolAtLocation(callee.name)?.declarations?.every((declaration) => declaration.getSourceFile().hasNoDefaultLib)
+          )
+            return false
+          const present = new Set<string>()
+          for (const entry of root.properties) {
+            if (!ts.isPropertyAssignment(entry) && !ts.isShorthandPropertyAssignment(entry)) return false
+            const name = objectLiteralEntryKeyOf(entry.name)
+            if (name === null || name === '__proto__') return false
+            present.add(name)
+          }
+          // Only these reads can expose a descriptor during ToPropertyDescriptor.
+          // The stock intrinsic never retains or returns the descriptor itself.
+          const missing = ['enumerable', 'configurable', 'value', 'writable', 'get', 'set'].filter((name) => !present.has(name))
+          const absence = sourceObjectPrototypeAbsenceOf(checker, missing, call)
+          return absence !== null && ledger.include([absence]) && ledger.requireMember('Object', 'defineProperty', call)
+        }),
+      Boolean
+    ) !== true
+  )
+}
+
 export const recordMethodCallTargetsOf = (
   flow: ValueFlowIndex,
   call: ts.CallExpression,
@@ -244,6 +339,9 @@ export const recordMethodCallTargetsOf = (
         })()
       : null
   if (key === null || key === '__proto__' || key === 'constructor') return recordRefusal(call, () => 'record:no-key')
+  // A target in this lane requires a single own data entry under the key in
+  // every allocation. A key absent from the literal inventory cannot qualify.
+  if (!recordMemberMayHaveReceiver(checker, flow, key)) return recordRefusal(call, () => `record:no-data-entry key=${key}`)
   if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee))
     return recordRefusal(call, () => 'record:callee-not-member')
   const receiver = callee.expression
@@ -400,24 +498,40 @@ const through = (dependencies: readonly ts.Node[]): SeededOriginNode<ts.Node> =>
  * for extra safety: nothing currently reuses one authority object across two
  * flows, but nothing has to promise it either.
  */
-const writePlansByFlow = new WeakMap<
+type RecordPlansByFlow = WeakMap<
   ValueFlowIndex,
   WeakMap<OriginAuthority, WeakMap<ts.Expression, Map<string, SourceRecordDataWritePlan | null>>>
->()
+>
+const writePlansByFlow: RecordPlansByFlow = new WeakMap()
+const forInPlansByFlow: RecordPlansByFlow = new WeakMap()
 
 export const sourceRecordDataWritePlanOf = (
   flow: ValueFlowIndex,
   receiver: ts.Expression,
   key: string,
   authority: OriginAuthority
+): SourceRecordDataWritePlan | null => sourceRecordDataPlanOf(flow, receiver, key, authority, false)
+
+/** A for-in over a closed nullish source emits no keys. No record-shaped
+ * receiver exists, so the empty answer is specific to enumeration. */
+export const sourceForInRecordOriginsOf = (
+  flow: ValueFlowIndex,
+  receiver: ts.Expression,
+  authority: OriginAuthority
+): SourceRecordDataWritePlan | null => sourceRecordDataPlanOf(flow, receiver, '', authority, true)
+
+const sourceRecordDataPlanOf = (
+  flow: ValueFlowIndex,
+  receiver: ts.Expression,
+  key: string,
+  authority: OriginAuthority,
+  forIn: boolean
 ): SourceRecordDataWritePlan | null => {
   const authorityIdentity = originAuthorityIdentity(authority)
-  let byAuthority = writePlansByFlow.get(flow)
+  const plans = forIn ? forInPlansByFlow : writePlansByFlow
+  let byAuthority = plans.get(flow)
   if (!byAuthority)
-    writePlansByFlow.set(
-      flow,
-      (byAuthority = new WeakMap<OriginAuthority, WeakMap<ts.Expression, Map<string, SourceRecordDataWritePlan | null>>>())
-    )
+    plans.set(flow, (byAuthority = new WeakMap<OriginAuthority, WeakMap<ts.Expression, Map<string, SourceRecordDataWritePlan | null>>>()))
   let byReceiver = byAuthority.get(authorityIdentity)
   if (!byReceiver)
     byAuthority.set(authorityIdentity, (byReceiver = new WeakMap<ts.Expression, Map<string, SourceRecordDataWritePlan | null>>()))
@@ -430,11 +544,14 @@ export const sourceRecordDataWritePlanOf = (
       return recordRefusal(receiver, () => `record-plan:cached-ledger-include-fail key=${key}`)
     return cached
   }
-  const compute = (): SourceRecordDataWritePlan | null => sourceRecordDataWritePlanUncached(flow, receiver, key, authority)
+  const compute = (): SourceRecordDataWritePlan | null => sourceRecordDataWritePlanUncached(flow, receiver, key, authority, forIn)
   // Shared across proofs where the authority can (see `sharedAnswerOf`); the
   // per-authority bucket above still answers this proof's repeats.
   const captured = authority.sharedAnswerOf
-    ? authority.sharedAnswerOf(`record-plan:${key}:${nodePathToken(receiver)}`, compute)
+    ? authority.sharedAnswerOf(
+        forIn ? `record-for-in:${nodePathToken(receiver)}` : `record-plan:${key}:${nodePathToken(receiver)}`,
+        compute
+      )
     : ledger
       ? captureAnswer(ledger, compute)
       : { value: compute(), requirements: [] }
@@ -451,14 +568,17 @@ const sourceRecordDataWritePlanUncached = (
   flow: ValueFlowIndex,
   receiver: ts.Expression,
   key: string,
-  authority: OriginAuthority
+  authority: OriginAuthority,
+  forIn: boolean
 ): SourceRecordDataWritePlan | null => {
   if (key === '__proto__' || key === 'constructor') return null
   const frames = authority
   const { checker, protocolClosed } = frames
   const original = unwrapErasedExpression
+  const traceEnumeration = key === '' && watchedEnumeration !== undefined && receiver.getText() === watchedEnumeration
   const roots = new Set<ts.ObjectLiteralExpression>()
   let needsDefaultPrototype = false
+  let sawNullish = false
   const literal = (value: ts.ObjectLiteralExpression): SeededOriginNode<ts.Node> => {
     let ownData = false
     let nullPrototype = false
@@ -501,6 +621,7 @@ const sourceRecordDataWritePlanUncached = (
   /** Logs, under `GEA_ORIGINS_DEBUG`, then returns the shared `REFUSED` node --
    * so every arm below stays a one-line early return while still naming itself. */
   const refuse = (node: ts.Node, reason: string): SeededOriginNode<ts.Node> => {
+    if (traceEnumeration) console.error(`[ENUMERATION-ORIGIN] ${describeNode(receiver)} -> ${reason}: ${describeNode(node)}`)
     refuseWritePlanOrigin(node, reason)
     return REFUSED
   }
@@ -525,7 +646,10 @@ const sourceRecordDataWritePlanUncached = (
         ? factory(node.parent)
         : refuse(node, 'block:not-a-factory-body')
     const value = node as ts.Expression
-    if (isVacuousOrigin(flow, value)) return VACUOUS
+    if (isVacuousOrigin(flow, value)) {
+      sawNullish = true
+      return VACUOUS
+    }
     if (ts.isConditionalExpression(value)) return through([original(value.whenTrue), original(value.whenFalse)])
     if (ts.isObjectLiteralExpression(value)) return literal(value)
     // `items[ itemsIndex ]`: whatever that array ever stored.
@@ -589,6 +713,12 @@ const sourceRecordDataWritePlanUncached = (
     const declaration = importedCellOf(flow.targetOf(value)?.declaration ?? null)
     if (!declaration || (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration)))
       return refuse(value, `identifier:${declaration ? ts.SyntaxKind[declaration.kind] : 'no-declaration'}`)
+    if (ts.isParameter(declaration)) {
+      const values = frames.parameterValuesOf(declaration, value, 'record-descriptor')
+      return values !== null && values.length > 0 ? through(values.map(original)) : refuse(value, 'parameter:values-refused')
+    }
+    const snapshot = frames.fieldSnapshotValuesOf?.(value)
+    if (snapshot?.length) return through(snapshot.map(original))
     return through([declaration])
   }
   // An import binding is the exported cell read from another module: its
@@ -613,8 +743,11 @@ const sourceRecordDataWritePlanUncached = (
     return values === null ? refuse(access, 'slot-read:values-refused') : through(values)
   }
 
-  const verdict = seededOriginSolver(expand)(original(receiver))
-  return verdict === 'allocated' && roots.size > 0 ? { roots: [...roots], needsDefaultPrototype, requirements: [] } : null
+  // Every possible origin is required. A single opaque origin rejects the
+  // plan, even if a sibling can prove a large family of record allocations.
+  const verdict = seededOriginSolver(expand, true)(original(receiver))
+  if (verdict === 'allocated' && roots.size > 0) return { roots: [...roots], needsDefaultPrototype, requirements: [] }
+  return forIn && verdict === 'vacuous' && sawNullish ? { roots: [], needsDefaultPrototype: false, requirements: [] } : null
 }
 
 /** The stored values of a closed own record slot. The allocation, descriptor,

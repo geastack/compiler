@@ -660,6 +660,8 @@ export const resolvedCalleeSignatureType = (context: ProducerContext, node: ts.E
   const call = enclosingCallIfCallee(node)
   const signature = call ? context.checker.getResolvedSignature(call) : undefined
   if (!call || !signature) return null
+  const truthyCallable = context.truthyCallableSnapshotTypeAt?.(node)
+  if (truthyCallable) return context.types.typeOf(truthyCallable)
   const mutableMethod = context.types.mutableMethodReadTypeAt(node)
   if (mutableMethod !== null) return mutableMethod
   // `xs.push(v)` on an evolving `var xs = []`: the checker resolves the call

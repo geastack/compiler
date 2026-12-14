@@ -1,5 +1,7 @@
 import ts from '#typescript'
+import { callableCompletionValuesOf } from './flow/callable-completions.js'
 import { declaredIntegerWidthOf, isDeclaredFloat32 } from '../declared-integers.js'
+import { sourceNativeOrdinaryResultPropertyKnown, sourceNativeResultPropertyKnown } from '../host-declaration-provenance.js'
 import { isAmbientDeclaration } from '../ambient.js'
 import { transparentClassAliasDeclarationTarget, transparentConstClassAliasTarget } from '../class-alias.js'
 import {
@@ -10,10 +12,28 @@ import {
   type StructuralRule
 } from './structural-rules.js'
 import type { ValueFlowIndex } from './flow/model.js'
+import { recurrentRecordFactoryResultsOf, sourceValueSessionOf } from './flow/source-value-session.js'
+import { stockArrayEffectMemberOf, stockArrayPushApplySyntax } from './stock-array-operation.js'
+import { callableCompletionSummaryOf } from './flow/callable-completions.js'
+import { returnedRecordBindingOf } from './flow/source-record-data.js'
+import { sourceExecutionGuardsOf } from './flow/private-initial-condition.js'
+import { deferredIntrinsicProtocolLedgerOf } from './deferred-intrinsic-protocols.js'
+import {
+  dominatingBindingValueOf,
+  functionLocalBindingWritesAreComplete,
+  localBindingValuesOf,
+  mayExposeBinding,
+  returnedObjectTestsMemberSnapshotAbsence,
+  sequencedBindingValueOf
+} from './flow/value-provenance.js'
+import { sourcePrefixedPropertyKey, variableInitializationPrecedesRead } from './property-key-domain.js'
+import { runtimeParametersOf } from './flow/targets.js'
+import { recoveredConditionalMergeTypeOf } from './conditional-merge-type.js'
+import { isStrictContext } from './producers/shared.js'
 import { sourceAccessorDescriptorOf, type SourceAccessorDescriptor } from './flow/source-accessor-descriptor.js'
 import { noSloppyAbsence, withAbsences, type SloppyAbsenceCensus } from './sloppy-absence.js'
 import { emptySuppressedWriteArmCensus, type SuppressedWriteArmCensus } from './suppressed-write-arms.js'
-import { recordStorageFamilies } from './record-storage-families.js'
+import { recordStorageFamilies, type RecordStorageFamilies } from './record-storage-families.js'
 import { emptyRecordStandInArmCensus, type RecordStandInArmCensus } from './record-stand-in-arms.js'
 import { emptyAssertedArgumentArmCensus, type AssertedArgumentArmCensus } from './asserted-argument-arms.js'
 import { emptySymbolKeyedThisSlotCensus, type SymbolKeyedThisSlotCensus } from './symbol-keyed-this-slots.js'
@@ -27,11 +47,12 @@ import {
   bivariantSlotReadTypeOf
 } from './bivariant-slot-parameter.js'
 import { emptyDeclaredMemberCensus, type DeclaredMemberCensus } from './structural-declarations.js'
-import { createLocalUnionResolver } from './structural-local-union.js'
+import { createLocalUnionResolver, freshCopyTargetCandidate } from './structural-local-union.js'
 import { createAnyBindingConsumerLayout } from './structural-any-binding-consumer.js'
 import { anyCastMemberCallOf } from './any-cast-member-call.js'
 import { createMutableMethodResolver } from './structural-mutable-method.js'
-import { createMutableFieldResolver } from './structural-mutable-field.js'
+import { createMutableFieldResolver, type OrdinaryNamedDataRead } from './structural-mutable-field.js'
+import { readsStatedDynamicValue } from './stated-dynamic-value.js'
 import { structuralArrayReadAt } from './structural-array-read.js'
 import { enclosingArgumentsFunction, implicitArgumentsSlotOf, isArgumentsObjectIdentifier } from './implicit-arguments.js'
 import type { ImplicitArgumentsTuple } from './implicit-arguments-tuple.js'
@@ -39,12 +60,22 @@ import {
   createStructuralCallResultResolver,
   createStructuralConstructResultResolver,
   createStructuralOwnCallableInvocationResolver,
+  isStructuralOwnCallableInvocationCandidate,
+  structuralCallCompletionResult,
+  structuralCallSignatures,
   type StructuralOwnCallableInvocation
 } from './structural-callable.js'
 import type { DeclarationId, StructuralTypeId } from '../../identity/ids.js'
 import { genericFunctionChoiceMembersOf, genericSourceFunctionDeclarationOf } from './generic-function-choice.js'
 import type { StructuralTypeTable } from '../model/structural-type-table.js'
-import type { PropertyKeyShape, StructuralIndexShape, StructuralMember, StructuralShape, TupleElement } from '../model/structural-types.js'
+import type {
+  PropertyKeyShape,
+  SignatureShape,
+  StructuralIndexShape,
+  StructuralMember,
+  StructuralShape,
+  TupleElement
+} from '../model/structural-types.js'
 import { isPrivateNameKey } from '../model/structural-types.js'
 import {
   accessorSignatureOf,
@@ -59,7 +90,8 @@ import {
   physicalStringObjectTypeAt
 } from './structural-declarations.js'
 import { createKeyofResolver, type KeyofOutcome } from './keyof.js'
-import { constructorInstalledMemberDeclarationsOf } from './flow/source-class-data.js'
+import { constructorInstalledMemberDeclarationsOf, sourceClassCallableMemberPlanOf } from './flow/source-class-data.js'
+import { deferredPrototypeBodyOf, isDeferredPrototypeMethod } from './flow/source-prototype-method-identity.js'
 import {
   arityAdmittedSignature,
   arrayPredicateNarrowedElementTypeOf,
@@ -74,12 +106,13 @@ import {
   widestOf
 } from './derived-expression-type.js'
 import { createLeafKeying, literalFor, primitiveFor, symbolKeyDeclarationOf } from './structural-leaves.js'
-import { unwrapErasedExpression } from './producers/erasure.js'
+import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
+import { mixedNumberLiteralAdditionTypeOf } from './number-literal-addition.js'
 import { intrinsicAccessorGetterChainOf } from './intrinsic-accessor-getter.js'
 import { createStructuralParts, selfReferentialCallableShapeOf } from './structural-parts.js'
 import { bodyReadsThis, createReceiverResolver } from './structural-receiver.js'
 import type { IdentityTable } from './identities.js'
-import { createMemberRules, type MemberMode } from './structural-members.js'
+import { createMemberRules, isInheritedConstructorMember, type MemberMode } from './structural-members.js'
 import { emptyAbsentGlobalCensus, type AbsentGlobalCensus } from './absent-globals.js'
 import { createLayoutTypeResolver } from './structural-layout-type.js'
 import { emptyParameterBindingCensus, parameterCensusForCopy, type ParameterBindingCensus } from './parameter-bindings.js'
@@ -89,6 +122,7 @@ import { indexedAccessMemberTypes } from './structural-indexed-access.js'
 import { joinedCallableOf } from './structural-joins.js'
 import {
   censusFreshDictionaryStorage,
+  computedDictionaryAllocationPlacementOf,
   isNullPrototypeCreate,
   dictionaryArmIndexOf,
   type FreshDictionaryStorageCensus,
@@ -99,6 +133,7 @@ import {
   collectionMemberResultTypeAt,
   contextualArrayConstructTypeAt,
   inferredArrayElementAt,
+  inferredArrayResultTypeAt,
   statedCollectionTypeAt,
   inferredCollectionTypeArgumentsAt,
   readsUnjoinedArrayMember,
@@ -206,15 +241,32 @@ export interface StructuralMapper {
   readonly substituteTypeParameter: (candidate: ts.Type) => ts.Type
   readonly typeOf: (type: ts.Type) => StructuralTypeId
   readonly typeAt: (node: ts.Node) => StructuralTypeId
+  readonly nativeSidecarPayloadMemberReadCandidateAt?: (read: ts.Identifier) => boolean
+  readonly nativeSidecarRelayPropertyTypeAt?: (read: ts.PropertyAccessExpression) => StructuralTypeId | null
   /** A source-keyed closed fresh allocation channel, shared by bindings and native frames. */
   readonly indexedStorageTypeAt: (node: ts.Node) => StructuralTypeId | null
+  readonly sizedArrayAllocationTypeAt?: (node: ts.CallExpression) => StructuralTypeId | null
   /** A fresh value inside a stated-`any` binding laid out at its one consumer's type (`structural-any-binding-consumer.ts`). */
   readonly statedAnyBindingLayoutAt: (node: ts.Node) => StructuralTypeId | null
   readonly indexedStorageResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly inferredArrayCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly freshReturnedArrayBindingAt: (node: ts.Node) => StructuralTypeId | null
+  readonly freshReturnedArrayIndexAt: (node: ts.ElementAccessExpression) => StructuralTypeId | null
+  readonly erasedArrayPatternCallResultAt: (node: ts.Node) => { readonly type: StructuralTypeId; readonly element: StructuralTypeId } | null
+  readonly typeofCallableChoiceCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly freshCopyCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly closedRecordCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly moduleDataCellForReceiver: (receiver: ts.Expression) => ts.VariableDeclaration | null
+  readonly nativeStringCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly jsonStringifyMayHaveNoJsonFormAt: (node: ts.CallExpression) => boolean
   readonly mutableMethodStorageTypeAt: (node: ts.MethodDeclaration) => StructuralTypeId | null
   readonly mutableMethodReadTypeAt: (node: ts.Node) => StructuralTypeId | null
   readonly mutableFieldStorageTypeOf: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly mutableFieldReadTypeAt: (node: ts.Node) => StructuralTypeId | null
+  readonly propertySnapshotTypeAt: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
+  readonly ordinaryNamedDataReadAt?: (node: ts.PropertyAccessExpression) => OrdinaryNamedDataRead | null
+  readonly ordinaryNamedDataWriteAt?: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
+  readonly bindingReadNarrowingAt: (read: ts.Identifier) => StructuralTypeId | null
   /**
    * What a `Function.prototype.bind` call produces -- the bound callable,
    * receiver-less -- or `null` for any other node. One answer for the two
@@ -223,6 +275,7 @@ export interface StructuralMapper {
    * which the producer fails closed on when they disagree.
    */
   readonly boundCallResultAt: (node: ts.Node) => StructuralTypeId | null
+  readonly finiteAppliedBindReceiverAt: (node: ts.CallExpression) => StructuralTypeId | null
   /** The result of every native constructor alternative, shared with the invocation's selected return. */
   readonly constructResultAt: (node: ts.Node) => StructuralTypeId | null
   readonly ordinaryOwnCallableInvocationAt: (node: ts.Node) => StructuralOwnCallableInvocation | null
@@ -406,9 +459,14 @@ export const createStructuralMapper = (
   symbolSlots: SymbolKeyedThisSlotCensus = emptySymbolKeyedThisSlotCensus,
   ordinaryOwnCallableSourceAt?: (call: ts.CallExpression) => SourceCallableObject | null,
   accessorDescriptorAt?: (call: ts.CallExpression) => SourceAccessorDescriptor | null,
-  nativeClassAliasTypeAt?: (node: ts.Node) => ts.Type | null
+  nativeSourceLayoutTypeAt?: (node: ts.Node) => ts.Type | null,
+  computedReadLayoutTypeAt?: (node: ts.ElementAccessExpression) => ts.Type | null,
+  sourceProof?: <T>(work: () => T | null) => T | null,
+  nativePropertyInitializerAt?: (node: ts.Expression, read: (node: ts.Node) => StructuralTypeId) => StructuralTypeId | null
 ): StructuralMapper => {
-  const storageTypeOf = recordStorageFamilies(checker, flow, parameters)
+  const records = recordStorageFamilies(checker, flow, parameters)
+  const computedDictionaryPlacement = computedDictionaryAllocationPlacementOf(checker, flow)
+  const storageTypeOf = Object.assign((type: ts.Type) => computedDictionaryPlacement(type) ?? records(type), records)
   const freshDictionaries = censusFreshDictionaryStorage(checker, flow, parameters)
   // One disagreement list for the WHOLE mapper, for the same reason the caches
   // below are shared: two rules answering for one node is a fact about the rule
@@ -440,7 +498,11 @@ export const createStructuralMapper = (
   const layoutTypeAtFor = (path: SpecializationPath, copyParameters: ParameterBindingCensus): ((node: ts.Node) => ts.Type) => {
     const key = identities.copyKeyOf(path)
     let resolver = layoutResolvers.get(key)
-    if (!resolver) layoutResolvers.set(key, (resolver = createLayoutTypeResolver(checker, copyParameters, absent, nativeClassAliasTypeAt)))
+    if (!resolver)
+      layoutResolvers.set(
+        key,
+        (resolver = createLayoutTypeResolver(checker, copyParameters, absent, nativeSourceLayoutTypeAt, computedReadLayoutTypeAt))
+      )
     return resolver
   }
   const views = new Map<string, StructuralMapper>()
@@ -486,8 +548,10 @@ export const createStructuralMapper = (
       symbolSlots,
       ordinaryOwnCallableSourceAt,
       accessorDescriptorAt,
-      nativeClassAliasTypeAt,
-      layoutTypeAtFor
+      nativeSourceLayoutTypeAt,
+      layoutTypeAtFor,
+      sourceProof,
+      nativePropertyInitializerAt
     )
     views.set(key, built)
     return built
@@ -506,6 +570,27 @@ const borrowedPrototypeMethodNames: ReadonlySet<string> = new Set(['call', 'appl
 // throws for every receiver, which is a wrong answer where the instance
 // path at least refuses.
 const receiverDispatchingPrototypes: ReadonlySet<string> = new Set(['Date'])
+const sourceSelectedParameterWatch = process.env.GEA_DEBUG_SOURCE_SELECTED_PARAMETER
+const sourceSelectedParameterReports = new WeakMap<ts.Node, Set<string>>()
+const traceSourceSelectedParameter = (parameter: ts.ParameterDeclaration, node: ts.Node, stage: string, detail = ''): void => {
+  const body = parameter.parent
+  if (
+    !sourceSelectedParameterWatch ||
+    !body ||
+    !ts.isFunctionDeclaration(body) ||
+    body.name?.text !== sourceSelectedParameterWatch ||
+    (node.flags & ts.NodeFlags.Synthesized) !== 0
+  )
+    return
+  let reports = sourceSelectedParameterReports.get(node)
+  if (!reports) sourceSelectedParameterReports.set(node, (reports = new Set()))
+  const message = `${stage} ${detail}`
+  if (reports.has(message)) return
+  reports.add(message)
+  const file = node.getSourceFile()
+  const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+  console.error(`[SOURCE-SELECTED-PARAMETER] ${file.fileName}:${line} ${body.name.text} ${parameter.name.getText()} ${message}`)
+}
 /**
  * Prototype members whose `[[Call]]` is GENERIC over the receiver -- ECMA-262
  * 21.4.4.37 `Date.prototype.toJSON` runs ToPrimitive(this, number) and then
@@ -554,7 +639,7 @@ class StructuralViewInputs {
     readonly collections: CollectionBindingCensus,
     readonly bags: ObjectBagCensus,
     readonly flow: ValueFlowIndex | undefined,
-    readonly storageTypeOf: (type: ts.Type) => ts.Type,
+    readonly storageTypeOf: RecordStorageFamilies,
     readonly freshDictionaries: FreshDictionaryStorageCensus,
     readonly families: InterfaceFamilyCensus,
     readonly moduleRecords: CommonJsModuleRecordCensus,
@@ -574,12 +659,29 @@ class StructuralViewInputs {
     readonly symbolSlots: SymbolKeyedThisSlotCensus,
     readonly ordinaryOwnCallableSourceAt: ((call: ts.CallExpression) => SourceCallableObject | null) | undefined,
     readonly accessorDescriptorAt: ((call: ts.CallExpression) => SourceAccessorDescriptor | null) | undefined,
-    readonly nativeClassAliasTypeAt: ((node: ts.Node) => ts.Type | null) | undefined,
-    readonly layoutTypeAtFor: (path: SpecializationPath, parameters: ParameterBindingCensus) => (node: ts.Node) => ts.Type
+    readonly nativeSourceLayoutTypeAt: ((node: ts.Node) => ts.Type | null) | undefined,
+    readonly layoutTypeAtFor: (path: SpecializationPath, parameters: ParameterBindingCensus) => (node: ts.Node) => ts.Type,
+    readonly sourceProof: (<T>(work: () => T | null) => T | null) | undefined,
+    readonly nativePropertyInitializerAt:
+      ((node: ts.Expression, read: (node: ts.Node) => StructuralTypeId) => StructuralTypeId | null) | undefined
   ) {}
 }
 
 const structuralRules: readonly StructuralRule<StructuralView>[] = [
+  {
+    name: 'module-data-cell-storage',
+    forms: [ts.SyntaxKind.Identifier, ts.SyntaxKind.VariableDeclaration],
+    resolve(node) {
+      return (ts.isIdentifier(node) ? this.capturedRecordReturnReadAt(node) : null) ?? this.moduleDataCellStorageAt(node)
+    }
+  },
+  {
+    name: 'selected-native-binding',
+    forms: [ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return ts.isIdentifier(node) ? this.selectedNativeBindingTypeAt(node) : null
+    }
+  },
   {
     name: 'stated-any-binding-at-consumer-layout',
     forms: [
@@ -597,7 +699,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     name: 'mutable-field-storage',
     forms: [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.ElementAccessExpression],
     resolve(node) {
-      return this.mutableFields.readTypeAt(node)
+      return this.mutableFieldReadTypeAt(node)
     }
   },
   {
@@ -700,6 +802,29 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'original-exports-slots',
+    forms: [ts.SyntaxKind.Identifier, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.CallExpression],
+    resolve(node) {
+      const slots = this.moduleRecords.originalExportSlotsAt(node)
+      if (slots === null) return null
+      return this.table.intern({
+        kind: 'object',
+        members: [...slots].map(([key, writes]) => {
+          const members = [...new Set(writes.map((write) => this.typeAt(write)))]
+          return {
+            key: { kind: 'string', value: key },
+            type: members.length === 1 ? members[0]! : this.table.intern({ kind: 'union', members }),
+            optional: false,
+            readonly: false,
+            accessor: null
+          }
+        }),
+        index: [],
+        membersDropped: false
+      })
+    }
+  },
+  {
     // A CommonJS wrapper's `module` is not the ambient `{ exports: any }`
     // silhouette when the source proves one exact native export. Keep the
     // record local to that source module and map the same
@@ -785,7 +910,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     name: 'json-stringify-may-be-undefined',
     forms: [ts.SyntaxKind.CallExpression],
     resolve(node) {
-      if (!ts.isCallExpression(node) || !jsonStringifyMayHaveNoJsonForm(this.checker, node)) return null
+      if (!ts.isCallExpression(node) || !this.jsonStringifyMayHaveNoJsonFormAt(node)) return null
       if (node.arguments[0] === undefined) return this.typeOf(this.checker.getUndefinedType())
       return this.table.intern({
         kind: 'union',
@@ -899,6 +1024,13 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       if (ts.isVariableDeclaration(parent) && parent.initializer) return this.patternSourceTypeAt(parent.initializer)
       if (ts.isParameter(parent) || ts.isBindingElement(parent)) return this.typeAt(parent)
       return null
+    }
+  },
+  {
+    name: 'fresh-returned-array-position',
+    forms: [ts.SyntaxKind.BindingElement, ts.SyntaxKind.Identifier, ts.SyntaxKind.VariableDeclaration],
+    resolve(node) {
+      return this.freshReturnedArrayBindingAt(node) ?? this.freshReturnedArrayIndexBindingAt(node)
     }
   },
   {
@@ -1051,11 +1183,37 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'numeric-loop-initializer',
+    forms: [ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return ts.isIdentifier(node) ? this.numericLoopInitializerTypeAt(node) : null
+    }
+  },
+  {
     name: 'local-union',
     forms: [ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
     resolve(node) {
+      const declaration = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : undefined
+      const initializer = declaration && ts.isVariableDeclaration(declaration) ? declaration.initializer : undefined
+      if (
+        initializer &&
+        ts.isBinaryExpression(initializer) &&
+        initializer.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
+        this.parameters.preferredTypeAt?.(initializer)
+      ) {
+        // The settled native choice already checked every following writer.
+        // Rejoining raw types would add the erased value from an unentered
+        // legacy assignment and shadow the same proof at the selected read.
+        const preferred = this.parameters.preferredTypeAt(node)
+        if (preferred) return this.typeOf(preferred)
+      }
+      const initializedArray = this.initializedArrayBindingTypeAt(node)
+      if (initializedArray !== null) return initializedArray
       const localUnion = this.localUnionAt(node)
-      if (localUnion) return localUnion
+      if (localUnion) {
+        const native = this.nativeSourceLayoutTypeAt?.(node)
+        return native ? this.typeOf(native) : localUnion
+      }
       return null
     }
   },
@@ -1095,6 +1253,16 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     name: 'structural-array-read',
     forms: [ts.SyntaxKind.ElementAccessExpression],
     resolve(node) {
+      if (
+        ts.isElementAccessExpression(node) &&
+        (this.initializedArrayStorageOf(node.expression) !== null || this.projectedRecordArrayElementAt(node.expression) !== null)
+      ) {
+        const storage = this.inferredArrayStorageTypeAt(node.expression)
+        const projected = structuralArrayReadAt(this.checker, this.table, storage, node, true, true)
+        if (projected !== null) return projected
+      }
+      const exact = ts.isElementAccessExpression(node) ? this.collections.arrayReadTypeAt(node) : null
+      if (exact) return this.typeOf(exact)
       const censusedArrayElement = ts.isElementAccessExpression(node)
         ? inferredArrayElementAt(this.checker, this.collections, this.layoutTypeAt, node.expression)
         : null
@@ -1113,7 +1281,18 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
           ? this.table.intern({ kind: 'array', element: this.typeOf(censusedArrayElement), readonly: false, extension: [] })
           : (this.localUnionAt(node.expression) ?? this.typeAt(node.expression))
         : null
-      const arrayRead = structuralArrayReadAt(this.checker, this.table, arrayReadSource, node)
+      if (arrayReadSource !== null && ts.isElementAccessExpression(node) && this.freshReturnedArrayLayouts.has(arrayReadSource)) {
+        const positional = this.freshReturnedArrayIndexAt(node, arrayReadSource)
+        if (positional !== null) return positional
+      }
+      const arrayRead = structuralArrayReadAt(
+        this.checker,
+        this.table,
+        arrayReadSource,
+        node,
+        censusedArrayElement !== null,
+        arrayReadSource !== null && this.freshReturnedArrayLayouts.has(arrayReadSource)
+      )
       if (arrayRead) return arrayRead
       return null
     }
@@ -1249,16 +1428,16 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
-    // Likewise a plain assignment is the value it assigns (`AssignmentExpression
-    // : LeftHandSideExpression = AssignmentExpression` completes with the RHS
-    // value after PutValue) -- the rule `producers/computations.ts`'s
-    // `finishComputation` already applies to the assignment OPERATION's own
-    // result, asked here for the node so a merge citing `(cache = new Map())`
-    // sees the same value the operation publishes.
-    name: 'assignment-is-its-right-hand-side',
+    // A plain assignment and a comma expression both complete with their
+    // right operand's value. The checker can retain a wider carrier than
+    // the operand's own inference, for example Map<any, any> for a .set()
+    // that returns a collection whose key and value census settled.
+    name: 'right-hand-value',
     forms: [ts.SyntaxKind.BinaryExpression],
     resolve(node) {
-      return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? this.typeAt(node.right) : null
+      if (!ts.isBinaryExpression(node)) return null
+      const operator = node.operatorToken.kind
+      return operator === ts.SyntaxKind.EqualsToken || operator === ts.SyntaxKind.CommaToken ? this.typeAt(node.right) : null
     }
   },
   {
@@ -1274,7 +1453,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       const operator = node.operatorToken.kind
       if (operator !== ts.SyntaxKind.QuestionQuestionToken && operator !== ts.SyntaxKind.BarBarToken) return null
       const left = unwrapErasedExpression(node.left)
-      if (!ts.isCallExpression(left) || left.arguments.length === 0 || !jsonStringifyMayHaveNoJsonForm(this.checker, left)) return null
+      if (!ts.isCallExpression(left) || left.arguments.length === 0 || !this.jsonStringifyMayHaveNoJsonFormAt(left)) return null
       const right = this.typeAt(node.right)
       const rightShape = this.table.get(right).shape
       if (rightShape.kind === 'primitive' && rightShape.primitive === 'any') return right
@@ -1319,38 +1498,108 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
-    // Compiler-minted records can refine an ambient any/unknown member (for
-    // example PropertyDescriptor.value). A concrete checker read is already
-    // flow-sensitive: replacing it with the field's storage type would widen
-    // `number | Wrapped` back after a typeof guard. Storage and a narrowed
-    // read are different questions; preserve the checker's concrete answer.
+    // A published record can recover a read the checker left dynamic or
+    // typed only from its nullish initializer. Preserve the checker's
+    // flow-sensitive absence when the member's original type had a live arm.
     name: 'dynamic-property-of-shaped-receiver',
     forms: [ts.SyntaxKind.PropertyAccessExpression],
     resolve(node) {
-      // Bound once: an arrow below reads it, and an arrow closes over a
-      // local but not over this method's `this`.
-      const view = this
-      if (
-        ts.isPropertyAccessExpression(node) &&
-        (this.checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
-      ) {
+      if (ts.isPropertyAccessExpression(node)) {
+        const read = this.checker.getTypeAtLocation(node)
+        const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+        const isOnlyAbsent = (type: ts.Type): boolean =>
+          (type.flags & absence) !== 0 || (type.isUnion() && type.types.every((arm) => (arm.flags & absence) !== 0))
+        if ((read.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) {
+          const rawReceiver = this.checker.getTypeAtLocation(node.expression)
+          const neverRead = (read.flags & ts.TypeFlags.Never) !== 0
+          const receiverHasNoPresentType = (rawReceiver.flags & ts.TypeFlags.Never) !== 0 || isOnlyAbsent(rawReceiver)
+          if (!neverRead && !isOnlyAbsent(read)) return null
+          if (!neverRead || !receiverHasNoPresentType) {
+            // Narrowing a field typed only from its null initializer can
+            // produce never. The receiver's published storage can still
+            // contain values assigned after that initializer.
+            const member = this.checker.getPropertyOfType(this.checker.getNonNullableType(rawReceiver), node.name.text)
+            if (!member || !isOnlyAbsent(this.checker.getTypeOfSymbol(member))) return null
+          }
+        }
         const receiverType = this.typeAt(node.expression)
+        const complete = (type: StructuralTypeId): boolean => !this.table.isOpen(type) && this.table.reusable(type)
+        if (!complete(receiverType)) return null
         const receiverShape = this.table.get(receiverType).shape
+        // A recursive field can ask for this read before a receiver arm has
+        // finished sizing its own fields. Only a completed layout can prove
+        // which member this read loads.
+        if (receiverShape.kind === 'union' && !receiverShape.members.every(complete)) return null
         const presentShapes =
           receiverShape.kind === 'union'
             ? receiverShape.members
-                .map((member) => view.table.get(member).shape)
-                .filter((shape) => !(shape.kind === 'primitive' && (shape.primitive === 'undefined' || shape.primitive === 'null')))
+                .map((member) => this.table.get(member).shape)
+                .filter(
+                  (shape) =>
+                    !(
+                      shape.kind === 'primitive' &&
+                      (shape.primitive === 'undefined' || shape.primitive === 'null' || shape.primitive === 'never')
+                    )
+                )
             : [receiverShape]
-        // A nullable record has one present shape. A choice of records does
-        // not: choosing its first object would discard the other arms' fields.
-        const objectShape = presentShapes.length === 1 ? presentShapes[0] : null
-        if (objectShape?.kind === 'object' && !objectShape.membersDropped) {
-          const field = objectShape.members.find((member) => member.key.kind === 'string' && member.key.value === node.name.text)
-          if (field) return field.type
+        const values = new Set<StructuralTypeId>()
+        let matchedAnyField = false
+        for (const rawShape of presentShapes) {
+          const shape = rawShape.kind === 'object-anchor' && complete(rawShape.body) ? this.table.get(rawShape.body).shape : rawShape
+          if (shape.kind !== 'object' || shape.membersDropped) return null
+          const field = shape.members.find((member) => member.key.kind === 'string' && member.key.value === node.name.text)
+          if (!field) {
+            if (shape.index.length > 0) return null
+            values.add(this.table.intern({ kind: 'primitive', primitive: 'undefined' }))
+            continue
+          }
+          matchedAnyField = true
+          values.add(field.type)
         }
+        if (!matchedAnyField) return null
+        if (values.size === 1) return [...values][0]!
+        if (values.size > 1) return this.table.intern({ kind: 'union', members: [...values] })
       }
       return null
+    }
+  },
+  {
+    // An empty `{}` passed directly as the target of `Object.assign({}, ...)`
+    // where at least one source is genuinely dynamic (`any`/`unknown`) is an
+    // open string-keyed dictionary, not a closed 0-field record.
+    name: 'empty-object-literal-open-assign-target',
+    forms: [ts.SyntaxKind.ObjectLiteralExpression],
+    resolve(node) {
+      if (!ts.isObjectLiteralExpression(node) || node.properties.length !== 0) return null
+      const call = node.parent
+      if (
+        !call ||
+        !ts.isCallExpression(call) ||
+        call.arguments.length < 2 ||
+        call.arguments[0] !== node ||
+        !ts.isPropertyAccessExpression(call.expression) ||
+        call.expression.name.text !== 'assign' ||
+        !ts.isIdentifier(call.expression.expression) ||
+        call.expression.expression.text !== 'Object'
+      )
+        return null
+      const hasDynamicSource = call.arguments
+        .slice(1)
+        .some((arg) => (this.layoutTypeAt(arg).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+      if (!hasDynamicSource) return null
+      // An erased donor type can still have a closed allocation inventory.
+      // Keep that copy on its original record with native extension fields.
+      if (this.flow && this.sourceProof) {
+        const session = sourceValueSessionOf(this.checker, this.flow)
+        const copy = this.sourceProof(() => session.ownAssignmentOf(call))
+        if (copy?.targets.length === 1 && copy.targets[0] === node) return null
+      }
+      return this.table.intern({
+        kind: 'object',
+        members: [],
+        membersDropped: false,
+        index: [{ key: 'string', value: this.table.intern({ kind: 'primitive', primitive: 'any' }), readonly: false }]
+      })
     }
   },
   {
@@ -1502,6 +1751,13 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'fresh-returned-array-element-layout',
+    forms: [ts.SyntaxKind.ArrayLiteralExpression],
+    resolve(node) {
+      return ts.isArrayLiteralExpression(node) ? this.freshReturnedArrayTypeAt(node) : null
+    }
+  },
+  {
     name: 'array-literal-implied-pattern',
     forms: [ts.SyntaxKind.ArrayLiteralExpression],
     resolve(node) {
@@ -1509,19 +1765,31 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'inferred-call-result-storage',
+    forms: [ts.SyntaxKind.CallExpression, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return this.inferredCallStorageValueAt(node)
+    }
+  },
+  {
+    name: 'empty-array-return-layout',
+    forms: [ts.SyntaxKind.ArrayLiteralExpression],
+    resolve(node) {
+      return ts.isArrayLiteralExpression(node) ? this.returnedEmptyArrayTypeAt(node) : null
+    }
+  },
+  {
     name: 'inferred-array-element',
     forms: [
       ts.SyntaxKind.ArrayLiteralExpression,
       ts.SyntaxKind.VariableDeclaration,
+      ts.SyntaxKind.Parameter,
       ts.SyntaxKind.PropertyDeclaration,
       ts.SyntaxKind.Identifier,
       ts.SyntaxKind.PropertyAccessExpression
     ],
     resolve(node) {
-      const inferredElement = inferredArrayElementAt(this.checker, this.collections, this.layoutTypeAt, node)
-      if (inferredElement)
-        return this.table.intern({ kind: 'array', element: this.typeOf(inferredElement), readonly: false, extension: [] })
-      return null
+      return this.inferredArrayStorageTypeAt(node)
     }
   },
   {
@@ -1541,12 +1809,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     ],
     resolve(node) {
       if (unstatedNeverArray(this.checker, this.collections, this.layoutTypeAt, node)) {
-        return this.table.intern({
-          kind: 'array',
-          element: this.table.intern({ kind: 'primitive', primitive: 'any' }),
-          readonly: false,
-          extension: []
-        })
+        return this.unstatedNeverArrayStorage(node)
       }
       return null
     }
@@ -1628,7 +1891,9 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
         (a0) => view.typeOf(a0),
         this.bags,
         this.layoutTypeAt(node),
-        node
+        node,
+        (value) => view.closedRecordCallResultAt(value),
+        this.layoutTypeAt
       )
       if (inferredCollection) return inferredCollection
       return null
@@ -1656,7 +1921,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     // The same statement for `new Array(n)`, whose ambient overload is
     // `any[]` for the identical reason a bare `new Map()` is `Map<any,
     // any>`. See `contextualArrayConstructTypeAt`. An assignment carries it
-    // to the cell's merge through `assignment-is-its-right-hand-side`, so
+    // to the cell's merge through `right-hand-value`, so
     // only the allocation itself needs a form here.
     name: 'contextual-array-construct',
     forms: [ts.SyntaxKind.NewExpression],
@@ -1684,7 +1949,8 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
         (a0) => view.typeOf(a0),
         this.bags,
         this.layoutTypeAt,
-        node
+        node,
+        (value) => view.closedRecordCallResultAt(value)
       )
       if (collectionMember) return collectionMember
       return null
@@ -1817,6 +2083,87 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'reaching-parameter-replacement',
+    forms: [ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return ts.isIdentifier(node) ? this.reachingParameterTypeAt(node) : null
+    }
+  },
+  {
+    name: 'inferred-binding-with-stale-checker-narrowing',
+    forms: [ts.SyntaxKind.Identifier, ts.SyntaxKind.VariableDeclaration],
+    resolve(node) {
+      const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+      const stale = absence | ts.TypeFlags.Never
+      if (
+        (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+        (this.checker.getTypeAtLocation(node).flags & (stale | ts.TypeFlags.Any)) === 0
+      )
+        return null
+      const declaration = ts.isVariableDeclaration(node)
+        ? node
+        : ts.isIdentifier(node)
+          ? this.checker.getSymbolAtLocation(node)?.valueDeclaration
+          : undefined
+      if (
+        !declaration ||
+        !ts.isVariableDeclaration(declaration) ||
+        declaration.name === node ||
+        !declaration.initializer ||
+        ts.getJSDocType(declaration) !== undefined
+      )
+        return null
+      const initializer = declaration.initializer
+      const conditional = ts.isConditionalExpression(initializer)
+      const raw = this.checker.getTypeAtLocation(node)
+      if (!conditional && (raw.flags & stale) === 0) return null
+      const read = this.layoutTypeAt(node)
+      const immutable = (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      let held: StructuralTypeId
+      if (
+        ((read.flags & stale) !== 0 || (conditional && (read.flags & ts.TypeFlags.Any) !== 0)) &&
+        (conditional ||
+          ((ts.isPropertyAccessExpression(initializer) || ts.isElementAccessExpression(initializer)) &&
+            (this.checker.getTypeAtLocation(initializer).flags & absence) !== 0)) &&
+        this.flow &&
+        (node === declaration || (ts.isIdentifier(node) && variableInitializationPrecedesRead(this.checker, this.flow, declaration, node)))
+      ) {
+        const values = localBindingValuesOf(this.flow, declaration)
+        if (values?.length !== 1 || values[0] !== declaration.initializer) return null
+        // The binding stores what the initializer actually publishes. The
+        // checker's null seed and its derived bottom type predate that layout.
+        if (conditional) {
+          const merge = this.recoverInferredConditionalTypeAt(initializer)
+          if (merge === null) return null
+          held = merge
+        } else held = this.typeAt(initializer)
+      } else {
+        if (node === declaration || !immutable || (read.flags & ts.TypeFlags.Never) === 0) return null
+        // A reachable read of an immutable cell still loads its actual value.
+        held = this.typeAt(declaration)
+      }
+      if (this.table.isOpen(held)) return null
+      const shape = this.table.get(held).shape
+      return shape.kind === 'unresolved' || (shape.kind === 'primitive' && shape.primitive === 'never') ? null : held
+    }
+  },
+  {
+    // The local-writer census reads the initializer before there is a
+    // computation operation to cite. Recover the same merge from its actual
+    // branches when JavaScript inference erased the selected value.
+    name: 'inferred-conditional-result',
+    forms: [ts.SyntaxKind.ConditionalExpression],
+    resolve(node) {
+      if (
+        !ts.isConditionalExpression(node) ||
+        (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+        (this.checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+      )
+        return null
+      return this.recoverInferredConditionalTypeAt(node)
+    }
+  },
+  {
     // A disagreement the census resolved to a SYNTHESIZED union.
     // `unionArmsAt`'s own comment says why this is not a `ts.Type`
     // (`getUnionType` is not public); the structural union is built at
@@ -1848,7 +2195,16 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       // A map arm the collection census bound for this cell is that map, not
       // the checker's `Map<any, any>` (`inferredCollectionTypeArgumentsAt`).
       const armType = (arm: ts.Type): StructuralTypeId =>
-        inferredCollectionTypeArgumentsAt(view.collections, view.table, (a0) => view.typeOf(a0), view.bags, arm, node) ?? view.typeOf(arm)
+        inferredCollectionTypeArgumentsAt(
+          view.collections,
+          view.table,
+          (a0) => view.typeOf(a0),
+          view.bags,
+          arm,
+          node,
+          (value) => view.closedRecordCallResultAt(value),
+          view.layoutTypeAt
+        ) ?? view.typeOf(arm)
       // One arm is a read the checker's flow narrowed to that arm of the
       // cell (`parameter-bindings.ts`'s `flowArmOf`): the arm, not a union.
       if (unionArms && unionArms.length === 1) return armType(unionArms[0]!)
@@ -2265,22 +2621,151 @@ class StructuralView extends StructuralViewInputs {
     this.table,
     this.flow,
     (type) => this.typeOf(type),
-    (node) => this.typeAt(node)
+    (node) => this.typeAt(node),
+    this.sourceProof,
+    (node) => !readsStatedDynamicValue(this.parameters.statedTypeAt, node.expression),
+    (key) => this.parameters.monomorphicNativeConstructorFields?.get(key),
+    (receiver) => this.moduleDataCellForReceiver(receiver),
+    (receiver) => {
+      const parameter = this.flow?.targetOf(receiver)?.declaration
+      return parameter && ts.isParameter(parameter) ? this.layoutTypeAt(receiver) : null
+    },
+    (receiver) => this.layoutTypeAt(receiver)
   )
+  private readonly mutableFieldStorageTypeOf = (symbol: ts.Symbol, stated: StructuralTypeId): StructuralTypeId | null => {
+    const declaration = symbol.valueDeclaration
+    const arms = declaration && this.parameters.ownedConstructorFieldArmsAt?.(declaration)
+    if (arms) return this.table.intern({ kind: 'union', members: [...new Set(arms.map((arm) => this.typeOf(arm)))] })
+    const own = this.mutableFields.storageTypeOf(symbol, stated)
+    const slots = new Set([own ?? stated])
+    // Sharing a native record layout does not merge the allocations.
+    // Each original slot still contributes its independently proved writes.
+    for (const original of this.storageTypeOf.otherDataMembersOf(symbol)) {
+      const floor = this.typeOf(this.checker.getTypeOfSymbol(original))
+      const storage = this.mutableFields.storageTypeOf(original, floor)
+      if (storage !== null) slots.add(storage)
+    }
+    return slots.size > 1 ? this.table.intern({ kind: 'union', members: [...slots] }) : own
+  }
+  private specializedThisDataSlotAt(node: ts.PropertyAccessExpression): StructuralTypeId | null {
+    if (node.expression.kind !== ts.SyntaxKind.ThisKeyword || ts.isPropertyAccessChain(node)) return null
+    const raw = this.checker.getTypeAtLocation(node.expression)
+    const member = this.checker.getPropertyOfType(raw, node.name.text)
+    const declaration = member?.valueDeclaration
+    if (
+      !member ||
+      !declaration ||
+      !ts.isPropertyDeclaration(declaration) ||
+      !declaration.type ||
+      !ts.isClassLike(declaration.parent) ||
+      !declaration.parent.typeParameters?.length ||
+      this.checker.getTypeOfSymbolAtLocation(member, node) !== this.checker.getTypeAtLocation(node)
+    )
+      return null
+    const receiver = this.typeAt(node.expression)
+    if (!this.table.reusable(receiver) || this.table.isOpen(receiver)) return null
+    const instance = this.table.get(receiver).shape
+    if (
+      instance.kind !== 'class-instance' ||
+      instance.declaration !== this.identities.declarationIdOf(declaration.parent, rootSpecialization) ||
+      instance.typeArguments.length === 0 ||
+      instance.typeArguments.some((argument) => this.table.isOpen(argument) || !this.table.reusable(argument)) ||
+      instance.body === null ||
+      this.table.isOpen(instance.body)
+    )
+      return null
+    const body = this.table.get(instance.body).shape
+    if (body.kind !== 'object') return null
+    // The complete source inventory can list every construction of the
+    // generic class. This body operates on one already placed instance.
+    // Read its own data slot without pooling other copies' payloads.
+    const slot = body.members.find(({ key }) => key.kind === 'string' && key.value === node.name.text)
+    if (slot?.accessor !== null || !this.table.reusable(slot.type) || this.table.isOpen(slot.type)) return null
+    const stored = this.table.get(slot.type).shape
+    if (
+      stored.kind === 'union' &&
+      stored.members.filter((member) => {
+        if (!this.table.reusable(member) || this.table.isOpen(member)) return true
+        const arm = this.table.get(member).shape
+        return arm.kind !== 'primitive' || (arm.primitive !== 'null' && arm.primitive !== 'undefined')
+      }).length > 1
+    )
+      return null
+    // A slot with several present carriers still needs the pointwise read
+    // authority. The whole instance layout does not select one of them.
+    return slot.type
+  }
+  readonly mutableFieldReadTypeAt = (node: ts.Node): StructuralTypeId | null => {
+    if (ts.isPropertyAccessExpression(node)) {
+      const snapshot = this.mutableFields.propertySnapshotTypeAt(node)
+      if (snapshot !== null) return snapshot
+      const specializedSlot = this.specializedThisDataSlotAt(node)
+      if (specializedSlot !== null) return specializedSlot
+      const nativeFields = this.parameters.monomorphicNativeConstructorFields?.get(node.name.text)
+      if (nativeFields) {
+        const native = this.mutableFields.monomorphicConstructorReadAt(node, nativeFields)
+        if (native !== null) return native
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node) && this.parameters.ownedConstructorFieldArmsAt) {
+      const observed = this.parameters.typeAt(node)
+      if (!observed || (observed.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+        const receiver = this.layoutTypeAt(node.expression)
+        const declaration = this.checker.getPropertyOfType(receiver, node.name.text)?.valueDeclaration
+        const arms = declaration && this.parameters.ownedConstructorFieldArmsAt(declaration)
+        if (arms) return this.table.intern({ kind: 'union', members: [...new Set(arms.map((arm) => this.typeOf(arm)))] })
+      }
+    }
+    return this.mutableFields.readTypeAt(node)
+  }
+  readonly propertySnapshotTypeAt = (node: ts.PropertyAccessExpression): StructuralTypeId | null =>
+    this.mutableFields.propertySnapshotTypeAt(node)
   private readonly structuralParts = createStructuralParts({
     parameters: this.parameters,
     checker: this.checker,
     identities: this.identities,
     typeOf: (type) => this.typeOf(type),
     layoutTypeAt: (node) => this.layoutTypeAt(node),
-    parameterOverrideAt: (parameter) =>
-      this.indexedStorageTypeAt(parameter) ??
-      this.refusedArrayParameterTypeAt(parameter) ??
-      this.prototypeObjectParameterTypeAt(parameter) ??
-      this.bivariantSlotParameterAt(parameter) ??
-      this.suppressedWriteParameterAt(parameter),
+    parameterOverrideAt: (parameter) => {
+      const override =
+        this.callableChoiceStateFormalAt(parameter) ??
+        this.typeofCallableActionTypeAt(parameter) ??
+        this.lateSourceParameterTypeAt(parameter) ??
+        this.mutableFields.constructorStorageParameterTypeAt(parameter) ??
+        this.physicalFieldComparisonFormalAt(parameter) ??
+        this.physicalNamedReadFormalAt(parameter) ??
+        this.nativeSidecarPayloadParameterAt(parameter) ??
+        this.originalRecordInitializerParameterAt(parameter) ??
+        this.lateReturnedRecordParameterTypeAt(parameter) ??
+        this.sourceSelectedParameterTypeAt(parameter) ??
+        this.indexedStorageTypeAt(parameter) ??
+        this.inferredArrayStorageTypeAt(parameter) ??
+        this.refusedArrayParameterTypeAt(parameter) ??
+        this.prototypeObjectParameterTypeAt(parameter) ??
+        this.bivariantSlotParameterAt(parameter) ??
+        this.suppressedWriteParameterAt(parameter)
+      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      if (watch && ts.isIdentifier(parameter.name) && parameter.name.text === watch) {
+        const element = this.collections.arrayParameterElementAt(parameter)
+        this.traceRecordArrayAt(
+          parameter,
+          `signature-parameter element=${element ? this.checker.typeToString(element) : 'unpublished'} override=${override ?? 'none'}`
+        )
+      }
+      return override
+    },
     implicitArgumentsTypeAt: (declaration, frame) => this.implicitArgumentsSourceTypeAt(declaration, frame),
-    resultOverrideAt: (a0) => this.indexedStorageResultAt(a0),
+    resultOverrideAt: (node) =>
+      this.moduleDataCellReturnAt(node) ??
+      this.privateRecordFactoryResultAt(node) ??
+      this.indexedStorageResultAt(node) ??
+      this.freshReturnedArrayResultAt(node) ??
+      this.inferredArrayResultAt(node) ??
+      this.freshCopyCallableResultAt(node) ??
+      this.nativeStringCallableResultAt(node) ??
+      this.typeofCallableChoiceReturnAt(node) ??
+      this.callableChoiceLoopReturnAt(node) ??
+      this.completeCallableSumReturnAt(node),
     implicitReceiverOf: this.implicitReceiverOf,
     declaredMemberResultOf: this.declaredMemberResultOf,
     declaredMembers: this.declaredMembers,
@@ -2299,8 +2784,15 @@ class StructuralView extends StructuralViewInputs {
     // The bag census the collection value slot needs -- see
     // `StructuralPartsInput.bags`.
     bags: this.bags,
+    closedRecordValueAt: (node) => this.closedRecordCallResultAt(node),
     sloppyAbsence: this.sloppyAbsence,
-    mutableFieldStorageTypeOf: this.mutableFields.storageTypeOf,
+    mutableFieldStorageTypeOf: this.mutableFieldStorageTypeOf,
+    inferredLocalInitializerTypeAt: (expression) =>
+      this.localUnions.inferredInitializerTypeAt(expression) ??
+      this.nativePropertyInitializerAt?.(expression, (node) => this.typeAt(node)) ??
+      null,
+    initializedRecordValueTypeAt: (read) => this.mutableFields.initializedRecordValueTypeAt(read),
+    recordFamilyInitializersOf: (member) => this.storageTypeOf.otherInitializersOf(member),
     foreignArmsOfMember: (symbol, id) => this.withForeignArms(id, this.suppressedWrites.armsOfMember(symbol))
   })
   readonly signatureOf = this.structuralParts.signatureOf
@@ -2481,17 +2973,18 @@ class StructuralView extends StructuralViewInputs {
     type: ts.Type,
     location: ts.Node | null,
     members: MemberMode = 'all',
-    excluded?: (property: ts.Symbol) => boolean
+    excluded?: (property: ts.Symbol) => boolean,
+    originalDataMembers?: ReadonlyMap<ts.Symbol, ts.Symbol>
   ): StructuralShape {
     // `Object.prototype`'s members are no shape's own data, whichever type
     // carried them here -- see `isGlobalObjectMember`.
     const ordered = creationOrderedProperties(this.checker, type, this.parameters).filter(
-      (property) => !isGlobalObjectMember(this.checker, property)
+      (property) => !isGlobalObjectMember(this.checker, property) && !isInheritedConstructorMember(this.checker, type, property)
     )
     const properties = excluded ? ordered.filter((property) => !excluded(property)) : ordered
     const kept = members === 'all' ? properties : properties.filter(this.keeperFor(properties, members))
     const stated = kept.flatMap((property) => {
-      const member = this.memberOf(property, location)
+      const member = this.memberOf(property, location, originalDataMembers?.get(property))
       return member ? [member] : []
     })
     const mapped = members === 'all' && !excluded ? this.withPhantomMembers(type, stated) : stated
@@ -3067,7 +3560,8 @@ class StructuralView extends StructuralViewInputs {
 
   recordClassCopy(root: DeclarationId, ordinal: number, typeArguments: readonly StructuralTypeId[], constructor: StructuralTypeId): void {
     const known = this.classCopyKeys.get(root) ?? new Map<number, ClassCopyKey>()
-    if (!known.has(ordinal)) known.set(ordinal, { ordinal, typeArguments, constructor })
+    const saved = known.get(ordinal)
+    if (!saved || !this.table.reusable(saved.constructor)) known.set(ordinal, { ordinal, typeArguments, constructor })
     this.classCopyKeys.set(root, known)
   }
 
@@ -3318,7 +3812,8 @@ class StructuralView extends StructuralViewInputs {
    */
   foldToAncestor(ancestor: ts.Type): StructuralTypeId {
     const done = this.completed.get(ancestor)
-    if (done) return done
+    if (done && this.table.reusable(done)) return done
+    if (done) this.completed.delete(ancestor)
     const pending = this.inProgress.get(ancestor)
     if (pending) return pending
     if (this.walking.has(ancestor)) throw selfReferentialSignal(ancestor)
@@ -3329,9 +3824,13 @@ class StructuralView extends StructuralViewInputs {
 
   typeOfWalk(type: ts.Type): StructuralTypeId {
     const done = this.completed.get(type)
-    if (done) return done
+    if (done && this.table.reusable(done)) return done
+    if (done) this.completed.delete(type)
     const shared = this.sharedCompleted.get(type)
-    if (shared !== undefined) return this.remember(type, shared)
+    if (shared !== undefined) {
+      if (this.table.reusable(shared)) return this.remember(type, shared)
+      this.sharedCompleted.delete(type)
+    }
     const pending = this.inProgress.get(type)
     if (pending) return pending
     // Re-entered while its own walk is still running, with no anchor to resolve
@@ -3405,6 +3904,36 @@ class StructuralView extends StructuralViewInputs {
                 this.indexesOf,
                 (one) => selfReferentialCallableShapeOf(one, this.signatureOf),
                 (one) => {
+                  const original = this.storageTypeOf.originalDataMembersOf(one)
+                  const watched = process.env['GEA_RECORD_LAYOUT_FIELDS_DEBUG']
+                  if (
+                    watched &&
+                    one
+                      .getProperties()
+                      .map((member) => member.getName())
+                      .join(',') === watched
+                  ) {
+                    const describe = (declaration: ts.Declaration | undefined): string => {
+                      if (!declaration) return '-'
+                      const file = declaration.getSourceFile()
+                      const line = file.getLineAndCharacterOfPosition(declaration.getStart(file)).line + 1
+                      return `${file.fileName}:${line}:${ts.SyntaxKind[declaration.kind]}`
+                    }
+                    const owner = one.getSymbol()
+                    process.stderr.write(
+                      `[RECORD-RETRY] owner=${describe(owner?.valueDeclaration ?? owner?.declarations?.[0])} ` +
+                        `original=${original !== null} members=${one
+                          .getProperties()
+                          .map((member) => `${member.name}:${member.declarations?.map(describe).join('+') ?? '-'}`)
+                          .join(',')}\n`
+                    )
+                  }
+                  if (original) {
+                    // A retry can carry transient checker members of this
+                    // same literal. Size their storage from the exact source
+                    // slots while completing the existing recursive anchor.
+                    return this.objectShapeOf(one, original.literal, 'all', undefined, original.members)
+                  }
                   const anchorLocation =
                     one
                       .getProperties()
@@ -4780,15 +5309,400 @@ class StructuralView extends StructuralViewInputs {
     flow: this.flow,
     layoutAt: (copy, type) => this.mapperFor(copy).typeOf(type)
   })
-  readonly localUnionAt = createLocalUnionResolver(
+  private readonly localUnions = createLocalUnionResolver(
     this.checker,
     this.table,
     this.parameters,
     this.flow,
     (node) => this.typeAt(node),
     (node) => (ts.isExpression(node) ? this.objectDescriptorReturnTypeAt(unwrapErasedExpression(node)) : null),
-    (node) => (ts.isExpression(node) ? (this.ordinaryOwnCallableInvocationAt(unwrapErasedExpression(node))?.observedResult ?? null) : null)
+    (node) => (ts.isExpression(node) ? (this.ordinaryOwnCallableInvocationAt(unwrapErasedExpression(node))?.observedResult ?? null) : null),
+    (node, allowSourceConstruction) => this.mutableFields.propertyWriterTypeAt(node, allowSourceConstruction),
+    (node) => this.mutableFields.propertySnapshotTypeAt(node),
+    (values) =>
+      this.sourceProof?.(() => {
+        if (!this.flow) return null
+        const session = sourceValueSessionOf(this.checker, this.flow)
+        return values.every((value) => session.numberCompletionAt(value)) ? true : null
+      }) === true,
+    (node) => this.freshCopyResultAt(node),
+    (store) => this.copyWriterIsUnentered(store),
+    (node) => isStructuralOwnCallableInvocationCandidate(unwrapErasedExpression(node)),
+    (read) => this.flow !== undefined && sourceValueSessionOf(this.checker, this.flow).bindingReadExcludesUndefined(read),
+    (type) => this.typeOf(type)
   )
+  private copyWriterIsUnentered(store: ts.BinaryExpression): boolean {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return false
+    const watched = ts.isIdentifier(store.left) && store.left.text === process.env.GEA_LOCAL_STORAGE_DEBUG
+    const guards = sourceExecutionGuardsOf(store).filter(({ selector }) => {
+      const test = unwrapErasedExpression(selector)
+      return (
+        ts.isBinaryExpression(test) &&
+        (ts.isTypeOfExpression(unwrapErasedExpression(test.left)) || ts.isTypeOfExpression(unwrapErasedExpression(test.right)))
+      )
+    })
+    return (
+      this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        const session = sourceValueSessionOf(this.checker, flow)
+        for (const { selector, truth } of guards) {
+          const actual = session.conditionTruthAt(selector)
+          if (watched)
+            console.error(
+              '[LOCAL-WRITER-GUARD]',
+              JSON.stringify({ writer: store.getText().slice(0, 170), selector: selector.getText(), truth, actual })
+            )
+          if (actual === !truth) return true
+        }
+        return session.switchExcludesExpression(store) ? true : null
+      }) === true
+    )
+  }
+  private freshCopyResultAt(node: ts.Expression): StructuralTypeId | null {
+    const call = unwrapErasedExpression(node)
+    if (!this.flow || !this.sourceProof || !ts.isCallExpression(call)) return null
+    const target = freshCopyTargetCandidate(call)
+    if (!target || (this.checker.getTypeAtLocation(call).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+    const session = sourceValueSessionOf(this.checker, this.flow)
+    const copy = this.sourceProof(() => session.ownAssignmentOf(call))
+    // The intrinsic returns its actual first argument. A discarded checker
+    // result must not place this fresh record in a Dynamic local arm.
+    return copy?.targets.length === 1 && copy.targets[0] === target ? this.typeAt(target) : null
+  }
+  readonly localUnionAt = this.localUnions.typeAt
+  readonly numericLoopInitializerTypeAt = this.localUnions.numericLoopInitializerTypeAt
+  recoverInferredConditionalTypeAt(node: ts.ConditionalExpression): StructuralTypeId | null {
+    const first = this.typeAt(node.whenTrue)
+    const second = this.typeAt(node.whenFalse)
+    const merged = recoveredConditionalMergeTypeOf(this.table, first, second)
+    if (merged !== null || !this.flow || !this.sourceProof) return merged
+    const whenTrue = recoveredConditionalMergeTypeOf(this.table, first, first)
+    const whenFalse = recoveredConditionalMergeTypeOf(this.table, second, second)
+    if (whenTrue === null && whenFalse === null) return null
+    const flow = this.flow
+    return this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      // The guard remains evaluated. Only a source-proven constant outcome
+      // can exclude an arm from the actual value stored by this expression.
+      const truth = sourceValueSessionOf(this.checker, flow).conditionTruthAt(node.condition)
+      return truth === null ? null : truth ? whenTrue : whenFalse
+    })
+  }
+  readonly reachingParameterTypeAt = (node: ts.Identifier): StructuralTypeId | null => {
+    const flow = this.flow
+    const binding = flow?.targetOf(node)?.declaration
+    if (!flow || !binding || !ts.isParameter(binding) || binding.name === node || !isStrictContext(node, flow.buildIsStrict)) return null
+    const read = outermostErasureOf(node)
+    const access = read.parent
+    const readsNativeMember =
+      ts.isPropertyAccessExpression(access) &&
+      !ts.isPropertyAccessChain(access) &&
+      access.expression === read &&
+      sourceNativeOrdinaryResultPropertyKnown(flow, access.name.text)
+    const synthesized = this.parameters.unionArmsAt(binding)
+    const stated = !synthesized && readsNativeMember ? this.layoutTypeAt(binding) : null
+    const heldArms = synthesized ?? (stated?.isUnion() ? stated.types : [])
+    if (heldArms.length < 2) return null
+    const source = sequencedBindingValueOf(flow, node, binding) ?? dominatingBindingValueOf(flow, node, binding)
+    if (source === null) return null
+    const type = this.typeAt(source)
+    if (this.table.isOpen(type)) return null
+    const shape = this.table.get(type).shape
+    if (stated !== null || shape.kind === 'union' || (shape.kind === 'primitive' && shape.primitive === 'any')) {
+      if (!readsNativeMember || readsStatedDynamicValue(this.parameters.statedTypeAt, source)) return null
+      const held = new Set(heldArms.map((arm) => this.typeOf(arm)))
+      return (
+        this.sourceProof?.(() => {
+          const session = sourceValueSessionOf(this.checker, flow)
+          const origins = session.valuesOf(node)
+          if (!origins?.length) return null
+          const selected = new Set<StructuralTypeId>()
+          let native = false
+          for (const origin of origins) {
+            let result: ts.Type | null
+            if (origin.kind === ts.SyntaxKind.NullKeyword) result = this.checker.getNullType()
+            else if (ts.isVoidExpression(origin)) result = this.checker.getUndefinedType()
+            else {
+              if (!ts.isPropertyAccessExpression(origin) || !sourceNativeOrdinaryResultPropertyKnown(flow, origin.name.text)) return null
+              result = session.authenticatedNativeValueTypeOf(origin)
+              native = true
+            }
+            if (!result) return null
+            const arms = result.isUnion() ? result.types : [result]
+            for (const arm of arms) {
+              const member = this.typeOf(arm)
+              if (!held.has(member)) return null
+              selected.add(member)
+            }
+          }
+          if (!native || held.size <= selected.size) return null
+          return selected.size === 1 ? [...selected][0]! : this.table.intern({ kind: 'union', members: [...selected] })
+        }) ?? null
+      )
+    }
+    if (shape.kind === 'unresolved' || shape.kind === 'type-parameter') return null
+    return shape.kind === 'primitive' && (shape.primitive === 'any' || shape.primitive === 'unknown') ? null : type
+  }
+  private readonly moduleDataCellStorage = new WeakMap<ts.VariableDeclaration, StructuralTypeId | null>()
+  private readonly pendingModuleDataCells = new WeakSet<ts.VariableDeclaration>()
+  // A local used to save and restore an open module cell must be able
+  // to carry that cell through a nested call. Minified JS can reuse it
+  // for unrelated boolean or numeric temporaries in sibling switch arms.
+  private savedModuleCellCarrierAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || (!ts.isVariableDeclaration(node) && !ts.isIdentifier(node)) || (node.flags & ts.NodeFlags.JavaScriptFile) === 0)
+      return null
+    const local = ts.isVariableDeclaration(node) ? node : flow.targetOf(node)?.declaration
+    if (!local || !ts.isVariableDeclaration(local) || local.type || ts.getJSDocType(local) || !ts.isIdentifier(local.name)) return null
+    const owner = ts.findAncestor(local, ts.isFunctionLike)
+    if (!owner) return null
+    for (const write of flow.writesToDeclaration(local)) {
+      if (write.slot !== 'whole' || !write.value || !ts.isIdentifier(write.value)) continue
+      const cell = flow.targetOf(write.value)?.declaration
+      if (
+        !cell ||
+        !ts.isVariableDeclaration(cell) ||
+        cell.initializer?.kind !== ts.SyntaxKind.NullKeyword ||
+        !ts.isSourceFile(cell.parent.parent.parent) ||
+        cell.type ||
+        ts.getJSDocType(cell) ||
+        !flow
+          .writesToDeclaration(cell)
+          .some(
+            (restore) =>
+              restore.slot === 'whole' &&
+              restore.value &&
+              ts.isIdentifier(restore.value) &&
+              flow.targetOf(restore.value)?.declaration === local &&
+              ts.findAncestor(restore.site, ts.isFunctionLike) === owner
+          )
+      )
+        continue
+      const held = this.typeAt(cell)
+      if (!this.table.reusable(held) || this.table.isOpen(held)) continue
+      const shape = this.table.get(held).shape
+      if (shape.kind === 'primitive' && (shape.primitive === 'any' || shape.primitive === 'unknown')) return held
+    }
+    return null
+  }
+
+  // A module cursor can be advanced through a local that also receives
+  // the head of a list from an erased property. A later reassignment of
+  // that local must not turn the cursor back into its null initializer.
+  private relayCursorAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || (node.flags & ts.NodeFlags.JavaScriptFile) === 0) return null
+    const cell = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !cell ||
+      !ts.isVariableDeclaration(cell) ||
+      cell.type ||
+      ts.getJSDocType(cell) ||
+      cell.initializer?.kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isVariableStatement(cell.parent.parent) ||
+      !ts.isSourceFile(cell.parent.parent.parent) ||
+      this.pendingModuleDataCells.has(cell)
+    )
+      return null
+    for (const store of flow.writesToDeclaration(cell)) {
+      if (store.slot !== 'whole' || !store.value || !ts.isIdentifier(store.value)) continue
+      const local = flow.targetOf(store.value)?.declaration
+      if (!local || !ts.isVariableDeclaration(local) || local.type || ts.getJSDocType(local) || !ts.findAncestor(local, ts.isFunctionLike))
+        continue
+      const sources = flow.writesToDeclaration(local)
+      if (
+        !sources.some(
+          ({ slot, value }) =>
+            slot === 'whole' &&
+            value &&
+            ts.isPropertyAccessExpression(value) &&
+            ts.isIdentifier(value.expression) &&
+            flow.targetOf(value.expression)?.declaration === cell
+        )
+      )
+        continue
+      this.pendingModuleDataCells.add(cell)
+      try {
+        const carrier = this.typeAt(store.value)
+        if (this.table.isOpen(carrier)) continue
+        const shape = this.table.get(carrier).shape
+        if (shape.kind === 'primitive' && (shape.primitive === 'any' || shape.primitive === 'unknown')) return carrier
+      } finally {
+        this.pendingModuleDataCells.delete(cell)
+      }
+    }
+    return null
+  }
+  moduleDataCellStorageAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof || (node.flags & ts.NodeFlags.JavaScriptFile) === 0) return null
+    const binding = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.type ||
+      ts.getJSDocType(binding) ||
+      binding.initializer?.kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isVariableStatement(binding.parent.parent) ||
+      !ts.isSourceFile(binding.parent.parent.parent) ||
+      this.pendingModuleDataCells.has(binding)
+    )
+      return null
+    const previous = this.moduleDataCellStorage.get(binding)
+    if (previous !== undefined && (previous === null || this.table.reusable(previous))) return previous
+    const observedField = flow.referencesToDeclaration(binding).find((reference) => {
+      const get = reference.parent
+      if (!ts.isPropertyAccessExpression(get) || get.expression !== reference || ts.isPropertyAccessChain(get)) return false
+      // A linked cursor publishes the same new value to its own cell and
+      // the previous object's next slot. The store is only a nomination;
+      // the complete source inventory below still sizes the whole cell.
+      const field = outermostErasureOf(get)
+      const writer = field.parent
+      if (ts.isBinaryExpression(writer) && writer.operatorToken.kind === ts.SyntaxKind.EqualsToken && writer.left === field) {
+        const inner = outermostErasureOf(writer)
+        const outer = inner.parent
+        if (
+          ts.isBinaryExpression(outer) &&
+          outer.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          outer.right === inner &&
+          ts.isIdentifier(outer.left) &&
+          flow.targetOf(outer.left)?.declaration === binding
+        )
+          return true
+      }
+      const statement = ts.findAncestor(get, ts.isStatement)
+      if (!statement || !ts.isBlock(statement.parent)) return false
+      const block = statement.parent
+      const prior = block.statements[block.statements.indexOf(statement) - 1]
+      if (!prior || !ts.isExpressionStatement(prior)) return false
+      const store = unwrapErasedExpression(prior.expression)
+      return (
+        ts.isBinaryExpression(store) &&
+        store.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(store.left) &&
+        flow.targetOf(store.left)?.declaration === binding
+      )
+    })
+    const key = observedField && ts.isPropertyAccessExpression(observedField.parent) ? observedField.parent.name.text : null
+    // A replacement may send the currently stored value through a helper
+    // that returns either that same record or a fresh allocation. Nominate
+    // the whole cell from the feedback edge, then ask for all its writers.
+    const feedsReplacement =
+      key === null &&
+      flow.writesToDeclaration(binding).some((write) => {
+        if (write.slot !== 'whole' || write.edge !== 'identifier-assignment' || !write.value) return false
+        const call = unwrapErasedExpression(write.value)
+        return (
+          ts.isCallExpression(call) &&
+          !ts.isCallChain(call) &&
+          ts.isIdentifier(call.expression) &&
+          call.arguments.some((argument) => {
+            const value = unwrapErasedExpression(argument)
+            return ts.isIdentifier(value) && flow.targetOf(value)?.declaration === binding
+          })
+        )
+      })
+    if (key === null && !feedsReplacement) {
+      this.moduleDataCellStorage.set(binding, null)
+      return null
+    }
+    this.pendingModuleDataCells.add(binding)
+    try {
+      const type = this.sourceProof(() => {
+        const source = sourceValueSessionOf(this.checker, flow)
+        const values = source.moduleDataCellStorageValuesOf(binding)
+        if (values === null) return null
+        if (key === null) {
+          const carriers = this.originalRecordPayloadShape(values)
+          if (!carriers) return null
+          const members = [this.typeOf(this.checker.getNullType()), ...carriers]
+          const layout = this.table.intern({ kind: 'union', members })
+          // A closed inventory of original objects does not size a producer
+          // that still publishes an erased carrier. The callable ABI and all
+          // cell writes must agree before the feedback slot can be native.
+          for (const write of flow.writesToDeclaration(binding)) {
+            if (write.slot !== 'whole' || write.site === binding || !write.value) continue
+            const value = unwrapErasedExpression(write.value)
+            const writer = this.closedRecordCallResultAt(value) ?? this.typeAt(value)
+            if (!this.table.reusable(writer) || this.table.isOpen(writer)) return null
+            const shape = this.table.get(writer).shape
+            if (!this.hasNativeSidecarPayloadArms(layout, shape.kind === 'union' ? shape.members : [writer])) return null
+          }
+          return layout
+        }
+        const members = new Set([this.typeOf(this.checker.getNullType())])
+        let sawAllocation = false
+        for (const value of values) {
+          if (value.kind === ts.SyntaxKind.NullKeyword) continue
+          if (ts.isVoidExpression(value)) {
+            members.add(this.typeOf(this.checker.getUndefinedType()))
+            continue
+          }
+          if (!ts.isObjectLiteralExpression(value) && !ts.isArrayLiteralExpression(value)) return null
+          if (
+            ts.isObjectLiteralExpression(value) &&
+            !value.properties.some(
+              (property) =>
+                ts.isPropertyAssignment(property) &&
+                (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) &&
+                property.name.text === key
+            )
+          )
+            return null
+          const owner = this.typeAt(value)
+          if (!this.table.reusable(owner) || this.table.isOpen(owner)) return null
+          const shape = this.table.get(owner).shape
+          if (shape.kind !== 'object' && shape.kind !== 'object-anchor' && shape.kind !== 'array') return null
+          members.add(owner)
+          sawAllocation = true
+        }
+        return sawAllocation ? this.table.intern({ kind: 'union', members: [...members] }) : null
+      })
+      if (type !== null) this.moduleDataCellStorage.set(binding, type)
+      return type
+    } finally {
+      this.pendingModuleDataCells.delete(binding)
+    }
+  }
+  selectedNativeBindingTypeAt(node: ts.Identifier): StructuralTypeId | null {
+    const flow = this.flow
+    const operand = outermostErasureOf(node)
+    const parent = operand.parent
+    if (!flow || !this.sourceProof || !parent) return null
+    if (ts.isBinaryExpression(parent) && parent.right === operand && parent.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      if ((this.layoutTypeAt(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return null
+      const fallback = this.sourceProof(() => sourceValueSessionOf(this.checker, flow).nativeLogicalChoiceFallbackTypeOf(parent))
+      return fallback ? this.typeOf(fallback) : null
+    }
+    if (ts.isConditionalExpression(parent)) {
+      const type = this.sourceProof(() => sourceValueSessionOf(this.checker, flow).selectedNativeBindingReceiverTypeOf(node))
+      return type ? this.typeOf(type) : null
+    }
+    if (!ts.isPropertyAccessExpression(parent) || parent.expression !== operand) return null
+    const use = outermostErasureOf(parent).parent
+    if (!use) return null
+    const comparison =
+      ts.isBinaryExpression(use) &&
+      (use.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        use.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+    const chained = ts.isPropertyAccessExpression(use) && !ts.isPropertyAccessChain(use) && use.expression === outermostErasureOf(parent)
+    const candidate = comparison || chained ? outermostErasureOf(use).parent : use
+    if (!candidate || !ts.isConditionalExpression(candidate)) return null
+    const type = this.sourceProof(() => {
+      const source = sourceValueSessionOf(this.checker, flow)
+      return source.selectedConditionalPropertyReceiverTypeOf(parent) ?? source.selectedNativePropertyReceiverTypeOf(parent)
+    })
+    return type ? this.typeOf(type) : null
+  }
+  readonly bindingReadNarrowingAt = (node: ts.Identifier): StructuralTypeId | null =>
+    this.lateSourceParameterArgumentTypeAt(node) ??
+    this.numericLoopInitializerTypeAt(node) ??
+    this.selectedNativeBindingTypeAt(node) ??
+    this.localUnions.presentTypeAt(node) ??
+    this.localUnions.reachingTypeAt(node) ??
+    this.reachingParameterTypeAt(node) ??
+    this.sourceSelectedParameterReadTypeAt(node)
   readonly callResultAt = createStructuralCallResultResolver(
     this.checker,
     this.table,
@@ -5096,6 +6010,25 @@ class StructuralView extends StructuralViewInputs {
     return first ? implementationSignatureOf(this.checker, first) : null
   }
 
+  private stockArrayPushMemberTypeAt(node: ts.PropertyAccessExpression): ts.Type | null {
+    if (!this.flow || !this.sourceProof || node.name.text !== 'push') return null
+    const member = outermostErasureOf(node)
+    const use = member.parent
+    const apply = ts.isPropertyAccessExpression(use) && use.expression === member ? outermostErasureOf(use).parent : null
+    const lookup = this.checker.resolveName('Array', node, ts.SymbolFlags.Interface, false)
+    if (!lookup?.declarations?.some((declaration) => declaration.getSourceFile().hasNoDefaultLib)) return null
+    const property = this.checker.getPropertyOfType(this.checker.getDeclaredTypeOfSymbol(lookup), node.name.text)
+    if (!property?.declarations?.every((declaration) => declaration.getSourceFile().hasNoDefaultLib)) return null
+    const session = sourceValueSessionOf(this.checker, this.flow)
+    const proved = this.sourceProof(() => {
+      if (ts.isCallExpression(use) && stockArrayEffectMemberOf(use) === node) return session.stockArrayOperationEffectOf(use)
+      if (apply && ts.isCallExpression(apply) && stockArrayPushApplySyntax(apply)?.push === node)
+        return session.stockArrayPushApplyOf(apply)
+      return false
+    })
+    return proved ? this.checker.getTypeOfSymbolAtLocation(property, node) : null
+  }
+
   /**
    * A member read off an EVOLVING array -- `var xs = []; xs.push('a')` -- whose
    * element the census proved (`inferredArrayElementAt`) but the checker still
@@ -5114,13 +6047,96 @@ class StructuralView extends StructuralViewInputs {
    */
   evolvingArrayMemberTypeAt(node: ts.Node): StructuralTypeId | null {
     if (!ts.isPropertyAccessExpression(node)) return null
-    const element = inferredArrayElementAt(this.checker, this.collections, this.layoutTypeAt, node.expression)
-    if (!element || (element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never)) !== 0) return null
+    const trace = (stage: string) => this.traceRecordArrayAt(node.expression, `member-${node.name.text}-${stage}`)
+    let element = inferredArrayElementAt(this.checker, this.collections, this.layoutTypeAt, node.expression)
+    let recoveredMember: ts.Type | null = null
+    let physicalElement: StructuralTypeId | null = null
+    const initialized = this.initializedArrayStorageOf(node.expression)
+    if (initialized && (!element || !this.checker.isArrayType(this.checker.getNonNullableType(this.layoutTypeAt(node.expression))))) {
+      recoveredMember = this.stockArrayPushMemberTypeAt(node)
+      if (recoveredMember) element = initialized.element
+    }
+    if ((!element || (element.flags & ts.TypeFlags.Never) !== 0) && node.name.text === 'push') {
+      // An overwritten local can already have an exact structural array
+      // carrier at this occurrence while the checker still sees its old
+      // scalar initializer. Reuse that carrier only for an authenticated use.
+      const receiver = this.typeAt(node.expression)
+      if (this.table.reusable(receiver) && !this.table.isOpen(receiver)) {
+        const shape = this.table.get(receiver).shape
+        const members = shape.kind === 'union' ? shape.members : [receiver]
+        let array: StructuralTypeId | null = null
+        for (const id of members) {
+          if (!this.table.reusable(id) || this.table.isOpen(id)) {
+            array = null
+            break
+          }
+          const member = this.table.get(id).shape
+          if (member.kind === 'primitive' && (member.primitive === 'null' || member.primitive === 'undefined')) continue
+          if (member.kind !== 'array' || member.readonly || (array !== null && array !== id)) {
+            array = null
+            break
+          }
+          array = id
+        }
+        if (array !== null) {
+          const carrier = this.table.get(array).shape
+          if (carrier.kind === 'array' && this.table.reusable(carrier.element) && !this.table.isOpen(carrier.element)) {
+            const item = this.table.get(carrier.element).shape
+            if (item.kind !== 'unresolved' && !(item.kind === 'primitive' && ['any', 'unknown', 'never'].includes(item.primitive))) {
+              recoveredMember = this.stockArrayPushMemberTypeAt(node)
+              if (recoveredMember) physicalElement = carrier.element
+            }
+          }
+        }
+      }
+    }
+    if (
+      physicalElement === null &&
+      (!element || (element.flags & ts.TypeFlags.Never) !== 0) &&
+      unstatedNeverArray(this.checker, this.collections, this.layoutTypeAt, node.expression)
+    ) {
+      physicalElement = this.table.intern({ kind: 'primitive', primitive: 'any' })
+    }
+    if (physicalElement === null && (!element || (element.flags & ts.TypeFlags.Never) !== 0)) {
+      trace('no-inferred-element')
+      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      if (ts.isIdentifier(node.expression) && node.expression.text === watch) {
+        const receiver = this.layoutTypeAt(node.expression)
+        trace(
+          `checker=${this.checker.typeToString(receiver).slice(0, 100)} initialized=${initialized ? this.checker.typeToString(initialized.element).slice(0, 100) : 'none'} census=${this.collections.arrayRefusalForRead(node.expression) ?? 'none'}`
+        )
+      }
+      return null
+    }
+    // A closed parameter family also establishes the method convention
+    // when its actual array has an open element slot.
+    if (
+      element &&
+      (element.flags & ts.TypeFlags.Any) !== 0 &&
+      (!ts.isIdentifier(node.expression) || this.collections.arrayParameterElementAt(node.expression) !== element)
+    ) {
+      trace('unsupported-open-element')
+      return null
+    }
     // The checker's own member type, interned directly: asking `typeAt` of
     // this same node would re-enter here.
-    const declared = this.typeOf(this.checker.getTypeAtLocation(node))
+    let member = recoveredMember ?? this.checker.getTypeAtLocation(node)
+    if ((member.flags & ts.TypeFlags.Any) !== 0) {
+      const receiver = this.checker.getNonNullableType(this.layoutTypeAt(node.expression))
+      if (!this.checker.isArrayType(receiver)) {
+        trace('no-checker-array-member')
+        return null
+      }
+      const symbol = this.checker.getPropertyOfType(receiver, node.name.text)
+      if (!symbol) return null
+      member = this.checker.getTypeOfSymbolAtLocation(symbol, node)
+    }
+    const declared = this.typeOf(member)
     const shape = this.table.get(declared).shape
-    if (shape.kind !== 'signature' || shape.call.length !== 1 || shape.construct.length !== 0) return null
+    if (shape.kind !== 'signature' || shape.call.length !== 1 || shape.construct.length !== 0) {
+      trace('no-single-signature')
+      return null
+    }
     // `any` for the evolving array the checker gave up on, `never` for the one
     // it is still tracking (`push` off a fresh `[]` is `(...items: never[])`).
     const unstated = new Set<StructuralTypeId>()
@@ -5129,19 +6145,64 @@ class StructuralView extends StructuralViewInputs {
       unstated.add(id)
       unstated.add(this.table.intern({ kind: 'array', element: id, readonly: false, extension: [] }))
     }
-    const elementId = this.typeOf(element)
+    const checkedElement = physicalElement ?? this.typeOf(element!)
+    const signatureDeclaration = member.getCallSignatures()[0]?.getDeclaration()
+    const signatureOwner = signatureDeclaration?.parent
+    const projected =
+      physicalElement ??
+      (signatureOwner &&
+      ts.isInterfaceDeclaration(signatureOwner) &&
+      isStandardInterfaceType(this.checker, node, 'Array', this.checker.getTypeAtLocation(signatureOwner.name))
+        ? (this.projectedRecordArrayElementAt(node.expression) ??
+          (this.initializedArrayStorageOf(node.expression) !== null ? checkedElement : null))
+        : null)
+    const elementId = projected ?? checkedElement
+    trace(projected === null ? 'unprojected' : `projected-${projected}`)
     const elementArray = this.table.intern({ kind: 'array', element: elementId, readonly: false, extension: [] })
+    const elementParameter = signatureOwner && ts.isInterfaceDeclaration(signatureOwner) ? signatureOwner.typeParameters?.[0] : undefined
+    const elementSymbol =
+      projected !== null && elementParameter && signatureDeclaration?.getSourceFile().hasNoDefaultLib
+        ? this.checker.getSymbolAtLocation(elementParameter.name)
+        : undefined
+    const projectedDeclarationSlot = (position: number): StructuralTypeId | null => {
+      const declaration = signatureDeclaration?.parameters[position]
+      if (!elementSymbol || !declaration?.type) return null
+      const type = this.checker.getTypeAtLocation(declaration.type)
+      if (type.getSymbol() === elementSymbol) return elementId
+      if (!this.checker.isArrayType(type)) return null
+      const [item] = this.checker.getTypeArguments(type as ts.TypeReference)
+      return item?.getSymbol() === elementSymbol ? elementArray : null
+    }
     const substitute = (id: StructuralTypeId): StructuralTypeId => {
-      if (!unstated.has(id)) return id
-      return this.table.get(id).shape.kind === 'array' ? elementArray : elementId
+      const storage = this.table.get(id).shape
+      // The record-family census can replace a concrete-looking checker
+      // element too. Its rest slot must pack the same native element that
+      // the actual Array receives, never the first checker-compatible record.
+      if (projected !== null) {
+        if (id === checkedElement) return projected
+        if (storage.kind === 'array' && storage.element === checkedElement) return elementArray
+      }
+      return unstated.has(id) ? (storage.kind === 'array' ? elementArray : elementId) : id
     }
     const call = shape.call[0]
-    if (!call || !call.parameters.some((parameter) => unstated.has(parameter.type))) return null
-    const parameters = call.parameters.map((parameter) => ({
-      ...parameter,
-      type: substitute(parameter.type),
-      slot: substitute(parameter.slot)
-    }))
+    if (!call || (projected === null && !call.parameters.some((parameter) => unstated.has(parameter.type)))) return null
+    const parameters = call.parameters.map((parameter, position) => {
+      // The ambient declaration still names T in positions whose resolved
+      // checker type selected just one of the source family's record writers.
+      // Use that declaration's relation, never the substituted checker's id.
+      const projectedSlot = projectedDeclarationSlot(position)
+      return {
+        ...parameter,
+        type: projectedSlot ?? substitute(parameter.type),
+        slot: projectedSlot && !parameter.optional && !parameter.hasInitializer ? projectedSlot : substitute(parameter.slot)
+      }
+    })
+    if (
+      parameters.every(
+        (parameter, index) => parameter.type === call.parameters[index]!.type && parameter.slot === call.parameters[index]!.slot
+      )
+    )
+      return null
     return this.table.intern({ kind: 'signature', call: [{ ...call, parameters }], construct: [] })
   }
 
@@ -5528,7 +6589,9 @@ class StructuralView extends StructuralViewInputs {
         }
       }
     }
-    const instance = this.table.get(this.typeOf(instanceType)).shape
+    const instanceId = this.typeOf(instanceType)
+    if (this.table.isOpen(instanceId) || !this.table.reusable(instanceId)) return null
+    const instance = this.table.get(instanceId).shape
     // `Object.prototype`: the ONE ambient instance interface `typeOf`
     // deliberately collapses to `any` everywhere else
     // (`derived-expression-type.ts`'s `isGlobalObjectInterface` -- a
@@ -5612,13 +6675,14 @@ class StructuralView extends StructuralViewInputs {
   ): StructuralTypeId | null {
     if (!ts.isPropertyAccessExpression(node)) return null
     const receiver = this.prototypeObjectTypeAt(node.expression) ?? this.prototypeObjectParameterTypeAt(node.expression, visiting)
-    if (receiver === null) return null
+    if (receiver === null || this.table.isOpen(receiver) || !this.table.reusable(receiver)) return null
     const shape = this.table.get(receiver).shape
     const arms = shape.kind === 'union' ? shape.members : [receiver]
     const members: StructuralTypeId[] = []
     for (const arm of arms) {
+      if (this.table.isOpen(arm) || !this.table.reusable(arm)) return null
       const declared = this.table.get(arm).shape
-      if (declared.kind !== 'declared' || declared.body === null) return null
+      if (declared.kind !== 'declared' || declared.body === null || this.table.isOpen(declared.body)) return null
       const body = this.table.get(declared.body).shape
       if (body.kind !== 'object') return null
       const member = body.members.find((candidate) => candidate.key.kind === 'string' && candidate.key.value === node.name.text)
@@ -5709,20 +6773,26 @@ class StructuralView extends StructuralViewInputs {
     if (passed === null || passed.length === 0) return null
     visiting.add(parameter)
     try {
-      const members: StructuralTypeId[] = []
-      let hasSourceArm = false
-      for (const argument of passed) {
-        const own =
+      const prototypeArms = passed.map(
+        (argument) =>
           this.prototypeObjectTypeAt(argument) ??
           this.prototypeObjectMemberTypeAt(argument, visiting) ??
           this.prototypeObjectLocalTypeAt(argument) ??
           this.prototypeObjectParameterTypeAt(argument, visiting)
-        hasSourceArm ||= own !== null
-        const id = own ?? this.typeOf(this.layoutTypeAt(argument))
-        const shape = this.table.get(id).shape
-        for (const arm of shape.kind === 'union' ? shape.members : [id]) if (!members.includes(arm)) members.push(arm)
+      )
+      // Only a proven prototype origin justifies this alternate join.
+      // An ordinary parameter walk may revisit an owner still reserved by
+      // the surrounding physical layout inference.
+      if (prototypeArms.every((arm) => arm === null)) return null
+      const members: StructuralTypeId[] = []
+      for (const [index, argument] of passed.entries()) {
+        const id = prototypeArms[index] ?? this.typeOf(this.layoutTypeAt(argument))
+        if (!this.table.reusable(id)) return null
+        // The enclosing walk still owns this reservation. Preserve its
+        // identity without reading an incomplete shape.
+        const shape = this.table.isOpen(id) ? null : this.table.get(id).shape
+        for (const arm of shape?.kind === 'union' ? shape.members : [id]) if (!members.includes(arm)) members.push(arm)
       }
-      if (!hasSourceArm) return null
       return members.length === 1 ? members[0]! : this.table.intern({ kind: 'union', members })
     } finally {
       visiting.delete(parameter)
@@ -5769,12 +6839,6 @@ class StructuralView extends StructuralViewInputs {
     }
   }
 
-  // The SIGNATURE side of the `unstated-never-array` rule's parameter form.
-  // A parameter the collection census refused as part of an array's alias
-  // component carries the box the caller's own cell carries; without this the
-  // body's binding reads that box while the ABI still declares the checker's
-  // image of the parameter, and `projection/abi.ts` refuses the convention
-  // with "parameter N is bound as X but the ABI declares Y".
   // The SIGNATURE side of the `bivariant-slot-parameter` rule: the slot's
   // parameter is the physical one, so the ABI publishes it.
   bivariantSlotParameterAt(parameter: ts.ParameterDeclaration): StructuralTypeId | null {
@@ -5782,14 +6846,1378 @@ class StructuralView extends StructuralViewInputs {
     return slot === null ? null : this.typeOf(slot)
   }
 
-  refusedArrayParameterTypeAt(parameter: ts.ParameterDeclaration): StructuralTypeId | null {
-    if (!unstatedNeverArray(this.checker, this.collections, this.layoutTypeAt, parameter)) return null
-    return this.table.intern({
+  private recordArrayElementTypes: WeakMap<readonly ts.ObjectLiteralExpression[], StructuralTypeId | null> | undefined
+  private activeRecordArrayWriters: Set<readonly ts.ObjectLiteralExpression[]> | undefined
+  private recordArrayDebugSites: Set<string> | undefined
+
+  private traceRecordArrayAt(node: ts.Node, stage: string): void {
+    const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    if (!watch) return
+    const bindingName = ts.isIdentifier(node)
+      ? node
+      : ts.isParameter(node) || ts.isVariableDeclaration(node)
+        ? node.name
+        : ts.isArrayLiteralExpression(node) && ts.isVariableDeclaration(node.parent)
+          ? node.parent.name
+          : null
+    if (!bindingName || !ts.isIdentifier(bindingName) || bindingName.text !== watch) return
+    const file = node.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+    const site = `${file.fileName}:${line} ${ts.SyntaxKind[node.kind]} ${stage}`
+    const known = (this.recordArrayDebugSites ??= new Set())
+    if (known.has(site)) return
+    known.add(site)
+    process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] structural=${site}\n`)
+  }
+
+  projectedRecordArrayElementAt(node: ts.Node): StructuralTypeId | null {
+    const sources = this.collections.recordArrayWritersAt(node)
+    if (sources === null) {
+      this.traceRecordArrayAt(node, 'unpublished')
+      return null
+    }
+    const report = (stage: string) => this.traceRecordArrayAt(node, `${stage} sources=${sources.length}`)
+    const memo = (this.recordArrayElementTypes ??= new WeakMap())
+    const cached = memo.get(sources)
+    if (cached !== undefined) {
+      report(cached === null ? 'cached-unmapped' : `cached-${cached}`)
+      return cached
+    }
+    report('map-entry')
+    const active = (this.activeRecordArrayWriters ??= new Set())
+    if (active.has(sources)) {
+      report('recursive')
+      memo.set(sources, null)
+      return null
+    }
+    active.add(sources)
+    let result: StructuralTypeId | null = null
+    try {
+      const members = new Set<StructuralTypeId>()
+      const arraysByKey = new Map<string, StructuralTypeId>()
+      let differentChildStorage = false
+      for (const source of sources) {
+        const id = this.typeAt(source)
+        if (memo.get(sources) === null || this.table.isOpen(id)) {
+          report(memo.get(sources) === null ? 'recursive-writer' : 'open-writer')
+          return null
+        }
+        const carrier = this.table.get(id).shape
+        const shape = carrier.kind === 'object-anchor' && !this.table.isOpen(carrier.body) ? this.table.get(carrier.body).shape : carrier
+        if (shape.kind !== 'object' || shape.membersDropped) {
+          report(`writer-${shape.kind}`)
+          return null
+        }
+        members.add(id)
+        for (const entry of shape.members) {
+          if (entry.key.kind !== 'string' || entry.accessor !== null || this.table.isOpen(entry.type)) continue
+          const type = this.table.get(entry.type).shape
+          if (type.kind !== 'array' || type.readonly) continue
+          const earlier = arraysByKey.get(entry.key.value)
+          if (earlier === undefined) arraysByKey.set(entry.key.value, entry.type)
+          else if (earlier !== entry.type) differentChildStorage = true
+        }
+      }
+      if (differentChildStorage && members.size > 1) result = this.table.intern({ kind: 'union', members: [...members] })
+      report(result === null ? `undifferentiated-${arraysByKey.size}-keys-${members.size}-writers` : 'mapped')
+      return result
+    } finally {
+      active.delete(sources)
+      memo.set(sources, result)
+    }
+  }
+
+  initializedArrayStorageOf(node: ts.Node) {
+    const declaration =
+      ts.isVariableDeclaration(node) || ts.isParameter(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : null
+    return declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration))
+      ? (this.collections.initializedArrayStorageForBinding?.(declaration) ?? null)
+      : null
+  }
+
+  /** One storage layout for array allocations, alias reads and formal slots. */
+  initializedArrayBindingTypeAt(node: ts.Node): StructuralTypeId | null {
+    const binding =
+      ts.isVariableDeclaration(node) || ts.isParameter(node)
+        ? node
+        : ts.isIdentifier(node)
+          ? this.flow?.targetOf(node)?.declaration
+          : undefined
+    if (binding && ts.isVariableDeclaration(binding) && binding.initializer && ts.isCallExpression(binding.initializer)) {
+      const allocated = this.sizedArrayAllocationTypeAt(binding.initializer)
+      if (
+        allocated !== null &&
+        !this.flow?.writesToDeclaration(binding).some((write) => write.slot === 'whole' && write.value !== binding.initializer)
+      )
+        return allocated
+    }
+    const storage = this.initializedArrayStorageOf(node)
+    if (!storage) {
+      this.traceRecordArrayAt(node, 'binding-storage-unpublished')
+      if (!binding) return null
+      if (ts.isParameter(binding)) return this.sizedArrayFormalTypeAt(binding)
+      return ts.isVariableDeclaration(binding) ? this.savedInitializedArrayBindingTypeAt(node, binding) : null
+    }
+    const element = this.projectedRecordArrayElementAt(node) ?? this.typeOf(storage.element)
+    const array = this.table.intern({ kind: 'array', element, readonly: false, extension: [] })
+    this.traceRecordArrayAt(node, `binding-storage-element id=${element}`)
+    return storage.absences.length === 0
+      ? array
+      : this.table.intern({ kind: 'union', members: [array, ...storage.absences.map((absence) => this.typeOf(absence))] })
+  }
+
+  private readonly sizedArrayAllocations = new WeakMap<ts.CallExpression, StructuralTypeId | null>()
+  private readonly sizedArrayFormals = new WeakMap<ts.ParameterDeclaration, StructuralTypeId | null>()
+
+  readonly sizedArrayAllocationTypeAt = (allocation: ts.CallExpression): StructuralTypeId | null => {
+    const flow = this.flow
+    const callee = unwrapErasedExpression(allocation.expression)
+    if (
+      !flow ||
+      !this.sourceProof ||
+      (allocation.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.isIdentifier(callee) ||
+      callee.text !== 'Array' ||
+      allocation.arguments.length !== 1
+    )
+      return null
+    const binding = allocation.parent
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.initializer !== allocation ||
+      binding.type ||
+      ts.getJSDocType(binding) ||
+      !ts.isIdentifier(binding.name)
+    )
+      return null
+    const checked = this.checker.getTypeAtLocation(allocation)
+    const element = this.checker.getIndexTypeOfType(checked, ts.IndexKind.Number)
+    if (!this.checker.isArrayType(checked) || !element || (element.flags & ts.TypeFlags.Any) === 0) return null
+    const cached = this.sizedArrayAllocations.get(allocation)
+    if (cached !== undefined && (cached === null || this.table.reusable(cached))) return cached
+    this.sizedArrayAllocations.set(allocation, null)
+    let sealed = false
+    const result = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const source = sourceValueSessionOf(this.checker, flow)
+      const stores = source.sizedArrayStoredValueOriginsOf(allocation)
+      if (!stores?.length) return null
+      const members = new Set([this.typeOf(this.checker.getUndefinedType())])
+      for (const root of stores) {
+        const type = this.sourceOriginTransportTypeAt(root)
+        if (type === null) return null
+        members.add(type)
+      }
+      if (members.size < 2) return null
+      const element = this.table.intern({ kind: 'union', members: [...members] })
+      return this.table.intern({ kind: 'array', element, readonly: false, extension: [] })
+    })
+    if (!sealed) this.sizedArrayAllocations.delete(allocation)
+    else this.sizedArrayAllocations.set(allocation, result)
+    return result
+  }
+
+  private sizedArrayFormalTypeAt(formal: ts.ParameterDeclaration): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !formal.parent ||
+      !ts.isFunctionDeclaration(formal.parent) ||
+      (formal.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.isIdentifier(formal.name) ||
+      formal.type ||
+      formal.initializer ||
+      formal.dotDotDotToken ||
+      ts.getJSDocType(formal) ||
+      ts.getJSDocParameterTags(formal).length ||
+      (this.checker.getTypeAtLocation(formal).flags & ts.TypeFlags.Any) === 0
+    )
+      return null
+    const cached = this.sizedArrayFormals.get(formal)
+    if (cached !== undefined && (cached === null || this.table.reusable(cached))) return cached
+    this.sizedArrayFormals.set(formal, null)
+    if (
+      !flow.referencesToDeclaration(formal).some((read) => {
+        const access = read.parent
+        return (
+          !!access &&
+          ts.isElementAccessExpression(access) &&
+          access.expression === read &&
+          (this.checker.getTypeAtLocation(access.argumentExpression).flags & ts.TypeFlags.NumberLike) !== 0
+        )
+      })
+    )
+      return null
+    let sealed = false
+    const result = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const source = sourceValueSessionOf(this.checker, flow)
+      const entries = source.closedParameterEntrySourcesOf(formal)
+      if (!entries?.length || entries.some((entry) => readsStatedDynamicValue(this.parameters.statedTypeAt, entry))) return null
+      const roots = source.parameterValuesOf(formal)
+      if (roots?.length !== 1 || !ts.isCallExpression(roots[0]!)) return null
+      return this.sizedArrayAllocationTypeAt(roots[0]!)
+    })
+    if (!sealed) this.sizedArrayFormals.delete(formal)
+    else this.sizedArrayFormals.set(formal, result)
+    return result
+  }
+
+  inferredArrayStorageTypeAt(node: ts.Node): StructuralTypeId | null {
+    const initialized = this.initializedArrayBindingTypeAt(node)
+    if (initialized !== null) {
+      this.traceRecordArrayAt(node, `storage-initialized id=${initialized}`)
+      return initialized
+    }
+    const element = inferredArrayElementAt(this.checker, this.collections, this.layoutTypeAt, node)
+    if (element === null) {
+      this.traceRecordArrayAt(node, 'storage-no-inferred-element')
+      return null
+    }
+    const physical = this.projectedRecordArrayElementAt(node) ?? this.typeOf(element)
+    const array = this.table.intern({ kind: 'array', element: physical, readonly: false, extension: [] })
+    this.traceRecordArrayAt(node, `storage-inferred element=${physical} array=${array}`)
+    if (ts.isArrayLiteralExpression(node)) return array
+    const layout = this.layoutTypeAt(node)
+    const absences = layout.isUnion() ? layout.types.filter((arm) => (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0) : []
+    return absences.length === 0
+      ? array
+      : this.table.intern({ kind: 'union', members: [array, ...absences.map((absence) => this.typeOf(absence))] })
+  }
+
+  private readonly freshReturnedArrayTypes = new WeakMap<ts.ArrayLiteralExpression, StructuralTypeId | null>()
+  readonly freshReturnedArrayLayouts = new Set<StructuralTypeId>()
+
+  freshReturnedArrayTypeAt(array: ts.ArrayLiteralExpression): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      (array.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      array.elements.length < 2 ||
+      array.elements.some((item) => ts.isSpreadElement(item) || ts.isOmittedExpression(item))
+    )
+      return null
+    let position: ts.Expression = array
+    while (ts.isParenthesizedExpression(position.parent)) position = position.parent
+    if (!ts.isReturnStatement(position.parent) || position.parent.expression !== position) return null
+    const owner = ts.findAncestor(position, ts.isFunctionLike)
+    if (
+      !owner ||
+      (!ts.isFunctionExpression(owner) && !ts.isFunctionDeclaration(owner)) ||
+      owner.type ||
+      owner.typeParameters ||
+      owner.asteriskToken ||
+      ts.getJSDocReturnType(owner) ||
+      ts.getJSDocType(owner) ||
+      owner.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const raw = this.checker.getTypeAtLocation(array)
+    const contextual = this.checker.getContextualType(array)
+    if (
+      !this.checker.isArrayType(raw) ||
+      (contextual && contextual !== raw) ||
+      (ts.isFunctionExpression(owner) && this.checker.getContextualType(owner))
+    )
+      return null
+    // A populated slot can have a nullish checker floor. A private computed
+    // result can also be erased by the checker while already carrying a
+    // settled native layout at the array write.
+    const needsNativeStorageProof = (item: ts.Expression, type: ts.Type): boolean => {
+      if (
+        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
+        (ts.isPropertyAccessExpression(item) &&
+          !ts.isPropertyAccessChain(item) &&
+          (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0)
+      )
+        return true
+      const read = unwrapErasedExpression(item)
+      if (!ts.isIdentifier(read) || !isStrictContext(read, flow.buildIsStrict)) return false
+      const binding = flow.targetOf(read)?.declaration
+      if (
+        !binding ||
+        !ts.isVariableDeclaration(binding) ||
+        !binding.initializer ||
+        binding.type ||
+        ts.getJSDocType(binding) ||
+        ts.findAncestor(binding, ts.isFunctionLike) !== owner ||
+        !functionLocalBindingWritesAreComplete(flow, binding)
+      )
+        return false
+      const writes = flow.writesToDeclaration(binding).filter((write) => write.slot === 'whole' && write.site !== binding)
+      const write = writes[0]
+      if (writes.length !== 1 || write?.edge !== 'identifier-assignment' || !write.value) return false
+      return (sequencedBindingValueOf(flow, read, binding) ?? dominatingBindingValueOf(flow, read, binding)) === write.value
+    }
+    if (!array.elements.some((item) => needsNativeStorageProof(item, this.checker.getTypeAtLocation(item)))) return null
+    const previous = this.freshReturnedArrayTypes.get(array)
+    if (previous !== undefined && (previous === null || this.table.reusable(previous))) return previous
+    this.freshReturnedArrayTypes.set(array, null)
+    let sealed = false
+    const result = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const completions = callableCompletionValuesOf(flow, owner)
+      if (completions?.length !== 1 || completions[0] !== array) return null
+      const session = sourceValueSessionOf(this.checker, flow)
+      const initial = new Set<ts.Node>()
+      const elements = new Set<StructuralTypeId>()
+      const insert = (id: StructuralTypeId): boolean => {
+        if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+        const shape = this.table.get(id).shape
+        if (shape.kind === 'union') return shape.members.every(insert)
+        if (shape.kind === 'primitive' && ['any', 'unknown', 'never', 'void'].includes(shape.primitive)) return false
+        elements.add(shape.kind === 'literal' ? this.table.intern({ kind: 'primitive', primitive: shape.primitive }) : id)
+        return true
+      }
+      let refined = false
+      for (const item of array.elements) {
+        const origins = session.valuesOf(item)
+        if (!origins?.length) return null
+        for (const origin of origins) initial.add(origin)
+        const carrier = this.typeAt(item)
+        const checked = this.checker.getTypeAtLocation(item)
+        refined ||= needsNativeStorageProof(item, checked) && carrier !== this.typeOf(checked)
+        if (!insert(carrier)) return null
+      }
+      if (!refined) return null
+      const stored = session.arrayStoredValueOriginsOf(array)
+      if (!stored?.length || stored.some((value) => !initial.has(value) && !ts.isVoidExpression(value))) return null
+      if (stored.some(ts.isVoidExpression)) elements.add(this.typeOf(this.checker.getUndefinedType()))
+      const members = [...elements]
+      const element = members.length === 1 ? members[0]! : this.table.intern({ kind: 'union', members })
+      return this.table.intern({ kind: 'array', element, readonly: false, extension: [] })
+    })
+    // A checker element union can retain a mutable field's initializer
+    // while losing its actual values. An erased source slot already has a
+    // lifetime carrier. Use that carrier for the allocation and signature
+    // when the closed positional proof above did not apply.
+    if (sealed && result === null) {
+      const element = this.checker.getIndexTypeOfType(raw, ts.IndexKind.Number)
+      if (element && element.isUnion() && element.types.some((arm) => (arm.flags & ts.TypeFlags.Null) !== 0)) {
+        for (const item of array.elements) {
+          if (!ts.isPropertyAccessExpression(item) || !ts.isIdentifier(item.expression)) continue
+          const checked = this.checker.getTypeAtLocation(item)
+          if ((checked.flags & (ts.TypeFlags.Null | ts.TypeFlags.Any)) === 0) continue
+          const field = this.physicalOwnFieldCarrierAt(item)
+          if (!field || field !== this.typeAt(item)) continue
+          const shape = this.table.get(field).shape
+          if (shape.kind !== 'primitive' || (shape.primitive !== 'any' && shape.primitive !== 'unknown')) continue
+          const layout = this.table.intern({ kind: 'array', element: field, readonly: false, extension: [] })
+          this.freshReturnedArrayTypes.set(array, layout)
+          return layout
+        }
+      }
+    }
+    if (sealed) this.freshReturnedArrayTypes.set(array, result)
+    else this.freshReturnedArrayTypes.delete(array)
+    if (result !== null) this.freshReturnedArrayLayouts.add(result)
+    return result
+  }
+
+  private freshReturnedArrayResultAt(node: ts.Node, active = new Set<ts.Node>()): StructuralTypeId | null {
+    if ((!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node)) || !node.body) return null
+    const tail = node.body.statements.at(-1)
+    if (!tail || !ts.isReturnStatement(tail) || !tail.expression) return null
+    const returned = unwrapErasedExpression(tail.expression)
+    if (ts.isArrayLiteralExpression(returned)) return this.freshReturnedArrayTypeAt(returned)
+    if (
+      !this.flow ||
+      (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      node.type ||
+      node.typeParameters ||
+      node.asteriskToken ||
+      ts.getJSDocReturnType(node) ||
+      ts.getJSDocType(node) ||
+      node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword) ||
+      (ts.isFunctionExpression(node) && this.checker.getContextualType(node)) ||
+      !ts.isCallExpression(returned) ||
+      !ts.isIdentifier(returned.expression) ||
+      returned.arguments.some(ts.isSpreadElement) ||
+      active.has(node)
+    )
+      return null
+    const completions = callableCompletionValuesOf(this.flow, node)
+    if (completions?.length !== 1 || completions[0] !== returned) return null
+    // A private tail relay returns this exact allocation. Reuse its array
+    // layout rather than adapt its shared identity to a checker-only Array<any>.
+    active.add(node)
+    try {
+      return this.directInferredCallResultAt(returned, (callee) => this.freshReturnedArrayResultAt(callee, active))
+    } finally {
+      active.delete(node)
+    }
+  }
+
+  private readonly freshReturnedArrayPositions = new WeakMap<ts.BindingElement | ts.ElementAccessExpression, StructuralTypeId | null>()
+  private readonly activeFreshReturnedArrayIndexes = new WeakSet<ts.ElementAccessExpression>()
+
+  freshReturnedArrayIndexAt(read: ts.ElementAccessExpression, layout?: StructuralTypeId): StructuralTypeId | null {
+    if (ts.isOptionalChain(read) || this.activeFreshReturnedArrayIndexes.has(read)) return null
+    const receiver = unwrapErasedExpression(read.expression)
+    const declaration = ts.isIdentifier(receiver) ? this.flow?.targetOf(receiver)?.declaration : undefined
+    // An unrebound rest binding holds the array packed for this invocation.
+    // It cannot observe an Array allocation returned by another callable.
+    if (
+      declaration &&
+      ts.isParameter(declaration) &&
+      declaration.dotDotDotToken &&
+      this.flow?.writesToDeclaration(declaration).every((write) => write.slot !== 'whole' || write.edge === 'call-argument')
+    )
+      return null
+    const key = unwrapErasedExpression(read.argumentExpression)
+    if (!ts.isNumericLiteral(key) && !ts.isStringLiteralLike(key)) return null
+    const index = Number(key.text)
+    if (!Number.isInteger(index) || index < 0 || index >= 0xffffffff || (ts.isStringLiteralLike(key) && String(index) !== key.text))
+      return null
+    const known = this.freshReturnedArrayPositions.get(read)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    this.activeFreshReturnedArrayIndexes.add(read)
+    try {
+      const source = layout ?? this.localUnionAt(read.expression) ?? this.typeAt(read.expression)
+      return this.freshReturnedArrayLayouts.has(source) ? this.freshReturnedArrayPositionAt(read, read.expression, index, source) : null
+    } finally {
+      this.activeFreshReturnedArrayIndexes.delete(read)
+    }
+  }
+
+  freshReturnedArrayIndexBindingAt(node: ts.Node): StructuralTypeId | null {
+    const declaration = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : undefined
+    if (
+      !declaration ||
+      !ts.isVariableDeclaration(declaration) ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      !declaration.initializer ||
+      !ts.isElementAccessExpression(declaration.initializer) ||
+      !ts.isVariableDeclarationList(declaration.parent) ||
+      (declaration.parent.flags & ts.NodeFlags.Const) === 0
+    )
+      return null
+    return this.freshReturnedArrayIndexAt(declaration.initializer)
+  }
+
+  readonly freshReturnedArrayBindingAt = (node: ts.Node): StructuralTypeId | null => {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const element = ts.isBindingElement(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !element ||
+      !ts.isBindingElement(element) ||
+      element.dotDotDotToken ||
+      element.initializer ||
+      !ts.isIdentifier(element.name) ||
+      !ts.isArrayBindingPattern(element.parent)
+    )
+      return null
+    const declaration = element.parent.parent
+    if (
+      !ts.isVariableDeclaration(declaration) ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      !ts.isVariableDeclarationList(declaration.parent) ||
+      (declaration.parent.flags & ts.NodeFlags.Const) === 0 ||
+      !declaration.initializer ||
+      !ts.isCallExpression(declaration.initializer) ||
+      ts.isCallChain(declaration.initializer)
+    )
+      return null
+    const initializer = declaration.initializer
+    const layout = this.typeAt(initializer)
+    const carried = this.erasedArrayPatternCallResultAt(initializer)
+    if (carried !== null && (this.checker.getTypeAtLocation(element).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+      const undefinedType = this.typeOf(this.checker.getUndefinedType())
+      return this.table.intern({ kind: 'union', members: [carried.element, undefinedType] })
+    }
+    if (!this.freshReturnedArrayLayouts.has(layout)) return null
+    return this.freshReturnedArrayPositionAt(element, initializer, element.parent.elements.indexOf(element), layout)
+  }
+
+  private freshReturnedArrayPositionAt(
+    site: ts.BindingElement | ts.ElementAccessExpression,
+    receiver: ts.Expression,
+    index: number,
+    layout: StructuralTypeId
+  ): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const previous = this.freshReturnedArrayPositions.get(site)
+    if (previous !== undefined && (previous === null || this.table.reusable(previous))) return previous
+    this.freshReturnedArrayPositions.set(site, null)
+    let sealed = false
+    const result = this.sourceProof(() => {
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      if (!ledger?.sealedQueryAcceptance()) return null
+      sealed = true
+      const session = sourceValueSessionOf(this.checker, flow)
+      const destructuring = ts.isBindingElement(site)
+      if (destructuring) {
+        if (!ledger.requirePrototypeKeys('Array', { names: ['@@iterator', 'next'], arrayIndices: true }, site)) return null
+        const iterator = session.memberValuesOf(receiver, '@@iterator')
+        if (!iterator || iterator.some((value) => !ts.isVoidExpression(value))) return null
+      } else {
+        const keys = { names: [String(index)] }
+        if (!ledger.requirePrototypeKeys('Array', keys, site) || !ledger.requirePrototypeKeys('Object', keys, site)) return null
+      }
+      const roots = session.valuesOf(receiver)
+      if (!roots?.length) return null
+      const stored = session.memberValuesOf(receiver, String(index))
+      if (!stored?.length) return null
+      const origins = new Set<ts.Node>()
+      const members = new Set<StructuralTypeId>()
+      for (const root of roots) {
+        if (!ts.isArrayLiteralExpression(root) || this.freshReturnedArrayTypeAt(root) !== layout) return null
+        const item = root.elements[index]
+        if (!item || ts.isSpreadElement(item) || ts.isOmittedExpression(item)) return null
+        if (!destructuring && !session.originalArrayElementsAreUnchanged(root)) return null
+        const inputs = session.valuesOf(item)
+        if (!inputs?.length) return null
+        for (const input of inputs) origins.add(input)
+        members.add(this.typeAt(item))
+      }
+      if (stored.some((origin) => !origins.has(origin) && !ts.isVoidExpression(origin))) return null
+      if (stored.some(ts.isVoidExpression)) members.add(this.typeOf(this.checker.getUndefinedType()))
+      return members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+    })
+    if (sealed) this.freshReturnedArrayPositions.set(site, result)
+    else this.freshReturnedArrayPositions.delete(site)
+    return result
+  }
+
+  returnedEmptyArrayTypeAt(array: ts.ArrayLiteralExpression): StructuralTypeId | null {
+    if (array.elements.length !== 0 || (array.flags & ts.NodeFlags.JavaScriptFile) === 0) return null
+    let position: ts.Expression = array
+    while (ts.isParenthesizedExpression(position.parent)) position = position.parent
+    if (!ts.isReturnStatement(position.parent) || position.parent.expression !== position) return null
+    const owner = ts.findAncestor(position.parent, ts.isFunctionLike)
+    if (
+      !owner ||
+      !ts.isFunctionDeclaration(owner) ||
+      owner.asteriskToken ||
+      owner.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    // This array escapes only through the function's normal return channel.
+    // Allocate it in that channel's one array layout instead of converting
+    // an already allocated Array<any> after evaluating the literal.
+    const signature = this.checker.getSignatureFromDeclaration(owner)
+    if (!signature) return null
+    const result = this.signatureOf(signature).result
+    if (this.table.isOpen(result)) return null
+    const shape = this.table.get(result).shape
+    if (shape.kind === 'array') return result
+    if (shape.kind !== 'union' || shape.members.some((member) => this.table.isOpen(member))) return null
+    const present = shape.members.filter((member) => {
+      const arm = this.table.get(member).shape
+      return arm.kind !== 'primitive' || (arm.primitive !== 'null' && arm.primitive !== 'undefined')
+    })
+    return present.length === 1 && this.table.get(present[0]!).shape.kind === 'array' ? present[0]! : null
+  }
+
+  private savedInitializedArrayBindingTypeAt(node: ts.Node, binding: ts.VariableDeclaration): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      binding.type ||
+      ts.getJSDocType(binding) ||
+      !ts.isIdentifier(binding.name) ||
+      (binding.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return null
+    const saved = binding.initializer && unwrapErasedExpression(binding.initializer)
+    const statement = binding.parent.parent
+    if (!saved || !ts.isIdentifier(saved) || !ts.isVariableStatement(statement) || statement.declarationList.declarations.length !== 1)
+      return null
+    const block = statement.parent
+    if (!ts.isBlock(block) || block.statements.length !== 3 || block.statements[0] !== statement) return null
+    const owner = block.parent
+    if (
+      !ts.isFunctionDeclaration(owner) ||
+      owner.body !== block ||
+      owner.asteriskToken ||
+      owner.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const cell = flow.targetOf(saved)?.declaration
+    if (
+      !cell ||
+      !ts.isVariableDeclaration(cell) ||
+      cell.type ||
+      ts.getJSDocType(cell) ||
+      cell.initializer?.kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isVariableStatement(cell.parent.parent) ||
+      !ts.isSourceFile(cell.parent.parent.parent)
+    )
+      return null
+    const resetStatement = block.statements[1]!
+    const tail = block.statements[2]!
+    if (!ts.isExpressionStatement(resetStatement) || !ts.isReturnStatement(tail) || !tail.expression) return null
+    const reset = unwrapErasedExpression(resetStatement.expression)
+    const returned = unwrapErasedExpression(tail.expression)
+    if (
+      !ts.isBinaryExpression(reset) ||
+      reset.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      reset.right.kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isIdentifier(reset.left) ||
+      flow.targetOf(reset.left)?.declaration !== cell ||
+      !ts.isIdentifier(returned) ||
+      flow.targetOf(returned)?.declaration !== binding ||
+      (node !== binding && node !== binding.name && node !== returned) ||
+      flow.writesToDeclaration(binding).some((write) => write.slot === 'whole' && write.value !== binding.initializer)
+    )
+      return null
+    // The local snapshots the original allocation. A checker array type
+    // cannot reconstruct that mutable storage or certify any of its writers.
+    return this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      const session = sourceValueSessionOf(this.checker, flow)
+      const origins = session.valuesOf(saved)
+      if (!origins?.length) return null
+      let array: StructuralTypeId | undefined
+      const arms = new Set<StructuralTypeId>()
+      for (const root of origins) {
+        if (root.kind === ts.SyntaxKind.NullKeyword) arms.add(this.typeOf(this.checker.getNullType()))
+        else if (ts.isVoidExpression(root)) arms.add(this.typeOf(this.checker.getUndefinedType()))
+        else {
+          if (
+            !ts.isArrayLiteralExpression(root) ||
+            this.collections.arrayElementAt(root) === null ||
+            session.arrayStoredValueOriginsOf(root) === null
+          )
+            return null
+          const layout = this.typeAt(root)
+          if (this.table.isOpen(layout)) return null
+          const shape = this.table.get(layout).shape
+          if (shape.kind !== 'array' || shape.readonly || (array && layout !== array) || this.table.isOpen(shape.element)) return null
+          const element = this.table.get(shape.element).shape
+          if (
+            element.kind === 'primitive' &&
+            (element.primitive === 'any' || element.primitive === 'unknown' || element.primitive === 'never')
+          )
+            return null
+          array = layout
+          arms.add(layout)
+        }
+      }
+      return array ? (arms.size === 1 ? array : this.table.intern({ kind: 'union', members: [...arms] })) : null
+    })
+  }
+
+  readonly inferredArrayResultAt = (node: ts.Node): StructuralTypeId | null => {
+    const cached = this.inferredArrayResults.get(node)
+    if (cached !== undefined && (cached === null || this.table.reusable(cached))) return cached
+    // A provisional empty entry also breaks recursion from a return's storage.
+    this.inferredArrayResults.set(node, null)
+    try {
+      const result = inferredArrayResultTypeAt(
+        this.checker,
+        this.table,
+        (value) => this.inferredArrayStorageTypeAt(value),
+        (value) => this.initializedArrayBindingTypeAt(value),
+        (type) => this.typeOf(type),
+        this.parameters.typeAt(node),
+        node
+      )
+      this.inferredArrayResults.set(node, result)
+      return result
+    } catch (error) {
+      this.inferredArrayResults.delete(node)
+      throw error
+    }
+  }
+  private readonly inferredArrayResults = new WeakMap<ts.Node, StructuralTypeId | null>()
+
+  private freshCopyCallableResultAt(node: ts.Node): StructuralTypeId | null {
+    if (
+      !this.flow ||
+      !ts.isFunctionDeclaration(node) ||
+      node.type ||
+      ts.getJSDocReturnType(node) ||
+      (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return null
+    const values = callableCompletionValuesOf(this.flow, node)
+    if (!values?.length) return null
+    const arms = new Set<StructuralTypeId>()
+    for (const value of values) {
+      if (!ts.isIdentifier(value)) return null
+      const type = this.localUnions.freshCopyReadTypeAt(value)
+      if (type === null) return null
+      arms.add(type)
+    }
+    return arms.size === 1 ? [...arms][0]! : this.table.intern({ kind: 'union', members: [...arms] })
+  }
+
+  private readonly typeofCallableChoices = new WeakMap<
+    ts.ConditionalExpression,
+    {
+      readonly call: ts.CallExpression
+      readonly value: ts.Identifier
+      readonly callable: StructuralTypeId
+      readonly other: StructuralTypeId
+      readonly result: StructuralTypeId
+    } | null
+  >()
+  private readonly typeofCallableActionTypes = new Map<ts.ParameterDeclaration, StructuralTypeId>()
+  private typeofCallableActionTypeAt(node: ts.Node): StructuralTypeId | null {
+    if (!this.flow || (!ts.isParameter(node) && !ts.isIdentifier(node))) return null
+    const parameter = ts.isParameter(node) ? node : this.flow.targetOf(node)?.declaration
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      parameter.type ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length > 0
+    )
+      return null
+    const known = this.typeofCallableActionTypes.get(parameter)
+    if (known && this.table.reusable(known)) return known
+    const body = parameter.parent
+    const statement = body.body?.statements.length === 1 ? body.body.statements[0] : undefined
+    if (!statement || !ts.isReturnStatement(statement) || !statement.expression) return null
+    const expression = unwrapErasedExpression(statement.expression)
+    if (!ts.isConditionalExpression(expression)) return null
+    this.typeofCallableChoiceOf(expression)
+    return this.typeofCallableActionTypes.get(parameter) ?? null
+  }
+
+  private readonly activeTypeofCallableChoices = new Set<ts.ConditionalExpression>()
+
+  private typeofCallableChoiceOf(node: ts.ConditionalExpression) {
+    const flow = this.flow
+    if (!flow) return null
+    const owner = ts.findAncestor(node, ts.isFunctionLike)
+    if (
+      !owner ||
+      !ts.isFunctionDeclaration(owner) ||
+      (owner.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      owner.type ||
+      ts.getJSDocReturnType(owner) ||
+      ts.getJSDocType(owner) ||
+      owner.body?.statements.length !== 1 ||
+      !ts.isReturnStatement(owner.body.statements[0]!) ||
+      owner.body.statements[0]!.expression !== node
+    )
+      return null
+    const test = unwrapErasedExpression(node.condition)
+    if (!ts.isBinaryExpression(test)) return null
+    const equal = test.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+    if (!equal && test.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) return null
+    const left = unwrapErasedExpression(test.left)
+    const right = unwrapErasedExpression(test.right)
+    const kind = ts.isTypeOfExpression(left) ? left : ts.isTypeOfExpression(right) ? right : null
+    const name = kind === left ? right : left
+    if (!kind || !ts.isStringLiteralLike(name) || name.text !== 'function') return null
+    const observed = unwrapErasedExpression(kind.expression)
+    const call = unwrapErasedExpression(equal ? node.whenTrue : node.whenFalse)
+    const value = unwrapErasedExpression(equal ? node.whenFalse : node.whenTrue)
+    if (
+      !ts.isIdentifier(observed) ||
+      !ts.isCallExpression(call) ||
+      ts.isCallChain(call) ||
+      !ts.isIdentifier(call.expression) ||
+      !ts.isIdentifier(value) ||
+      call.arguments.some(ts.isSpreadElement)
+    )
+      return null
+    const binding = flow.targetOf(observed)?.declaration
+    if (!binding || flow.targetOf(call.expression)?.declaration !== binding || flow.targetOf(value)?.declaration !== binding) return null
+    const known = this.typeofCallableChoices.get(node)
+    if (known && [known.callable, known.other, known.result].every((id) => this.table.reusable(id))) return known
+    if (this.activeTypeofCallableChoices.has(node)) return null
+    this.activeTypeofCallableChoices.add(node)
+    try {
+      const callable = new Set<StructuralTypeId>()
+      const other = new Set<StructuralTypeId>()
+      const results = new Set<StructuralTypeId>()
+      const addResult = (id: StructuralTypeId): boolean => {
+        if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+        const shape = this.table.get(id).shape
+        if (shape.kind === 'union') return shape.members.every(addResult)
+        if (shape.kind === 'primitive' && ['any', 'unknown', 'never'].includes(shape.primitive)) return false
+        results.add(
+          shape.kind === 'primitive' && shape.primitive === 'void' ? this.table.intern({ kind: 'primitive', primitive: 'undefined' }) : id
+        )
+        return true
+      }
+      const split = (id: StructuralTypeId): boolean => {
+        if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+        const shape = this.table.get(id).shape
+        if (shape.kind === 'union') return shape.members.every(split)
+        const signatures = structuralCallSignatures(this.table, id)
+        if (signatures?.length) {
+          callable.add(id)
+          return signatures.every((signature) => addResult(signature.result))
+        }
+        // A constructor still answers "function", and an opaque shape can
+        // contain either branch. Neither is evidence for the value arm.
+        if (
+          shape.kind !== 'literal' &&
+          shape.kind !== 'primitive' &&
+          shape.kind !== 'object' &&
+          shape.kind !== 'object-anchor' &&
+          shape.kind !== 'array'
+        )
+          return false
+        if (!addResult(id)) return false
+        other.add(id)
+        return true
+      }
+      const current = this.typeAt(observed)
+      const currentShape = this.table.get(current).shape
+      let actionStorage: StructuralTypeId[] | null = null
+      if (
+        currentShape.kind === 'primitive' &&
+        currentShape.primitive === 'any' &&
+        ts.isParameter(binding) &&
+        !binding.type &&
+        !ts.getJSDocType(binding) &&
+        ts.getJSDocParameterTags(binding).length === 0 &&
+        this.sourceProof
+      ) {
+        actionStorage = this.sourceProof(() => {
+          if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+          const actuals = sourceValueSessionOf(this.checker, flow).closedParameterEntrySourcesOf(binding)
+          return actuals?.length && actuals.length <= 8 ? actuals.map((actual) => this.typeAt(actual)) : null
+        })
+      }
+      if (!(actionStorage ?? [current]).every(split) || callable.size === 0 || other.size === 0) return null
+      const join = (members: Set<StructuralTypeId>) =>
+        members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+      const answer = { call, value, callable: join(callable), other: join(other), result: join(results) }
+      if (actionStorage && ts.isParameter(binding)) this.typeofCallableActionTypes.set(binding, join(new Set([...callable, ...other])))
+      this.typeofCallableChoices.set(node, answer)
+      return answer
+    } finally {
+      this.activeTypeofCallableChoices.delete(node)
+    }
+  }
+
+  private typeofCallableChoiceTypeAt(node: ts.Node): StructuralTypeId | null {
+    if (ts.isConditionalExpression(node)) return this.typeofCallableChoiceOf(node)?.result ?? null
+    if (!ts.isIdentifier(node) && !ts.isCallExpression(node)) return null
+    const branch = ts.isIdentifier(node) && ts.isCallExpression(node.parent) && node.parent.expression === node ? node.parent : node
+    const parent = outermostErasureOf(branch).parent
+    if (!ts.isConditionalExpression(parent)) return null
+    const choice = this.typeofCallableChoiceOf(parent)
+    if (!choice) return null
+    if (choice.value === node) return choice.other
+    if (choice.call === branch && branch !== node) return choice.callable
+    if (choice.call !== node) return null
+    const signatures = structuralCallSignatures(this.table, choice.callable)
+    return signatures ? structuralCallCompletionResult(this.table, signatures) : null
+  }
+
+  private typeofCallableChoiceReturnAt(node: ts.Node): StructuralTypeId | null {
+    if (
+      !ts.isFunctionDeclaration(node) ||
+      !node.body ||
+      node.type ||
+      node.asteriskToken ||
+      node.typeParameters ||
+      ts.getJSDocReturnType(node) ||
+      ts.getJSDocType(node) ||
+      node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const statement = node.body.statements.length === 1 ? node.body.statements[0] : undefined
+    if (!statement || !ts.isReturnStatement(statement) || !statement.expression) return null
+    const value = unwrapErasedExpression(statement.expression)
+    return ts.isConditionalExpression(value) ? (this.typeofCallableChoiceOf(value)?.result ?? null) : null
+  }
+
+  private readonly callableChoiceLoopStates = new WeakMap<ts.VariableDeclaration, StructuralTypeId | null>()
+  private callableChoiceLoopStateAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || (!ts.isIdentifier(node) && !ts.isVariableDeclaration(node))) return null
+    const declaration = ts.isVariableDeclaration(node) ? node : flow.targetOf(node)?.declaration
+    if (
+      !declaration ||
+      !ts.isVariableDeclaration(declaration) ||
+      declaration.type ||
+      ts.getJSDocType(declaration) ||
+      !ts.isIdentifier(declaration.name) ||
+      !declaration.initializer ||
+      (declaration.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return null
+    const prior = this.callableChoiceLoopStates.get(declaration)
+    if (prior !== undefined && (prior === null || this.table.reusable(prior))) return prior
+    const owner = ts.findAncestor(declaration, ts.isFunctionLike)
+    if (!owner) return null
+    const sources = localBindingValuesOf(flow, declaration)
+    if (sources?.length !== 2 || !sources.includes(declaration.initializer)) return null
+    if (
+      flow
+        .referencesToDeclaration(declaration)
+        .some(
+          (read) =>
+            ts.isIdentifier(read) && read !== declaration.name && !variableInitializationPrecedesRead(this.checker, flow, declaration, read)
+        )
+    )
+      return null
+    const step = sources.find((source) => source !== declaration.initializer)
+    if (
+      !step ||
+      !ts.isCallExpression(step) ||
+      !ts.isIdentifier(step.expression) ||
+      !step.arguments.some((arg) => ts.isIdentifier(arg) && flow.targetOf(arg)?.declaration === declaration) ||
+      ts.findAncestor(step, ts.isFunctionLike) !== owner
+    )
+      return null
+    this.callableChoiceLoopStates.set(declaration, null)
+    try {
+      const completed = this.typeofCallableChoiceTargetAt(step)
+      if (completed === null) return null
+      const members = new Set<StructuralTypeId>()
+      const collect = (id: StructuralTypeId): boolean => {
+        if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+        const shape = this.table.get(id).shape
+        if (shape.kind === 'union') return shape.members.every(collect)
+        if (shape.kind === 'primitive' && ['any', 'unknown', 'never', 'void'].includes(shape.primitive)) return false
+        members.add(shape.kind === 'literal' ? this.table.intern({ kind: 'primitive', primitive: shape.primitive }) : id)
+        return true
+      }
+      if (!collect(this.typeAt(declaration.initializer)) || !collect(completed)) return null
+      const type = members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+      this.callableChoiceLoopStates.set(declaration, type)
+      return type
+    } finally {
+      if (this.callableChoiceLoopStates.get(declaration) === null) this.callableChoiceLoopStates.delete(declaration)
+    }
+  }
+
+  private callableChoiceLoopReturnAt(node: ts.Node): StructuralTypeId | null {
+    if (
+      !this.flow ||
+      !ts.isFunctionDeclaration(node) ||
+      !node.body ||
+      node.type ||
+      ts.getJSDocReturnType(node) ||
+      ts.getJSDocType(node) ||
+      node.asteriskToken ||
+      node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const completed = callableCompletionValuesOf(this.flow, node)
+    return completed?.length === 1 && ts.isIdentifier(completed[0]!) ? this.callableChoiceLoopStateAt(completed[0]!) : null
+  }
+
+  private readonly callableChoiceStateFormals = new Map<ts.ParameterDeclaration, StructuralTypeId | null>()
+  private callableChoiceStateFormalAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof || (!ts.isParameter(node) && !ts.isIdentifier(node))) return null
+    const parameter = ts.isParameter(node) ? node : flow.targetOf(node)?.declaration
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      parameter.type ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length > 0
+    )
+      return null
+    const known = this.callableChoiceStateFormals.get(parameter)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    const statement = parameter.parent.body?.statements.length === 1 ? parameter.parent.body.statements[0] : undefined
+    if (!statement || !ts.isReturnStatement(statement) || !statement.expression) return null
+    const choice = unwrapErasedExpression(statement.expression)
+    if (!ts.isConditionalExpression(choice)) return null
+    const result = this.typeofCallableChoiceOf(choice)
+    if (!result || !result.call.arguments.some((arg) => ts.isIdentifier(arg) && flow.targetOf(arg)?.declaration === parameter)) return null
+    this.callableChoiceStateFormals.set(parameter, null)
+    const type = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      const actuals = sourceValueSessionOf(this.checker, flow).closedParameterEntrySourcesOf(parameter)
+      if (!actuals?.length || actuals.length > 8) return null
+      const types = actuals.map((actual) => this.callableChoiceLoopStateAt(actual))
+      return types[0] !== null && types.every((arm) => arm === types[0]) ? types[0]! : null
+    })
+    if (type !== null) this.callableChoiceStateFormals.set(parameter, type)
+    else this.callableChoiceStateFormals.delete(parameter)
+    return type
+  }
+
+  readonly moduleDataCellForReceiver = (receiver: ts.Expression): ts.VariableDeclaration | null => {
+    if (!this.flow) return null
+    const expression = unwrapErasedExpression(receiver)
+    const binding = ts.isIdentifier(expression) ? this.flow.targetOf(expression)?.declaration : undefined
+    if (binding && ts.isParameter(binding)) {
+      if (this.lateReturnedRecordParameterTypeAt(binding) === null) return null
+      return this.returnedRecordParameterCells.get(binding) ?? null
+    }
+    if (binding && ts.isVariableDeclaration(binding)) {
+      const storage = this.moduleDataCellStorage.get(binding)
+      if (storage && this.table.reusable(storage)) return binding
+      if (
+        !binding.initializer ||
+        binding.type ||
+        ts.getJSDocType(binding) ||
+        !ts.isIdentifier(expression) ||
+        !variableInitializationPrecedesRead(this.checker, this.flow, binding, expression) ||
+        this.flow.writesToDeclaration(binding).some((write) => write.slot === 'whole' && write.value !== binding.initializer)
+      )
+        return null
+      return this.moduleDataCellForReturnedCall(unwrapErasedExpression(binding.initializer))
+    }
+    return this.moduleDataCellForReturnedCall(expression)
+  }
+
+  private moduleDataCellForReturnedCall(call: ts.Expression): ts.VariableDeclaration | null {
+    if (!this.flow || !ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isIdentifier(call.expression)) return null
+    const target = this.checker.getResolvedSignature(call)?.getDeclaration()
+    const result = target && this.closedRecordCallResultAt(call)
+    if (!target || !result) return null
+    const read = this.moduleDataCellReturnRead(target)
+    const declaration = read && this.moduleDataCellStorageAt(read) === result ? this.flow.targetOf(read)?.declaration : null
+    return declaration && ts.isVariableDeclaration(declaration) ? declaration : null
+  }
+
+  private moduleDataCellReturnRead(node: ts.Node): ts.Identifier | null {
+    const flow = this.flow
+    if (
+      !ts.isFunctionDeclaration(node) ||
+      !node.body ||
+      !flow ||
+      node.type ||
+      ts.getJSDocReturnType(node) ||
+      ts.getJSDocType(node) ||
+      node.asteriskToken ||
+      node.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const tail = node.body.statements.at(-1)
+    if (!tail || !ts.isReturnStatement(tail) || !tail.expression) return null
+    const read = unwrapErasedExpression(tail.expression)
+    if (!ts.isIdentifier(read)) return null
+    const binding = flow.targetOf(read)?.declaration
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.initializer?.kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isVariableStatement(binding.parent.parent) ||
+      !ts.isSourceFile(binding.parent.parent.parent)
+    )
+      return null
+    const sharesStorage = (part: ts.Node): boolean => {
+      if (ts.isFunctionLike(part)) return true
+      if (ts.isReturnStatement(part)) {
+        const expression = part.expression && unwrapErasedExpression(part.expression)
+        return !!expression && ts.isIdentifier(expression) && flow.targetOf(expression)?.declaration === binding
+      }
+      return ts.forEachChild(part, (child) => (sharesStorage(child) ? undefined : false)) !== false
+    }
+    return sharesStorage(node.body) ? read : null
+  }
+
+  capturedRecordReturnReadAt(read: ts.Identifier): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      (read.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.isReturnStatement(outermostErasureOf(read).parent)
+    )
+      return null
+    const binding = flow.targetOf(read)?.declaration
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.type ||
+      ts.getJSDocType(binding) ||
+      binding.initializer?.kind !== ts.SyntaxKind.NullKeyword
+    )
+      return null
+    const initializer = this.sourceProof(() =>
+      deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()
+        ? (sourceValueSessionOf(this.checker, flow).capturedReadAliasOf(read)?.initializer ?? null)
+        : null
+    )
+    // Both branches may have installed the same local allocation immediately
+    // before this Get. Use the same alias that the binding producer cites.
+    if (initializer && ts.isObjectLiteralExpression(initializer)) {
+      const layout = this.typeAt(initializer)
+      if (this.table.reusable(layout)) {
+        const shape = this.table.get(layout).shape
+        if (shape.kind === 'object' || shape.kind === 'object-anchor') return layout
+      }
+    }
+    return null
+  }
+
+  private moduleDataCellReturnAt(node: ts.Node): StructuralTypeId | null {
+    const read = this.moduleDataCellReturnRead(node)
+    if (read === null) return null
+    const flow = this.flow
+    const completion = flow && ts.isFunctionDeclaration(node) ? callableCompletionSummaryOf(flow, node) : null
+    if (
+      completion?.execution === 'sync' &&
+      !completion.mayCompleteUndefined &&
+      completion.values.length === 1 &&
+      unwrapErasedExpression(completion.values[0]!) === read
+    ) {
+      const local = this.capturedRecordReturnReadAt(read)
+      if (local !== null) return local
+    }
+    return this.moduleDataCellStorageAt(read)
+  }
+
+  private readonly privateRecordFactoryResults = new WeakMap<ts.FunctionDeclaration, StructuralTypeId | null>()
+
+  private privateRecordFactoryResultAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof || !ts.isFunctionDeclaration(node)) return null
+    const known = this.privateRecordFactoryResults.get(node)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    const state = returnedRecordBindingOf(flow, node)
+    if (!state) return null
+    const signature = this.checker.getSignatureFromDeclaration(node)
+    if (!signature || (this.checker.getReturnTypeOfSignature(signature).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0)
+      return null
+    this.privateRecordFactoryResults.set(node, null)
+    let sealed = false
+    const result = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const source = sourceValueSessionOf(this.checker, flow)
+      const carriers = this.originalRecordPayloadShape(recurrentRecordFactoryResultsOf(source, node, state))
+      return carriers ? (carriers.length === 1 ? carriers[0]! : this.table.intern({ kind: 'union', members: carriers })) : null
+    })
+    if (sealed) this.privateRecordFactoryResults.set(node, result)
+    else this.privateRecordFactoryResults.delete(node)
+    return result
+  }
+
+  private completeCallableSumReturnAt(node: ts.Node): StructuralTypeId | null {
+    if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isArrowFunction(node)) return null
+    if (
+      !node.body ||
+      node.type ||
+      ts.getJSDocReturnType(node) ||
+      ts.getJSDocType(node) ||
+      node.asteriskToken ||
+      node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      return null
+    const expression = ts.isBlock(node.body)
+      ? node.body.statements.length === 1 && ts.isReturnStatement(node.body.statements[0]!)
+        ? node.body.statements[0]!.expression
+        : undefined
+      : node.body
+    if (!expression) return null
+    const call = unwrapErasedExpression(expression)
+    if (!ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isPropertyAccessExpression(call.expression)) return null
+    if (call.expression.name.text === 'call' || call.expression.name.text === 'apply') return null
+    if ((this.checker.getTypeAtLocation(call).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+    if (this.completeCallableSumReturns.has(node)) return null
+    this.completeCallableSumReturns.add(node)
+    try {
+      const signatures = structuralCallSignatures(this.table, this.typeAt(call.expression))
+      return signatures && signatures.length > 1 ? structuralCallCompletionResult(this.table, signatures) : null
+    } finally {
+      this.completeCallableSumReturns.delete(node)
+    }
+  }
+  private readonly completeCallableSumReturns = new Set<ts.Node>()
+
+  private nativeStringCallableResultAt(node: ts.Node): StructuralTypeId | null {
+    if (
+      !this.flow ||
+      !this.nativeSourceLayoutTypeAt ||
+      !ts.isFunctionDeclaration(node) ||
+      node.type ||
+      ts.getJSDocReturnType(node) ||
+      (node.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return null
+    const values = callableCompletionValuesOf(this.flow, node)
+    if (!values) return null
+    let hasNativeCall = false
+    for (const value of values) {
+      let candidate = value
+      if (ts.isBinaryExpression(candidate) && candidate.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        candidate = unwrapErasedExpression(candidate.right)
+      if (ts.isCallExpression(candidate)) {
+        const type = this.nativeSourceLayoutTypeAt(candidate)
+        if (!type || (type.flags & ts.TypeFlags.StringLike) === 0) return null
+        hasNativeCall = true
+        continue
+      }
+      if (ts.isStringLiteralLike(candidate)) continue
+      if (!ts.isIdentifier(candidate)) return null
+      const read = outermostErasureOf(candidate)
+      const exit = read.parent
+      const branch = exit.parent
+      if (!ts.isReturnStatement(exit) || !ts.isIfStatement(branch) || branch.thenStatement !== exit) return null
+      const selector = unwrapErasedExpression(branch.expression)
+      const binding = this.flow.targetOf(candidate)?.declaration
+      if (!binding || !ts.isIdentifier(selector) || this.flow.targetOf(selector)?.declaration !== binding) return null
+      const type = this.nativeSourceLayoutTypeAt(candidate)
+      if (!type || (this.checker.getNonNullableType(type).flags & ts.TypeFlags.StringLike) === 0) return null
+    }
+    return hasNativeCall ? this.table.intern({ kind: 'primitive', primitive: 'string' }) : null
+  }
+
+  inferredCallStorageValueAt(node: ts.Node): StructuralTypeId | null {
+    const callResultOf = (call: ts.Node) =>
+      this.closedRecordCallResultAt(call) ??
+      this.inferredArrayCallResultAt(call) ??
+      this.freshCopyCallResultAt(call) ??
+      this.nativeStringCallResultAt(call) ??
+      this.typeofCallableChoiceCallResultAt(call)
+    if (ts.isIdentifier(node) || ts.isVariableDeclaration(node)) {
+      const declaration = ts.isVariableDeclaration(node) ? node : this.checker.getSymbolAtLocation(node)?.valueDeclaration
+      if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.type || ts.getJSDocType(declaration)) return null
+      const initializer = declaration.initializer
+      if (!initializer || !ts.isCallExpression(initializer) || !this.flow) return null
+      const result = callResultOf(initializer)
+      if (result === null) return null
+      const assignments = localBindingValuesOf(this.flow, declaration)
+      if (assignments?.length !== 1 || assignments[0] !== initializer) return null
+      if (
+        ts.isIdentifier(node) &&
+        node !== declaration.name &&
+        !variableInitializationPrecedesRead(this.checker, this.flow, declaration, node)
+      )
+        return null
+      return result
+    }
+    return callResultOf(node)
+  }
+
+  private directInferredCallResultAt(
+    call: ts.Node,
+    resultOf: (declaration: ts.FunctionDeclaration) => StructuralTypeId | null
+  ): StructuralTypeId | null {
+    if (!this.flow || !ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isIdentifier(call.expression)) return null
+    const callee = this.checker.getSymbolAtLocation(call.expression)
+    const declaration = callee?.valueDeclaration
+    if (!callee || declaration === undefined || !ts.isFunctionDeclaration(declaration)) return null
+    const result = resultOf(declaration)
+    if (result === null) return null
+    if (this.flow.writesToSymbol(callee).some((write) => write.slot === 'whole')) return null
+    const resolved = this.checker.getResolvedSignature(call)?.getDeclaration()
+    return declaration === resolved ? result : null
+  }
+  private readonly freshMemberArrayCalls = new WeakSet<ts.CallExpression>()
+  private freshMemberArrayCallResultAt(call: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !ts.isCallExpression(call) ||
+      ts.isCallChain(call) ||
+      !ts.isPropertyAccessExpression(call.expression) ||
+      call.typeArguments?.length ||
+      (call.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      this.freshMemberArrayCalls.has(call)
+    )
+      return null
+    const raw = this.checker.getTypeAtLocation(call)
+    const [element] = this.checker.isArrayType(raw) ? this.checker.getTypeArguments(raw as ts.TypeReference) : []
+    if (!element) return null
+    const erasedElement = (element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+    const contextual = this.checker.getContextualType(call)
+    if (!erasedElement && contextual && contextual !== raw) return null
+    this.freshMemberArrayCalls.add(call)
+    try {
+      return this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        // A closed checker element can also be stale: it describes the
+        // pre-assignment local rather than the value stored at return. Only
+        // open the member dispatch proof if its checker declaration already
+        // shows a settled fresh allocation with a different layout.
+        if (!erasedElement) {
+          const declaration = this.checker.getResolvedSignature(call)?.getDeclaration()
+          if (!declaration || this.freshReturnedArrayResultAt(declaration) === null) return null
+        }
+        const targets = sourceValueSessionOf(this.checker, flow).valuesOf(call.expression)
+        if (!targets?.length) return null
+        const layouts = new Set<StructuralTypeId>()
+        for (const target of targets) {
+          const layout = this.freshReturnedArrayResultAt(target)
+          if (layout === null) return null
+          layouts.add(layout)
+        }
+        // Every possible own callable yields a proven fresh array. Keep its
+        // original layout and identity through the selected invocation.
+        return layouts.size === 1 ? [...layouts][0]! : this.table.intern({ kind: 'union', members: [...layouts] })
+      })
+    } finally {
+      this.freshMemberArrayCalls.delete(call)
+    }
+  }
+
+  readonly inferredArrayCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.directInferredCallResultAt(
+      call,
+      (declaration) => this.freshReturnedArrayResultAt(declaration) ?? this.inferredArrayResultAt(declaration)
+    ) ?? this.freshMemberArrayCallResultAt(call)
+  private typeofCallableChoiceTargetAt(node: ts.Node): StructuralTypeId | null {
+    const direct = this.directInferredCallResultAt(node, (declaration) => this.typeofCallableChoiceReturnAt(declaration))
+    if (direct !== null) return direct
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !ts.isCallExpression(node) ||
+      ts.isCallChain(node) ||
+      !ts.isIdentifier(node.expression) ||
+      node.arguments.some(ts.isSpreadElement)
+    )
+      return null
+    const callee = node.expression
+    const binding = flow.targetOf(callee)?.declaration
+    if (!binding || !ts.isParameter(binding) || binding.type || ts.getJSDocType(binding)) return null
+    return this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      const targets = sourceValueSessionOf(this.checker, flow).valuesOf(callee)
+      return targets?.length === 1 && ts.isFunctionDeclaration(targets[0]!) ? this.typeofCallableChoiceReturnAt(targets[0]!) : null
+    })
+  }
+  readonly typeofCallableChoiceCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.typeofCallableChoiceTargetAt(call) ??
+    this.directInferredCallResultAt(call, (declaration) => this.callableChoiceLoopReturnAt(declaration))
+  readonly freshCopyCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.directInferredCallResultAt(call, (declaration) => this.freshCopyCallableResultAt(declaration))
+  readonly closedRecordCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.directInferredCallResultAt(
+      call,
+      (declaration) => this.moduleDataCellReturnAt(declaration) ?? this.privateRecordFactoryResultAt(declaration)
+    )
+  readonly nativeStringCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.directInferredCallResultAt(call, (declaration) => this.nativeStringCallableResultAt(declaration))
+
+  unstatedNeverArrayStorage(node: ts.Node): StructuralTypeId {
+    const anyArray = this.table.intern({
       kind: 'array',
       element: this.table.intern({ kind: 'primitive', primitive: 'any' }),
       readonly: false,
       extension: []
     })
+    const raw = this.layoutTypeAt(node)
+    if (!this.checker.isArrayType(raw)) {
+      const members: StructuralTypeId[] = [anyArray]
+      if ((raw.flags & ts.TypeFlags.Null) !== 0 || (raw.isUnion() && raw.types.some((t) => (t.flags & ts.TypeFlags.Null) !== 0)))
+        members.push(this.table.intern({ kind: 'primitive', primitive: 'null' }))
+      if ((raw.flags & ts.TypeFlags.Undefined) !== 0 || (raw.isUnion() && raw.types.some((t) => (t.flags & ts.TypeFlags.Undefined) !== 0)))
+        members.push(this.table.intern({ kind: 'primitive', primitive: 'undefined' }))
+      if (members.length > 1) return this.table.intern({ kind: 'union', members })
+    }
+    return anyArray
+  }
+
+  // The signature and body of a refused component must agree on its element.
+  refusedArrayParameterTypeAt(parameter: ts.ParameterDeclaration): StructuralTypeId | null {
+    if (!unstatedNeverArray(this.checker, this.collections, this.layoutTypeAt, parameter)) return null
+    return this.unstatedNeverArrayStorage(parameter)
   }
 
   /** A callable type with the receiver its signatures state removed: what `Function.prototype.bind` produces. */
@@ -5801,17 +8229,158 @@ class StructuralView extends StructuralViewInputs {
   }
 
   boundCallResultAt(node: ts.Node): StructuralTypeId | null {
-    return ts.isCallExpression(node) && this.builtinBindSignatureAt(node.expression)
-      ? this.withoutReceiver(this.typeOf(this.checker.getTypeAtLocation(node)))
-      : null
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !this.builtinBindSignatureAt(node.expression))
+      return null
+    const applied = this.finiteAppliedBindFrameAt(node)
+    if (applied) return applied.result
+    const stated = this.withoutReceiver(this.typeOf(this.checker.getTypeAtLocation(node)))
+    const flow = this.flow
+    const member = node.expression
+    const receiver = unwrapErasedExpression(member.expression)
+    if (!flow || !this.sourceProof || ts.isCallChain(node) || !ts.isIdentifier(receiver) || node.arguments.some(ts.isSpreadElement))
+      return stated
+    const binding = this.checker.getSymbolAtLocation(receiver)?.valueDeclaration
+    const owner = binding && ts.isFunctionDeclaration(binding) ? binding : null
+    const selected = this.table.get(stated).shape
+    if (
+      (!owner && (!binding || !ts.isVariableDeclaration(binding))) ||
+      (owner && (!owner.body || owner.typeParameters?.length)) ||
+      selected.kind !== 'signature' ||
+      selected.call.length !== 1 ||
+      selected.construct.length !== 0 ||
+      selected.call[0]!.parameters.some((parameter) => parameter.rest || parameter.argumentsFrame)
+    )
+      return stated
+    const source = this.table.get(this.typeAt(owner ?? receiver)).shape
+    const signature = source.kind === 'signature' && source.call.length === 1 && source.construct.length === 0 ? source.call[0] : undefined
+    if (!signature || signature.parameters.some((parameter) => parameter.rest || parameter.argumentsFrame)) return stated
+    const prefix = Math.max(0, node.arguments.length - 1)
+    const parameters = signature.parameters.slice(prefix)
+    const previous = selected.call[0]!
+    if (
+      parameters.length !== previous.parameters.length ||
+      (signature.result === previous.result && parameters.every((parameter, index) => parameter.slot === previous.parameters[index]!.slot))
+    )
+      return stated
+    // The settled ABI can differ from its raw checker type after parameter or
+    // return inference. Every selected target must agree on the source frame.
+    return (
+      this.sourceProof(() => {
+        const session = sourceValueSessionOf(this.checker, flow)
+        if (owner) {
+          if (session.ordinaryDirectBindTargetOf(member) !== owner) return null
+        } else {
+          const targets = session.ordinaryFiniteBindTargetsOf(member)
+          if (
+            !targets?.every((target) => {
+              if (target.typeParameters?.length) return false
+              const held = this.table.get(this.typeAt(target)).shape
+              if (held.kind !== 'signature' || held.call.length !== 1 || held.construct.length !== 0) return false
+              const frame = held.call[0]!
+              return (
+                frame.result === signature.result &&
+                frame.thisParameter === signature.thisParameter &&
+                frame.minimumArity === signature.minimumArity &&
+                frame.parameters.length === signature.parameters.length &&
+                frame.parameters.every(
+                  (parameter, index) => !parameter.rest && !parameter.argumentsFrame && parameter.slot === signature.parameters[index]!.slot
+                )
+              )
+            })
+          )
+            return null
+        }
+        return this.table.intern({
+          kind: 'signature',
+          call: [
+            {
+              parameters,
+              minimumArity: Math.max(0, signature.minimumArity - prefix),
+              thisParameter: null,
+              result: signature.result
+            }
+          ],
+          construct: []
+        })
+      }) ?? stated
+    )
   }
+
+  private finiteAppliedBindFrameAt(call: ts.CallExpression): { receiver: StructuralTypeId; result: StructuralTypeId } | null {
+    const flow = this.flow
+    const { expression, arguments: args } = call
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !ts.isPropertyAccessExpression(expression) ||
+      ts.isCallChain(call) ||
+      args.length < 2 ||
+      args.some(ts.isSpreadElement) ||
+      !this.builtinBindSignatureAt(expression)
+    )
+      return null
+    const receiver = unwrapErasedExpression(expression.expression)
+    if (!ts.isIdentifier(receiver)) return null
+    const binding = flow.targetOf(receiver)?.declaration
+    if (!binding || !ts.isVariableDeclaration(binding)) return null
+    const raw = this.table.get(this.typeAt(receiver)).shape
+    if (raw.kind !== 'union' && raw.kind !== 'signature') return null
+    return this.sourceProof(() => {
+      const targets = sourceValueSessionOf(this.checker, flow).ordinaryFiniteBindTargetsOf(expression)
+      if (!targets || targets.length < 2) return null
+      const prefix = args.length - 1
+      const frames: SignatureShape[] = []
+      for (const target of targets) {
+        const held = this.table.get(this.typeAt(target)).shape
+        if (target.typeParameters?.length || held.kind !== 'signature' || held.call.length !== 1 || held.construct.length !== 0) return null
+        const frame = held.call[0]!
+        if (frame.thisParameter || frame.parameters.length < prefix || frame.parameters.some((p) => p.rest || p.argumentsFrame)) return null
+        frames.push(frame)
+      }
+      const first = frames[0]!
+      const distinctPrefixes = frames.some((frame) =>
+        frame.parameters.slice(0, prefix).some((parameter, index) => parameter.slot !== first.parameters[index]!.slot)
+      )
+      const suffix = first.parameters.slice(prefix)
+      const minimumArity = Math.max(0, first.minimumArity - prefix)
+      if (
+        !frames.every(
+          (frame) =>
+            frame.result === first.result &&
+            Math.max(0, frame.minimumArity - prefix) === minimumArity &&
+            frame.parameters.length === first.parameters.length &&
+            frame.parameters.slice(prefix).every((p, index) => p.slot === suffix[index]!.slot)
+        )
+      )
+        return null
+      const captures = distinctPrefixes
+        ? args.slice(1).map((argument) => {
+            const type = this.typeAt(argument)
+            return { type, slot: type, optional: false, rest: false, hasInitializer: false }
+          })
+        : first.parameters.slice(0, prefix)
+      if (captures.some((capture) => this.table.isOpen(capture.type))) return null
+      const signature = { parameters: suffix, minimumArity, thisParameter: null, result: first.result }
+      return {
+        receiver: this.table.intern({
+          kind: 'signature',
+          call: [{ ...signature, minimumArity: minimumArity + prefix, parameters: [...captures, ...suffix] }],
+          construct: []
+        }),
+        result: this.table.intern({ kind: 'signature', call: [signature], construct: [] })
+      }
+    })
+  }
+
+  readonly finiteAppliedBindReceiverAt = (call: ts.CallExpression): StructuralTypeId | null =>
+    this.finiteAppliedBindFrameAt(call)?.receiver ?? null
 
   /**
    * `const readFile = host.readFile.bind(host)`: the cell, and every read of
    * it, holds what the bind produced. The checker types both with the
    * METHOD's own type (the same object `OmitThisParameter` hands back), so
-   * the answer has to come from the initializer. A `let` keeps the checker's
-   * type: a later write may store a method value the cell then has to bind.
+   * the answer comes from the initializer while there are no other whole-cell
+   * writes. A later write may store a method that still needs a receiver.
    */
   boundCellResultAt(node: ts.Node): StructuralTypeId | null {
     const declaration = ts.isVariableDeclaration(node)
@@ -5820,7 +8389,17 @@ class StructuralView extends StructuralViewInputs {
         ? this.checker.getSymbolAtLocation(node)?.valueDeclaration
         : undefined
     if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.type !== undefined || !declaration.initializer) return null
-    if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return null
+    const flags = ts.getCombinedNodeFlags(declaration)
+    if ((flags & ts.NodeFlags.Const) === 0) {
+      if ((flags & ts.NodeFlags.Let) === 0 || !this.flow || declaration.getSourceFile().isDeclarationFile) return null
+      const owner = ts.findAncestor(declaration, ts.isFunctionLike)
+      if (
+        !owner ||
+        mayExposeBinding(owner) ||
+        this.flow.writesToDeclaration(declaration).some((write) => write.slot === 'whole' && write.site !== declaration)
+      )
+        return null
+    }
     return this.boundCallResultAt(declaration.initializer)
   }
 
@@ -5884,9 +8463,62 @@ class StructuralView extends StructuralViewInputs {
    * `unknown` keeps answering from the assertion, where it is the only thing
    * that states anything at all.
    */
+  readonly erasedArrayPatternCallResultAt = (
+    initializer: ts.Node
+  ): { readonly type: StructuralTypeId; readonly element: StructuralTypeId } | null => {
+    const flow = this.flow
+    const holder = initializer.parent
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !ts.isVariableDeclaration(holder) ||
+      !ts.isArrayBindingPattern(holder.name) ||
+      holder.initializer !== initializer ||
+      holder.type ||
+      ts.getJSDocType(holder) ||
+      !ts.isCallExpression(initializer) ||
+      ts.isCallChain(initializer)
+    )
+      return null
+    const checker = this.table.get(this.typeAt(initializer)).shape
+    if (checker.kind !== 'primitive' || (checker.primitive !== 'any' && checker.primitive !== 'unknown')) return null
+    const signatures = structuralCallSignatures(this.table, this.typeAt(initializer.expression))
+    const type = signatures && structuralCallCompletionResult(this.table, signatures)
+    if (type === null) return null
+    const result = this.table.get(type).shape
+    const arms = result.kind === 'union' ? result.members.map((arm) => this.table.get(arm).shape) : [result]
+    const present = arms.filter((arm) => arm.kind !== 'primitive' || (arm.primitive !== 'null' && arm.primitive !== 'undefined'))
+    const array = present[0]
+    if (present.length !== 1 || array?.kind !== 'array') return null
+    // The positional fast path needs the actual returned arrays' ordinary
+    // iterator behavior. A structural Array signature alone does not exclude
+    // an own iterator replacement or mutation of the stock protocol.
+    return this.sourceProof(() => {
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      if (
+        !ledger?.sealedQueryAcceptance() ||
+        !ledger.requirePrototypeKeys('Array', { names: ['@@iterator', 'next'], arrayIndices: true }, initializer)
+      )
+        return null
+      const session = sourceValueSessionOf(this.checker, flow)
+      const roots = session.valuesOf(initializer)
+      if (!roots?.some(ts.isArrayLiteralExpression)) return null
+      for (const root of roots) {
+        if (root.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(root)) continue
+        if (!ts.isArrayLiteralExpression(root)) return null
+        const own = session.memberValuesOf(root, '@@iterator')
+        if (!own || own.some((value) => !ts.isVoidExpression(value))) return null
+      }
+      return { type, element: array.element }
+    })
+  }
+
   patternSourceTypeAt(initializer: ts.Expression): StructuralTypeId {
     const erased = unwrapErasedExpression(initializer)
-    if (erased === initializer) return this.typeAt(initializer)
+    if (erased === initializer) {
+      const type = this.typeAt(initializer)
+      return this.erasedArrayPatternCallResultAt(initializer)?.type ?? type
+    }
     const source = this.typeAt(erased)
     return this.table.get(source).shape.kind === 'array' ? source : this.typeAt(initializer)
   }
@@ -6260,14 +8892,1189 @@ class StructuralView extends StructuralViewInputs {
   withSloppyAbsence(node: ts.Node, id: StructuralTypeId): StructuralTypeId {
     return withAbsences(this.table, id, this.sloppyAbsence.absencesAt(node))
   }
+  readonly jsonStringifyMayHaveNoJsonFormAt = (node: ts.CallExpression): boolean =>
+    jsonStringifyMayHaveNoJsonForm(this.checker, node, (argument) => {
+      const visited = new Set<StructuralTypeId>()
+      const mayHaveNoJsonForm = (id: StructuralTypeId): boolean => {
+        if (visited.has(id)) return false
+        visited.add(id)
+        const shape = this.closedShapeAt(id)
+        if (shape?.kind === 'union') return shape.members.some(mayHaveNoJsonForm)
+        if (shape?.kind === 'declared' && shape.body !== null) return mayHaveNoJsonForm(shape.body)
+        return shape?.kind === 'primitive' && shape.primitive === 'undefined'
+      }
+      return mayHaveNoJsonForm(this.typeAt(argument))
+    })
+
   typeAt(node: ts.Node): StructuralTypeId {
-    return this.withForeignArms(
+    if (ts.isCallExpression(node)) {
+      const allocated = this.sizedArrayAllocationTypeAt(node)
+      if (allocated !== null) return allocated
+    }
+    const savedCell = this.relayCursorAt(node) ?? this.savedModuleCellCarrierAt(node)
+    if (savedCell !== null) return savedCell
+    const sidecarRelay = this.nativeSidecarRelayTypeAt(node)
+    if (sidecarRelay !== null) return sidecarRelay
+    const choice =
+      this.typeofCallableChoiceTypeAt(node) ??
+      this.callableChoiceLoopStateAt(node) ??
+      this.callableChoiceStateFormalAt(node) ??
+      this.typeofCallableActionTypeAt(node)
+    if (choice !== null) return choice
+    const mixedAddition = mixedNumberLiteralAdditionTypeOf(this.checker, node, (operand) => this.parameters.typeAt(operand))
+    if (mixedAddition !== null) return this.typeOf(mixedAddition)
+    const parameter = ts.isParameter(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : undefined
+    const constructorParameter =
+      parameter && ts.isParameter(parameter) ? this.mutableFields.constructorStorageParameterTypeAt(parameter) : null
+    if (constructorParameter !== null) return constructorParameter
+    const sourceParameter =
+      this.lateSourceParameterTypeAt(node) ??
+      this.physicalFieldComparisonFormalAt(node) ??
+      this.physicalNamedReadFormalAt(node) ??
+      this.nativeSidecarPayloadParameterAt(node) ??
+      this.originalRecordInitializerParameterAt(node) ??
+      this.lateReturnedRecordParameterTypeAt(node) ??
+      this.sourceSelectedParameterTypeAt(node)
+    if (sourceParameter !== null) {
+      if (sourceSelectedParameterWatch && parameter && ts.isParameter(parameter))
+        traceSourceSelectedParameter(parameter, node, 'source parameter selected', sourceParameter)
+      return sourceParameter
+    }
+    const type = this.withForeignArms(
       this.withSloppyAbsence(
         node,
         this.preparedRules.resolve(node, this.recordDisagreement) ?? this.typeOf(this.absentSubstitutedTypeAt(node))
       ),
       this.suppressedWrites.armsAt(node)
     )
+    const settled = this.projectNativeSidecarPayloadRead(node, type) ?? this.settledParameterTypeAt(node, type)
+    if (sourceSelectedParameterWatch && parameter && ts.isParameter(parameter))
+      traceSourceSelectedParameter(parameter, node, 'fallback parameter carrier', settled)
+    // Propagating a JS receiver can expose only the constructor's null
+    // initializer. For an erased read, include the already mapped writes
+    // of every live receiver arm. Nullish receivers themselves throw.
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      settled === this.typeOf(this.checker.getNullType()) &&
+      (this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) !== 0
+    ) {
+      const field = this.physicalOwnFieldCarrierAt(node)
+      if (field && field !== settled) {
+        const shape = this.table.get(field).shape
+        if (this.containsDynamicCarrier(field) || (shape.kind === 'union' && shape.members.includes(settled))) return field
+      }
+    }
+    return settled
+  }
+  private readonly nativeSidecarPayloadParameters = new WeakMap<ts.ParameterDeclaration, StructuralTypeId | null>()
+  private readonly nativeSidecarPayloadReads = new WeakMap<ts.Identifier, StructuralTypeId | null>()
+  private readonly nativeSidecarRelays = new WeakMap<ts.VariableDeclaration, StructuralTypeId>()
+  private readonly activeNativeSidecarRelays = new WeakSet<ts.VariableDeclaration>()
+
+  readonly nativeSidecarRelayPropertyTypeAt = (read: ts.PropertyAccessExpression): StructuralTypeId | null =>
+    this.nativeSidecarRelayTypeAt(read)
+
+  private sidecarRelayBindingOf(node: ts.Node): ts.VariableDeclaration | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      (!ts.isIdentifier(node) && !ts.isVariableDeclaration(node) && !ts.isPropertyAccessExpression(node)) ||
+      (node.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return null
+    const read = ts.isPropertyAccessExpression(node) ? outermostErasureOf(node) : null
+    const assignment = read?.parent
+    const target =
+      read &&
+      assignment &&
+      ts.isBinaryExpression(assignment) &&
+      assignment.right === read &&
+      assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(assignment.left)
+        ? assignment.left
+        : node
+    const binding = ts.isVariableDeclaration(target) ? target : ts.isIdentifier(target) ? flow.targetOf(target)?.declaration : undefined
+    return binding &&
+      ts.isVariableDeclaration(binding) &&
+      ts.isIdentifier(binding.name) &&
+      !binding.initializer &&
+      !binding.type &&
+      !ts.getJSDocType(binding) &&
+      ts.isVariableDeclarationList(binding.parent) &&
+      (binding.parent.flags & ts.NodeFlags.Let) !== 0
+      ? binding
+      : null
+  }
+
+  private nativeSidecarRelayTypeAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    const binding = this.sidecarRelayBindingOf(node)
+    if (!flow || !binding || this.activeNativeSidecarRelays.has(binding)) return null
+    const known = this.nativeSidecarRelays.get(binding)
+    if (known && this.table.reusable(known)) return known
+    this.activeNativeSidecarRelays.add(binding)
+    try {
+      for (const reference of flow.referencesToDeclaration(binding)) {
+        if (!ts.isIdentifier(reference)) continue
+        const argument = outermostErasureOf(reference)
+        const call = argument.parent
+        if (
+          !ts.isExpression(argument) ||
+          !ts.isCallExpression(call) ||
+          ts.isCallChain(call) ||
+          !ts.isIdentifier(call.expression) ||
+          call.arguments.some(ts.isSpreadElement)
+        )
+          continue
+        const index = call.arguments.indexOf(argument)
+        if (index < 0) continue
+        const target = flow.targetOf(call.expression)?.declaration
+        if (!target || !ts.isFunctionDeclaration(target)) continue
+        const formal = runtimeParametersOf(target)[index]
+        if (formal && this.nativeSidecarPayloadParameterAt(formal) !== null) {
+          const layout = this.nativeSidecarRelays.get(binding)
+          if (layout && this.table.reusable(layout)) return layout
+        }
+      }
+      return null
+    } finally {
+      this.activeNativeSidecarRelays.delete(binding)
+    }
+  }
+
+  private sequencedSidecarRelayOf(actual: ts.Expression): { binding: ts.VariableDeclaration; read: ts.PropertyAccessExpression } | null {
+    const flow = this.flow
+    const use = unwrapErasedExpression(actual)
+    if (!flow || !ts.isIdentifier(use)) return null
+    const binding = this.sidecarRelayBindingOf(use)
+    if (!binding || !functionLocalBindingWritesAreComplete(flow, binding)) return null
+    const writes = flow.writesToDeclaration(binding).filter((write) => write.slot === 'whole')
+    if (writes.length !== 1 || writes[0]?.edge !== 'identifier-assignment') return null
+    const assignment = writes[0].site
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null
+    const source = unwrapErasedExpression(assignment.right)
+    if (!ts.isPropertyAccessExpression(source) || ts.isPropertyAccessChain(source)) return null
+    if (
+      flow
+        .referencesToDeclaration(binding)
+        .some(
+          (reference) =>
+            reference !== binding.name &&
+            reference !== assignment.left &&
+            (!ts.isIdentifier(reference) || sequencedBindingValueOf(flow, reference, binding) !== assignment.right)
+        )
+    )
+      return null
+    return { binding, read: source }
+  }
+
+  readonly nativeSidecarPayloadMemberReadCandidateAt = (read: ts.Identifier): boolean => this.sidecarPayloadStoreOfRead(read) !== null
+
+  private prefixedSidecarPayloadStoreOf(read: ts.Identifier): ts.ElementAccessExpression | null {
+    const value = outermostErasureOf(read)
+    const store = value.parent
+    if (!this.flow || !ts.isBinaryExpression(store) || store.right !== value || store.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+      return null
+    const target = unwrapErasedExpression(store.left)
+    return ts.isElementAccessExpression(target) &&
+      !ts.isElementAccessChain(target) &&
+      sourcePrefixedPropertyKey(this.checker, this.flow, target.argumentExpression) !== null
+      ? target
+      : null
+  }
+
+  private sidecarPayloadStoreOfRead(node: ts.Identifier): ts.ElementAccessExpression | null {
+    const flow = this.flow
+    if (!flow || (node.flags & ts.NodeFlags.JavaScriptFile) === 0) return null
+    const direct = this.prefixedSidecarPayloadStoreOf(node)
+    if (!direct && (!ts.isPropertyAccessExpression(node.parent) || node.parent.expression !== node)) return null
+    const binding = flow.targetOf(node)?.declaration
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.type ||
+      ts.getJSDocType(binding) ||
+      !binding.initializer ||
+      !ts.isPropertyAccessExpression(binding.initializer)
+    )
+      return null
+    if (direct) return direct
+    const owner = ts.findAncestor(node, ts.isFunctionLike)
+    for (const reference of flow.referencesToDeclaration(binding)) {
+      if (!ts.isIdentifier(reference) || ts.findAncestor(reference, ts.isFunctionLike) !== owner) continue
+      const store = this.prefixedSidecarPayloadStoreOf(reference)
+      const clause = store && ts.findAncestor(store, ts.isCaseClause)
+      if (clause && ts.findAncestor(node, (ancestor) => ancestor === clause)) return store
+    }
+    return null
+  }
+
+  private originalRecordPayloadShape(values: readonly ts.Node[] | null): readonly StructuralTypeId[] | null {
+    if (!values?.length) return null
+    const shapes = new Set<StructuralTypeId>()
+    let original: ts.ObjectLiteralExpression | undefined
+    for (const root of values) {
+      if (root.kind === ts.SyntaxKind.NullKeyword) shapes.add(this.typeOf(this.checker.getNullType()))
+      else if (ts.isVoidExpression(root)) shapes.add(this.typeOf(this.checker.getUndefinedType()))
+      else {
+        if (!ts.isObjectLiteralExpression(root) || (root.flags & ts.NodeFlags.Synthesized) !== 0 || (original && original !== root))
+          return null
+        original = root
+        const layout = this.typeAt(root)
+        if (!this.table.reusable(layout) || this.table.isOpen(layout)) return null
+        const shape = this.table.get(layout).shape
+        if ((shape.kind !== 'object' || shape.membersDropped || shape.members.length === 0) && shape.kind !== 'object-anchor') return null
+        shapes.add(layout)
+      }
+    }
+    return original ? [...shapes] : null
+  }
+
+  private hasNativeSidecarPayloadArms(layout: StructuralTypeId, payload: readonly StructuralTypeId[]): boolean {
+    const arms = new Set<StructuralTypeId>()
+    const collect = (id: StructuralTypeId) => {
+      if (!this.table.reusable(id) || this.table.isOpen(id)) return
+      const shape = this.table.get(id).shape
+      if (shape.kind === 'union') shape.members.forEach(collect)
+      else arms.add(id)
+    }
+    collect(layout)
+    return payload.every((id) => arms.has(id))
+  }
+
+  private readonly originalRecordInitializerParameters = new WeakMap<ts.ParameterDeclaration, StructuralTypeId>()
+  private readonly activeRecordInitializerParameters = new WeakSet<ts.ParameterDeclaration>()
+
+  private originalRecordInitializerFieldOf(parameter: ts.ParameterDeclaration): ts.PropertyAssignment | null {
+    if (!this.flow) return null
+    const uses = this.flow.referencesToDeclaration(parameter).filter((reference) => reference !== parameter.name)
+    if (uses.length !== 1) return null
+    const reference = outermostErasureOf(uses[0]!)
+    const field = reference.parent
+    if (
+      !ts.isPropertyAssignment(field) ||
+      field.initializer !== reference ||
+      (!ts.isIdentifier(field.name) && !ts.isStringLiteralLike(field.name)) ||
+      field.name.text === '__proto__' ||
+      !ts.isObjectLiteralExpression(field.parent) ||
+      field.parent.properties.some(ts.isSpreadAssignment)
+    )
+      return null
+    const literal = outermostErasureOf(field.parent)
+    const assignment = literal.parent
+    return ts.isBinaryExpression(assignment) &&
+      assignment.right === literal &&
+      assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(assignment.left) &&
+      ts.findAncestor(assignment, ts.isFunctionLike) === parameter.parent
+      ? field
+      : null
+  }
+
+  private originalRecordInitializerParameterAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const parameter = ts.isParameter(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      (this.checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Any) === 0 ||
+      this.activeRecordInitializerParameters.has(parameter)
+    )
+      return null
+    const cached = this.originalRecordInitializerParameters.get(parameter)
+    if (cached && this.table.reusable(cached)) return cached
+    const body = parameter.parent
+    if (
+      ts.isMethodDeclaration(body) &&
+      isDeferredPrototypeMethod(body) &&
+      ts.isIdentifier(body.name) &&
+      ts.isClassLike(body.parent) &&
+      body.parent.name
+    ) {
+      const owner = this.checker.getSymbolAtLocation(body.parent.name)
+      const installed = deferredPrototypeBodyOf(flow, body)
+      const formal = installed && runtimeParametersOf(installed)[runtimeParametersOf(body).indexOf(parameter)]
+      const family =
+        formal &&
+        owner &&
+        sourceClassCallableMemberPlanOf(
+          this.checker,
+          flow,
+          {
+            kind: 'declared',
+            receiver: this.checker.getDeclaredTypeOfSymbol(owner)
+          },
+          body.name.text
+        )
+      if (
+        !formal ||
+        !family ||
+        !family.declarations.every((member) => ts.isMethodDeclaration(member) && deferredPrototypeBodyOf(flow, member) === installed)
+      )
+        return null
+      const type = this.originalRecordInitializerParameterAt(formal)
+      if (type !== null) this.originalRecordInitializerParameters.set(parameter, type)
+      return type
+    }
+    if (!ts.isFunctionDeclaration(body) && !ts.isFunctionExpression(body)) return null
+    if (flow.writesToDeclaration(parameter).some((write) => write.slot === 'whole' && write.edge !== 'call-argument')) return null
+    const field = this.originalRecordInitializerFieldOf(parameter)
+    const relay = field
+      ? null
+      : flow.referencesToDeclaration(parameter).find((reference) => {
+          const call = reference.parent
+          if (
+            !ts.isCallExpression(call) ||
+            ts.isCallChain(call) ||
+            !ts.isIdentifier(call.expression) ||
+            ts.findAncestor(reference, ts.isFunctionLike) !== body ||
+            call.arguments.some(ts.isSpreadElement)
+          )
+            return false
+          const ordinal = call.arguments.findIndex((argument) => argument === reference)
+          const target = flow.targetOf(call.expression)?.declaration
+          const formal = ordinal >= 0 && target && ts.isFunctionDeclaration(target) ? runtimeParametersOf(target)[ordinal] : undefined
+          return !!formal && this.originalRecordInitializerFieldOf(formal) !== null
+        })
+    if (!field && !relay) return null
+    this.activeRecordInitializerParameters.add(parameter)
+    try {
+      const type = this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        const source = sourceValueSessionOf(this.checker, flow)
+        if (!source.closedParameterEntrySourcesOf(parameter)?.length) return null
+        const values = source.parameterValuesOf(parameter)
+        const carriers = this.originalRecordPayloadShape(values)
+        if (!carriers) return null
+        if (field && ts.isObjectLiteralExpression(field.parent) && (ts.isIdentifier(field.name) || ts.isStringLiteralLike(field.name))) {
+          const stored = source.memberStorageValuesOf(field.parent, field.name.text)
+          if (!values || !stored || !values.every((value) => stored.includes(value))) return null
+        }
+        return carriers.length === 1 ? carriers[0]! : this.table.intern({ kind: 'union', members: carriers })
+      })
+      if (type !== null) this.originalRecordInitializerParameters.set(parameter, type)
+      return type
+    } finally {
+      this.activeRecordInitializerParameters.delete(parameter)
+    }
+  }
+
+  private physicalOwnFieldCarrierAt(read: ts.PropertyAccessExpression): StructuralTypeId | null {
+    if (ts.isPropertyAccessChain(read)) return null
+    const members = new Set<StructuralTypeId>()
+    const add = (owner: StructuralTypeId): boolean => {
+      if (!this.table.reusable(owner) || this.table.isOpen(owner)) return false
+      const shape = this.table.get(owner).shape
+      if (shape.kind === 'union') return shape.members.every(add)
+      if (shape.kind === 'primitive') return shape.primitive === 'null' || shape.primitive === 'undefined'
+      if ((shape.kind === 'declared' || shape.kind === 'object-anchor') && shape.body !== null) return add(shape.body)
+      if (shape.kind !== 'object' || shape.membersDropped) return false
+      const field = shape.members.find(({ key }) => key.kind === 'string' && key.value === read.name.text)
+      if (!field || field.accessor !== null || !this.table.reusable(field.type) || this.table.isOpen(field.type)) return false
+      members.add(field.type)
+      if (field.optional) members.add(this.typeOf(this.checker.getUndefinedType()))
+      return true
+    }
+    if (!add(this.typeAt(read.expression)) || members.size === 0) return null
+    return members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+  }
+
+  private containsDynamicCarrier(type: StructuralTypeId): boolean {
+    const shape = this.table.get(type).shape
+    if (shape.kind === 'union') return shape.members.some((member) => this.containsDynamicCarrier(member))
+    return shape.kind === 'primitive' && (shape.primitive === 'any' || shape.primitive === 'unknown')
+  }
+
+  private nativeSidecarPayloadParameterAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof || (!ts.isParameter(node) && !ts.isIdentifier(node))) return null
+    const parameter = ts.isParameter(node) ? node : flow.targetOf(node)?.declaration
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      (this.checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Any) === 0
+    )
+      return null
+    const known = this.nativeSidecarPayloadParameters.get(parameter)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    const watch = process.env['GEA_DEBUG_SIDECAR_PAYLOAD']
+    const watched = watch !== undefined && watch === `${parameter.parent.name?.text}.${parameter.name.text}`
+    const trace = (stage: string, detail?: unknown): null => {
+      if (watched) console.error('[SIDECAR-PAYLOAD]', watch, stage, JSON.stringify(detail))
+      return null
+    }
+    this.nativeSidecarPayloadParameters.set(parameter, null)
+    const target = flow
+      .referencesToDeclaration(parameter)
+      .map((read) =>
+        ts.isIdentifier(read) && ts.findAncestor(read, ts.isFunctionLike) === parameter.parent
+          ? this.prefixedSidecarPayloadStoreOf(read)
+          : null
+      )
+      .find((access) => access !== null)
+    if (!target) return trace('store-candidate-missing')
+    if (flow.writesToDeclaration(parameter).some((write) => write.slot === 'whole' && write.edge !== 'call-argument'))
+      return trace('formal-overwritten')
+    let sealed = false
+    const proof: { readonly type: StructuralTypeId; readonly relays: ReadonlyMap<ts.VariableDeclaration, StructuralTypeId> } | null =
+      this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        sealed = true
+        const source = sourceValueSessionOf(this.checker, flow)
+        const owners = source.nativeSidecarWriterOwnerTypesOf(target)
+        if (!owners) return trace('native-writer-owners-open')
+        if (watched)
+          trace(
+            'native-writer-owners',
+            owners.map((type) => this.checker.typeToString(type))
+          )
+        const actuals = source.closedParameterEntrySourcesOf(parameter)
+        if (!actuals?.length || actuals.length > 8) return trace('entered-actuals-open', actuals?.length)
+        const payload = this.originalRecordPayloadShape(source.parameterValuesOf(parameter))
+        if (!payload) return trace('original-record-payload-open')
+        if (watched) trace('original-record-payload', payload)
+        const relays = new Map<ts.VariableDeclaration, StructuralTypeId>()
+        const transport = new Set(payload)
+        for (const actual of actuals) {
+          const values = this.originalRecordPayloadShape(source.valuesOf(actual))
+          if (!values || !values.every((id) => payload.includes(id))) return trace('actual-originals-open', actual.getText())
+          const layout = this.typeAt(actual)
+          const relay = this.sequencedSidecarRelayOf(actual)
+          if (relay) {
+            const guarded = this.originalRecordPayloadShape(source.guardedFieldReadValuesOf(relay.read))
+            const physical = this.physicalOwnFieldCarrierAt(relay.read)
+            if (physical !== null && this.containsDynamicCarrier(physical) && this.hasNativeSidecarPayloadArms(physical, values)) {
+              // The original field can transport an already-dynamic value.
+              // A named record witness is insufficient to narrow that arm
+              // away. Keep the existing tagged carrier through the relay.
+              const shape = this.table.get(physical).shape
+              if (shape.kind === 'union') for (const arm of shape.members) transport.add(arm)
+              else transport.add(physical)
+              relays.set(relay.binding, physical)
+              if (watched) trace('native-field-transport', { read: relay.read.getText(), physical })
+              continue
+            }
+            const held = this.mutableFieldReadTypeAt(relay.read) ?? this.typeAt(relay.read)
+            if (
+              guarded &&
+              guarded.length === values.length &&
+              guarded.every((id) => values.includes(id)) &&
+              this.hasNativeSidecarPayloadArms(held, guarded)
+            ) {
+              const selected = guarded.length === 1 ? guarded[0]! : this.table.intern({ kind: 'union', members: guarded })
+              relays.set(relay.binding, selected)
+              if (watched) trace('actual-reaching-write', { read: relay.read.getText(), held, selected })
+              continue
+            }
+            if (watched) trace('reaching-field-layout-missing-original', { read: relay.read.getText(), held, guarded, values })
+          }
+          if (!this.hasNativeSidecarPayloadArms(layout, values))
+            return trace('actual-layout-missing-original', { actual: actual.getText(), layout, values })
+          if (watched) trace('actual-layout', { actual: actual.getText(), layout, values })
+        }
+        const layout = transport.size === 1 ? [...transport][0]! : this.table.intern({ kind: 'union', members: [...transport] })
+        if (watched) trace('projected', layout)
+        return { type: layout, relays }
+      })
+    const type = proof?.type ?? null
+    for (const [binding, layout] of proof?.relays ?? []) this.nativeSidecarRelays.set(binding, layout)
+    if (sealed) this.nativeSidecarPayloadParameters.set(parameter, type)
+    else this.nativeSidecarPayloadParameters.delete(parameter)
+    return type
+  }
+
+  private projectNativeSidecarPayloadRead(node: ts.Node, carrier: StructuralTypeId): StructuralTypeId | null {
+    const flow = this.flow
+    if (
+      !flow ||
+      !this.sourceProof ||
+      !ts.isIdentifier(node) ||
+      (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !this.table.reusable(carrier) ||
+      this.table.isOpen(carrier) ||
+      this.table.get(carrier).shape.kind !== 'union'
+    )
+      return null
+    const known = this.nativeSidecarPayloadReads.get(node)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    this.nativeSidecarPayloadReads.set(node, null)
+    const target = this.sidecarPayloadStoreOfRead(node)
+    if (!target) return null
+    let sealed = false
+    const result: StructuralTypeId | null = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const source = sourceValueSessionOf(this.checker, flow)
+      if (!source.nativeSidecarWriterOwnerTypesOf(target)) return null
+      const payload = this.originalRecordPayloadShape(source.valuesOf(node))
+      if (!payload || !this.hasNativeSidecarPayloadArms(carrier, payload)) return null
+      return payload.length === 1 ? payload[0]! : this.table.intern({ kind: 'union', members: payload })
+    })
+    if (sealed) this.nativeSidecarPayloadReads.set(node, result)
+    else this.nativeSidecarPayloadReads.delete(node)
+    return result
+  }
+  private readonly returnedRecordParameters = new WeakMap<ts.ParameterDeclaration, StructuralTypeId | null>()
+  private readonly returnedRecordParameterCells = new WeakMap<ts.ParameterDeclaration, ts.VariableDeclaration>()
+
+  private lateReturnedRecordParameterTypeAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof || (!ts.isParameter(node) && !ts.isIdentifier(node))) return null
+    const parameter = ts.isParameter(node) ? node : flow.targetOf(node)?.declaration
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length ||
+      (this.checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Any) === 0
+    )
+      return null
+    const known = this.returnedRecordParameters.get(parameter)
+    if (known !== undefined && (known === null || this.table.reusable(known))) return known
+    const factoryState = returnedRecordBindingOf(flow, parameter.parent) === parameter
+    const references = flow.referencesToDeclaration(parameter)
+    const erased = this.parameters.typeAt(parameter)
+    const collectionCallback = (reference: ts.Node): boolean => {
+      const value = outermostErasureOf(reference)
+      const call = value.parent
+      return (
+        ts.isCallExpression(call) &&
+        call.arguments[0] === value &&
+        ts.isPropertyAccessExpression(call.expression) &&
+        call.expression.name.text === 'forEach'
+      )
+    }
+    const readsRecord =
+      !factoryState &&
+      (!erased || (erased.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0) &&
+      flow.referencesToDeclaration(parameter.parent).some((reference) => {
+        if (collectionCallback(reference)) return true
+        const callee = outermostErasureOf(reference)
+        const call = callee.parent
+        if (!ts.isCallExpression(call) || call.expression !== callee || call.arguments.some(ts.isSpreadElement)) return false
+        const argument = call.arguments[runtimeParametersOf(parameter.parent).indexOf(parameter)]
+        if (!argument) return false
+        const actual = unwrapErasedExpression(argument)
+        if (!ts.isIdentifier(actual)) return false
+        const binding = flow.targetOf(actual)?.declaration
+        return (
+          !!binding &&
+          ((ts.isVariableDeclaration(binding) &&
+            binding.initializer?.kind === ts.SyntaxKind.NullKeyword &&
+            ts.isVariableStatement(binding.parent.parent) &&
+            ts.isSourceFile(binding.parent.parent.parent)) ||
+            (ts.isParameter(binding) && flow.referencesToDeclaration(binding.parent).some(collectionCallback)))
+        )
+      })
+    const returnedField = references.some((reference) => {
+      const read = reference.parent
+      if (!ts.isPropertyAccessExpression(read) || ts.isPropertyAccessChain(read) || read.expression !== reference) return false
+      const array = read.parent
+      return (
+        ts.isArrayLiteralExpression(array) &&
+        ts.isReturnStatement(array.parent) &&
+        array.parent.expression === array &&
+        ts.findAncestor(array, ts.isFunctionLike) === parameter.parent
+      )
+    })
+    const returnedObjectPayload = references.find((reference) => {
+      const read = outermostErasureOf(reference)
+      const entry = read.parent
+      if (!ts.isPropertyAssignment(entry) || entry.initializer !== read || !ts.isObjectLiteralExpression(entry.parent)) return false
+      const literal = outermostErasureOf(entry.parent)
+      return (
+        ts.isReturnStatement(literal.parent) &&
+        literal.parent.expression === literal &&
+        ts.findAncestor(literal.parent, ts.isFunctionLike) === parameter.parent
+      )
+    })
+    const snapshotReferences = returnedObjectPayload
+      ? references.filter((reference) => reference !== parameter.name && reference !== returnedObjectPayload)
+      : []
+    const reference = snapshotReferences.length === 1 ? snapshotReferences[0] : undefined
+    const access = reference?.parent
+    const snapshot =
+      access &&
+      ts.isPropertyAccessExpression(access) &&
+      !ts.isPropertyAccessChain(access) &&
+      access.expression === reference &&
+      ts.findAncestor(access, ts.isFunctionLike) === parameter.parent &&
+      returnedObjectTestsMemberSnapshotAbsence(access, this.checker)
+        ? access
+        : null
+    if (!factoryState && !readsRecord && !returnedField && !snapshot) return null
+    this.returnedRecordParameters.set(parameter, null)
+    let sealed = false
+    const type = this.sourceProof(() => {
+      if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+      sealed = true
+      const session = sourceValueSessionOf(this.checker, flow)
+      if (factoryState) {
+        if (this.privateRecordFactoryResultAt(parameter.parent) === null) return null
+        const carriers = this.originalRecordPayloadShape(session.parameterValuesOf(parameter))
+        return carriers ? (carriers.length === 1 ? carriers[0]! : this.table.intern({ kind: 'union', members: carriers })) : null
+      }
+      if (readsRecord && !returnedField && !snapshot) {
+        const values = session.parameterValuesOf(parameter)
+        const original = values?.find(ts.isObjectLiteralExpression)
+        const factory = original && ts.findAncestor(original, ts.isFunctionLike)
+        if (!factory || this.privateRecordFactoryResultAt(factory) === null) return null
+        // Every entered call and later rebinding must admit the same exact
+        // record layout. The source query closes direct and collection calls
+        // together and refuses an unknown caller or replacement writer.
+        const carriers = this.originalRecordPayloadShape(values)
+        return carriers ? (carriers.length === 1 ? carriers[0]! : this.table.intern({ kind: 'union', members: carriers })) : null
+      }
+      const actuals = session.closedParameterEntrySourcesOf(parameter)
+      if (!actuals?.length || actuals.length > 8) return null
+      if (returnedObjectPayload && snapshot) {
+        if (!session.literalMemberGetIsAbsent(snapshot)) return null
+        const values = session.valuesOf(returnedObjectPayload)
+        const original = values?.[0]
+        if (
+          values?.length !== 1 ||
+          !original ||
+          !ts.isObjectLiteralExpression(original) ||
+          (original.flags & ts.NodeFlags.Synthesized) !== 0
+        )
+          return null
+        const layout = this.typeAt(original)
+        if (!this.table.reusable(layout) || this.table.isOpen(layout)) return null
+        const shape = this.table.get(layout).shape
+        if ((shape.kind !== 'object' || shape.membersDropped || shape.members.length === 0) && shape.kind !== 'object-anchor') return null
+        return actuals.every((actual) => this.typeAt(actual) === layout) ? layout : null
+      }
+      const members = new Set<StructuralTypeId>()
+      let hasRecord = false
+      const cellLayouts = new Map<ts.VariableDeclaration, StructuralTypeId>()
+      const include = (id: StructuralTypeId): boolean => {
+        if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+        const shape = this.table.get(id).shape
+        if (shape.kind === 'union') return shape.members.every(include)
+        if ((shape.kind === 'object' && !shape.membersDropped && shape.members.length > 0) || shape.kind === 'object-anchor')
+          hasRecord = true
+        else if (shape.kind !== 'primitive' || (shape.primitive !== 'null' && shape.primitive !== 'undefined')) return false
+        members.add(id)
+        return true
+      }
+      for (const actual of actuals) {
+        const value = unwrapErasedExpression(actual)
+        const declaration = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : undefined
+        const local = declaration && ts.isVariableDeclaration(declaration) ? declaration : null
+        const initializer = local ? local.initializer : value
+        if (!initializer || !ts.isCallExpression(initializer) || ts.isCallChain(initializer)) return null
+        if (
+          local &&
+          (!ts.isIdentifier(value) ||
+            local.type ||
+            ts.getJSDocType(local) ||
+            !variableInitializationPrecedesRead(this.checker, flow, local, value) ||
+            flow.writesToDeclaration(local).some((write) => write.slot === 'whole' && write.value !== initializer))
+        )
+          return null
+        // The already-published call result and its actual argument must
+        // agree. Carry that storage, without an assertion or backing change.
+        const carrier = this.typeAt(actual)
+        if (carrier !== this.typeAt(initializer)) return null
+        const moduleCell = this.moduleDataCellForReturnedCall(initializer)
+        if (moduleCell !== null && this.closedRecordCallResultAt(initializer) === carrier) cellLayouts.set(moduleCell, carrier)
+        else if (!include(carrier)) return null
+      }
+      if (!hasRecord && cellLayouts.size === 0) return null
+      if (!hasRecord && members.size === 0 && cellLayouts.size === 1) {
+        const [cell, layout] = [...cellLayouts][0]!
+        this.returnedRecordParameterCells.set(parameter, cell)
+        return layout
+      }
+      for (const cell of cellLayouts.values()) {
+        const shape = this.table.get(cell).shape
+        if (shape.kind === 'union') for (const arm of shape.members) members.add(arm)
+        else members.add(cell)
+      }
+      return members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+    })
+    if (type === null) this.returnedRecordParameterCells.delete(parameter)
+    if (sealed) this.returnedRecordParameters.set(parameter, type)
+    else this.returnedRecordParameters.delete(parameter)
+    return type
+  }
+  private readonly physicalFieldComparisonFormals = new WeakMap<ts.ParameterDeclaration, StructuralTypeId>()
+  private readonly activePhysicalFieldComparisonFormals = new WeakSet<ts.ParameterDeclaration>()
+
+  private physicalFieldComparisonFormalAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const parameter = ts.isParameter(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length > 0 ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      this.activePhysicalFieldComparisonFormals.has(parameter)
+    )
+      return null
+    const known = this.physicalFieldComparisonFormals.get(parameter)
+    if (known && this.table.reusable(known)) return known
+    let comparesNumber = false
+    for (const reference of flow.referencesToDeclaration(parameter)) {
+      if (reference === parameter.name) continue
+      const value = outermostErasureOf(reference)
+      const comparison = value.parent
+      if (
+        !ts.isBinaryExpression(comparison) ||
+        (comparison.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+          comparison.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken)
+      )
+        return null
+      const other = comparison.left === value ? comparison.right : comparison.left
+      if (!ts.isNumericLiteral(unwrapErasedExpression(other))) return null
+      comparesNumber = true
+    }
+    if (!comparesNumber) return null
+    this.activePhysicalFieldComparisonFormals.add(parameter)
+    try {
+      const result = this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        const actuals = sourceValueSessionOf(this.checker, flow).closedParameterEntrySourcesOf(parameter)
+        if (actuals?.length !== 1) return null
+        const actual = unwrapErasedExpression(actuals[0]!)
+        if (
+          !ts.isPropertyAccessExpression(actual) ||
+          ts.isPropertyAccessChain(actual) ||
+          (this.checker.getTypeAtLocation(actual).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Any)) === 0
+        )
+          return null
+        const carrier = this.typeAt(actual)
+        // A shared mutable slot may also be genuinely dynamic. Pass
+        // through its existing value for the comparison, without first
+        // asserting that the initializer is its only possible value.
+        const field = this.physicalOwnFieldCarrierAt(actual)
+        if (field && this.containsDynamicCarrier(field) && !this.table.isOpen(carrier) && this.table.reusable(carrier)) {
+          if (this.containsDynamicCarrier(carrier)) return carrier
+          if (carrier === this.typeOf(this.checker.getNullType())) return field
+        }
+        if (!this.table.reusable(carrier) || this.table.isOpen(carrier) || this.table.get(carrier).shape.kind !== 'union') return null
+        let hasNumber = false
+        const closed = (id: StructuralTypeId): boolean => {
+          if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+          const shape = this.table.get(id).shape
+          if (shape.kind === 'union') return shape.members.every(closed)
+          if (shape.kind === 'primitive') {
+            hasNumber ||= shape.primitive === 'number'
+            return !['any', 'unknown', 'never'].includes(shape.primitive)
+          }
+          hasNumber ||= shape.kind === 'literal' && shape.primitive === 'number'
+          return true
+        }
+        // The checker sees only this field's initializer. The already
+        // evaluated Get has the slot's native storage layout, whose numeric
+        // arm is observable in the callee's strict comparison.
+        return closed(carrier) && hasNumber ? carrier : null
+      })
+      if (result !== null) this.physicalFieldComparisonFormals.set(parameter, result)
+      return result
+    } finally {
+      this.activePhysicalFieldComparisonFormals.delete(parameter)
+    }
+  }
+
+  private readonly physicalNamedReadFormals = new WeakMap<ts.ParameterDeclaration, StructuralTypeId>()
+  private readonly activePhysicalNamedReadFormals = new WeakSet<ts.ParameterDeclaration>()
+  private readonly physicalNamedReadMembers = new WeakMap<ts.ParameterDeclaration, readonly string[]>()
+
+  private physicalNamedReadFormalAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const parameter = ts.isParameter(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !ts.isFunctionDeclaration(parameter.parent) ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length > 0 ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      (this.checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Any) === 0 ||
+      this.activePhysicalNamedReadFormals.has(parameter)
+    )
+      return null
+    const known = this.physicalNamedReadFormals.get(parameter)
+    if (known && this.table.reusable(known)) return known
+    const settled = this.parameters.typeAt(parameter)
+    if (settled && (settled.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0)
+      return null
+    const ownerName = parameter.parent.name?.text
+    let members = this.physicalNamedReadMembers.get(parameter)
+    if (members === undefined) {
+      const names = new Set<string>()
+      for (const reference of flow.referencesToDeclaration(parameter)) {
+        if (reference === parameter.name) continue
+        const read = outermostErasureOf(reference)
+        const access = read.parent
+        if (!ts.isPropertyAccessExpression(access) || ts.isPropertyAccessChain(access) || access.expression !== read) continue
+        const observed = outermostErasureOf(access)
+        if (
+          ts.isPropertyAccessExpression(observed.parent) &&
+          observed.parent.expression === observed &&
+          ts.findAncestor(reference, ts.isFunctionLike) === parameter.parent
+        )
+          names.add(access.name.text)
+      }
+      members = [...names]
+      this.physicalNamedReadMembers.set(parameter, members)
+    }
+    if (!members.some((name) => sourceNativeResultPropertyKnown(flow, name))) return null
+
+    this.activePhysicalNamedReadFormals.add(parameter)
+    try {
+      const result = this.sourceProof(() => {
+        if (!deferredIntrinsicProtocolLedgerOf(flow)?.sealedQueryAcceptance()) return null
+        const actuals = sourceValueSessionOf(this.checker, flow).closedParameterEntrySourcesOf(parameter)
+        if (!actuals?.length || actuals.length > 8) return null
+        const members = new Set<StructuralTypeId>()
+        let present = false
+        const add = (id: StructuralTypeId): boolean => {
+          if (!this.table.reusable(id) || this.table.isOpen(id)) return false
+          const shape = this.table.get(id).shape
+          if (shape.kind === 'union') return shape.members.every(add)
+          if (shape.kind === 'declared') present = true
+          else if (shape.kind !== 'primitive' || (shape.primitive !== 'null' && shape.primitive !== 'undefined')) return false
+          members.add(id)
+          return true
+        }
+        // The provider-backed read nominates the query. The independently
+        // closed entry's existing carriers, including nullish arms, decide it.
+        for (const actual of actuals) {
+          if (readsStatedDynamicValue(this.parameters.statedTypeAt, actual)) return null
+          const carrier = this.typeAt(actual)
+          if (ownerName && process.env.GEA_DEBUG_NATIVE_READ_RELAY === ownerName)
+            console.error(
+              '[NATIVE-READ-RELAY]',
+              actual.getText(),
+              carrier,
+              this.table.reusable(carrier) && !this.table.isOpen(carrier) ? this.table.get(carrier).shape.kind : 'unavailable'
+            )
+          if (!add(carrier)) return null
+        }
+        if (!present) return null
+        return members.size === 1 ? [...members][0]! : this.table.intern({ kind: 'union', members: [...members] })
+      })
+      if (result !== null) this.physicalNamedReadFormals.set(parameter, result)
+      return result
+    } finally {
+      this.activePhysicalNamedReadFormals.delete(parameter)
+    }
+  }
+
+  private lateSourceParameterTypeAt(node: ts.Node): StructuralTypeId | null {
+    if (!this.nativeSourceLayoutTypeAt || (!ts.isParameter(node) && !ts.isIdentifier(node))) return null
+    const declaration = ts.isParameter(node) ? node : this.flow?.targetOf(node)?.declaration
+    if (!declaration || !ts.isParameter(declaration)) return null
+    const recovered = this.nativeSourceLayoutTypeAt(declaration)
+    if (!recovered) return null
+    return (ts.isIdentifier(node) ? this.lateSourceParameterArgumentTypeAt(node, recovered) : null) ?? this.typeOf(recovered)
+  }
+  private readonly sourceSelectedParameters = new WeakMap<
+    ts.ParameterDeclaration,
+    { readonly storage: StructuralTypeId; readonly reads: ReadonlyMap<ts.Identifier, StructuralTypeId> } | null
+  >()
+  private sourceOriginTransportTypeAt(root: ts.Node): StructuralTypeId | null {
+    const type =
+      root.kind === ts.SyntaxKind.NullKeyword
+        ? this.typeOf(this.checker.getNullType())
+        : ts.isVoidExpression(root)
+          ? this.typeOf(this.checker.getUndefinedType())
+          : ts.isStringLiteralLike(root)
+            ? this.typeOf(this.checker.getStringType())
+            : ts.isNumericLiteral(root)
+              ? this.typeOf(this.checker.getNumberType())
+              : root.kind === ts.SyntaxKind.TrueKeyword || root.kind === ts.SyntaxKind.FalseKeyword
+                ? this.typeOf(this.checker.getBooleanType())
+                : root.parent && (root.flags & ts.NodeFlags.Synthesized) === 0
+                  ? this.typeAt(root)
+                  : null
+    return type !== null && this.table.reusable(type) && !this.table.isOpen(type) && !this.containsDynamicCarrier(type) ? type : null
+  }
+  private sourceSelectedParameterTypeAt(node: ts.Node): StructuralTypeId | null {
+    const flow = this.flow
+    if (!flow || !this.sourceProof) return null
+    const parameter = ts.isParameter(node) ? node : ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : undefined
+    const trace =
+      sourceSelectedParameterWatch && parameter && ts.isParameter(parameter)
+        ? (stage: string, detail?: string) => traceSourceSelectedParameter(parameter, node, stage, detail)
+        : undefined
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      !parameter.parent ||
+      (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length ||
+      (this.checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Any) === 0
+    ) {
+      trace?.('formal not eligible', parameter ? String(this.checker.getTypeAtLocation(parameter).flags) : '')
+      return null
+    }
+    const body = parameter.parent
+    const returned = ts.isFunctionExpression(body) ? outermostErasureOf(body) : null
+    const returnedClosure = returned && returned.parent && ts.isReturnStatement(returned.parent) && returned.parent.expression === returned
+    if (!ts.isFunctionDeclaration(body) && !returnedClosure) return null
+    const known = this.sourceSelectedParameters.get(parameter)
+    if (known !== undefined && (known === null || this.table.reusable(known.storage))) {
+      trace?.('cached', known?.storage ?? 'open')
+      return known === null ? null : ((ts.isIdentifier(node) ? known.reads.get(node) : undefined) ?? known.storage)
+    }
+    const stated = (expression: ts.Expression): boolean => {
+      if (readsStatedDynamicValue(this.parameters.statedTypeAt, expression)) return true
+      let written = expression
+      while (ts.isParenthesizedExpression(written) || ts.isNonNullExpression(written) || ts.isSatisfiesExpression(written)) {
+        if (ts.isParenthesizedExpression(written) && ts.getJSDocTypeTag(written)) return true
+        written = written.expression
+      }
+      return ts.isAsExpression(written) || ts.isTypeAssertionExpression(written)
+    }
+    const writes = flow.writesToDeclaration(parameter).filter((write) => write.slot === 'whole' && write.edge !== 'call-argument')
+    if (
+      !writes.every(
+        (write) =>
+          write.edge === 'identifier-assignment' &&
+          write.value &&
+          ts.findAncestor(write.site, ts.isFunctionLike) === parameter.parent &&
+          !stated(write.value)
+      )
+    ) {
+      trace?.('open rebinding or stated RHS')
+      return null
+    }
+    const uses = flow.referencesToDeclaration(parameter).filter((reference) => reference !== parameter.name)
+    const references = uses.filter(
+      (reference): reference is ts.Identifier =>
+        ts.isIdentifier(reference) &&
+        ts.findAncestor(reference, ts.isFunctionLike) === parameter.parent &&
+        !writes.some((write) => ts.isBinaryExpression(write.site) && unwrapErasedExpression(write.site.left) === reference) &&
+        !stated(outermostErasureOf(reference) as ts.Expression)
+    )
+    const relays: { readonly call: ts.CallExpression; readonly index: number; readonly direct?: ts.FunctionDeclaration }[] = []
+    if (!writes.length && uses.length === references.length && (!returnedClosure || references.length === 1)) {
+      for (const reference of references) {
+        const call = reference.parent
+        if (
+          !call ||
+          !ts.isCallExpression(call) ||
+          ts.isCallChain(call) ||
+          call.arguments.some(ts.isSpreadElement) ||
+          !ts.isIdentifier(call.expression)
+        )
+          continue
+        const index = call.arguments.indexOf(reference)
+        if (index < 0) continue
+        const binding = flow.targetOf(call.expression)?.declaration
+        if (returnedClosure && binding && ts.isFunctionDeclaration(binding)) relays.push({ call, index, direct: binding })
+        else if (
+          !returnedClosure &&
+          binding &&
+          ts.isVariableDeclaration(binding) &&
+          binding.initializer &&
+          ts.isCallExpression(unwrapErasedExpression(binding.initializer))
+        )
+          relays.push({ call, index })
+      }
+    }
+    const forwardsWholeEntry = relays.length > 0 && relays.length === uses.length
+    if (returnedClosure && !forwardsWholeEntry) return null
+    const stores = writes.length
+      ? references.filter((reference) => {
+          const store = reference.parent
+          return (
+            !!store &&
+            ts.isBinaryExpression(store) &&
+            store.right === reference &&
+            store.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isPropertyAccessExpression(store.left) &&
+            !ts.isPropertyAccessChain(store.left) &&
+            !sequencedBindingValueOf(flow, reference, parameter) &&
+            !dominatingBindingValueOf(flow, reference, parameter)
+          )
+        })
+      : []
+    const actualReads = references.filter((reference) => {
+      const call = reference.parent
+      if (!call || !ts.isCallExpression(call) || !call.arguments.includes(reference) || !ts.isIdentifier(call.expression)) return false
+      const owner = ts.findAncestor(call, (ancestor) => ts.isCaseClause(ancestor) || ts.isFunctionLike(ancestor))
+      return !!owner && ts.isCaseClause(owner)
+    })
+    this.sourceSelectedParameters.set(parameter, null)
+    trace?.('candidates', `stores=${stores.length} actuals=${actualReads.length} relays=${relays.length} writes=${writes.length}`)
+    if (!stores.length && !actualReads.length && !forwardsWholeEntry) return null
+    let sealed = false
+    const proof = this.sourceProof(() => {
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      if (!ledger?.sealedQueryAcceptance()) {
+        trace?.('before seal')
+        return null
+      }
+      sealed = true
+      const source = sourceValueSessionOf(this.checker, flow)
+      const guardedCalls = new Map<ts.Identifier, StructuralTypeId>()
+      for (const read of actualReads) {
+        const type = ledger.guard(
+          () => {
+            const target = source.guardedOwnDataReceiverArgumentTypeOf(read)
+            return target && source.closedParameterEntrySourcesOf(parameter, read)?.length ? target : null
+          },
+          (value) => value !== null
+        )
+        if (type !== null) guardedCalls.set(read, this.typeOf(type))
+      }
+      if (!stores.length && !guardedCalls.size && !forwardsWholeEntry) return null
+      const inputs = source.closedParameterEntrySourcesOf(parameter, undefined, true)
+      if (!inputs?.length || inputs.some(stated)) {
+        trace?.('open or stated entries', `entries=${inputs?.length ?? 'open'}`)
+        return null
+      }
+      const full = source.parameterValuesOf(parameter)
+      if (!full?.length) {
+        trace?.('open formal origins', `entries=${inputs.length} origins=${full?.length ?? 'open'}`)
+        return null
+      }
+      const ids = new Map<ts.Node, StructuralTypeId>()
+      for (const root of full) {
+        const type = this.sourceOriginTransportTypeAt(root)
+        if (type === null) {
+          trace?.('open origin carrier', ts.SyntaxKind[root.kind])
+          return null
+        }
+        ids.set(root, type)
+      }
+      const held = new Set(ids.values())
+      trace?.('formal carriers', [...held].join(','))
+      if (held.size < 2) return null
+      const storage = this.table.intern({ kind: 'union', members: [...held] })
+      if (forwardsWholeEntry) {
+        const admissible = ledger.guard(
+          () =>
+            relays.every(({ call, index, direct }) => {
+              const targets = direct ? [direct] : source.invocationTargetsOf(call)
+              if (!targets?.length) return false
+              return targets.every((body) => {
+                const formal = runtimeParametersOf(body)[index]
+                if (!formal) return false
+                // An aliased call can relay to an already authenticated
+                // returned closure. It does not get to pick an ABI from the
+                // ambient checker spelling of that callable.
+                const target = direct ? this.typeAt(formal) : this.sourceSelectedParameterTypeAt(formal)
+                if (target === null || !this.table.reusable(target) || this.table.isOpen(target) || this.containsDynamicCarrier(target))
+                  return false
+                const shape = this.table.get(target).shape
+                const arms = shape.kind === 'union' ? new Set(shape.members) : new Set([target])
+                return [...held].every((member) => arms.has(member))
+              })
+            }),
+          Boolean
+        )
+        if (admissible) return { storage, reads: new Map() }
+        if (!stores.length && !guardedCalls.size) return null
+      }
+      const selected = new Map<ts.Identifier, StructuralTypeId>()
+      const publishRead = (read: ts.Identifier, expected?: StructuralTypeId): void => {
+        const layout = ledger.guard(
+          () => {
+            const origins = source.valuesOf(read)
+            if (!origins?.length) {
+              trace?.('open store read origins', `origins=${origins?.length ?? 'open'}`)
+              return null
+            }
+            const carriers = new Set<StructuralTypeId>()
+            for (const origin of origins) {
+              const carrier = ids.get(origin)
+              if (carrier === undefined) {
+                trace?.('store origin outside formal', ts.SyntaxKind[origin.kind])
+                return null
+              }
+              carriers.add(carrier)
+            }
+            if (carriers.size === held.size) {
+              // A guarded rebinding need not narrow the value at this store.
+              // If none of its RHS expressions complete normally, the
+              // closed entry domain reaches the Set unchanged.
+              if (
+                !stores.includes(read) ||
+                !isStrictContext(read, flow.buildIsStrict) ||
+                !writes.every((write) => source.hasNoNormalValue(write.value!))
+              ) {
+                trace?.('equal carrier domain without abrupt rebinding')
+                return null
+              }
+            }
+            const layout = carriers.size === 1 ? [...carriers][0]! : this.table.intern({ kind: 'union', members: [...carriers] })
+            return expected === undefined || layout === expected ? layout : null
+          },
+          (layout) => layout !== null
+        )
+        if (layout !== null) selected.set(read, layout)
+      }
+      for (const store of stores) publishRead(store)
+      for (const [actual, type] of guardedCalls) publishRead(actual, type)
+      if (!selected.size) return null
+      for (const read of references) if (!stores.includes(read) && !guardedCalls.has(read)) publishRead(read)
+      return { storage, reads: selected }
+    })
+    if (!sealed) this.sourceSelectedParameters.delete(parameter)
+    else this.sourceSelectedParameters.set(parameter, proof)
+    trace?.('result', proof?.storage ?? (sealed ? 'open after seal' : 'open before seal'))
+    return proof === null ? null : ((ts.isIdentifier(node) ? proof.reads.get(node) : undefined) ?? proof.storage)
+  }
+  private sourceSelectedParameterReadTypeAt(node: ts.Identifier): StructuralTypeId | null {
+    const binding = this.flow?.targetOf(node)?.declaration
+    if (!binding || !ts.isParameter(binding)) return null
+    this.sourceSelectedParameterTypeAt(binding)
+    return this.sourceSelectedParameters.get(binding)?.reads.get(node) ?? null
+  }
+  private lateSourceParameterArgumentTypeAt(node: ts.Identifier, stored?: ts.Type): StructuralTypeId | null {
+    if (!this.nativeSourceLayoutTypeAt || !ts.isCallExpression(node.parent) || !node.parent.arguments.includes(node)) return null
+    const declaration = this.flow?.targetOf(node)?.declaration
+    if (!declaration || !ts.isParameter(declaration)) return null
+    const carrier = stored ?? this.nativeSourceLayoutTypeAt(declaration)
+    if (!carrier) return null
+    const narrowed = this.nativeSourceLayoutTypeAt(node)
+    return narrowed && narrowed !== carrier && this.checker.isTypeAssignableTo(narrowed, carrier) ? this.typeOf(narrowed) : null
   }
   rawTypeAt(node: ts.Node): ts.Type {
     // A binding pattern is the reference half of binding its source and has no
@@ -6290,20 +10097,75 @@ class StructuralView extends StructuralViewInputs {
     })
   }
 
+  private settledParameterTypeAt(node: ts.Node, current: StructuralTypeId): StructuralTypeId {
+    if ((!ts.isParameter(node) && !ts.isIdentifier(node)) || this.table.isOpen(current)) return current
+    const layout = this.table.get(current).shape
+    if (layout.kind !== 'primitive' || (layout.primitive !== 'any' && layout.primitive !== 'unknown')) return current
+    const parameter = ts.isParameter(node) ? node : this.flow?.targetOf(node)?.declaration
+    if (
+      !parameter ||
+      !ts.isParameter(parameter) ||
+      parameter.type ||
+      ts.getJSDocType(parameter) ||
+      parameter.initializer ||
+      parameter.dotDotDotToken ||
+      !ts.isIdentifier(parameter.name) ||
+      (parameter.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      return current
+    const bound = this.parameters.typeAt(parameter)
+    const arms = this.parameters.unionArmsAt(parameter)
+    if (bound === null && arms === null) return current
+    if (node !== parameter && node !== parameter.name) {
+      // Only a read the settled census agrees still denotes this layout
+      // can share it. A narrower read or another write remains point-valued.
+      const readArms = arms && this.parameters.unionArmsAt(node)
+      if (
+        this.parameters.typeAt(node) !== bound ||
+        (arms && (!readArms || arms.length !== readArms.length || arms.some((arm, index) => arm !== readArms[index])))
+      )
+        return current
+    }
+    // A plain parameter initializes its cell directly from the incoming frame.
+    // Once the census binds this unstated JS parameter, use the signature's
+    // own parameter selection even if an earlier generic layout lookup fell
+    // back to the checker before that entry storage was available.
+    const symbol = this.checker.getSymbolAtLocation(parameter.name)
+    return symbol ? this.structuralParts.parameterOf(symbol).type : current
+  }
+
   toMapper(): StructuralMapper {
     const mapper: StructuralMapper = {
       forSpecialization: this.mapperFor,
       substituteTypeParameter: this.substituteTypeParameter,
       typeOf: (a0) => this.typeOf(a0),
       typeAt: (a0) => this.typeAt(a0),
+      nativeSidecarPayloadMemberReadCandidateAt: this.nativeSidecarPayloadMemberReadCandidateAt,
+      nativeSidecarRelayPropertyTypeAt: this.nativeSidecarRelayPropertyTypeAt,
       indexedStorageTypeAt: (a0) => this.indexedStorageTypeAt(a0),
+      sizedArrayAllocationTypeAt: this.sizedArrayAllocationTypeAt,
       indexedStorageResultAt: (a0) => this.indexedStorageResultAt(a0),
+      inferredArrayCallResultAt: this.inferredArrayCallResultAt,
+      freshReturnedArrayBindingAt: this.freshReturnedArrayBindingAt,
+      freshReturnedArrayIndexAt: (node) => this.freshReturnedArrayIndexAt(node),
+      erasedArrayPatternCallResultAt: this.erasedArrayPatternCallResultAt,
+      typeofCallableChoiceCallResultAt: this.typeofCallableChoiceCallResultAt,
+      freshCopyCallResultAt: this.freshCopyCallResultAt,
+      closedRecordCallResultAt: this.closedRecordCallResultAt,
+      moduleDataCellForReceiver: this.moduleDataCellForReceiver,
+      nativeStringCallResultAt: this.nativeStringCallResultAt,
+      jsonStringifyMayHaveNoJsonFormAt: this.jsonStringifyMayHaveNoJsonFormAt,
       statedAnyBindingLayoutAt: this.anyBindingConsumerLayoutAt,
       mutableMethodStorageTypeAt: this.mutableMethods.storageTypeAt,
       mutableMethodReadTypeAt: this.mutableMethods.readTypeAt,
-      mutableFieldStorageTypeOf: this.mutableFields.storageTypeOf,
-      mutableFieldReadTypeAt: this.mutableFields.readTypeAt,
+      mutableFieldStorageTypeOf: this.mutableFieldStorageTypeOf,
+      mutableFieldReadTypeAt: this.mutableFieldReadTypeAt,
+      propertySnapshotTypeAt: this.propertySnapshotTypeAt,
+      ordinaryNamedDataReadAt: this.mutableFields.ordinaryNamedDataReadAt,
+      ordinaryNamedDataWriteAt: this.mutableFields.ordinaryNamedDataWriteAt,
+      bindingReadNarrowingAt: this.bindingReadNarrowingAt,
       boundCallResultAt: (a0) => this.boundCallResultAt(a0),
+      finiteAppliedBindReceiverAt: this.finiteAppliedBindReceiverAt,
       constructResultAt: this.constructResultAt,
       ordinaryOwnCallableInvocationAt: this.ordinaryOwnCallableInvocationAt,
       evolvingArrayMemberTypeAt: (a0) => this.evolvingArrayMemberTypeAt(a0),
@@ -6314,8 +10176,10 @@ class StructuralView extends StructuralViewInputs {
         return construct ? this.typeOf(construct.getReturnType()) : this.typeAt(node)
       },
       valueTypeAt: (node) => {
-        const nativeClassAlias = this.nativeClassAliasTypeAt?.(node)
-        if (nativeClassAlias) return this.typeOf(nativeClassAlias)
+        const native = this.nativeSourceLayoutTypeAt?.(node)
+        if (native) return this.typeOf(native)
+        const initializedArray = this.initializedArrayBindingTypeAt(node)
+        if (initializedArray !== null) return initializedArray
         const localUnion = this.localUnionAt(node)
         if (localUnion) return localUnion
         const accessor = accessorSignatureOf(this.checker, node)
@@ -6456,7 +10320,7 @@ const buildMapper = (
   collections: CollectionBindingCensus,
   bags: ObjectBagCensus,
   flow: ValueFlowIndex | undefined,
-  storageTypeOf: (type: ts.Type) => ts.Type,
+  storageTypeOf: RecordStorageFamilies,
   freshDictionaries: FreshDictionaryStorageCensus,
   families: InterfaceFamilyCensus,
   moduleRecords: CommonJsModuleRecordCensus,
@@ -6476,8 +10340,10 @@ const buildMapper = (
   symbolSlots: SymbolKeyedThisSlotCensus,
   ordinaryOwnCallableSourceAt: ((call: ts.CallExpression) => SourceCallableObject | null) | undefined,
   accessorDescriptorAt: ((call: ts.CallExpression) => SourceAccessorDescriptor | null) | undefined,
-  nativeClassAliasTypeAt: ((node: ts.Node) => ts.Type | null) | undefined,
-  layoutTypeAtFor: (path: SpecializationPath, parameters: ParameterBindingCensus) => (node: ts.Node) => ts.Type
+  nativeSourceLayoutTypeAt: ((node: ts.Node) => ts.Type | null) | undefined,
+  layoutTypeAtFor: (path: SpecializationPath, parameters: ParameterBindingCensus) => (node: ts.Node) => ts.Type,
+  sourceProof: (<T>(work: () => T | null) => T | null) | undefined,
+  nativePropertyInitializerAt: ((node: ts.Expression, read: (node: ts.Node) => StructuralTypeId) => StructuralTypeId | null) | undefined
 ): StructuralMapper =>
   new StructuralView(
     checker,
@@ -6513,8 +10379,10 @@ const buildMapper = (
     symbolSlots,
     ordinaryOwnCallableSourceAt,
     accessorDescriptorAt,
-    nativeClassAliasTypeAt,
-    layoutTypeAtFor
+    nativeSourceLayoutTypeAt,
+    layoutTypeAtFor,
+    sourceProof,
+    nativePropertyInitializerAt
   ).toMapper()
 
 /**
@@ -6523,7 +10391,11 @@ const buildMapper = (
  * `string`. One predicate for the structural rule that publishes the wider
  * type and the invocation producer that licenses it.
  */
-export const jsonStringifyMayHaveNoJsonForm = (checker: ts.TypeChecker, node: ts.CallExpression): boolean => {
+const jsonStringifyMayHaveNoJsonForm = (
+  checker: ts.TypeChecker,
+  node: ts.CallExpression,
+  normalizedArgumentMayBeUndefined: (argument: ts.Expression) => boolean
+): boolean => {
   const callee = unwrapErasedExpression(node.expression)
   if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'stringify') return false
   const owner = unwrapErasedExpression(callee.expression)
@@ -6538,5 +10410,5 @@ export const jsonStringifyMayHaveNoJsonForm = (checker: ts.TypeChecker, node: ts
       : (type.flags &
           (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.ESSymbolLike)) !==
           0 || type.getCallSignatures().length > 0
-  return mayHaveNoJsonForm(checker.getTypeAtLocation(argument))
+  return mayHaveNoJsonForm(checker.getTypeAtLocation(argument)) || normalizedArgumentMayBeUndefined(argument)
 }

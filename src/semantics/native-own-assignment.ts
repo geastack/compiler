@@ -19,10 +19,21 @@ export interface NativeOwnAssignmentValue {
  */
 export interface NativeOwnSlot {
   readonly key: string
+  readonly sealedOrdinaryRead?: true
+  readonly sealedOrdinaryWrite?: true
   readonly roots: readonly {
     readonly allocation: SemanticResultId
     readonly values: readonly NativeOwnAssignmentValue[]
     readonly writers: readonly OperationId[]
+  }[]
+}
+
+/** Payload alternatives for a single Set, indexed by original receiver allocation. */
+export interface NativePairedStore {
+  readonly key: string
+  readonly routes: readonly {
+    readonly receiver: SemanticResultId
+    readonly values: readonly NativeOwnAssignmentValue[]
   }[]
 }
 
@@ -36,7 +47,12 @@ export interface NativeOwnAssignment {
   readonly targets: readonly SemanticResultId[]
   readonly targetSlots: readonly {
     readonly allocation: SemanticResultId
-    readonly slots: readonly { readonly key: string; readonly values: readonly NativeOwnAssignmentValue[] }[]
+    readonly slots: readonly {
+      readonly key: string
+      readonly values: readonly NativeOwnAssignmentValue[]
+      /** Lookup receipts from the original allocation's complete source closure. */
+      readonly readers?: readonly OperationId[]
+    }[]
   }[]
   readonly prototype: 'ordinary-intact-absent'
   readonly sources: readonly {
@@ -49,6 +65,8 @@ export interface NativeOwnAssignment {
         readonly key: string
         readonly values: readonly NativeOwnAssignmentValue[]
         readonly copyPresent: boolean
+        /** Exact ordinary Set sites associated with this original allocation by the source closure. */
+        readonly writers?: readonly OperationId[]
       }[]
     }[]
     /** No closed allocation family holds this source: its representation

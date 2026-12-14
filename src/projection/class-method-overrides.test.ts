@@ -88,6 +88,90 @@ test('unmodified prototype methods do not gain own storage or lose their direct-
   )
 })
 
+test('a shared prototype replacement keeps the callable receiver in its native slot', () => {
+  const result = compileFixture(`
+    class Root {
+      constructor(public value: number) {}
+      render(): number { return -1 }
+    }
+    class HydrationRoot {
+      constructor(public value: number) {}
+      render(): number { return -1 }
+    }
+    function shared(this: { value: number }): number { return this.value }
+    HydrationRoot.prototype.render = Root.prototype.render = shared;
+    const normal = new Root(1), hydrated = new HydrationRoot(2);
+    console.log(normal.render(), hydrated.render(), normal.render === hydrated.render);
+  `)
+  for (const name of ['Root', 'HydrationRoot']) {
+    const root = [...result.projection.classes.values()].find((layout) => layout.name === name)!
+    const slot = classMethodOverrideOf(result.projection.classes, root.declaration, 'render')
+    assert.ok(slot?.value.kind === 'function-value-dispatch')
+    assert.equal(slot.value.abi.receiver?.kind, 'class-ref')
+  }
+  assert.ok(result.source, JSON.stringify(result.refusals))
+})
+
+test('a deferred prototype method leaves the native slot empty until the assignment', () => {
+  const result = compileFixture(`
+    class Root {
+      constructor(public value: number) {}
+      /** @geaDeferredPrototypeInstall */
+      render(): number { return -1 }
+    }
+    function shared(this: Root): number { return this.value }
+    Root.prototype.render = shared;
+    console.log(new Root(1).render());
+  `)
+  const root = [...result.projection.classes.values()].find((layout) => layout.name === 'Root')!
+  assert.equal(root.methods.find((method) => method.key === 'render')?.deferredPrototypeInstall, true)
+  assert.ok(result.source, JSON.stringify(result.refusals))
+  assert.doesNotMatch(result.source, /gea_prototype->[^;]*\.enumerable = false/)
+  assert.match(result.source, /nativeClassPrototypeMethod<[^\n]*\}, false\)/)
+})
+
+test('a nested deferred prototype method contributes its signature without its placeholder body', () => {
+  const result = compileFixture(`
+    function run() {
+      class Root {
+        constructor(public value: number) {}
+        /** @geaDeferredPrototypeInstall */
+        render(): number { console.log('layout-placeholder'); return -1 }
+      }
+      Root.prototype.render = function (this: Root): number { return this.value }
+      console.log(new Root(42).render());
+    }
+    run()
+  `)
+  assert.ok(result.source, JSON.stringify(result.refusals))
+  assert.doesNotMatch(result.source, /layout-placeholder/)
+  assert.match(result.source, /nativeClassPrototypeMethod/)
+})
+
+test('legacy constructors share a receiver-aware prototype installation', () => {
+  const entry = resolve('test/runtime/shared-legacy-prototype-install.js')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `
+      'use strict';
+      /** @param {number} value */
+      function Root(value) { this.value = value }
+      /** @param {number} value */
+      function HydrationRoot(value) { this.value = value }
+      HydrationRoot.prototype.render = Root.prototype.render = function () { return this.value };
+      const normal = new Root(1), hydrated = new HydrationRoot(2);
+      console.log(normal.render(), hydrated.render(), normal.render === hydrated.render);
+    `
+      ]
+    ])
+  })
+  assert.ok(result.source, JSON.stringify([...result.diagnostics.diagnostics, ...result.refusals]))
+})
+
 test('mutable method storage retains its public arguments independently of the initial body frame', () => {
   const result = compileFixture(`
     class Base { hook(a: number, b: number, c: number): void; hook(): void {} }

@@ -174,6 +174,7 @@ export interface HostBindingPolicy {
   readonly viewsInto?: (native: string | null) => ReadonlyMap<string, string>
   /** Explicit host contract, never inferred from a native type name. */
   readonly referenceIdentityOf?: (native: string | null) => boolean
+  readonly nonNullableCarrierOf?: (native: string | null) => boolean
 }
 
 /** No bindings installed: every declared type falls through to its structural answer, unchanged. */

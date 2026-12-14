@@ -141,6 +141,15 @@ export const finalizeTypedComputedReads = (
         const shapeId = typedComputedReadShapeOf(operation.receiver.representation)
         const demand = shapeId === null ? undefined : exposure.records.get(shapeId)
         const recipe = operation.typedComputedRead
+        // Metadata for native reads of this same layout cannot introduce
+        // another key. Writes, alternate views and unrestricted exposure can.
+        const readsOnly =
+          demand?.fieldOperations !== undefined &&
+          demand.reasons.size === 1 &&
+          demand.reasons.has('named-field-operation') &&
+          demand.representations.size === 1 &&
+          demand.representations.has(receiverKey) &&
+          [...demand.fieldOperations.values()].every((uses) => uses.size === 1 && uses.has('native-read'))
         if (
           exposure.complete &&
           recipe.kind === 'closed-record' &&
@@ -162,7 +171,7 @@ export const finalizeTypedComputedReads = (
           // so demand elsewhere on the SAME by-value tuple shape (measured:
           // 'full', from an unrelated dynamic use of the parsed array) must
           // not strip a read that never depended on that certification.
-          (demand?.level === 'keys-only' || (recipe.receiverBounded === undefined && shapeId !== null))
+          (demand?.level === 'keys-only' || readsOnly || (recipe.receiverBounded === undefined && shapeId !== null))
         )
           return operation
         blockChanged = true
@@ -1179,6 +1188,15 @@ export const reflectionExposureOf = (
       else if (operation?.kind === 'define-own-property') uses.add('define')
       fields.set(key, uses)
       fieldOperations.set(identity, fields)
+      if (promotionWatch !== undefined && identity.includes(promotionWatch) && key === 'current' && operation?.kind === 'set') {
+        const held = declaredFieldOf(surface, key, classes, deriver)?.value
+        const stored = valueRepresentationOf(operation)
+        console.error(
+          `[REFLECTION-NAMED-SET] lineage=${String(operation.lineage)} receiver=${representationKey(receiver)} ` +
+            `surface=${identity} held=${held ? representationKey(held) : '-'} stored=${stored ? representationKey(stored) : '-'} ` +
+            `transport=${nativeOperation ?? nativeReflect ?? 'dynamic'}`
+        )
+      }
       if (options.trace) {
         const entries = affecting.get(identity) ?? new Set<number>()
         entries.add(origin)
@@ -1318,6 +1336,11 @@ export const reflectionExposureOf = (
         if (operation.kind === 'get') citeViewNode(entry.conversion, entry.source, operation.result.representation, operation)
       const write = operation.nativeObjectDataSlot.write
       if (write) citeViewNode(write.conversion, write.value.representation, operation.nativeObjectDataSlot.storage, operation)
+      for (const entry of operation.nativeObjectDataSlot.writesByKey ?? []) {
+        citeViewNode(entry.conversion, entry.value.representation, entry.storage, operation)
+        if (entry.materialization !== undefined)
+          citeViewNode(entry.materialization, entry.storage, { kind: 'dynamic', reason: 'declared-any-never-narrowed' }, operation)
+      }
       const materialization = operation.nativeObjectDataSlot.materialization
       if (materialization !== undefined)
         citeViewNode(
@@ -1395,9 +1418,16 @@ export const reflectionExposureOf = (
       for (const half of operation.nativeAccessorObservation?.halves ?? [])
         citeViewNode(half.conversion, half.source, half.target, operation)
     }
-    if (operation.kind === 'get')
-      for (const recipe of operation.nativeFieldViewRead?.sources ?? [])
+    if (operation.kind === 'get' && operation.nativeFieldViewRead) {
+      for (const recipe of operation.nativeFieldViewRead.sources)
         citeViewNode(recipe.conversion, recipe.source, operation.result.representation, operation)
+      for (const route of operation.nativeFieldViewRead.receiverReads ?? []) {
+        const checked = options.conversions?.nodeById(route.checked)
+        if (!checked) continue
+        citeViewNode(route.checked, checked.source, checked.target, operation)
+        citeViewNode(route.lift, checked.target, operation.result.representation, operation)
+      }
+    }
     if (operation.kind === 'set')
       for (const recipe of operation.nativeFieldViewWrite?.targets ?? [])
         if (recipe.target !== null && recipe.conversion !== null)
@@ -1822,10 +1852,7 @@ export const reflectionExposureOf = (
         // Reflection must consume the same entry the printer will invoke.
         const entry = operation.entry
         const constructAbi =
-          entry?.kind === 'explicit-object-return' &&
-          entry.functionId === target.functionId &&
-          body.abi !== null &&
-          abiMatches(entry.abi, body.abi)
+          entry !== undefined && entry.functionId === target.functionId && body.abi !== null && abiMatches(entry.abi, body.abi)
             ? entry.abi
             : body.construct
         if (
@@ -2136,6 +2163,8 @@ export const reflectionExposureOf = (
         for (const field of source.fields) {
           if (field.destination === 'held') promoteNamedField(recipe.owner.representation, field.key, operation, 'native-write')
           promoteCitedConversion(field.conversion, field.storage, field.held, 'native-own-assignment-field-conversion')
+          for (const donor of field.donorReads ?? [])
+            promoteCitedConversion(donor.conversion, donor.source, field.held, 'native-own-assignment-field-conversion')
         }
       }
       continue
@@ -2259,6 +2288,12 @@ export const reflectionExposureOf = (
     ) {
       const receiver = operation.thisArgument ?? operation.receiver
       if (receiver) promoteLogicalReceiver(receiver.representation, 'dynamic-logical-bind-receiver')
+    }
+    if (
+      operation.kind === 'bind-callable' &&
+      (operation.builtinShadowGuard === 'bind' || (operation.unboxedMethod && operation.unboxedMethodConfirmed !== true))
+    ) {
+      for (const argument of operation.shadowArguments ?? []) promoteLogicalReceiver(argument.representation, 'bind-shadow-argument')
     }
     if (nativeCallableBindTransportOf(operation)) continue
     if (

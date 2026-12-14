@@ -4,7 +4,7 @@ import { recipeIsMaterializableWithoutPriorSourceGuard, recipePreservesNativePay
 import type { DeclarationId, FunctionId, IrValueId, SemanticResultId } from '../identity/ids.js'
 import { abiOfCallee } from '../projection/callee.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
-import { abiKey, representationKey, type CallableAbi } from '../representation/model.js'
+import { abiKey, representationKey, type CallableAbi, type Representation } from '../representation/model.js'
 import { callableOwnPrototypeAt, callableOwnPrototypeOf } from '../semantics/callable-origins.js'
 import { operandOf } from '../semantics/model/operands.js'
 import type { SemanticOperation } from '../semantics/model/operations.js'
@@ -14,6 +14,14 @@ import { allOperationsOf, type CallOperation, type IrBody, type IrOperand, type 
 import { bodyOperationIndexOf } from './body-operation-index.js'
 import type { NativeCallableDataSlotInput } from './native-callable-data-slots.js'
 import { resultOfIrOperation } from './queries.js'
+
+/** A generated ordinary object supplies its native own descriptor protocol
+ * and live sidecar to the constructor's prototype link. */
+export const retainsNativeConstructorPrototype = (receiver: Representation, value: Representation, key: string | null): boolean =>
+  key === 'prototype' &&
+  receiver.kind === 'function-and-constructor' &&
+  (value.kind === 'record' || value.kind === 'record-with-index' || (value.kind === 'native-record-ref' && value.native === null)) &&
+  value.ownership === 'shared-refcount'
 
 /** The native MakeConstructor table retains this actual allocation's current
  * physical entry. Source Function identity alone cannot license boxing a

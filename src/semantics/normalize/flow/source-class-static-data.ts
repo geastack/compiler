@@ -28,6 +28,12 @@ const dataValue = (type: ts.Type): boolean =>
 export const sourceClassStaticDataUseOf = (checker: ts.TypeChecker, flow: ValueFlowIndex, reference: ts.Expression): boolean => {
   const access = reference.parent
   if ((!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) || access.expression !== reference) return false
+  const key = ts.isPropertyAccessExpression(access)
+    ? access.name.text
+    : ts.isStringLiteralLike(access.argumentExpression) || ts.isNumericLiteral(access.argumentExpression)
+      ? access.argumentExpression.text
+      : null
+  if (key === null || key === 'prototype') return false
   const target = flow.targetOf(access)
   const declaration = target?.declaration
   if (!declaration || declaration.getSourceFile().isDeclarationFile) return false

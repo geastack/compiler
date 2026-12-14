@@ -21,6 +21,31 @@ import type { IdentityTable } from './identities.js'
  */
 export type MemberMode = 'all' | 'data-only' | 'interface'
 
+/** A member declared only by writes to an ordinary constructor's prototype. */
+export const prototypeOnlyMemberDeclarationOf = (property: ts.Symbol): ts.PropertyAccessExpression | null => {
+  const declarations = property.getDeclarations() ?? []
+  const first = declarations[0]
+  return first &&
+    declarations.every(
+      (declaration) =>
+        ts.isPropertyAccessExpression(declaration) &&
+        ts.isPropertyAccessExpression(declaration.expression) &&
+        declaration.expression.name.text === 'prototype'
+    )
+    ? (first as ts.PropertyAccessExpression)
+    : null
+}
+
+/** The checker exposes prototype members on an instance's public type. The
+ * actual prototype itself still owns them, so they cannot occupy its child's
+ * required native own slots. */
+export const isInheritedConstructorMember = (checker: ts.TypeChecker, type: ts.Type, property: ts.Symbol): boolean => {
+  const declaration = prototypeOnlyMemberDeclarationOf(property)
+  if (!declaration || !ts.isPropertyAccessExpression(declaration.expression)) return false
+  const constructor = checker.getTypeAtLocation(declaration.expression.expression)
+  return constructor.getConstructSignatures().some((signature) => checker.getReturnTypeOfSignature(signature) === type)
+}
+
 /** Which of the two filters a mode selects, given the full member list it will be applied to. */
 export type MemberKeeper = (properties: readonly ts.Symbol[], members: 'data-only' | 'interface') => (property: ts.Symbol) => boolean
 

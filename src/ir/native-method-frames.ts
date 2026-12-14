@@ -65,6 +65,39 @@ export interface NativeMethodSourceInput extends NativeMethodFrameInput {
   readonly origin: 'prototype' | 'own'
 }
 
+/** Match the source-proven lookup choices to the class layout consumed by the emitter. */
+export const exactComputedPrototypeMethodsOf = (
+  operation: GetOperation,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>
+): readonly { readonly key: string; readonly method: ClassMethod | null }[] | null => {
+  const proof = operation.exactComputedPrototypeMethods
+  const receiver = operation.receiver.representation
+  const result = operation.result.representation
+  const keys = operation.provenKeyTexts
+  if (
+    !proof ||
+    receiver.kind !== 'class-ref' ||
+    receiver.declaration !== proof.owner ||
+    operation.key.representation.kind !== 'string' ||
+    result.kind !== 'optional' ||
+    result.absence !== 'undefined' ||
+    result.payload.kind !== 'function-value-dispatch' ||
+    !keys?.length ||
+    proof.methods.length !== keys.length
+  )
+    return null
+  const methods: { key: string; method: ClassMethod | null }[] = []
+  for (const key of keys) {
+    const choice = proof.methods.find((item) => item.key === key)
+    if (!choice) return null
+    const member = classMemberOf(classes, proof.owner, key)
+    if (choice.callable === null && member === null) methods.push({ key, method: null })
+    else if (member?.kind === 'method' && member.method.callable === choice.callable) methods.push({ key, method: member.method })
+    else return null
+  }
+  return methods
+}
+
 /** The physical methods selected by the same allocation and copy rules as a native property read. */
 export const nativeMethodSourceInputsOf = (
   operation: GetOperation,
@@ -96,6 +129,15 @@ export const nativeMethodSourceInputsOf = (
       return null
     })
   const abiOf = (callable: FunctionId): CallableAbi | null => abis.get(callable) ?? null
+  const exact = exactComputedPrototypeMethodsOf(operation, classes)
+  if (exact !== null) {
+    for (const { key, method } of exact) {
+      if (!method?.callable || (keyText !== null && keyText !== key)) continue
+      const abi = abiOf(method.callable)
+      if (abi !== null) add(key, method.callable, 'prototype', { kind: 'function-value-dispatch', abi })
+    }
+    return [...inputs.values()]
+  }
   // A shadow a dynamic write installed is read out of the expando table as the
   // slot would have held it: the method's own convention, without a receiver
   // (`ClassLayout.dynamicMethodShadows`).

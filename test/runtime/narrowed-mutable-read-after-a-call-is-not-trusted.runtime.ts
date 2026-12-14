@@ -5,7 +5,9 @@
 //! expect: no-call: absent
 //! expect: no-call after: stays absent
 //! expect: stream: 1,2
-//! emitted-once: if (!(true)) goto
+//! emitted-once: ->slot).has_value()
+//! emitted-lacks: if (!(true)) goto
+//! emitted-lacks: "no-call: present "
 //! emitted-lacks: unreachableValue
 //! emitted-once: requireIterablePresent
 
@@ -74,8 +76,8 @@ class Holder {
   slot: string | undefined
 }
 
-// No call between the narrowing and the read: the fold stays trusted, and it
-// is the program's one folded branch (`emitted-once` above).
+// No call between the narrowing and the read: the fold stays trusted, and only
+// the outer presence test remains in the emitted program.
 function noCall(holder: Holder): string {
   if (holder.slot == null) {
     if (holder.slot == null) return 'no-call: absent'

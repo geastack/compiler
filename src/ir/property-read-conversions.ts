@@ -24,6 +24,8 @@ import { nativePrototypeMethodOf } from './native-prototype-calls.js'
 import { disjointNativeRecordIndexOf } from './native-record-index.js'
 
 const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+const watchedFieldReads = process.env.GEA_NATIVE_FIELD_READ_DEBUG?.split(',').filter(Boolean)
+const reportedDynamicFieldReads = new WeakSet<GetOperation>()
 
 const leavesOf = (value: Representation): readonly Representation[] =>
   value.kind === 'optional'
@@ -76,6 +78,10 @@ export const propertyReadConversionInputsOf = (
   }
   const receiver = operation.receiver.representation
   const unionReceiver = receiver.kind === 'tagged-union'
+  const absentArms =
+    keyText !== null && operation.exactAbsentMemberArms !== undefined
+      ? new Set(operation.exactAbsentMemberArms.map((arm) => representationKey(deriver.derive(arm))))
+      : undefined
   if (receiver.kind === 'dynamic' && result.kind !== 'dynamic') add(dynamic)
   const fixed = keyText === null ? compatibilityFieldReadSourcesOf(operation, deriver) : []
   for (const field of fixed) add(field.value)
@@ -119,6 +125,9 @@ export const propertyReadConversionInputsOf = (
     // source even when the record's physical sidecar stores a native Ref.
     if (disjointNativeRecordIndexOf(deriver, leaf, operation.key.representation, keyText ?? undefined) !== null) continue
     if (!nativeExpandoSidecarOf(leaf) || fixed.length > 0 || operation.typedComputedRead !== undefined) continue
+    // The named Get already has a source-replayed absence for this arm.
+    // Union rendering supplies undefined directly in the result carrier.
+    if (absentArms?.has(representationKey(leaf))) continue
     if (
       !unionReceiver &&
       leaf.kind !== 'record' &&
@@ -154,6 +163,31 @@ export const propertyReadConversionInputsOf = (
       continue
     if (leaf.kind === 'record' && result.kind === 'undefined') continue
     add(dynamic)
+  }
+  if (
+    watchedFieldReads?.some((part) => operation.lineage.includes(`|${part}|property|`)) &&
+    inputs.has(representationKey(dynamic)) &&
+    !reportedDynamicFieldReads.has(operation)
+  ) {
+    reportedDynamicFieldReads.add(operation)
+    console.error(
+      '[NATIVE-FIELD-READ-CARRIER]',
+      operation.lineage,
+      JSON.stringify({
+        key: keyText,
+        receiver: representationKey(receiver),
+        result: representationKey(result),
+        absent: [...(absentArms ?? [])],
+        fields:
+          keyText === null
+            ? []
+            : leavesOf(receiver).map((leaf) => {
+                const field = declaredRecordFieldOf(deriver, leaf, keyText, classes)
+                const carrier = propertyReadResultRepresentationOf(deriver, classes, abis, leaf, keyText) ?? field?.value
+                return { owner: representationKey(leaf), carrier: carrier && representationKey(carrier) }
+              })
+      })
+    )
   }
   return [...inputs.values()]
 }

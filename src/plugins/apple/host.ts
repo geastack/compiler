@@ -68,6 +68,10 @@ export interface AppleHostShimSlice {
 }
 
 const packageLoader = createHostPackageLoader(import.meta.url)
+export const appleUsesDefaultHostPackages = (): boolean =>
+  packageLoader.usesDefaultPackageResolution() &&
+  process.env.GEATSC2_APPLE_SDK === undefined &&
+  process.env.GEATSC2_APPLE_PLUGIN === undefined
 
 /**
  * `nativeTypes`, narrowed at the boundary.

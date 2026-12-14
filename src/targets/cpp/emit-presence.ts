@@ -137,7 +137,7 @@ export const presenceTestText = (text: string, representation: Representation): 
   // writes `explicit operator bool() const { return handle != 0; }` on every
   // wrapper struct, and `gea::NativeHandle` carries the same conversion over
   // its own `valid()`.
-  if (representation.kind === 'native-handle') return `static_cast<bool>(${text})`
+  if (representation.kind === 'native-handle') return representation.nonNullableCarrier ? 'true' : `static_cast<bool>(${text})`
   // A refcounted class instance is the program's own half of that same fact:
   // `gea::Ref<T>` is null or it is an object, and `optional.ts` collapses
   // `TreeNode | null` onto it for exactly that reason. `explicit operator bool`

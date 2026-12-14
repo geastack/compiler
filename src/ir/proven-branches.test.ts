@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { compile } from '../compiler.js'
-import type { FunctionId, OperationId, PhysicalBodyId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
+import {
+  nodeOfOperation,
+  operationOfResult,
+  type FunctionId,
+  type OperationId,
+  type PhysicalBodyId,
+  type SemanticResultId,
+  type StructuralTypeId
+} from '../identity/ids.js'
 import type { Representation } from '../representation/model.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import type { SemanticOperation } from '../semantics/model/operations.js'
 import { pureEffects, throwingCompletion, type OperandSource } from '../semantics/model/operands.js'
+import { reusedNumericLoopBindingSourceTransform } from '../semantics/reused-numeric-loop-binding-source-transform.js'
 import { createIrBodyBuilder } from './build.js'
 import type { SlotDrift } from './lower-operands.js'
 import type { IrBody, TestOperation } from './model.js'
@@ -17,6 +27,35 @@ const owner = 'proven-branch-owner' as FunctionId
 const physical = 'proven-branch-body' as PhysicalBodyId
 const absent = 'proven-absent-result' as SemanticResultId
 const unrelated = 'unrelated-result' as SemanticResultId
+
+test('a live module-cursor clone receives native values on fresh and replay paths', () => {
+  const file = resolve('test/runtime/module-cursor-keeps-fresh-clone.runtime.js')
+  const text = readFileSync(file, 'utf8')
+  const normalized = reusedNumericLoopBindingSourceTransform({ fileName: file, text })
+  assert.ok(normalized)
+  const result = compile({
+    rootFileNames: [file],
+    projectFileName: null,
+    javaScriptSources: true,
+    sourceOverlay: new Map([[file, normalized]]),
+    includeIr: true
+  })
+  assert.ok(result.source, JSON.stringify([...result.refusals, ...result.emissionRefusals]))
+  const update = result.irBodies?.find((body) => body.functionName === 'update')
+  assert.ok(update)
+  const operations = [...update.blocks.values()].flatMap((block) => block.operations)
+  assert.ok(operations.some((operation) => operation.kind === 'allocate-record'))
+  assert.deepEqual(
+    operations.filter(
+      (operation) =>
+        operation.kind === 'convert' &&
+        (operation.source.representation.kind === 'dynamic' || operation.result.representation.kind === 'dynamic') &&
+        (operation.result.representation.kind !== 'dynamic' || operation.result.representation.reason !== 'thrown-error-carrier')
+    ),
+    []
+  )
+})
+
 const type = 'proven-branch-type' as StructuralTypeId
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const boolean: Representation = { kind: 'scalar', domain: 'boolean' }
@@ -71,6 +110,46 @@ test('normal-result facts propagate through nested guards without assuming an un
   assert.equal(facts.get(truth.results[0]!.id), true)
 })
 
+test('a comma in a short-circuited loop preserves prefix effects and excludes its body', () => {
+  const entry = resolve('test/fixtures/proven-comma-loop.ts')
+  const source = `export {};
+    function sample() { console.log('prefix marker'); return 0; }
+    for (; (sample(), false) && Math.random() > 0;) {
+      console.log('loop entry marker');
+      break;
+    }
+    console.log('after loop marker');`
+  const result = compile({ rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]) })
+  assert.ok(result.source, JSON.stringify([result.diagnostics.diagnostics, result.refusals]))
+  assert.match(result.source, /prefix marker/)
+  assert.doesNotMatch(result.source, /loop entry marker/)
+  assert.match(result.source, /after loop marker/)
+})
+
+test('a never arm joins with null while a normal undefined arm keeps its own tag', () => {
+  const entry = resolve('test/fixtures/never-null-conditional.ts')
+  const source = `export {};
+    function fail(): never { throw 1; }
+    const flag = Date.now() > 1;
+    console.log(flag ? fail() : null);
+    console.log(flag ? undefined : null);`
+  const result = compile({ rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]), includeIr: true })
+  assert.ok(result.source, JSON.stringify([result.diagnostics.diagnostics, result.refusals]))
+  const operations = result.irBodies?.flatMap((body) => [...body.blocks.values()].flatMap((block) => block.operations)) ?? []
+  const phis = operations.filter((operation) => operation.kind === 'phi')
+  assert.ok(phis.some(({ result }) => result.representation.kind === 'null'))
+  assert.ok(
+    phis.some(({ result }) => {
+      const { representation } = result
+      return (
+        representation.kind === 'tagged-union' &&
+        representation.arms.some(({ value }) => value.kind === 'undefined') &&
+        representation.arms.some(({ value }) => value.kind === 'null')
+      )
+    })
+  )
+})
+
 const objectNegation = (ordinal = 0, proof = true): SemanticOperation => ({
   ...base('object-negation' as SemanticResultId),
   family: 'computation',
@@ -100,6 +179,97 @@ test('a source object negation prunes only its exact entered operand and retains
   assert.equal(result.blocks.get(entry)!.terminator.kind, 'jump')
   for (const semantic of [objectNegation(1), objectNegation(0, false), { ...objectNegation(), operator: '~' }])
     assert.equal(pruneProvenBranches(bodies, graphOf(semantic)).bodies, bodies)
+})
+
+test('an abrupt Get removes normal successors before an unrelated nested handler', () => {
+  const run = (where: 'entry' | 'try' | 'finally') => {
+    const builder = createIrBodyBuilder(physical, owner, null)
+    const entry = builder.openBlock()
+    const tryEntry = builder.openBlock()
+    const catchEntry = builder.openBlock()
+    const finallyEntry = builder.openBlock()
+    const finallyExit = builder.openBlock()
+    const join = builder.openBlock()
+    const checked = where === 'entry' ? entry : where === 'try' ? tryEntry : finallyEntry
+    const receiver = builder.constant(checked, unrelated, 'undefined', 'undefined', { kind: 'undefined' })
+    const key = builder.constant(checked, unrelated, 'length', 'string', string)
+    builder.get(checked, absent, { value: receiver, representation: { kind: 'undefined' } }, { value: key, representation: string }, number)
+    builder.jump(entry, null, tryEntry)
+    builder.jump(tryEntry, null, join)
+    builder.jump(catchEntry, null, join)
+    builder.jump(finallyEntry, null, finallyExit)
+    builder.return(finallyExit, null, null)
+    builder.return(join, null, null)
+    const region = 'nested-exception-region' as OperationId
+    const body = builder.seal([{ region, tryEntry, catchEntry, finallyEntry, finallyExit, join, externalTransferTargets: [entry] }])
+    return { body, entry, checked, tryEntry }
+  }
+  const outer = run('entry')
+  const pruned = pruneProvenBranches(new Map([[physical, outer.body]]), graphOf(absenceOperation)).bodies.get(physical)!
+  assert.equal(pruned.blocks.has(outer.tryEntry), false)
+  assert.deepEqual(pruned.tryRegions, [])
+  const block = pruned.blocks.get(outer.entry)!
+  assert.equal(block.terminator.kind, 'throw')
+  assert.deepEqual(
+    block.operations.map((operation) => operation.kind),
+    ['constant', 'constant', 'compute']
+  )
+  const check = block.operations[2]
+  assert.ok(check?.kind === 'compute' && check.form === 'require-object-coercible')
+  for (const where of ['try', 'finally'] as const) {
+    const protectedBody = run(where)
+    const bodies = new Map([[physical, protectedBody.body]])
+    assert.equal(pruneProvenBranches(bodies, graphOf(absenceOperation)).bodies, bodies)
+    assert.equal(protectedBody.body.blocks.get(protectedBody.checked)?.operations.at(-1)?.kind, 'get')
+  }
+})
+
+test('a sealed nullish loop-head Get throws after reading a reused native local', () => {
+  const entry = resolve('test/fixtures/binding-composition.js')
+  const run = (queue: string) =>
+    compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      javaScriptSources: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          entry,
+          `// @ts-nocheck
+          export {};
+          function check(node) {
+            var tag = node.tag;
+            if ((tag === 0 || tag === 11) && node.flags & 8 && ((tag = node.queue), null !== tag && ((tag = tag.stores), null !== tag))) {
+              for (let i = 0; i < tag.length; ++i) {
+                const row = tag[i];
+                try { console.log(row.getSnapshot()); } catch (error) { return false; }
+              }
+            }
+            return true;
+          }
+          console.log(check({tag: 0, flags: 8, queue: ${queue}}));`
+        ]
+      ])
+    })
+  const absent = run('{ baseState: 4 }')
+  const head = [...absent.graph.operations.values()].find((operation) => absent.textOfNode(nodeOfOperation(operation.id)) === 'tag.length')
+  assert.ok(head?.family === 'property' && head.abruptGetReceiver === 'undefined')
+  const body = absent.irBodies?.find((body) => body.functionName === 'check')
+  assert.ok(body)
+  const operations = [...body.blocks.values()].flatMap((block) => block.operations)
+  const text = (operation: (typeof operations)[number]) => absent.textOfNode(nodeOfOperation(operationOfResult(operation.lineage)))
+  assert.ok(
+    operations.some(
+      (operation) => operation.kind === 'compute' && operation.form === 'require-object-coercible' && text(operation) === 'tag.length'
+    )
+  )
+  assert.ok(!operations.some((operation) => operation.kind === 'get' && text(operation) === 'tag[i]'))
+  const present = run('{ stores: [{ getSnapshot() { return 1; } }] }')
+  assert.ok(
+    ![...present.graph.operations.values()].some(
+      (operation) => operation.family === 'property' && operation.abruptGetReceiver !== undefined
+    )
+  )
 })
 
 test('closed object-only constructor options do not demand a conversion from an unreachable fallback', () => {
@@ -210,6 +380,36 @@ test('missing proof and generator control flow keep the original body', () => {
   assert.equal(pruneProvenBranches(generatorBodies, graphOf(absenceOperation)).bodies, generatorBodies)
 })
 
+test('a proven conditional removes the impossible input while retaining catch and finally', () => {
+  const entry = resolve('test/fixtures/proven-branches.js')
+  const source = `// @ts-nocheck
+    export {};
+    const cell = { current: null };
+    let events = '';
+    function run() {
+      try {
+        const prior = cell.current;
+        throw (null !== prior ? prior.types : null);
+      } catch {
+        events += 'caught';
+      } finally {
+        events += 'cleaned';
+      }
+    }
+    run();
+    if (events !== 'caughtcleaned') throw new Error(events);`
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    javaScriptSources: true,
+    sourceOverlay: new Map([[entry, source]])
+  })
+  assert.ok(result.source, JSON.stringify([...result.diagnostics.diagnostics, ...result.refusals, ...result.emissionRefusals]))
+  assert.match(result.source, /catch \(\.\.\.\)/)
+  assert.match(result.source, /"caught"/)
+  assert.match(result.source, /"cleaned"/)
+})
+
 test('strict comparisons retain a native reference undefined lane while disjoint primitive branches still prune', () => {
   const reference: Representation = {
     kind: 'class-ref',
@@ -248,6 +448,37 @@ test('strict comparisons retain a native reference undefined lane while disjoint
   }
 })
 
+test('loose nullish inequality prunes uses of an exact undefined result', () => {
+  const builder = createIrBodyBuilder(physical, owner, null)
+  const entry = builder.openBlock()
+  const taken = builder.openBlock()
+  const skipped = builder.openBlock()
+  const missing: Representation = { kind: 'undefined' }
+  const nil: Representation = { kind: 'null' }
+  const undefinedValue = builder.constant(entry, absent, 'undefined', 'undefined', missing)
+  const nullValue = builder.constant(entry, unrelated, 'null', 'null', nil)
+  const condition = builder.compute(
+    entry,
+    unrelated,
+    'equality',
+    '!=',
+    [
+      { value: nullValue, representation: nil },
+      { value: undefinedValue, representation: missing }
+    ],
+    boolean
+  )
+  builder.branch(entry, unrelated, { value: condition, representation: boolean }, taken, skipped)
+  builder.return(taken, null, null)
+  builder.return(skipped, null, null)
+  const body = builder.seal()
+  const pruned = pruneProvenBranches(new Map([[physical, body]]), graphOf()).bodies.get(physical)!
+  assert.equal(pruned.blocks.get(entry)!.terminator.kind, 'jump')
+  assert.equal(pruned.blocks.has(taken), false)
+  assert.ok(pruned.blocks.has(skipped))
+  assert.deepEqual(verifyIrBody(pruned), [])
+})
+
 test('conversion refusals disappear only with the block that would execute them', () => {
   const { body, entry, taken } = guardedBody()
   const drift = (block: typeof entry): SlotDrift => ({
@@ -268,6 +499,32 @@ test('conversion refusals disappear only with the block that would execute them'
   const bodies = new Map([[physical, body]])
   assert.deepEqual(pruneProvenBranches(bodies, graphOf(absenceOperation), rows).slotDrift, [live, unrelatedBody])
   assert.equal(pruneProvenBranches(bodies, graphOf(), rows).slotDrift, rows)
+})
+
+test('a materialized absent Get still removes the impossible continuation after a call', () => {
+  const missing: Representation = { kind: 'undefined' }
+  const call = 'missing-method-call' as SemanticResultId
+  for (const calleeLineage of [absent, unrelated]) {
+    const builder = createIrBodyBuilder(physical, owner, null)
+    const entry = builder.openBlock()
+    const continuation = builder.openBlock()
+    const evaluated = builder.parameter(entry, unrelated, 0, number)
+    const callee = builder.constant(entry, calleeLineage, 'undefined', 'undefined', missing)
+    builder.call(entry, call, { value: callee, representation: missing }, null, [{ value: evaluated, representation: number }], null)
+    builder.constant(entry, unrelated, 'later', 'string', string)
+    builder.jump(entry, null, continuation)
+    builder.return(continuation, null, null)
+    const body = builder.seal()
+    const bodies = new Map([[physical, body]])
+    const result: IrBody = pruneProvenBranches(bodies, graphOf(absenceOperation)).bodies.get(physical)!
+    if (calleeLineage === unrelated) assert.equal(result, body)
+    else {
+      assert.deepEqual(result.blocks.get(entry)!.operations, body.blocks.get(entry)!.operations.slice(0, 3))
+      assert.equal(result.blocks.get(entry)!.terminator.kind, 'throw')
+      assert.equal(result.blocks.has(continuation), false)
+      assert.deepEqual(verifyIrBody(result), [])
+    }
+  }
 })
 
 test('a known undefined read keeps a native nullish check when receiver presence is not established', () => {

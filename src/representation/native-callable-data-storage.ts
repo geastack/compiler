@@ -72,7 +72,14 @@ const holdsCallable = (value: Representation): boolean =>
 
 /** A key-local union names only actual writer carriers. The IR still has to
  * cite a normal, payload-preserving conversion for every writer and read. */
-const heldWriterCarrier = (writers: NativeCallableDataStorage['writers']): Representation | null => {
+export const nativeDataWriterCarrierOf = (
+  writers: readonly { readonly source: Representation; readonly semanticType: StructuralTypeId | null }[]
+): Representation | null => {
+  const first = writers[0]?.source
+  if (first === undefined || writers.some(({ source }) => !nativeCallableDataCarrierHasStorageIdentity(source))) return null
+  if (writers.every(({ source }) => representationKey(source) === representationKey(first))) return first
+  // Distinct callable frames need their separately authenticated adapter plan.
+  if (writers.some(({ source }) => holdsCallable(source))) return null
   const arms = new Map<string, TaggedUnionArm>()
   const add = (value: Representation, semanticType: StructuralTypeId): void => {
     if (value.kind === 'tagged-union') {
@@ -85,13 +92,9 @@ const heldWriterCarrier = (writers: NativeCallableDataStorage['writers']): Repre
       if (!arms.has(key)) arms.set(key, { tag: '', value, semanticType, runtimeDiscriminator: { kind: 'carrier' } })
     }
   }
-  if (writers.every(({ source }) => representationKey(source) === representationKey(writers[0]!.source))) return writers[0]!.source
-  // A callable's current entry is more than its C++ payload type. Different
-  // callable writer frames need their separately authenticated adapter plan.
-  if (writers.some(({ source }) => holdsCallable(source))) return null
-  for (const { writer, source } of writers) {
-    if (writer.value?.type == null) return null
-    add(source, writer.value.type)
+  for (const { semanticType, source } of writers) {
+    if (semanticType === null) return null
+    add(source, semanticType)
   }
   const ordered = [...arms]
     .sort(([left], [right]) => left.localeCompare(right))
@@ -144,7 +147,7 @@ const writerCarrierOf = (
     writers.push({ writer, source })
   }
   if (writers.length === 0) return null
-  const storage = heldWriterCarrier(writers)
+  const storage = nativeDataWriterCarrierOf(writers.map(({ writer, source }) => ({ source, semanticType: writer.value?.type ?? null })))
   if (storage === null) return null
   return { schema, storage, writers }
 }

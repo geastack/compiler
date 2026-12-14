@@ -33,6 +33,7 @@ import { createRequire } from 'node:module'
 export interface HostPackageLoader {
   readonly load: (specifier: string) => unknown
   readonly resolve: (specifier: string) => string
+  readonly usesDefaultPackageResolution: () => boolean
   /** Resolve from this file's package first; the caller resets its own caches. */
   readonly adopt: (file: string) => void
 }
@@ -58,6 +59,7 @@ export const createHostPackageLoader = (ownUrl: string): HostPackageLoader => {
   return {
     load: (specifier) => attempt((base) => base(specifier)),
     resolve: (specifier) => attempt((base) => base.resolve(specifier)),
+    usesDefaultPackageResolution: () => adopted === null,
     adopt: (file) => {
       adopted = createRequire(file)
     }

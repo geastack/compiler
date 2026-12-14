@@ -1,6 +1,9 @@
 import ts from '#typescript'
 import { isValueReference } from './census.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
+import type { ValueFlowIndex } from './flow/model.js'
+import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
+import { isStrictContext } from './producers/shared.js'
 import { noHostProvidedNames, valueSymbolAt } from './unresolvable-names.js'
 
 /**
@@ -114,6 +117,65 @@ export const emptyAbsentGlobalCensus: AbsentGlobalCensus = {
   substituteAbsentType: (type) => type,
   absentCount: 0,
   declarations: new Set()
+}
+
+const sourceCensuses = new WeakMap<ValueFlowIndex, AbsentGlobalCensus>()
+export const attachAbsentGlobals = (flow: ValueFlowIndex, census: AbsentGlobalCensus): void => {
+  sourceCensuses.set(flow, census)
+}
+export const absentGlobalsOf = (flow: ValueFlowIndex): AbsentGlobalCensus => sourceCensuses.get(flow) ?? emptyAbsentGlobalCensus
+
+export const absentGlobalTypeofGuard = (
+  flow: ValueFlowIndex,
+  condition: ts.Expression,
+  allowShortCircuit = false
+): { readonly subject: ts.Identifier; readonly truth: boolean } | null => {
+  const guard = unwrapErasedExpression(condition)
+  if (!ts.isBinaryExpression(guard)) return null
+  const operator = guard.operatorToken.kind
+  if (allowShortCircuit && (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.BarBarToken)) {
+    const left = absentGlobalTypeofGuard(flow, guard.left, true)
+    // Retain the single proof only when the right operand is skipped.
+    return left && left.truth === (operator === ts.SyntaxKind.BarBarToken) ? left : null
+  }
+  if (operator !== ts.SyntaxKind.EqualsEqualsEqualsToken && operator !== ts.SyntaxKind.ExclamationEqualsEqualsToken) return null
+  const left = unwrapErasedExpression(guard.left)
+  const right = unwrapErasedExpression(guard.right)
+  const probe = ts.isTypeOfExpression(left) ? left : right
+  const expected = probe === left ? right : left
+  if (!ts.isTypeOfExpression(probe) || !ts.isStringLiteralLike(expected)) return null
+  const subject = unwrapErasedExpression(probe.expression)
+  if (!ts.isIdentifier(subject) || absentGlobalsOf(flow).typeAt(subject) === null) return null
+  const truth = (expected.text === 'undefined') === (operator === ts.SyntaxKind.EqualsEqualsEqualsToken)
+  return { subject, truth }
+}
+
+export const absentGlobalConditionalArmOf = (flow: ValueFlowIndex, expression: ts.ConditionalExpression): ts.Expression | null => {
+  const guard = absentGlobalTypeofGuard(flow, expression.condition)
+  return guard === null ? null : guard.truth ? expression.whenTrue : expression.whenFalse
+}
+
+/** A branch that cannot run while the exact global binding remains absent. */
+export const absentGlobalGuardExcludedChild = (flow: ValueFlowIndex, child: ts.Node): ts.Identifier | null => {
+  const parent = child.parent
+  if (!parent) return null
+  if (ts.isIfStatement(parent) || ts.isConditionalExpression(parent)) {
+    const guard = absentGlobalTypeofGuard(flow, ts.isIfStatement(parent) ? parent.expression : parent.condition, true)
+    if (!guard) return null
+    const skipped = ts.isIfStatement(parent)
+      ? guard.truth
+        ? parent.elseStatement
+        : parent.thenStatement
+      : guard.truth
+        ? parent.whenFalse
+        : parent.whenTrue
+    return child === skipped ? guard.subject : null
+  }
+  if (!ts.isBinaryExpression(parent) || parent.right !== child) return null
+  const operator = parent.operatorToken.kind
+  if (operator !== ts.SyntaxKind.AmpersandAmpersandToken && operator !== ts.SyntaxKind.BarBarToken) return null
+  const guard = absentGlobalTypeofGuard(flow, parent.left, true)
+  return guard && guard.truth === (operator === ts.SyntaxKind.BarBarToken) ? guard.subject : null
 }
 
 /**
@@ -230,6 +292,26 @@ const isAbsentAmbientType = (symbol: ts.Symbol | undefined, absent: ReadonlySet<
   return (symbol.declarations ?? []).some((declaration) => isAmbient(declaration) && platform(declaration))
 }
 
+// Assignment patterns carry their target references through their left
+// flank. Compound assignments must read the old binding first and therefore
+// cannot create a missing unqualified global.
+const canEstablishGlobal = (expression: ts.Expression): boolean => {
+  for (let target = outermostErasureOf(expression); ; target = outermostErasureOf(target)) {
+    const parent = target.parent
+    if (ts.isBinaryExpression(parent)) return parent.left === target && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    if (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent.initializer === target
+    if (ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) target = parent
+    else if (
+      ((ts.isPropertyAssignment(parent) && parent.initializer === target) ||
+        (ts.isShorthandPropertyAssignment(parent) && parent.name === target) ||
+        ts.isSpreadAssignment(parent)) &&
+      ts.isObjectLiteralExpression(parent.parent)
+    )
+      target = parent.parent
+    else return false
+  }
+}
+
 /**
  * The census for one program.
  *
@@ -245,40 +327,47 @@ export const censusAbsentGlobals = (
   absent: ReadonlySet<string>,
   platform: PlatformTest,
   namespacePaths: NamespacePathCensus,
-  hostProvided: ReadonlySet<string> = noHostProvidedNames
+  hostProvided: ReadonlySet<string> = noHostProvidedNames,
+  buildIsStrict = false,
+  installedInstanceTypes: ReadonlySet<string> = noHostProvidedNames
 ): AbsentGlobalCensus => {
   if (absent.size === 0) return emptyAbsentGlobalCensus
 
   const undefinedType = checker.getUndefinedType()
-  const answered = new Set<ts.Node>()
-  const declarations = new Set<ts.Declaration>()
+  const answered = new Map<ts.Node, string>()
+  const declarationNames = new Map<ts.Declaration, string>()
+  const potentiallyEstablished = new Set<string>()
   const undeclaredAbsentNames = new Set<string>()
 
   const admit = (name: ts.Identifier, node: ts.Node): void => {
     if (!absent.has(name.text)) return
     if (!isValueReference(name, namespacePaths)) return
     const symbol = valueSymbolAt(checker, name, hostProvided)
+    const declaration = symbol && ambientValueDeclarationOf(symbol, platform)
+    if ((!symbol || declaration) && canEstablishGlobal(name) && !isStrictContext(name, buildIsStrict)) {
+      potentiallyEstablished.add(name.text)
+      return
+    }
     if (!symbol) {
       // This is still the host's explicit absence statement, not a deduction
       // from a missing declaration. Older standard libraries may not declare
       // a newer API at all. A local binding would have a symbol and follows
       // the existing platform-declaration check below.
-      answered.add(node)
+      answered.set(node, name.text)
       undeclaredAbsentNames.add(name.text)
       return
     }
-    const declaration = ambientValueDeclarationOf(symbol, platform)
     if (!declaration) return
-    declarations.add(declaration)
-    answered.add(node)
+    declarationNames.set(declaration, name.text)
+    answered.set(node, name.text)
     // The DECLARATION too, reached through the reference. The standard
     // library's own files are not among the files walked below, so a lib.dom
     // `declare var VideoFrame` is only ever seen from a program that mentions
     // it -- and a cell whose declaration kept the constructor carrier while
     // every reference answered `undefined` would be two carriers for one cell.
-    answered.add(declaration)
+    answered.set(declaration, name.text)
     if ((ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration)) && declaration.name) {
-      answered.add(declaration.name)
+      answered.set(declaration.name, name.text)
     }
   }
 
@@ -287,9 +376,9 @@ export const censusAbsentGlobals = (
       // The declaration itself, so the cell and its readers agree.
       if (isValueDeclaration(node) && node.name && ts.isIdentifier(node.name)) {
         if (isAmbient(node) && platform(node) && absent.has(node.name.text)) {
-          declarations.add(node)
-          answered.add(node)
-          answered.add(node.name)
+          declarationNames.set(node, node.name.text)
+          answered.set(node, node.name.text)
+          answered.set(node.name, node.name.text)
         }
       } else if (ts.isIdentifier(node)) {
         admit(node, node)
@@ -299,17 +388,27 @@ export const censusAbsentGlobals = (
     visit(file)
   }
 
+  const admittedAbsences =
+    potentiallyEstablished.size === 0 ? absent : new Set([...absent].filter((name) => !potentiallyEstablished.has(name)))
+  const declarations = new Set([...declarationNames].filter(([, name]) => admittedAbsences.has(name)).map(([declaration]) => declaration))
+
   // Built once, not per call: `getNeverType()` is the same object every time,
   // and every `substituteAbsentType` call would otherwise ask the checker for
   // it again.
   const neverType = checker.getNeverType()
+  // An absent global constructor need not mean absent instances. A native
+  // factory can return a protocol that the host does not expose as a value.
+  const absentTypes = new Set([...admittedAbsences].filter((name) => !installedInstanceTypes.has(name)))
   const substituteAbsentType = (type: ts.Type): ts.Type =>
-    isAbsentAmbientType(type.getSymbol() ?? type.aliasSymbol, absent, platform) ? neverType : type
+    isAbsentAmbientType(type.getSymbol() ?? type.aliasSymbol, absentTypes, platform) ? neverType : type
 
   return {
-    typeAt: (node: ts.Node): ts.Type | null => (answered.has(node) ? undefinedType : null),
+    typeAt: (node: ts.Node): ts.Type | null => {
+      const name = answered.get(node)
+      return name !== undefined && admittedAbsences.has(name) ? undefinedType : null
+    },
     substituteAbsentType,
-    absentCount: declarations.size + undeclaredAbsentNames.size,
+    absentCount: declarations.size + [...undeclaredAbsentNames].filter((name) => admittedAbsences.has(name)).length,
     declarations
   }
 }

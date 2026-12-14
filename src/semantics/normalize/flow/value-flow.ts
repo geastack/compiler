@@ -29,6 +29,8 @@ import {
 } from './targets.js'
 import { forEachReachableStatement, type ProgramReachability } from '../reachability.js'
 import { isAssignmentPattern, isObjectLiteralPrototypeSetter } from '../assignment-patterns.js'
+import { objectLiteralEntryKeyOf } from './record-alias-closure.js'
+import { failedFlowCallLookupOverlaps, noteFlowCallSiteLookup, traceFlowCensus } from './flow-census-diagnostics.js'
 
 /**
  * ONE walk of the program, producing every write edge every census needs.
@@ -61,6 +63,8 @@ import { isAssignmentPattern, isObjectLiteralPrototypeSetter } from '../assignme
 
 const COLLECTION_KEY_METHODS: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete', 'add'])
 const APPEND_METHODS: ReadonlySet<string> = new Set(['push', 'unshift'])
+export const arrayElementMethodWriteKindOf = (method: string): 'array-append' | 'array-fill' | null =>
+  APPEND_METHODS.has(method) ? 'array-append' : method === 'fill' ? 'array-fill' : null
 
 /**
  * The four standard keyed-collection interface names, resolved by declaration
@@ -148,7 +152,9 @@ const isKeyedCollectionReceiver = (checker: ts.TypeChecker, receiver: ts.Express
  * does.
  */
 const isArrayReceiver = (checker: ts.TypeChecker, type: ts.Type): boolean => {
-  const apparent = checker.getApparentType(type)
+  // A nullish arm throws before an array method can write.
+  const apparent = checker.getApparentType(checker.getNonNullableType(type))
+  if (apparent.isUnion()) return apparent.types.every((arm) => checker.isArrayType(arm) || checker.isTupleType(arm))
   return checker.isArrayType(apparent) || checker.isTupleType(apparent)
 }
 
@@ -304,6 +310,87 @@ const sameCall = (a: FlowCallSite, b: FlowCallSite): boolean =>
   sameOperands(a.operands, b.operands) &&
   sameExplicitThis(a.explicitThis, b.explicitThis)
 
+const reportFlowComparison = (a: ValueFlowIndex, b: ValueFlowIndex, equal: boolean): void => {
+  const writeBuckets = new Map<ts.Node, ValueWrite[]>()
+  for (const write of a.allWrites) push(writeBuckets, write.site, write)
+  const changedSites = new Set<ts.Node>()
+  const changedDeclarations = new Set<ts.Node>()
+  const changedSymbols = new Set<ts.Symbol>()
+  const changes = new Map<FlowEdgeKind, { added: number; removed: number }>()
+  const note = (write: ValueWrite, direction: 'added' | 'removed'): void => {
+    changedSites.add(write.site)
+    if (write.target.declaration) changedDeclarations.add(write.target.declaration)
+    if (write.target.symbol) changedSymbols.add(write.target.symbol)
+    const count = changes.get(write.edge) ?? { added: 0, removed: 0 }
+    count[direction]++
+    changes.set(write.edge, count)
+  }
+  for (const write of b.allWrites) {
+    const bucket = writeBuckets.get(write.site)
+    const match = bucket?.findIndex((earlier) => sameWrite(earlier, write)) ?? -1
+    if (match < 0) note(write, 'added')
+    else bucket?.splice(match, 1)
+  }
+  for (const bucket of writeBuckets.values()) for (const write of bucket) note(write, 'removed')
+  const calls = new Map(a.calls.map((site) => [site.call, site]))
+  const changedRows = new Set<ts.Node>()
+  const changedCandidateDeclarations = new Set<ts.Node>()
+  const noteCall = (site: FlowCallSite): void => {
+    changedRows.add(site.call)
+    for (const candidate of [site.checkerDeclaration, site.inferredDeclaration, ...site.targets])
+      if (candidate) changedCandidateDeclarations.add(candidate)
+  }
+  const callChanges = { added: 0, removed: 0, changed: 0, checker: 0, inferred: 0, targets: 0, operands: 0, explicitThis: 0 }
+  for (const site of b.calls) {
+    const earlier = calls.get(site.call)
+    calls.delete(site.call)
+    if (!earlier) {
+      callChanges.added++
+      noteCall(site)
+    } else if (!sameCall(earlier, site)) {
+      callChanges.changed++
+      noteCall(earlier)
+      noteCall(site)
+      if (earlier.checkerDeclaration !== site.checkerDeclaration) callChanges.checker++
+      if ('inferredDeclaration' in earlier !== 'inferredDeclaration' in site || earlier.inferredDeclaration !== site.inferredDeclaration)
+        callChanges.inferred++
+      if (!sameNodes(earlier.targets, site.targets)) callChanges.targets++
+      if (!sameOperands(earlier.operands, site.operands)) callChanges.operands++
+      if (!sameExplicitThis(earlier.explicitThis, site.explicitThis)) callChanges.explicitThis++
+    }
+  }
+  callChanges.removed = calls.size
+  for (const site of calls.values()) noteCall(site)
+  const describeSite = (node: ts.Node): string => {
+    const original = ts.getOriginalNode(node)
+    const file = (original.flags & ts.NodeFlags.Synthesized) !== 0 ? undefined : original.getSourceFile()
+    if (!file) return ts.SyntaxKind[node.kind]
+    const { line } = file.getLineAndCharacterOfPosition(original.getStart(file))
+    return `${file.fileName}:${line + 1} ${original.getText(file).replace(/\s+/g, ' ').slice(0, 100)}`
+  }
+  console.error(
+    '[FLOW-INDEX-COMPARISON]',
+    JSON.stringify({
+      equal,
+      writes: {
+        orderedEqual:
+          a.allWrites.length === b.allWrites.length && a.allWrites.every((write, index) => sameWrite(write, b.allWrites[index]!)),
+        sites: changedSites.size,
+        declarations: changedDeclarations.size,
+        symbols: changedSymbols.size,
+        edges: Object.fromEntries(changes)
+      },
+      calls: callChanges,
+      changedCallSites: [...changedRows].slice(0, 8).map(describeSite),
+      changedWriteSites: [...changedSites].slice(0, 8).map(describeSite),
+      // Partial by design. This sees explicit lookups, including misses,
+      // while the query runs. Cached dependencies and unrestricted scans
+      // are not attributed. A row lookup need not consume its attribution.
+      partialSidecarSetCallLookups: failedFlowCallLookupOverlaps(a, changedRows, changedCandidateDeclarations)
+    })
+  )
+}
+
 /**
  * Whether two indices `indexValueFlow` built over the same checker, files and
  * reachability state the same index: every write and every call site equal,
@@ -320,7 +407,7 @@ const sameCall = (a: FlowCallSite, b: FlowCallSite): boolean =>
  * equal here therefore answer every question identically; the remaining
  * length checks are a cheap guard on that argument, not part of it.
  */
-export const sameValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): boolean => {
+const equalValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): boolean => {
   if (a === b) return true
   if (
     a.buildIsStrict !== b.buildIsStrict ||
@@ -328,6 +415,7 @@ export const sameValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): bool
     a.calls.length !== b.calls.length ||
     a.propertyAccesses.length !== b.propertyAccesses.length ||
     a.bindingPatternReads.length !== b.bindingPatternReads.length ||
+    a.objectSpreads.length !== b.objectSpreads.length ||
     a.arrayLiterals.length !== b.arrayLiterals.length ||
     a.classDeclarations.length !== b.classDeclarations.length ||
     a.accessorNames.size !== b.accessorNames.size ||
@@ -339,6 +427,12 @@ export const sameValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): bool
   return true
 }
 
+export const sameValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): boolean => {
+  const equal = equalValueFlowContent(a, b)
+  if (traceFlowCensus) reportFlowComparison(a, b, equal)
+  return equal
+}
+
 /**
  * One target object per symbol that names its own cell, kept per checker
  * rather than per index: every reference to a variable or member resolves to
@@ -346,10 +440,6 @@ export const sameValueFlowContent = (a: ValueFlowIndex, b: ValueFlowIndex): bool
  * a fresh copy per expression (~148K targets for ~40K symbols on a 48K-line
  * app, three indices alive at once). Targets are immutable and no reader
  * tells two equal ones apart by identity.
- *
- * Not memoized per expression: a target is two symbol lookups the stable
- * checker already memoizes, and a memo over every expression any index or
- * reader asked about was ~10 MB held to the end of normalization.
  */
 const flowTargetsByChecker = new WeakMap<ts.TypeChecker, Map<ts.Symbol, FlowTarget>>()
 const flowTargetsOf = (checker: ts.TypeChecker): Map<ts.Symbol, FlowTarget> => {
@@ -367,6 +457,16 @@ const internedTarget = (bySymbol: Map<ts.Symbol, FlowTarget>, target: FlowTarget
   return known.declaration === target.declaration ? known : target
 }
 
+// Large closure solves revisit unresolved and resolved accesses alike. Cache
+// the hot expressions without keeping a second index of every expression in
+// the program. A collision only replaces a cache entry. The node identity
+// check keeps equal offsets in different modules distinct.
+const FLOW_TARGET_CACHE_SIZE = 8192
+const flowTargetLookupsByChecker = new WeakMap<
+  ts.TypeChecker,
+  { readonly expressions: ts.Expression[]; readonly targets: (FlowTarget | null)[] }
+>()
+
 /** The cell of a write whose target names no symbol; immutable, so one serves every such write. */
 const NO_CELL: FlowTarget = { symbol: null, nameSymbol: null, declaration: null }
 
@@ -381,7 +481,9 @@ const NO_CELL: FlowTarget = { symbol: null, nameSymbol: null, declaration: null 
  */
 interface SyntaxFacts {
   readonly propertyAccesses: (ts.PropertyAccessExpression | ts.ElementAccessExpression)[]
+  readonly objectSpreads: ts.SpreadAssignment[]
   readonly arrayLiterals: ts.ArrayLiteralExpression[]
+  readonly recordLiteralsByKey: Map<string, ts.ObjectLiteralExpression[]>
   readonly accessorNames: Set<string>
   hasComputedAccessorName: boolean
   readonly classDeclarations: SourceClass[]
@@ -582,7 +684,9 @@ export const indexValueFlow = (
   }
   const syntax: SyntaxFacts = recorded?.facts ?? {
     propertyAccesses: [],
+    objectSpreads: [],
     arrayLiterals: [],
+    recordLiteralsByKey: new Map(),
     accessorNames: new Set(),
     hasComputedAccessorName: false,
     classDeclarations: [],
@@ -594,6 +698,7 @@ export const indexValueFlow = (
     referencesByDeclaration: new Map()
   }
   const { propertyAccesses, arrayLiterals, accessorNames, classDeclarations, receiverReferences, receiverOwners } = syntax
+  const { objectSpreads } = syntax
   const { indexedCallableBodies, memberReferences, referencesBySymbol, referencesByDeclaration } = syntax
   const state: Mutable = {
     bySymbol: new Map(),
@@ -626,7 +731,20 @@ export const indexValueFlow = (
   }
 
   const targets = flowTargetsOf(checker)
-  const targetOf = (expression: ts.Expression): FlowTarget | null => internedTarget(targets, flowTargetOf(checker, expression))
+  let targetLookups = flowTargetLookupsByChecker.get(checker)
+  if (!targetLookups) {
+    targetLookups = { expressions: new Array(FLOW_TARGET_CACHE_SIZE), targets: new Array(FLOW_TARGET_CACHE_SIZE) }
+    flowTargetLookupsByChecker.set(checker, targetLookups)
+  }
+  const { expressions: lookupExpressions, targets: lookupTargets } = targetLookups
+  const targetOf = (expression: ts.Expression): FlowTarget | null => {
+    const position = (Math.imul(expression.pos, 31) + expression.end + expression.kind) & (FLOW_TARGET_CACHE_SIZE - 1)
+    if (lookupExpressions[position] === expression) return lookupTargets[position] ?? null
+    const target = internedTarget(targets, flowTargetOf(checker, expression))
+    lookupExpressions[position] = expression
+    lookupTargets[position] = target
+    return target
+  }
 
   const record = (
     target: FlowTarget | null,
@@ -825,7 +943,8 @@ export const indexValueFlow = (
     if (!ts.isPropertyAccessExpression(callee)) return
     const method = callee.name.text
     const receiver = callee.expression
-    if (APPEND_METHODS.has(method)) {
+    const arrayWrite = arrayElementMethodWriteKindOf(method)
+    if (arrayWrite === 'array-append') {
       if (isArrayReceiver(checker, effectiveType(receiver))) {
         for (const argument of node.arguments) {
           if (ts.isSpreadElement(argument)) continue
@@ -834,7 +953,7 @@ export const indexValueFlow = (
       }
       return
     }
-    if (method === 'fill') {
+    if (arrayWrite === 'array-fill') {
       if (isArrayReceiver(checker, effectiveType(receiver)) || isTypedArrayReceiver(checker, receiver, effectiveType(receiver))) {
         const value = node.arguments[0]
         if (value && !ts.isSpreadElement(value)) record(targetOf(receiver), 'array-fill', 'element', null, value, node, receiver)
@@ -948,6 +1067,23 @@ export const indexValueFlow = (
     if (recordSyntax && (ts.isClassDeclaration(node) || ts.isClassExpression(node) || isConstructorFunction(node)))
       classDeclarations.push(node)
     if (recordSyntax && ts.isArrayLiteralExpression(node) && !isAssignmentPattern(node)) arrayLiterals.push(node)
+    if (recordSyntax && ts.isSpreadAssignment(node)) objectSpreads.push(node)
+    if (
+      recordSyntax &&
+      (ts.isPropertyAssignment(node) ||
+        ts.isShorthandPropertyAssignment(node) ||
+        ts.isMethodDeclaration(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node)) &&
+      ts.isObjectLiteralExpression(node.parent)
+    ) {
+      const key = objectLiteralEntryKeyOf(node.name)
+      if (key !== null) {
+        const roots = syntax.recordLiteralsByKey.get(key)
+        if (roots === undefined) syntax.recordLiteralsByKey.set(key, [node.parent])
+        else if (roots.at(-1) !== node.parent) roots.push(node.parent)
+      }
+    }
     if (recordSyntax && (ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node))) {
       const name = node.name
       if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) accessorNames.add(name.text)
@@ -1005,7 +1141,9 @@ export const indexValueFlow = (
         ],
         explicitThis,
         operands,
-        ...(inferredDeclaration ? { inferredDeclaration } : {}),
+        // Reconfirming the checker declaration adds no candidate or preferred
+        // target. Keep the call inventory stable when a round learns it again.
+        ...(inferredDeclaration && inferredDeclaration !== resolved ? { inferredDeclaration } : {}),
         checkerDeclaration: resolved
       }
       const earlier = prior?.callSites.get(node)
@@ -1203,12 +1341,19 @@ export const indexValueFlow = (
   return {
     buildIsStrict,
     calls,
-    callSiteOf: callSiteAt,
+    callSiteOf: traceFlowCensus
+      ? (site) => {
+          noteFlowCallSiteLookup(site)
+          return callSiteAt(site)
+        }
+      : callSiteAt,
     writesAtSite: (site) => writesAt(site) ?? NO_WRITES,
     propertyAccesses,
     bindingPatternReads,
+    objectSpreads,
     classDeclarations,
     arrayLiterals,
+    recordLiteralsByKey: syntax.recordLiteralsByKey,
     accessorNames,
     hasComputedAccessorName: syntax.hasComputedAccessorName,
     receiverReferencesToDeclaration: (declaration) => receiverReferences.get(declaration) ?? [],

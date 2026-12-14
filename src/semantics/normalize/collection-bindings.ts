@@ -1,13 +1,43 @@
+import { declaredNameOf } from './declared-name.js'
 import ts from '#typescript'
 import { checkerUnionOf } from '../checker-union.js'
 import { censusRefusal, type CensusRefusal } from './census-refusal.js'
-import { disjointUnionTypeOf, isStandardInterfaceType, joinOfWrites, literalMemberNameOf, widestOf } from './derived-expression-type.js'
+import {
+  disjointUnionTypeOf,
+  indexedStorageUnionOf,
+  isStandardInterfaceType,
+  joinOfWrites,
+  literalMemberNameOf,
+  widestOf
+} from './derived-expression-type.js'
 import { emptyParameterBindingCensus, type ParameterBindingCensus } from './parameter-bindings.js'
+import { readsStatedDynamicValue } from './stated-dynamic-value.js'
 import type { ValueFlowIndex, ValueWrite } from './flow/model.js'
-import { closedArrayIsProvenEmpty } from './flow/callable-reach.js'
+import { arrayElementMethodWriteKindOf } from './flow/value-flow.js'
+import { traceFailedCallLookups, traceFlowCensus } from './flow/flow-census-diagnostics.js'
+import { closedArrayIsProvenEmpty, closedArrayStorageFamilyOf, closedArrayStoredValuesOf } from './flow/callable-reach.js'
+import { isArrayElementReadCandidate } from './flow/array-element-continuation.js'
+import { pairedCallbackArgumentTargetsOf } from './flow/source-executing-parameter-values.js'
+import { callableCompletionValuesOf } from './flow/callable-completions.js'
+import { seededOriginSolver } from './flow/seeded-origins.js'
+import { lexicalNullableArrayRestoreRoots } from './flow/nullable-array-snapshot.js'
+import { sourceCallableObjectOf } from './flow/source-callable-own-data.js'
+import { computedSourceReadTypeOf, sourceValueSessionOf } from './flow/source-value-session.js'
+import { recordFactoryWriterOriginsOf } from './flow/record-factory-writer-origins.js'
+import { stridedArrayOf } from './flow/strided-array.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement } from './deferred-intrinsic-protocols.js'
 import { forEachReachableStatement, type ProgramReachability } from './reachability.js'
-import { declaredNameOf } from './declared-name.js'
+import { forwardedBinaryResultOf } from './flow/expression-result.js'
+import {
+  dominatingBindingValueOf,
+  functionLocalBindingWritesAreComplete,
+  sequencedBindingValueOf,
+  sourceBindingValuesOf
+} from './flow/value-provenance.js'
+import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
+import { privateDirectArgumentsOf, privateDirectArgumentSourcesOf, variableInitializationPrecedesRead } from './property-key-domain.js'
+import { isArrayIndexKey } from './host-mutation-keys.js'
+import { sourceNativeResultAbsenceKnown } from '../host-declaration-provenance.js'
 
 /**
  * The type arguments a bare `new Map()`/`new Set()`/`new WeakMap()`/`new
@@ -149,12 +179,20 @@ export interface CollectionTypeArguments {
 }
 
 export interface CollectionBindingCensus {
+  /** Shared original storage for complete array-only JavaScript bindings. */
+  readonly initializedArrayStorageForBinding?: (
+    declaration: ts.VariableDeclaration | ts.ParameterDeclaration
+  ) => InferredInitializedArrayStorage | null
   /**
    * The inferred type arguments for a `new Map()`/`new Set()`/`new
    * WeakMap()`/`new WeakSet()` this census bound, or `null` when it did not
    * (including: not a candidate at all, or refused -- see `refusalOf`).
    */
   readonly typeArgumentsAt: (node: ts.NewExpression) => CollectionTypeArguments | null
+  /** Sidecar Sets do not admit a forEach observer. Only normal collection keys can type its callback. */
+  readonly stockSetCallbackKeyAt: (node: ts.NewExpression) => ts.Type | null
+  /** Complete deferred native sidecar Sets against this census's flow and ledger. */
+  readonly completeNativeSidecarSets?: () => void
   /** How many DISTINCT collections (by owning symbol) this census bound at least a key for. */
   readonly boundCount: number
   /**
@@ -174,6 +212,8 @@ export interface CollectionBindingCensus {
    * when it did not.
    */
   readonly arrayElementAt: (node: ts.ArrayLiteralExpression) => ts.Type | null
+  /** Reaching values at an indexed read with a proven position in a shared array. */
+  readonly arrayReadTypeAt: (node: ts.ElementAccessExpression) => ts.Type | null
   /** Why this particular empty array literal was not bound, or `null` if it was, or if it was never a candidate (including: `settleEvolving`'s territory, not this module's). */
   readonly arrayRefusalOf: (node: ts.ArrayLiteralExpression) => string | null
   /**
@@ -215,6 +255,10 @@ export interface CollectionBindingCensus {
    * the SAME answer the literal and the reads get, not a second inference.
    */
   readonly arrayElementForOwner: (declaration: ts.Node) => ts.Type | null
+  /** The element ABI when every argument reaches storage owned by this array component. */
+  readonly arrayParameterElementAt: (node: ts.ParameterDeclaration | ts.Identifier) => ts.Type | null
+  /** Closed actual record writers when a checker erasure masks an owned child array. */
+  readonly recordArrayWritersAt: (node: ts.Node) => readonly ts.ObjectLiteralExpression[] | null
   /**
    * Why this declaration's array component was refused, or `null` if it was
    * bound or is not part of a tracked array at all.
@@ -270,19 +314,29 @@ export interface CollectionBindingCensus {
    * `typeArgumentsForOwner`.
    */
   readonly typeArgumentsForRead: (expression: ts.Expression) => CollectionTypeArguments | null
+  readonly nativeSidecarSetOwnerOf?: (access: ts.PropertyAccessExpression) => ts.PropertyAccessExpression | null
+}
+
+export interface InferredInitializedArrayStorage {
+  readonly element: ts.Type
+  readonly absences: readonly ts.Type[]
 }
 
 /** A census that binds nothing, for callers that state no program. */
 export const emptyCollectionBindingCensus: CollectionBindingCensus = {
   typeArgumentsAt: () => null,
+  stockSetCallbackKeyAt: () => null,
   boundCount: 0,
   refusals: [],
   refusalOf: () => null,
   arrayElementAt: () => null,
+  arrayReadTypeAt: () => null,
   arrayRefusalOf: () => null,
   arrayHoldsUnjoinedWrites: () => false,
   arrayElementForRead: () => null,
   arrayElementForOwner: () => null,
+  arrayParameterElementAt: () => null,
+  recordArrayWritersAt: () => null,
   arrayRefusalForOwner: () => null,
   arrayRefusalForRead: () => null,
   typeArgumentsForOwner: () => null,
@@ -311,6 +365,50 @@ interface CollectionEntry {
   readonly nodes: ts.NewExpression[]
 }
 
+// An inferred record may cover another in both checker directions only
+// because an unstated element field is `any`. Their mutable child arrays
+// still occupy different native storage. Keep the enclosing records as
+// alternatives instead of choosing one child array layout for both.
+const differingMutableArrayMemberStorage = (checker: ts.TypeChecker, anchor: ts.Node, selected: ts.Type, incoming: ts.Type): boolean => {
+  const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown
+  const erased = (type: ts.Type): boolean => (type.flags & unknown) !== 0
+  if (selected === incoming || !checker.isTypeAssignableTo(selected, incoming)) return false
+  return checker.getPropertiesOfType(selected).some((property) => {
+    const other = checker.getPropertyOfType(incoming, property.getName())
+    if (!other) return false
+    const left = checker.getTypeOfSymbol(property)
+    const right = checker.getTypeOfSymbol(other)
+    if (
+      left === right ||
+      !isStandardInterfaceType(checker, anchor, 'Array', left) ||
+      !isStandardInterfaceType(checker, anchor, 'Array', right)
+    )
+      return false
+    const item = checker.getIndexTypeOfType(left, ts.IndexKind.Number)
+    const peer = checker.getIndexTypeOfType(right, ts.IndexKind.Number)
+    if (item === undefined || peer === undefined || item === peer) return false
+    return (
+      erased(item) !== erased(peer) ||
+      checker.getPropertiesOfType(item).some((field) => {
+        const match = checker.getPropertyOfType(peer, field.getName())
+        return match !== undefined && erased(checker.getTypeOfSymbol(field)) !== erased(checker.getTypeOfSymbol(match))
+      })
+    )
+  })
+}
+
+const masksMutableArrayMember = (checker: ts.TypeChecker, anchor: ts.Node, selected: ts.Type, incoming: ts.Type): boolean => {
+  if (selected === incoming || (selected.flags & ts.TypeFlags.Object) === 0 || (incoming.flags & ts.TypeFlags.Object) === 0) return false
+  return checker.getPropertiesOfType(incoming).some((property) => {
+    const candidate = checker.getPropertyOfType(selected, property.getName())
+    return (
+      candidate !== undefined &&
+      (checker.getTypeOfSymbol(candidate).flags & ts.TypeFlags.Any) !== 0 &&
+      isStandardInterfaceType(checker, anchor, 'Array', checker.getTypeOfSymbol(property))
+    )
+  })
+}
+
 /**
  * Whole-program census of every bare collection constructor's inferred type
  * arguments, once every call site that reads/writes it agrees.
@@ -330,10 +428,38 @@ export const censusCollectionBindings = (
    * write is. This module's own four collection passes read their edges from
    * it rather than re-deriving them; see `flow/model.ts`.
    */
-  flow: ValueFlowIndex
+  flow: ValueFlowIndex,
+  deferNativeSidecarSets = false,
+  deferInitializedArrayProofs = false
 ): CollectionBindingCensus => {
   const anchor = files[0]
   if (!anchor) return emptyCollectionBindingCensus
+
+  const traceTiming = process.env.GEA_DEBUG_COLLECTION_TIMING === '1'
+  let phaseStarted = traceTiming ? performance.now() : 0
+  const reportPhase = (phase: string): void => {
+    if (!traceTiming) return
+    const now = performance.now()
+    const elapsed = now - phaseStarted
+    if (elapsed >= 100) process.stderr.write(`[COLLECTION-TIMING] ${phase}: ${(elapsed / 1000).toFixed(2)}s\n`)
+    phaseStarted = now
+  }
+  const timeSourceQuery = <T>(site: ts.Expression, query: string, work: () => T): T => {
+    if (!traceTiming) return work()
+    const started = performance.now()
+    const result = work()
+    const elapsed = performance.now() - started
+    if (elapsed >= 500) {
+      const file = site.getSourceFile()
+      const line = file.getLineAndCharacterOfPosition(site.getStart(file)).line + 1
+      const label = site.getText(file).replace(/\s+/g, ' ').slice(0, 80)
+      const outcome = result === null ? 'refused' : 'proved'
+      process.stderr.write(
+        `[COLLECTION-TIMING] ${file.fileName}:${line} ${label} ${query}: ${outcome} in ${(elapsed / 1000).toFixed(2)}s\n`
+      )
+    }
+    return result
+  }
 
   // The real global constructor VALUE symbols, resolved once -- comparing
   // AGAINST these (never against the spelling `X` in `new X()`) is what keeps
@@ -373,8 +499,23 @@ export const censusCollectionBindings = (
   // keying is what already lets the array census below track `state.probe`;
   // extending it to `Map`/`Set` closes both problems with the same key.
   const declNodeOf = (symbol: ts.Symbol | undefined): ts.Node | null => symbol?.getDeclarations()?.[0] ?? null
+  const isUnstatedFieldOwner = (owner: ts.Node): boolean => {
+    if ((owner.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 || ts.getJSDocType(owner)) return false
+    if (ts.isPropertyAssignment(owner)) return true
+    if (ts.isPropertyDeclaration(owner)) return owner.type === undefined
+    return (
+      ts.isBinaryExpression(owner) &&
+      owner.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(owner.left) &&
+      owner.left.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      ts.getJSDocTypeTag(owner.parent) === undefined
+    )
+  }
 
   /** The declaration node backing a plain identifier or `x.prop` property access -- `null` for anything else. */
+  const nativeSidecarCollectionOwners = new Map<ts.PropertyAccessExpression, ts.PropertyAccessExpression>()
+  const nativeSidecarAllocationOwners = new Map<ts.NewExpression, ts.PropertyAccessExpression>()
+  const nativeSidecarSetElements = new Map<ts.PropertyAccessExpression, ts.Type>()
   const ownerDeclOfExpr = (expr: ts.Expression): ts.Node | null => {
     if (ts.isIdentifier(expr)) return declNodeOf(checker.getSymbolAtLocation(expr))
     if (ts.isPropertyAccessExpression(expr)) return declNodeOf(checker.getSymbolAtLocation(expr.name))
@@ -482,6 +623,33 @@ export const censusCollectionBindings = (
     'index-assignment',
     'call-argument'
   ])
+  // An assignment expression publishes the same value to its lexical cell
+  // and to any consumer of its normal result. Record the second route from
+  // the existing write inventory, even when the value is a fresh allocation
+  // with no source declaration to form an ordinary reverse edge.
+  const resultAliases = new Map<ts.Node, Set<ts.Node>>()
+  for (const write of flow.allWrites) {
+    const consumer = write.target.declaration
+    if (write.slot !== 'whole' || !ALIAS_EDGES.has(write.edge) || !write.value || !consumer) continue
+    let value = unwrapErasedExpression(write.value)
+    while (ts.isBinaryExpression(value)) {
+      const forwarded = forwardedBinaryResultOf(value)
+      if (!forwarded) break
+      if (value.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        for (const inner of flow.writesAtSite(value)) {
+          const owner = inner.target.declaration
+          if (inner.slot !== 'whole' || !owner || owner === consumer) continue
+          const lexical = inner.edge === 'identifier-assignment' && (ts.isVariableDeclaration(owner) || ts.isParameter(owner))
+          const field = inner.edge === 'property-assignment' && isUnstatedFieldOwner(owner)
+          if (!lexical && !field) continue
+          let aliases = resultAliases.get(owner)
+          if (!aliases) resultAliases.set(owner, (aliases = new Set()))
+          aliases.add(consumer)
+        }
+      }
+      value = unwrapErasedExpression(forwarded)
+    }
+  }
   const aliasClosureOf = (owner: ts.Node): ReadonlySet<ts.Node> => {
     const seen = new Set<ts.Node>([owner])
     const queue: ts.Node[] = [owner]
@@ -493,6 +661,11 @@ export const censusCollectionBindings = (
     }
     while (queue.length > 0) {
       const current = queue.shift() as ts.Node
+      for (const target of resultAliases.get(current) ?? []) {
+        if (seen.has(target)) continue
+        seen.add(target)
+        queue.push(target)
+      }
       for (const write of flow.flowsFromDeclaration(current)) {
         if (write.slot !== 'whole' || !ALIAS_EDGES.has(write.edge)) continue
         const target = write.target.declaration
@@ -527,6 +700,73 @@ export const censusCollectionBindings = (
   const byOwner = new Map<ts.Node, CollectionEntry>()
   const nodeOwner = new Map<ts.NewExpression, ts.Node>()
   const nodeRefusal = new Map<ts.NewExpression, string>()
+  const nativeSidecarSetRequirements: IntrinsicProtocolRequirement[] = []
+  const nativeSidecarSetCandidates = new Map<ts.NewExpression, ts.PropertyAccessExpression>()
+  const nativeSidecarSetStore = (node: ts.NewExpression): ts.PropertyAccessExpression | null => {
+    const assignment = node.parent
+    if (
+      !ts.isBinaryExpression(assignment) ||
+      assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      assignment.right !== node ||
+      !ts.isPropertyAccessExpression(assignment.left)
+    )
+      return null
+    return assignment.left
+  }
+  const admitNativeSidecarSet = (node: ts.NewExpression, store: ts.PropertyAccessExpression): boolean => {
+    const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+    if (!ledger) return false
+    const started = traceFlowCensus ? performance.now() : 0
+    const proof = traceFailedCallLookups(flow, store, () =>
+      ledger.capture(() => sourceValueSessionOf(checker, flow).nativeSidecarSetUsesOf(store))
+    )
+    const uses = proof.value
+    if (traceFlowCensus) {
+      const elapsedMs = performance.now() - started
+      const file = store.getSourceFile()
+      const { line, character } = file.getLineAndCharacterOfPosition(store.getStart(file))
+      console.error(
+        '[COLLECTION-NATIVE-SIDECAR-SET]',
+        JSON.stringify({
+          site: `${file.fileName}:${line + 1}:${character + 1}`,
+          member: store.name.text,
+          elapsedMs,
+          observers: uses?.length ?? null
+        })
+      )
+    }
+    const element =
+      uses &&
+      checkerUnionOf(
+        checker,
+        uses.flatMap(({ types }) => types)
+      )
+    if (!element || !uses) return false
+    nativeSidecarSetRequirements.push(...proof.requirements)
+    nativeSidecarAllocationOwners.set(node, store)
+    nativeSidecarCollectionOwners.set(store, store)
+    for (const { read } of uses) nativeSidecarCollectionOwners.set(read, store)
+    nativeSidecarSetElements.set(store, element)
+    return true
+  }
+  const refuseUntrackedOwner = (node: ts.NewExpression): void => {
+    nodeRefusal.set(node, 'owner-not-tracked')
+    censusRefusals.push(
+      censusRefusal(
+        'collection',
+        'owner-not-tracked',
+        `bare \`new ${node.expression.getText(node.getSourceFile())}()\` is not bound to a trackable declaration -- not a plain variable/field initializer, and not a reassignment through one`,
+        describeOwner(node)
+      )
+    )
+  }
+  const completeNativeSidecarSets = (): void => {
+    for (const [node, store] of nativeSidecarSetCandidates) {
+      if (!admitNativeSidecarSet(node, store)) refuseUntrackedOwner(node)
+    }
+    nativeSidecarSetCandidates.clear()
+    deferredIntrinsicProtocolLedgerOf(flow)?.replace('collection-native-sidecar-sets', nativeSidecarSetRequirements)
+  }
 
   const collectConstructions = (node: ts.Node): void => {
     // Mirrors `value-flow.ts`'s own `visit` guard exactly (same `reachable`,
@@ -549,15 +789,9 @@ export const censusCollectionBindings = (
         if (chain) receiverChains.set(node, chain)
         const owner = chain ? node : ownerDeclOf(node)
         if (!owner) {
-          nodeRefusal.set(node, 'owner-not-tracked')
-          censusRefusals.push(
-            censusRefusal(
-              'collection',
-              'owner-not-tracked',
-              `bare \`new ${node.expression.getText(node.getSourceFile())}()\` is not bound to a trackable declaration -- not a plain variable/field initializer, and not a reassignment through one`,
-              describeOwner(node)
-            )
-          )
+          const store = family === 'set' ? nativeSidecarSetStore(node) : null
+          if (store && deferNativeSidecarSets) nativeSidecarSetCandidates.set(node, store)
+          else if (!store || !admitNativeSidecarSet(node, store)) refuseUntrackedOwner(node)
         } else {
           nodeOwner.set(node, owner)
           const existing = byOwner.get(owner)
@@ -579,9 +813,10 @@ export const censusCollectionBindings = (
     ts.forEachChild(node, collectConstructions)
   }
   for (const file of files) forEachReachableStatement(reachable, file, collectConstructions)
+  deferredIntrinsicProtocolLedgerOf(flow)?.replace('collection-native-sidecar-sets', nativeSidecarSetRequirements)
 
   /** The checker's own answer, falling back to the composed parameter census -- the SAME `known ?? resolve` rule every other census here applies. */
-  const argumentType = (expr: ts.Expression): ts.Type | null => {
+  const argumentType = (expr: ts.Node): ts.Type | null => {
     // A parameter whose cell the census placed as a SYNTHESIZED union holds
     // every one of those arms, whatever the checker's upper bound spells:
     // a method `put(key, value: Record<string, any> | string)` that is handed
@@ -594,6 +829,17 @@ export const censusCollectionBindings = (
     }
     const own = checker.getTypeAtLocation(expr)
     return isUnusableEvidence(own) ? parameters.typeAt(expr) : own
+  }
+  const usableArrayPayloadType = (type: ts.Type | null): type is ts.Type =>
+    type !== null && !isUnusableEvidence(type) && (type.flags & ts.TypeFlags.Unknown) === 0
+  const arrayPayloadOriginType = (origin: ts.Node, authenticateNative: (value: ts.Expression) => ts.Type | null): ts.Type | null => {
+    if (origin.kind === ts.SyntaxKind.NullKeyword) return checker.getNullType()
+    if (ts.isVoidExpression(origin)) return checker.getUndefinedType()
+    if (readsStatedDynamicValue(parameters.statedTypeAt, origin)) return null
+    const type = (origin.flags & ts.NodeFlags.Synthesized) === 0 ? argumentType(origin) : null
+    if (usableArrayPayloadType(type)) return type
+    const native = ts.isExpression(origin) ? authenticateNative(origin) : null
+    return usableArrayPayloadType(native) ? native : null
   }
 
   // Pass 2: every `.get`/`.set`/`.has`/`.delete`/`.add` KEY/VALUE write that
@@ -830,6 +1076,11 @@ export const censusCollectionBindings = (
     const valueTypes: ts.Type[] = []
     let everyValue = true
     for (const arg of valueArgs) {
+      const argOwner = ts.isExpression(arg) ? ownerDeclOfExpr(arg) : null
+      if (argOwner && argOwner !== owner && byOwner.has(argOwner)) {
+        everyValue = false
+        break
+      }
       const type = argumentType(arg)
       if (!type) {
         everyValue = false
@@ -928,7 +1179,31 @@ export const censusCollectionBindings = (
     // genuine dynamic boundary; only the checker-created never/any fallback
     // of an uncontextualized `[]` is evidence-free storage this census may
     // replace from its writes.
-    return checker.getContextualType(node) === undefined
+    const contextual = checker.getContextualType(node)
+    if (contextual === undefined) return true
+    // An inferred owner can provide a contextual any or a nullish seed.
+    // Neither states an element type for the array being installed.
+    const parent = node.parent
+    if (!ts.isBinaryExpression(parent) || parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken || parent.right !== node) return false
+    const owner = ownerDeclOfExpr(parent.left)
+    if (!owner) return false
+    if (ts.isPropertyAccessExpression(parent.left))
+      return (contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0 && isUnstatedFieldOwner(owner)
+    if (!ts.isIdentifier(parent.left) || !ts.isVariableDeclaration(owner) || owner.type || ts.getJSDocType(owner)) return false
+    if ((contextual.flags & ts.TypeFlags.Any) !== 0) return true
+    // A reset of an evolving `let queue = []` can inherit the checker's
+    // inferred `any[]` from the cell. Its original allocation stated no
+    // element type, so the reset belongs to that same storage family.
+    const seed = owner.initializer
+    const contextualElement = checker.isArrayType(contextual) ? checker.getIndexTypeOfType(contextual, ts.IndexKind.Number) : undefined
+    return (
+      contextualElement !== undefined &&
+      (contextualElement.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never)) !== 0 &&
+      seed !== undefined &&
+      ts.isArrayLiteralExpression(seed) &&
+      seed.elements.length === 0 &&
+      checker.getContextualType(seed) === undefined
+    )
   }
 
   /**
@@ -977,6 +1252,55 @@ export const censusCollectionBindings = (
   const arrayNodeOwner = new Map<ts.ArrayLiteralExpression, ts.Node>()
   const arrayNodeRefusal = new Map<ts.ArrayLiteralExpression, string>()
   const computedReads: ts.ElementAccessExpression[] = []
+  const isUnstatedInlineArray = (node: ts.Node): node is ts.ArrayLiteralExpression => {
+    if (
+      !ts.isArrayLiteralExpression(node) ||
+      (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      node.elements.some((element) => ts.isSpreadElement(element) || ts.isOmittedExpression(element)) ||
+      !ts.isCallExpression(node.parent) ||
+      !node.parent.arguments.some((argument) => argument === node)
+    )
+      return false
+    const context = checker.getContextualType(node)
+    return !context || (context.flags & ts.TypeFlags.Any) !== 0
+  }
+  const watchedArraySlot = process.env.GEA_DEBUG_COLLECTION_ARRAY_SLOT
+  const arraySlotReporter = (literal: ts.ArrayLiteralExpression, consumer: string): ((stage: string) => void) | undefined => {
+    if (watchedArraySlot === undefined || literal.getText() !== watchedArraySlot) return undefined
+    const file = literal.getSourceFile()
+    const { line } = file.getLineAndCharacterOfPosition(literal.getStart(file))
+    return (stage) => process.stderr.write(`[COLLECTION-ARRAY-SLOT] ${file.fileName}:${line + 1} ${consumer}: ${stage}\n`)
+  }
+  const watchedArrayFormal = process.env.GEA_DEBUG_INLINE_ARRAY_FORMAL
+  const inlineArrayReporter = (literal: ts.ArrayLiteralExpression): ((stage: string) => void) | undefined => {
+    const report = arraySlotReporter(literal, 'inline family')
+    if (report || !watchedArrayFormal || !ts.isCallExpression(literal.parent)) return report
+    const call = literal.parent
+    const ordinal = call.arguments.indexOf(literal)
+    if (ordinal < 0 || checker.getResolvedSignature(call)?.getParameters()[ordinal]?.name !== watchedArrayFormal) return undefined
+    const file = literal.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(literal.getStart(file)).line + 1
+    return (stage) =>
+      process.stderr.write(`[INLINE-ARRAY-FAMILY] ${file.fileName}:${line} ${literal.getText(file).slice(0, 100)}: ${stage}\n`)
+  }
+  const unstatedInlineArrays: ts.ArrayLiteralExpression[] = []
+  const unstatedFieldArrays: ts.ArrayLiteralExpression[] = []
+  const inlineEmptyAssignmentArrays: ts.ArrayLiteralExpression[] = []
+  const initializedArrays = new Map<ts.ArrayLiteralExpression, ts.VariableDeclaration>()
+  const watchedAssignedArray = process.env.GEA_DEBUG_ASSIGNED_ARRAY_FIELD
+  const assignedArrayReporter = (literal: ts.ArrayLiteralExpression, target: ts.Expression) => {
+    if (!watchedAssignedArray || !ts.isPropertyAccessExpression(target) || target.name.text !== watchedAssignedArray) return undefined
+    const file = literal.getSourceFile()
+    const { line } = file.getLineAndCharacterOfPosition(literal.getStart(file))
+    return (stage: string, site?: ts.Node) => {
+      const source = site && (site.flags & ts.NodeFlags.Synthesized) === 0 ? site.getSourceFile() : undefined
+      const location =
+        site && source
+          ? ` at ${source.fileName}:${source.getLineAndCharacterOfPosition(site.getStart(source)).line + 1} ${site.getText(source).replace(/\s+/g, ' ').slice(0, 100)}`
+          : ''
+      process.stderr.write(`[ASSIGNED-ARRAY] ${file.fileName}:${line + 1} ${target.getText(file)}: ${stage}${location}\n`)
+    }
+  }
 
   const collectArrayLiterals = (node: ts.Node): void => {
     // See the identical guard in `collectConstructions` above: this walk and
@@ -991,6 +1315,32 @@ export const censusCollectionBindings = (
     // each push into a local array this way give several false `no-writes`
     // refusals from one missing exclusion, not several different defects.
     if (reachable.memberIsPruned(node)) return
+    if (ts.isArrayLiteralExpression(node) && node.elements.length === 0 && (node.flags & ts.NodeFlags.JavaScriptFile) !== 0) {
+      const store = node.parent
+      if (
+        ts.isBinaryExpression(store) &&
+        store.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        store.right === node &&
+        ts.isPropertyAccessExpression(store.left)
+      ) {
+        const report = assignedArrayReporter(node, store.left)
+        if (readsStatedDynamicValue(parameters.statedTypeAt, store.left)) report?.('stated dynamic target')
+        else {
+          const argument = outermostErasureOf(store)
+          const contextual = checker.getContextualType(node)
+          const owner = ownerDeclOfExpr(store.left)
+          if (!ts.isCallExpression(argument.parent) || !argument.parent.arguments.some((actual) => actual === argument))
+            report?.('assignment is not a direct argument')
+          else if (owner && !isUnstatedFieldOwner(owner)) report?.('field owner has a stated element type')
+          else if (contextual && (contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0)
+            report?.(`contextual allocation type ${checker.typeToString(contextual)}`)
+          else {
+            report?.('nominated')
+            inlineEmptyAssignmentArrays.push(node)
+          }
+        }
+      }
+    }
     if (isUnstatedEmptyArrayLiteral(node)) {
       const owner = arrayOwnerDeclOf(node)
       if (owner) {
@@ -1004,6 +1354,57 @@ export const censusCollectionBindings = (
       // the same way a `new WeakMap()` passed inline as a call argument
       // (rather than bound to a name) is invisible to the census above
       // rather than counted as a refusal.
+    }
+    if (ts.isArrayLiteralExpression(node) && node.elements.length > 0) {
+      const report = watchedArraySlot || watchedArrayFormal ? inlineArrayReporter(node) : undefined
+      if (isUnstatedInlineArray(node)) {
+        const own = checker.getTypeAtLocation(node)
+        const element = checker.isArrayType(own) ? checker.getIndexTypeOfType(own, ts.IndexKind.Number) : undefined
+        const nominated = !!element && (element.flags & ts.TypeFlags.Any) !== 0
+        report?.(`checker element=${element ? checker.typeToString(element) : 'unavailable'} nominated=${nominated}`)
+        if (nominated) unstatedInlineArrays.push(node)
+      } else report?.('literal has contextual storage or is not a direct JavaScript argument')
+    }
+    if (
+      ts.isArrayLiteralExpression(node) &&
+      (node.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      node.elements.length > 0 &&
+      !node.elements.some((element) => ts.isSpreadElement(element) || ts.isOmittedExpression(element)) &&
+      ts.isBinaryExpression(node.parent) &&
+      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      node.parent.right === node &&
+      ts.isPropertyAccessExpression(node.parent.left) &&
+      !ts.isPropertyAccessChain(node.parent.left)
+    ) {
+      const owner = ownerDeclOfExpr(node.parent.left)
+      const contextual = checker.getContextualType(node)
+      const own = checker.getTypeAtLocation(node)
+      const element = checker.isArrayType(own) ? checker.getIndexTypeOfType(own, ts.IndexKind.Number) : undefined
+      if (
+        element &&
+        (element.flags & ts.TypeFlags.Any) !== 0 &&
+        (!contextual || (contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0) &&
+        (!owner || isUnstatedFieldOwner(owner))
+      )
+        unstatedFieldArrays.push(node)
+    }
+    if (
+      ts.isArrayLiteralExpression(node) &&
+      (node.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      node.elements.length === 1 &&
+      ts.isIdentifier(node.elements[0]!)
+    ) {
+      const owner = arrayOwnerDeclOf(node)
+      const contextual = checker.getContextualType(node)
+      if (
+        owner &&
+        ts.isVariableDeclaration(owner) &&
+        owner.initializer?.kind === ts.SyntaxKind.NullKeyword &&
+        !owner.type &&
+        !ts.getJSDocType(owner) &&
+        (!contextual || (contextual.flags & ts.TypeFlags.Any) !== 0)
+      )
+        initializedArrays.set(node, owner)
     }
     if (ts.isElementAccessExpression(node) && literalMemberNameOf(node) === null) computedReads.push(node)
     ts.forEachChild(node, collectArrayLiterals)
@@ -1041,6 +1442,7 @@ export const censusCollectionBindings = (
   // to agree, exactly as the key-argument census above does for
   // `Map`/`Set`/`WeakMap`/`WeakSet`.
   const boundElement = new Map<ts.Node, ts.Type>()
+  const recordArrayWriters = new Map<ts.Node, readonly ts.ObjectLiteralExpression[]>()
   const ownerArrayRefusal = new Map<ts.Node, string>()
 
   // Two allocations that reach the same held reference slot also share its
@@ -1069,18 +1471,688 @@ export const censusCollectionBindings = (
     arrayComponents.set(root, component)
   }
 
+  reportPhase('collection and Array candidate inventory')
   const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  const initializedArrayElements = new Map<ts.ArrayLiteralExpression, ts.Type>()
+  const initializedArrayBindings = new Map<ts.Node, InferredInitializedArrayStorage>()
+  const initializedArrayRequirements: IntrinsicProtocolRequirement[] = []
+  if (ledger && initializedArrays.size > 1 && !deferInitializedArrayProofs) {
+    // Two literal arrays can feed one inferred binding. The ordinary alias
+    // graph supplies candidates. The joint source slots still owe exact
+    // storage and appends (including authenticated apply transfers).
+    const aliasSeeds = new Map<ts.VariableDeclaration, Set<ts.ArrayLiteralExpression>>()
+    for (const [seed, owner] of initializedArrays) {
+      for (const alias of aliasClosureOf(owner)) {
+        if (!ts.isVariableDeclaration(alias) || alias.type || ts.getJSDocType(alias)) continue
+        let seeds = aliasSeeds.get(alias)
+        if (!seeds) aliasSeeds.set(alias, (seeds = new Set()))
+        seeds.add(seed)
+      }
+    }
+    const session = sourceValueSessionOf(checker, flow)
+    const dynamicLookups = new WeakMap<ts.SourceFile, boolean>()
+    const hasDynamicLookup = (file: ts.SourceFile): boolean => {
+      const known = dynamicLookups.get(file)
+      if (known !== undefined) return known
+      const visit = (node: ts.Node): boolean =>
+        ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval') || ts.forEachChild(node, visit) === true
+      const found = visit(file)
+      dynamicLookups.set(file, found)
+      return found
+    }
+    const literalArrayAliasDependenciesOf = (value: ts.Expression): readonly ts.Expression[] | null => {
+      if (ts.isBinaryExpression(value)) {
+        const result = forwardedBinaryResultOf(value)
+        if (result !== null) return [result]
+      }
+      if (!ts.isIdentifier(value)) return null
+      const binding = flow.targetOf(value)?.declaration
+      if (!binding || binding.getSourceFile() !== value.getSourceFile() || hasDynamicLookup(value.getSourceFile())) return null
+      if (ts.isParameter(binding)) {
+        if (
+          binding.initializer ||
+          binding.dotDotDotToken ||
+          !ts.isIdentifier(binding.name) ||
+          flow.writesToDeclaration(binding).some((write) => write.slot === 'whole' && write.edge !== 'call-argument')
+        )
+          return null
+        return privateDirectArgumentsOf(checker, flow, binding) ?? session.closedBoundPrefixArgumentSourcesOf(binding)
+      }
+      if (!ts.isVariableDeclaration(binding)) return null
+      const stored = sequencedBindingValueOf(flow, value, binding) ?? dominatingBindingValueOf(flow, value, binding)
+      if (stored !== null) return [stored]
+      if (!binding.initializer || !variableInitializationPrecedesRead(checker, flow, binding, value)) return null
+      return sourceBindingValuesOf(checker, flow, binding, undefined, value)
+    }
+    const closedLiteralArraySourcesOf = (values: readonly ts.Expression[], seeds: ReadonlySet<ts.ArrayLiteralExpression>) => {
+      const roots = new Set<ts.ArrayLiteralExpression>()
+      const absences = new Set<ts.Type>()
+      const leaf = { seed: true, admitted: true, dependencies: [] }
+      const unknown = { seed: false, admitted: false, dependencies: [] }
+      let remaining = 96
+      const solve = seededOriginSolver<ts.Expression>((source) => {
+        if (--remaining < 0) return unknown
+        const value = unwrapErasedExpression(source)
+        if (value !== source) return { seed: false, admitted: true, dependencies: [value] }
+        if (value.kind === ts.SyntaxKind.NullKeyword) {
+          absences.add(checker.getNullType())
+          return leaf
+        }
+        if (ts.isVoidExpression(value)) {
+          absences.add(checker.getUndefinedType())
+          return leaf
+        }
+        if (ts.isArrayLiteralExpression(value) && seeds.has(value)) {
+          roots.add(value)
+          return leaf
+        }
+        const incoming = literalArrayAliasDependenciesOf(value)
+        return incoming?.length ? { seed: false, admitted: true, dependencies: incoming } : unknown
+      }, true)
+      return values.every((value) => solve(value) !== 'refused') ? { roots, absences: [...absences] } : null
+    }
+    const mayReadOtherArray = (source: ts.Expression, seeds: ReadonlySet<ts.ArrayLiteralExpression>): boolean => {
+      const pending = new Set([unwrapErasedExpression(source)])
+      let remaining = 32
+      for (const value of pending) {
+        if (--remaining < 0) break
+        if (ts.isArrayLiteralExpression(value) && !seeds.has(value)) return true
+        for (const dependency of literalArrayAliasDependenciesOf(value) ?? []) pending.add(unwrapErasedExpression(dependency))
+      }
+      return false
+    }
+    const sourcesOf = (values: readonly ts.Expression[] | null, seeds: ReadonlySet<ts.ArrayLiteralExpression>) => {
+      if (!values?.length) return null
+      // Check all immediate values before opening the first alias. A literal
+      // primitive is a certain normal result and cannot be an Array seed.
+      if (
+        values.some((value) => {
+          const source = unwrapErasedExpression(value)
+          return (
+            ts.isNumericLiteral(source) ||
+            ts.isStringLiteralLike(source) ||
+            ts.isBigIntLiteral(source) ||
+            source.kind === ts.SyntaxKind.TrueKeyword ||
+            source.kind === ts.SyntaxKind.FalseKeyword
+          )
+        })
+      )
+        return null
+      const literal = ledger.capture(() => closedLiteralArraySourcesOf(values, seeds), ledger.sealedQueryAcceptance())
+      if (literal.value && literal.requirements.every(ledger.accepts) && ledger.include(literal.requirements)) return literal.value
+      const firstOther = ledger.capture(
+        () => values.slice(0, 16).find((value) => mayReadOtherArray(value, seeds)),
+        ledger.sealedQueryAcceptance()
+      ).value
+      const prior = firstOther && ledger.capture(() => session.valuesOf(firstOther), ledger.sealedQueryAcceptance())
+      const knownOther = prior?.value && prior.requirements.every(ledger.accepts) ? prior.value : null
+      if (
+        knownOther?.some(
+          (origin) =>
+            origin.kind !== ts.SyntaxKind.NullKeyword &&
+            !ts.isVoidExpression(origin) &&
+            !(ts.isArrayLiteralExpression(origin) && seeds.has(origin))
+        )
+      )
+        return null
+      const roots = new Set<ts.ArrayLiteralExpression>()
+      const absences = new Set<ts.Type>()
+      for (const value of values) {
+        // The lookahead only chooses query order. Successful values and
+        // their obligations are assembled in the original reaching order.
+        const known =
+          value === firstOther && knownOther && prior && ledger.include(prior.requirements) ? knownOther : session.valuesOf(value)
+        if (known === null) return null
+        for (const origin of known) {
+          if (origin.kind === ts.SyntaxKind.NullKeyword) absences.add(checker.getNullType())
+          else if (ts.isVoidExpression(origin)) absences.add(checker.getUndefinedType())
+          else if (ts.isArrayLiteralExpression(origin) && seeds.has(origin)) roots.add(origin)
+          else return null
+        }
+      }
+      return { roots, absences: [...absences] }
+    }
+    for (const [owner, seeds] of aliasSeeds) {
+      const watched = ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const report = (stage: string): void => {
+        if (watched) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] ${owner.name.getText()}: ${stage}\n`)
+      }
+      const describe = (node: ts.Node): string => {
+        const file = node.getSourceFile()
+        if (!file || (node.flags & ts.NodeFlags.Synthesized) !== 0) return ts.SyntaxKind[node.kind]
+        const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+        return `${line}:${node.getText(file).replace(/\s+/g, ' ').slice(0, 100)}`
+      }
+      if (watched) report(`nominated seeds ${[...seeds].map(describe).join(', ')}`)
+      if (seeds.size < 2) continue
+      const proof = ledger.capture(() => {
+        const bindings = sourceBindingValuesOf(checker, flow, owner)
+        if (watched) report(`owner stores ${bindings?.map(describe).join(', ') ?? 'open'}`)
+        const source = sourcesOf(bindings, seeds)
+        if (!source || source.roots.size < 2) {
+          if (watched) report(`owner source declined (${source?.roots.size ?? 'open'})`)
+          return null
+        }
+        const { roots, absences } = source
+        const writerTypes = (witness: Iterable<ts.Node>): ts.Type | null => {
+          // A copied hole in an array-like argument supplies undefined. Keep
+          // it in the layout even if no exact direct writer mentions one.
+          const elementTypes: ts.Type[] = [checker.getUndefinedType()]
+          for (const origin of witness) {
+            if (ts.isVoidExpression(origin)) continue
+            if (!ts.isObjectLiteralExpression(origin)) return null
+            const type = argumentType(origin)
+            if (!type || isUnusableEvidence(type)) return null
+            elementTypes.push(type)
+          }
+          return elementTypes.length < 2 ? null : (indexedStorageUnionOf(checker, elementTypes) ?? checkerUnionOf(checker, elementTypes))
+        }
+        const projectWriters = (mode: 'may-initialize' | 'exact') =>
+          ledger.guard(
+            () => {
+              const seeds = [...roots]
+              if (
+                !recordFactoryWriterOriginsOf(
+                  checker,
+                  flow,
+                  seeds.flatMap((seed) => [...seed.elements])
+                )
+              ) {
+                if (watched) report(`seed factory declined: ${seeds.map(describe).join(', ')}`)
+                return null
+              }
+              let witness: ReadonlySet<ts.ObjectLiteralExpression> | undefined
+              for (const root of seeds) {
+                if (watched) report(`querying ${mode} writer transport: ${describe(root)}`)
+                const reportSlot = arraySlotReporter(root, `writer transport (${mode}), owner ${owner.name.getText()}`)
+                reportSlot?.('begin')
+                const writers = timeSourceQuery(
+                  root,
+                  mode === 'may-initialize' ? 'possible writer transport' : 'exact writer transport',
+                  () => session.arrayStoredWriterSourcesOf(root, mode, watched ? report : reportSlot)
+                )
+                reportSlot?.(writers ? `accepted ${writers.length} writer expressions` : 'declined')
+                if (!writers) {
+                  if (watched) report(`writer transport declined: ${describe(root)}`)
+                  return null
+                }
+                const origins = recordFactoryWriterOriginsOf(checker, flow, writers)
+                if (!origins) {
+                  if (watched) report(`record projection declined: ${describe(root)} <- ${writers.map(describe).join(', ')}`)
+                  return null
+                }
+                if (witness && (origins.length !== witness.size || origins.some((origin) => !witness!.has(origin)))) {
+                  if (watched)
+                    report(`writer origin sets disagree: ${[...witness].map(describe).join(', ')} vs ${origins.map(describe).join(', ')}`)
+                  return null
+                }
+                witness ??= new Set(origins)
+              }
+              const type = witness ? writerTypes(witness) : null
+              if (watched && !type) report('writer record typing declined')
+              return type
+            },
+            (answer) => answer !== null
+          )
+        const projected =
+          (process.env.GEA_ARRAY_WRITER_INITIALIZER_BOUND_OFF === undefined ? projectWriters('may-initialize') : null) ??
+          projectWriters('exact')
+        if (projected !== null) {
+          if (ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING)
+            process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] writer projection: ${owner.name.text}\n`)
+          return { roots, element: projected, absences }
+        }
+        let witness: ReadonlySet<ts.Node> | undefined
+        for (const root of roots) {
+          arraySlotReporter(root, 'allocation alternatives')?.('begin')
+          const stored = timeSourceQuery(root, 'allocation alternatives', () => session.arrayStoredValueOriginsOf(root))
+          if (!stored?.length || (witness && (stored.length !== witness.size || stored.some((value) => !witness!.has(value))))) return null
+          witness ??= new Set(stored)
+        }
+        const element = witness ? writerTypes(witness) : null
+        return element === null ? null : { roots, element, absences }
+      })
+      if (!proof.value) continue
+      const { roots, element, absences } = proof.value
+      if ([...roots].some((root) => initializedArrayElements.has(root) && initializedArrayElements.get(root) !== element)) continue
+      for (const root of roots) initializedArrayElements.set(root, element)
+      initializedArrayBindings.set(owner, { element, absences })
+      initializedArrayRequirements.push(...proof.requirements)
+    }
+    for (const [owner, seeds] of aliasSeeds) {
+      if (initializedArrayBindings.has(owner) || ![...seeds].some((seed) => initializedArrayElements.has(seed))) continue
+      const proof = ledger.capture(() => {
+        const source = sourcesOf(sourceBindingValuesOf(checker, flow, owner), seeds)
+        const elements = source ? [...source.roots].map((root) => initializedArrayElements.get(root)) : []
+        const element = elements[0]
+        return element !== undefined && elements.every((candidate) => candidate === element) && source
+          ? { element, absences: source.absences }
+          : null
+      })
+      if (!proof.value) continue
+      initializedArrayBindings.set(owner, proof.value)
+      initializedArrayRequirements.push(...proof.requirements)
+    }
+    // Forward aliases nominate formals. Complete entry frames independently
+    // account for every actual, including captured arguments of a bound call.
+    const settledSeeds = new Set(initializedArrayElements.keys())
+    const inferredFormals = new Set<ts.ParameterDeclaration>()
+    for (const owner of initializedArrayBindings.keys()) {
+      for (const alias of aliasClosureOf(owner)) {
+        if (ts.isParameter(alias) && !alias.type && !ts.getJSDocType(alias) && ts.getJSDocParameterTags(alias).length === 0)
+          inferredFormals.add(alias)
+      }
+    }
+    for (const formal of inferredFormals) {
+      const proof = ledger.capture(() => {
+        const values = session.closedParameterEntrySourcesOf(formal)
+        const source = sourcesOf(values, settledSeeds)
+        if (!source) return null
+        const elements = [...source.roots].map((root) => initializedArrayElements.get(root))
+        const element = elements[0]
+        return element && elements.every((candidate) => candidate === element) ? { element, absences: source.absences } : null
+      })
+      if (!proof.value) continue
+      initializedArrayBindings.set(formal, proof.value)
+      initializedArrayRequirements.push(...proof.requirements)
+    }
+  }
+  ledger?.replace('initialized-array-storage', initializedArrayRequirements)
+  // The syntax inventory cannot classify an erased receiver. Recover these
+  // potential writes from the actual array allocations reaching the use,
+  // rather than from every value the parameter holds over its lifetime.
+  const untypedArrayWrites = new Map<ts.ParameterDeclaration, { receiver: ts.Identifier; values: readonly ts.Expression[] }[]>()
+  const erasedSeedAppends = new Map<ts.VariableDeclaration, { call: ts.CallExpression; receiver: ts.Identifier }[]>()
+  reportPhase('initialized Array alternatives')
+  if (ledger && arrayComponents.size > 0) {
+    for (const { call } of flow.calls) {
+      if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) continue
+      const { name, expression: receiver } = call.expression
+      const kind = arrayElementMethodWriteKindOf(name.text)
+      if (!ts.isIdentifier(receiver) || kind === null) continue
+      const parameter = flow.targetOf(receiver)?.declaration
+      if (
+        parameter &&
+        ts.isVariableDeclaration(parameter) &&
+        !parameter.type &&
+        !ts.getJSDocType(parameter) &&
+        arraysByOwner.has(parameter) &&
+        name.text === 'push' &&
+        call.arguments.length > 0 &&
+        !call.arguments.some(ts.isSpreadElement) &&
+        !flow.writesAtSite(call).some((write) => write.edge === 'array-append')
+      ) {
+        let sites = erasedSeedAppends.get(parameter)
+        if (!sites) erasedSeedAppends.set(parameter, (sites = []))
+        sites.push({ call, receiver })
+      }
+
+      if (
+        !parameter ||
+        !ts.isParameter(parameter) ||
+        !arrayRoots.has(parameter) ||
+        parameter.type ||
+        ts.getJSDocType(parameter) ||
+        ts.getJSDocParameterTags(parameter).length > 0 ||
+        flow.writesAtSite(call).some((write) => write.edge === 'array-append' || write.edge === 'array-fill')
+      )
+        continue
+      const values = kind === 'array-fill' ? call.arguments.slice(0, 1) : call.arguments
+      if (!values.length || values.some(ts.isSpreadElement)) continue
+      const writes = untypedArrayWrites.get(parameter) ?? []
+      writes.push({ receiver, values })
+      untypedArrayWrites.set(parameter, writes)
+    }
+  }
   const neverStoredRequirements: IntrinsicProtocolRequirement[] = []
-  const provenNeverStored = (aliases: ReadonlySet<ts.Node>): boolean => {
+  const restoredMemberRequirements: IntrinsicProtocolRequirement[] = []
+  const restoredMemberReads = new Map<ts.Node, Map<string, ts.ElementAccessExpression[]>>()
+  for (const write of flow.allWrites) {
+    const access = write.propertyAccess
+    const value = write.value
+    if (!access || !value || !ts.isElementAccessExpression(value) || !ts.isIdentifier(value.expression)) continue
+    const owner = flow.targetOf(value.expression)?.declaration
+    if (!owner || !arrayRoots.has(owner)) continue
+    const key = ts.isPropertyAccessExpression(access) ? access.name.text : literalMemberNameOf(access)
+    if (key === null) continue
+    if ((checker.getTypeAtLocation(value.argumentExpression).flags & ts.TypeFlags.NumberLike) === 0) continue
+    let keys = restoredMemberReads.get(owner)
+    if (!keys) restoredMemberReads.set(owner, (keys = new Map()))
+    const reads = keys.get(key)
+    if (reads) reads.push(value)
+    else keys.set(key, [value])
+  }
+  // Saving a field to a stack and then replacing it through the same
+  // formal can expose the replacement on a later save. When the exact
+  // restore inventory is open, a propagated initializer alone cannot
+  // bound the array. Include the replacement argument's own carrier.
+  const savedFieldReplacements = (expression: ts.Expression, aliases: ReadonlySet<ts.Node>): ts.Type[] => {
+    if (
+      !ts.isPropertyAccessExpression(expression) ||
+      !ts.isIdentifier(expression.expression) ||
+      (expression.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      ![...aliases].some((alias) => restoredMemberReads.get(alias)?.has(expression.name.text))
+    )
+      return []
+    const binding = flow.targetOf(expression.expression)?.declaration
+    if (!binding || !ts.isParameter(binding) || binding.type || ts.getJSDocType(binding) || ts.getJSDocParameterTags(binding).length)
+      return []
+    const types: ts.Type[] = []
+    for (const reference of flow.referencesToDeclaration(binding)) {
+      const field = reference.parent
+      if (!ts.isPropertyAccessExpression(field) || field.expression !== reference || field.name.text !== expression.name.text) continue
+      const write = field.parent
+      if (
+        !ts.isBinaryExpression(write) ||
+        write.left !== field ||
+        write.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+        !ts.isIdentifier(write.right) ||
+        ts.findAncestor(write, ts.isFunctionLike) !== binding.parent
+      )
+        continue
+      const payload = flow.targetOf(write.right)?.declaration
+      if (payload && ts.isParameter(payload) && payload.parent === binding.parent)
+        types.push(argumentType(write.right) ?? checker.getTypeAtLocation(write.right))
+    }
+    return types
+  }
+  const restoredMemberTypes = (expression: ts.Expression, aliases: ReadonlySet<ts.Node>) => {
+    if (
+      !ledger ||
+      !ts.isPropertyAccessExpression(expression) ||
+      !/\.[cm]?jsx?$/i.test(expression.getSourceFile().fileName) ||
+      !ts.isIdentifier(expression.expression)
+    )
+      return null
+    const receiver = expression.expression
+    const binding = flow.targetOf(receiver)?.declaration
+    if (!binding || !ts.isParameter(binding)) return null
+    const key = expression.name.text
+    let hasRestore = false
+    for (const alias of aliases) {
+      const reads = restoredMemberReads.get(alias)?.get(key)
+      // A proof must find at least one restore whose numeric index is
+      // unaffected by either prototype. Replay can reject that prerequisite
+      // before querying the parameter's object origins.
+      if (
+        !reads?.some(
+          (location) =>
+            ledger.accepts({ intrinsic: 'Array', prototypeKeys: { numeric: true }, location }) &&
+            ledger.accepts({ intrinsic: 'Object', prototypeKeys: { numeric: true }, location })
+        )
+      )
+        continue
+      hasRestore = true
+      break
+    }
+    if (!hasRestore) return null
+    const proof = ledger.capture(() => {
+      const source = sourceValueSessionOf(checker, flow)
+      const roots = source.literalMemberReceiverOriginsOf(receiver)
+      if (!roots?.length) return null
+      const types: ts.Type[] = []
+      let feedsBack = false
+      for (const root of roots) {
+        if (!ts.isObjectLiteralExpression(root)) return null
+        const writes = source.literalMemberWritesOf(root, key)
+        if (!writes) return null
+        const member = checker.getPropertyOfType(checker.getTypeAtLocation(root), key)
+        if (!member) return null
+        types.push(checker.getTypeOfSymbolAtLocation(member, root))
+        for (const write of writes) {
+          if (ts.isElementAccessExpression(write) && ts.isIdentifier(write.expression)) {
+            const owner = flow.targetOf(write.expression)?.declaration
+            if (
+              owner &&
+              aliases.has(owner) &&
+              (checker.getTypeAtLocation(write.argumentExpression).flags & ts.TypeFlags.NumberLike) !== 0
+            ) {
+              if (
+                !ledger.requirePrototypeKeys('Array', { numeric: true }, write) ||
+                !ledger.requirePrototypeKeys('Object', { numeric: true }, write)
+              )
+                return null
+              // A restore from this array contributes no new payload. A
+              // missing index can still write undefined into the field.
+              types.push(checker.getUndefinedType())
+              feedsBack = true
+              continue
+            }
+          }
+          const type = argumentType(write)
+          if (!type || isUnusableEvidence(type)) return null
+          types.push(type)
+        }
+      }
+      return feedsBack ? types : null
+    })
+    return proof.value ? { types: proof.value, requirements: proof.requirements } : null
+  }
+  const provenNeverStored = (aliases: ReadonlySet<ts.Node>, checkUnenteredStores = false): boolean => {
     if (!ledger) return false
     const literals = [...aliases].flatMap((alias) => arraysByOwner.get(alias) ?? [])
     if (literals.length === 0) return false
-    const proof = ledger.capture(() => literals.every((literal) => closedArrayIsProvenEmpty(checker, flow, literal)))
+    const proof = ledger.capture(() =>
+      literals.every((literal) => {
+        if (ledger.guard(() => closedArrayIsProvenEmpty(checker, flow, literal), Boolean)) return true
+        if (!checkUnenteredStores) return false
+        // A syntactic store is still in the closed array inventory when
+        // its value never completes. Check the entire family before using
+        // an empty layout so an opaque alias or another writer can veto it.
+        const stores = closedArrayStoredValuesOf(checker, flow, literal)
+        return stores?.every((store) => sourceValueSessionOf(checker, flow).valuesOf(store)?.length === 0) === true
+      })
+    )
     if (!proof.value) return false
     neverStoredRequirements.push(...proof.requirements)
     return true
   }
+  const recoverUndefinedArrayBindings = (aliases: ReadonlySet<ts.Node>, evidence: readonly ts.Expression[]): boolean => {
+    if (!ledger || ![...aliases].some(ts.isParameter)) return false
+    const literals = [...aliases].flatMap((alias) => arraysByOwner.get(alias) ?? [])
+    if (literals.length !== 1 || (literals[0]!.flags & ts.NodeFlags.JavaScriptFile) === 0) return false
+    const literal = literals[0]!
+    const proof = ledger.capture(() => {
+      // This supplemental layout requires one allocation. When a closed
+      // direct formal combines a literal/absence path with a field-backed
+      // path, leave the layout to ordinary inference. The field might relay
+      // this same array or never be read. Declining recovery can forgo an
+      // inference in those cases, but does not assert a second live origin.
+      for (const alias of aliases) {
+        if (!ts.isParameter(alias)) continue
+        const sources = privateDirectArgumentSourcesOf(checker, flow, alias)?.map(unwrapErasedExpression)
+        if (
+          sources?.some((source) => source === literal || source.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(source)) &&
+          sources.some((source) => ts.isPropertyAccessExpression(source) || ts.isElementAccessExpression(source))
+        )
+          return null
+      }
+      const family = closedArrayStorageFamilyOf(checker, flow, literal, 'single-allocation')
+      if (
+        family?.allocations.length !== 1 ||
+        family.allocations[0] !== literal ||
+        !family.values.length ||
+        !evidence.every((write) => family.values.includes(write))
+      )
+        return null
+      const source = sourceValueSessionOf(checker, flow)
+      arraySlotReporter(literal, 'undefined storage recovery')?.('begin')
+      const elements = timeSourceQuery(literal, 'undefined storage recovery', () => source.arrayStoredValueOriginsOf(literal))
+      if (!elements?.length || !elements.every(ts.isVoidExpression)) return null
+      const layouts = new Map<ts.Node, InferredInitializedArrayStorage>()
+      const element = checker.getUndefinedType()
+      for (const alias of aliases) {
+        if ((!ts.isParameter(alias) && !ts.isVariableDeclaration(alias)) || alias.type || ts.getJSDocType(alias)) return null
+        const origins = new Set<ts.Node>()
+        const include = (values: readonly ts.Node[] | null): boolean => {
+          if (values === null) return false
+          for (const value of values) origins.add(value)
+          return true
+        }
+        if (ts.isParameter(alias)) {
+          if (alias.initializer || alias.dotDotDotToken || ts.getJSDocParameterTags(alias).length) return null
+          const actuals = source.closedParameterEntrySourcesOf(alias)
+          if (!actuals?.length || !include(source.parameterValuesOf(alias)) || !actuals.every((actual) => include(source.valuesOf(actual))))
+            return null
+          for (const reference of flow.referencesToDeclaration(alias)) {
+            if (reference !== alias.name && ts.isExpression(reference) && !include(source.valuesOf(reference))) return null
+          }
+        } else {
+          const writes = sourceBindingValuesOf(checker, flow, alias)
+          if (!writes?.length || !writes.every((write) => include(source.valuesOf(write)))) return null
+        }
+        const absences = new Set<ts.Type>()
+        let includesArray = false
+        for (const origin of origins) {
+          if (origin === literal) includesArray = true
+          else if (origin.kind === ts.SyntaxKind.NullKeyword) absences.add(checker.getNullType())
+          else if (ts.isVoidExpression(origin)) absences.add(element)
+          else return null
+        }
+        if (!includesArray) return null
+        layouts.set(alias, { element, absences: [...absences] })
+      }
+      return layouts
+    })
+    if (!proof.value) return false
+    for (const [alias, layout] of proof.value) {
+      initializedArrayBindings.set(alias, layout)
+      boundElement.set(alias, layout.element)
+      if (
+        (ts.isParameter(alias) || ts.isVariableDeclaration(alias)) &&
+        ts.isIdentifier(alias.name) &&
+        alias.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      ) {
+        const line = alias.getSourceFile().getLineAndCharacterOfPosition(alias.getStart()).line + 1
+        process.stderr.write(
+          `[ARRAY-STORAGE-ALTERNATIVES] recovered=${line} element=${checker.typeToString(layout.element)} absences=${layout.absences.map((type) => checker.typeToString(type)).join(',')}\n`
+        )
+      }
+    }
+    // An undefined element does not imply a hole or an empty array.
+    restoredMemberRequirements.push(...proof.requirements)
+    return true
+  }
+  const arrayReceiverUsesOnlyOwners = (origins: Iterable<ts.Expression>, aliases: ReadonlySet<ts.Node>): boolean => {
+    let foundArray = false
+    for (const origin of origins) {
+      let actual = unwrapErasedExpression(origin)
+      while (ts.isBinaryExpression(actual)) {
+        const forwarded = forwardedBinaryResultOf(actual)
+        if (forwarded === null) break
+        actual = unwrapErasedExpression(forwarded)
+      }
+      if (actual.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(actual)) continue
+      if (!ts.isArrayLiteralExpression(actual)) return false
+      const owner = arrayNodeOwner.get(actual)
+      if (owner === undefined || !aliases.has(owner)) return false
+      foundArray = true
+    }
+    return foundArray
+  }
+  const arrayWriterTypes = (
+    site: ts.Expression,
+    projectArrayRead: (value: ts.Expression) => ts.Type | null | undefined
+  ): readonly ts.Type[] | null => {
+    const active = new Set<ts.Expression>()
+    const visit = (expression: ts.Expression): readonly ts.Type[] | null => {
+      const value = unwrapErasedExpression(expression)
+      if (active.has(value)) return null
+      active.add(value)
+      try {
+        return project(value)
+      } finally {
+        active.delete(value)
+      }
+    }
+    const join = (sources: readonly ts.Expression[]): readonly ts.Type[] | null => {
+      const types = new Set<ts.Type>()
+      for (const source of sources) {
+        const arms = visit(source)
+        if (arms === null) return null
+        for (const arm of arms) types.add(arm)
+      }
+      return [...types]
+    }
+    const project = (value: ts.Expression): readonly ts.Type[] | null => {
+      const read = projectArrayRead(value)
+      if (read !== undefined) return read === null ? null : [read]
+      if (value.kind === ts.SyntaxKind.NullKeyword) return [checker.getNullType()]
+      if (ts.isVoidExpression(value)) return [checker.getUndefinedType()]
+      if (ts.isConditionalExpression(value)) return join([value.whenTrue, value.whenFalse])
+      if (ts.isIdentifier(value)) {
+        const binding = flow.targetOf(value)?.declaration
+        if (binding && ts.isVariableDeclaration(binding) && ts.findAncestor(binding, ts.isFunctionLike)) {
+          const sources = sourceBindingValuesOf(checker, flow, binding, undefined, value)
+          if (sources?.length) return join(sources)
+        } else if (binding && ts.isParameter(binding)) {
+          const source = dominatingBindingValueOf(flow, value, binding)
+          if (source !== null) return visit(source)
+          const sources = privateDirectArgumentSourcesOf(checker, flow, binding, value)
+          if (sources?.length) return join(sources)
+        }
+      }
+      if (ts.isCallExpression(value) && !ts.isCallChain(value) && !value.arguments.some(ts.isSpreadElement)) {
+        const target = sourceCallableObjectOf(checker, flow, unwrapErasedExpression(value.expression))
+        const completions = target && callableCompletionValuesOf(flow, target)
+        if (completions !== null) return join(completions)
+      }
+      const type = argumentType(value)
+      return type && !isUnusableEvidence(type) && (type.flags & ts.TypeFlags.Unknown) === 0 ? [type] : null
+    }
+    return visit(site)
+  }
+  const confirmedArrayWriterTypes = (family: NonNullable<ReturnType<typeof closedArrayStorageFamilyOf>>, site: ts.Expression) =>
+    ledger
+      ? arrayWriterTypes(site, (value) => {
+          if ((!ts.isElementAccessExpression(value) && !ts.isCallExpression(value)) || !family.elementReads.has(value)) return undefined
+          const keys = ts.isElementAccessExpression(value) ? { numeric: true } : { arrayIndices: true }
+          if (!ledger.requirePrototypeKeys('Array', keys, value) || !ledger.requirePrototypeKeys('Object', keys, value)) return null
+          // A writeback adds no new present payload. A missing index may
+          // still contribute undefined.
+          return checker.getUndefinedType()
+        })
+      : null
+  const earlierInitializerNeverCompletes = (owner: ts.Node): boolean => {
+    if (!ledger || !ts.isVariableDeclaration(owner) || !ts.isVariableDeclarationList(owner.parent)) return false
+    // The declaration list evaluates from left to right. A known abrupt
+    // initializer prevents a later array allocation before any loop or
+    // statement can store into it. Other writers still need a real layout.
+    for (const before of owner.parent.declarations) {
+      if (before === owner) break
+      const initializer = before.initializer && unwrapErasedExpression(before.initializer)
+      if (!initializer || !ts.isCallExpression(initializer) || ts.isCallChain(initializer)) continue
+      const callee = unwrapErasedExpression(initializer.expression)
+      if (!ts.isPropertyAccessExpression(callee) || !sourceNativeResultAbsenceKnown(flow, callee.name.text)) continue
+      if (
+        !functionLocalBindingWritesAreComplete(flow, owner) ||
+        flow.writesToDeclaration(owner).some((write) => write.slot === 'whole' && write.site !== owner)
+      )
+        return false
+      const proof = ledger.capture(() => sourceValueSessionOf(checker, flow).valuesOf(initializer))
+      if (proof.value?.length !== 0) continue
+      restoredMemberRequirements.push(...proof.requirements)
+      return true
+    }
+    return false
+  }
+  const tracedArrayOwner = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+  const point = (node: ts.Node): number => {
+    const file = node.getSourceFile()
+    return file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+  }
+  reportPhase('Array writer and read inventory')
   for (const [owner, aliases] of arrayComponents) {
+    const trace =
+      tracedArrayOwner !== undefined &&
+      [...aliases].some(
+        (alias) =>
+          (ts.isParameter(alias) || ts.isVariableDeclaration(alias)) && ts.isIdentifier(alias.name) && alias.name.text === tracedArrayOwner
+      )
+    if (aliases.size === 1 && earlierInitializerNeverCompletes(owner)) {
+      boundElement.set(owner, checker.getUndefinedType())
+      continue
+    }
     const untypedRead = [...aliases].map((alias) => untypedMemberReads.get(alias)).find((read) => read !== undefined)
     if (untypedRead) {
       for (const alias of aliases) ownerArrayRefusal.set(alias, 'array:element-unresolved')
@@ -1097,11 +2169,122 @@ export const censusCollectionBindings = (
       continue
     }
     const evidence: ts.Expression[] = []
+    const memberRequirements: IntrinsicProtocolRequirement[] = []
     for (const decl of aliases) {
+      const erasedWrites = ts.isParameter(decl) ? [...(untypedArrayWrites.get(decl) ?? [])] : []
       for (const write of flow.writesToDeclaration(decl)) {
         if ((write.edge === 'array-append' || write.edge === 'array-fill') && write.value) evidence.push(write.value)
         else if (write.edge === 'index-assignment' && write.slot === 'element' && write.value) evidence.push(write.value)
+        else if (
+          ledger &&
+          ts.isParameter(decl) &&
+          !decl.type &&
+          !ts.getJSDocType(decl) &&
+          ts.getJSDocParameterTags(decl).length === 0 &&
+          write.edge === 'index-assignment' &&
+          write.slot === 'member' &&
+          write.member !== null &&
+          isArrayIndexKey(write.member) &&
+          write.value &&
+          write.propertyAccess &&
+          ts.isElementAccessExpression(write.propertyAccess) &&
+          ts.isIdentifier(write.propertyAccess.expression)
+        ) {
+          // Bracketed literal keys are named members in the general flow
+          // index. They become element writes when this actual receiver is an array.
+          erasedWrites.push({ receiver: write.propertyAccess.expression, values: [write.value] })
+        }
       }
+      if (!ledger || !ts.isParameter(decl)) continue
+      for (const { receiver, values } of erasedWrites) {
+        const proof = ledger.capture(() => {
+          // A complete inventory of direct callers can establish the array
+          // without executing the callee's unrelated paths after this use.
+          if (
+            ledger.guard(() => {
+              const origins = privateDirectArgumentSourcesOf(checker, flow, decl, receiver)
+              return origins !== null && arrayReceiverUsesOnlyOwners(origins, aliases)
+            }, Boolean)
+          )
+            return true
+          const origins = sourceValueSessionOf(checker, flow).valuesOf(receiver)
+          return origins !== null && origins.every(ts.isExpression) && arrayReceiverUsesOnlyOwners(origins, aliases)
+        })
+        if (!proof.value) continue
+        evidence.push(...values)
+        memberRequirements.push(...proof.requirements)
+      }
+    }
+    let copiedAbsence = false
+    if (ledger && evidence.length === 0) {
+      const appends = [...aliases].flatMap((alias) => (ts.isVariableDeclaration(alias) ? (erasedSeedAppends.get(alias) ?? []) : []))
+      const reportAppend = trace
+        ? (stage: string) => process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} erased-append ${stage}\n`)
+        : undefined
+      const originPoints = (origins: readonly ts.Node[] | null): string =>
+        origins?.map((node) => ((node.flags & ts.NodeFlags.Synthesized) !== 0 ? ts.SyntaxKind[node.kind] : point(node))).join(',') ?? 'open'
+      reportAppend?.(`candidates=${appends.length}`)
+      if (appends.length > 0) {
+        const proof = ledger.capture(() => {
+          const session = sourceValueSessionOf(checker, flow)
+          for (const { call, receiver } of appends) {
+            reportAppend?.(`site=${point(call)} origin-start`)
+            const owner = flow.targetOf(receiver)?.declaration
+            const lexical = owner && ts.isVariableDeclaration(owner) ? lexicalNullableArrayRestoreRoots(checker, flow, receiver) : null
+            const origins = lexical ?? session.valuesOf(receiver)
+            const originOwner = origins !== null && origins.every(ts.isExpression) && arrayReceiverUsesOnlyOwners(origins, aliases)
+            reportAppend?.(
+              `site=${point(call)} lexical=${originPoints(lexical)} selected=${lexical ? 'lexical' : 'exact'} origins=${originPoints(origins)} owner-matches=${originOwner}`
+            )
+            if (!originOwner) return null
+            reportAppend?.(`site=${point(call)} effect-start`)
+            const effect = session.stockArrayOperationEffectOf(call)
+            reportAppend?.(`site=${point(call)} effect=${effect}`)
+            if (!effect) return null
+          }
+          // The erased sites only nominate this component. Other aliases
+          // can publish payloads too, including writes the checker erased.
+          const writers = new Set<ts.Expression>()
+          let includesUndefined = false
+          for (const alias of aliases) {
+            for (const root of arraysByOwner.get(alias) ?? []) {
+              reportAppend?.(`writer-start=${point(root)}`)
+              const projected = session.restoredArrayStorageWriterSourcesOf(root)
+              reportAppend?.(`writer=${point(root)} restored-custody=${projected?.length ?? 'open'}`)
+              const sources =
+                projected ??
+                session.arrayStoredWriterSourcesOf(
+                  root,
+                  'exact',
+                  reportAppend && ((refusal) => reportAppend(`writer-refusal=${point(root)} ${refusal}`))
+                )
+              reportAppend?.(`writer=${point(root)} sources=${sources?.length ?? 'open'}`)
+              if (sources === null) return null
+              for (const source of sources) {
+                // A forwarded hole can become an explicit undefined in an
+                // apply append. Retain it without inventing an authored site.
+                if ((source.flags & ts.NodeFlags.Synthesized) !== 0) {
+                  if (!ts.isVoidExpression(source)) return null
+                  includesUndefined = true
+                  continue
+                }
+                writers.add(source)
+              }
+            }
+          }
+          return { writers, includesUndefined }
+        })
+        if (proof.value?.writers.size) {
+          evidence.push(...proof.value.writers)
+          copiedAbsence = proof.value.includesUndefined
+          memberRequirements.push(...proof.requirements)
+        }
+      }
+    }
+    if (trace) {
+      process.stderr.write(
+        `[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} aliases=${[...aliases].map(point).join(',')} element-evidence=${evidence.map(point).join(',')}\n`
+      )
     }
     if (evidence.length === 0) {
       // No element write is observed. When the closed origin authority also
@@ -1113,8 +2296,11 @@ export const censusCollectionBindings = (
       // as `any` that call handed the renderer to unknown code.
       if (provenNeverStored(aliases)) {
         for (const alias of aliases) boundElement.set(alias, checker.getUndefinedType())
+        if (trace) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} never-stored\n`)
         continue
       }
+      if (recoverUndefinedArrayBindings(aliases, evidence)) continue
+      if (trace) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} no-writes-open\n`)
       for (const alias of aliases) ownerArrayRefusal.set(alias, 'array:no-writes')
       censusRefusals.push(
         censusRefusal(
@@ -1126,7 +2312,7 @@ export const censusCollectionBindings = (
       )
       continue
     }
-    const elementTypes: ts.Type[] = []
+    const elementTypes: ts.Type[] = copiedAbsence ? [checker.getUndefinedType()] : []
     // The refusal below names the OFFENDING WRITE, the same way the
     // key-argument refusal above names its argument. A refusal that says only
     // "at least one element" sends the reader back to re-derive which one of
@@ -1134,15 +2320,133 @@ export const censusCollectionBindings = (
     // that many, spread across several functions and reached through an
     // alias closure, so the owner line alone does not locate it.
     let unresolved: ts.Expression | null = null
+    let closedWritebackFamily: ReturnType<typeof closedArrayStorageFamilyOf> | undefined
+    let writebackFamilyRequirements: readonly IntrinsicProtocolRequirement[] = []
     for (const expr of evidence) {
+      const restored = restoredMemberTypes(expr, aliases)
+      if (restored) {
+        elementTypes.push(...restored.types)
+        memberRequirements.push(...restored.requirements)
+        continue
+      }
+      elementTypes.push(...savedFieldReplacements(expr, aliases))
       const type = argumentType(expr)
-      if (!type) {
-        unresolved = expr
-        break
+      if (!type || isUnusableEvidence(type)) {
+        if (ledger) {
+          if (
+            (ts.isIdentifier(expr) || ts.isElementAccessExpression(expr) || ts.isCallExpression(expr)) &&
+            // If treating every possible element read as a writeback still
+            // leaves an open payload, even the complete family cannot help.
+            ledger.capture(() =>
+              arrayWriterTypes(expr, (value) => (isArrayElementReadCandidate(value) ? checker.getUndefinedType() : undefined))
+            ).value !== null
+          ) {
+            if (closedWritebackFamily === undefined) {
+              const seed = [...aliases].flatMap((alias) => arraysByOwner.get(alias) ?? [])[0]
+              const proof = seed && ledger.capture(() => closedArrayStorageFamilyOf(checker, flow, seed))
+              closedWritebackFamily = proof?.value ?? null
+              writebackFamilyRequirements = proof?.requirements ?? []
+            }
+            const family = closedWritebackFamily
+            if (family && family.values.includes(expr)) {
+              const proof = ledger.capture(() => confirmedArrayWriterTypes(family, expr))
+              if (proof.value !== null) {
+                elementTypes.push(...proof.value)
+                memberRequirements.push(...writebackFamilyRequirements, ...proof.requirements)
+                continue
+              }
+            }
+          }
+          // The receiver and the payload have independent reaching values.
+          // Keep the original payload types when every actual source is known.
+          const proof = ledger.capture(() => {
+            const source = sourceValueSessionOf(checker, flow)
+            const guarded = ledger.guard(() => {
+              if (readsStatedDynamicValue(parameters.statedTypeAt, expr)) return null
+              let read = unwrapErasedExpression(expr)
+              if (ts.isIdentifier(read)) {
+                const binding = flow.targetOf(read)?.declaration
+                if (
+                  !binding ||
+                  !ts.isVariableDeclaration(binding) ||
+                  binding.type ||
+                  ts.getJSDocType(binding) ||
+                  !binding.initializer ||
+                  (sequencedBindingValueOf(flow, read, binding) ?? dominatingBindingValueOf(flow, read, binding)) !== binding.initializer
+                )
+                  return null
+                read = unwrapErasedExpression(binding.initializer)
+              }
+              if (!ts.isPropertyAccessExpression(read) || ts.isPropertyAccessChain(read)) return null
+              const report = trace
+                ? (stage: string) =>
+                    process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} payload=${point(expr)} ${stage}\n`)
+                : undefined
+              const writers =
+                source.guardedConstructorWriterSourcesOf(read, 'may-origins', report) ??
+                source.guardedConstructorWriterSourcesOf(read, 'all-origins', report)
+              if (!writers?.length) return null
+              const types = new Set<ts.Type>()
+              let present = false
+              for (const writer of writers) {
+                if (readsStatedDynamicValue(parameters.statedTypeAt, writer)) return null
+                const origins = source.valuesOf(writer)
+                if (origins === null) return null
+                for (const origin of origins) {
+                  const type = arrayPayloadOriginType(origin, source.authenticatedNativeStorageSourceTypeOf)
+                  if (type === null) return null
+                  present ||= (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0
+                  types.add(type)
+                }
+              }
+              return present ? [...types] : null
+            }, Boolean)
+            if (guarded !== null) {
+              if (trace) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} guarded-payload=${point(expr)}\n`)
+              return guarded
+            }
+            const statedDynamic = readsStatedDynamicValue(parameters.statedTypeAt, expr)
+            const origins = statedDynamic ? null : source.valuesOf(expr)
+            // A closed empty result means evaluating the argument cannot
+            // reach the store. Only an open result has unknown element type.
+            if (origins === null) {
+              if (trace) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} open-payload-origins=${point(expr)}\n`)
+              return null
+            }
+            const types: ts.Type[] = []
+            for (const origin of origins) {
+              const actual = arrayPayloadOriginType(origin, source.authenticatedNativeStorageSourceTypeOf)
+              if (!actual) {
+                if (trace) {
+                  const at = (origin.flags & ts.NodeFlags.Synthesized) === 0 ? point(origin) : ts.SyntaxKind[origin.kind]
+                  process.stderr.write(
+                    `[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} open-payload-layout=${point(expr)} origin=${at}\n`
+                  )
+                }
+                return null
+              }
+              types.push(actual)
+            }
+            return types
+          })
+          if (proof.value) {
+            elementTypes.push(...proof.value)
+            memberRequirements.push(...proof.requirements)
+            continue
+          }
+        }
+        if (!type) {
+          unresolved = expr
+          break
+        }
       }
       elementTypes.push(type)
     }
+    // A detected append can still have no normal payload. Reuse the same
+    // whole-family storage proof when the ordinary type join has no seed.
+    if ((unresolved || elementTypes.length === 0) && recoverUndefinedArrayBindings(aliases, evidence)) continue
     if (unresolved) {
+      if (trace) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} unresolved-write=${point(unresolved)}\n`)
       for (const alias of aliases) ownerArrayRefusal.set(alias, 'array:element-unresolved')
       const site = unresolved.getSourceFile()
       censusRefusals.push(
@@ -1178,7 +2482,87 @@ export const censusCollectionBindings = (
     // answered as the `ts.Type` this census's contract carries, built to be
     // the checker's own settled union object (see its comment for why the
     // two must be identical rather than merely alike).
-    const element = joinOfWrites(checker, elementTypes) ?? disjointUnionTypeOf(checker, elementTypes)
+    const hasIndexedLayout = [...aliases].some((alias) =>
+      arraysByOwner.get(alias)?.some((literal) => stridedArrayOf(flow, literal) !== null)
+    )
+    const joined = joinOfWrites(checker, elementTypes)
+    const differingStorage =
+      ledger !== undefined &&
+      (joined !== null
+        ? elementTypes.some((type) => differingMutableArrayMemberStorage(checker, anchor, joined, type))
+        : elementTypes.some((left) => elementTypes.some((right) => differingMutableArrayMemberStorage(checker, anchor, left, right))))
+    const masksChildArray =
+      ledger !== undefined &&
+      joined !== null &&
+      elementTypes.some(
+        (type) => masksMutableArrayMember(checker, anchor, joined, type) || masksMutableArrayMember(checker, anchor, type, joined)
+      ) &&
+      [...aliases].every(
+        (alias) =>
+          (ts.isVariableDeclaration(alias) || ts.isParameter(alias)) &&
+          !alias.type &&
+          ts.getJSDocType(alias) === undefined &&
+          (!ts.isParameter(alias) || ts.getJSDocParameterTags(alias).length === 0)
+      )
+    if (trace) {
+      const typeText = (type: ts.Type): string => checker.typeToString(type).slice(0, 360)
+      process.stderr.write(
+        `[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} aliases=${[...aliases].slice(0, 40).map(point).join(',')} differing=${differingStorage} masked=${masksChildArray} joined=${joined ? typeText(joined) : 'none'} evidence=${JSON.stringify(
+          evidence.slice(0, 30).map((value) => [point(value), value.getText().slice(0, 90)])
+        )} types=${JSON.stringify(elementTypes.slice(0, 30).map(typeText))}\n`
+      )
+    }
+    let storageAlternatives: ts.Type | null = null
+    let hasRecordArrayWriters = false
+    if (ledger && (differingStorage || masksChildArray)) {
+      const seed = [...aliases].flatMap((alias) => arraysByOwner.get(alias) ?? [])[0]
+      if (seed) {
+        const observed = new Set(evidence)
+        const proof = ledger.capture(() => {
+          const family = closedArrayStorageFamilyOf(checker, flow, seed)
+          if (trace)
+            process.stderr.write(
+              `[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} family=${family ? family.allocations.map(point).join(',') : 'open'} unseen-writes=${
+                family?.values
+                  .filter((value) => !observed.has(value))
+                  .map(point)
+                  .join(',') ?? 'unknown'
+              }\n`
+            )
+          if (
+            !family ||
+            !family.values.every((value) => observed.has(value)) ||
+            !family.allocations.every((allocation) => {
+              if (!ts.isArrayLiteralExpression(allocation)) return false
+              const origin = arrayNodeOwner.get(allocation)
+              return origin !== undefined && aliases.has(origin)
+            })
+          )
+            return null
+          const records =
+            masksChildArray && family.values.length > 1 && family.values.every(ts.isObjectLiteralExpression) ? family.values : null
+          if (trace)
+            process.stderr.write(
+              `[ARRAY-STORAGE-ALTERNATIVES] owner=${point(owner)} records=${records?.length ?? 'none'} family-kinds=${family.values.map((value) => ts.SyntaxKind[value.kind]).join(',')}\n`
+            )
+          return { records, alternatives: differingStorage ? indexedStorageUnionOf(checker, elementTypes) : null }
+        })
+        if (proof.value?.alternatives || proof.value?.records) {
+          storageAlternatives = proof.value.alternatives
+          if (proof.value.records) {
+            hasRecordArrayWriters = true
+            for (const alias of aliases) recordArrayWriters.set(alias, proof.value.records)
+          }
+          memberRequirements.push(...proof.requirements)
+        }
+      }
+    }
+    const element =
+      (elementTypes.length === 0 && provenNeverStored(aliases, true) ? checker.getUndefinedType() : null) ??
+      (hasIndexedLayout ? indexedStorageUnionOf(checker, elementTypes) : null) ??
+      storageAlternatives ??
+      (masksChildArray && !hasRecordArrayWriters ? null : joined) ??
+      disjointUnionTypeOf(checker, elementTypes)
     if (!element) {
       for (const alias of aliases) ownerArrayRefusal.set(alias, 'array:elements-disagree')
       censusRefusals.push(
@@ -1191,10 +2575,470 @@ export const censusCollectionBindings = (
       )
       continue
     }
+    restoredMemberRequirements.push(...memberRequirements)
     for (const alias of aliases) boundElement.set(alias, element)
   }
 
+  const inlineElements = new Map<ts.ArrayLiteralExpression, ts.Type>()
+  const inlineRequirements: IntrinsicProtocolRequirement[] = []
+  const arrayParameterElements = new Map<ts.ParameterDeclaration, ts.Type>()
+  const arrayParameterRequirements: IntrinsicProtocolRequirement[] = []
+  const traceRelayPublication = (parameter: ts.ParameterDeclaration, stage: string): void => {
+    if (tracedArrayOwner !== undefined && ts.isIdentifier(parameter.name) && parameter.name.text === tracedArrayOwner)
+      process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] relay-formal=${point(parameter)} ${stage}\n`)
+  }
+  const inlineStoredType = (value: ts.Expression): ts.Type | null => {
+    const type =
+      ts.isStringLiteralLike(value) && (value.flags & ts.NodeFlags.Synthesized) !== 0 ? checker.getStringType() : argumentType(value)
+    return type && !isUnusableEvidence(type) && (type.flags & ts.TypeFlags.Unknown) === 0 ? type : null
+  }
+  const inferredInlineStringType = (value: ts.Expression, report?: (stage: string) => void): ts.Type | null => {
+    const read = unwrapErasedExpression(value)
+    if (!ts.isIdentifier(read) || readsStatedDynamicValue(parameters.statedTypeAt, read)) return null
+    const formal = flow.targetOf(read)?.declaration
+    if (
+      !formal ||
+      !ts.isParameter(formal) ||
+      (formal.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      formal.type ||
+      ts.getJSDocType(formal) ||
+      ts.getJSDocParameterTags(formal).length
+    )
+      return null
+    const actuals = privateDirectArgumentsOf(checker, flow, formal, read)
+    if (!actuals?.length) {
+      report?.(`private direct arguments unavailable for ${read.text}`)
+      return null
+    }
+    // Use the completion receipt that admitted the reaching values, including
+    // stock String calls. An opaque writer or absence still prevents a
+    // String layout for the shared array.
+    if (sourceValueSessionOf(checker, flow).stringCompletionAt(read)) return checker.getStringType()
+    report?.(`normal String completion refused for ${read.text} across ${actuals.length} direct arguments`)
+    return null
+  }
+  reportPhase('Array component layouts')
+  if (ledger && unstatedFieldArrays.length > 0) {
+    const source = sourceValueSessionOf(checker, flow)
+    for (const literal of unstatedFieldArrays) {
+      const proof = ledger.capture(() => {
+        const family = closedArrayStorageFamilyOf(checker, flow, literal, 'single-allocation')
+        if (family?.allocations.length !== 1 || family.allocations[0] !== literal || !family.values.length) return null
+        arraySlotReporter(literal, 'inferred field storage')?.('begin')
+        const roots = timeSourceQuery(literal, 'inferred field storage', () => source.arrayStoredValueOriginsOf(literal))
+        if (!roots?.length) return null
+        const types: ts.Type[] = []
+        for (const value of roots) {
+          if (ts.isVoidExpression(value)) {
+            types.push(checker.getUndefinedType())
+            continue
+          }
+          if (!ts.isExpression(value)) return null
+          const type = inlineStoredType(value)
+          if (!type) return null
+          types.push(type)
+        }
+        return indexedStorageUnionOf(checker, types) ?? checkerUnionOf(checker, types)
+      })
+      if (proof.value === null) continue
+      inlineElements.set(literal, proof.value)
+      inlineRequirements.push(...proof.requirements)
+    }
+  }
+  reportPhase('Array field layouts')
+  if (ledger && unstatedInlineArrays.length > 0) {
+    for (const literal of unstatedInlineArrays) {
+      if (inlineElements.has(literal)) continue
+      const report = inlineArrayReporter(literal)
+      const denied = (reason: string, value?: ts.Expression): null => {
+        if (report) report(value?.parent ? `${reason} ${value.getText().slice(0, 100)}` : reason)
+        return null
+      }
+      // A native array carrier belongs to the entire alias family. Every
+      // allocation that can reach its formals must receive the same layout.
+      const proof = ledger.capture(() => {
+        let usedSourceElements = false
+        const storedType = (value: ts.Expression): ts.Type | null => {
+          const known = inlineStoredType(value)
+          if (known) return known
+          const source = inferredInlineStringType(value, report)
+          if (source) usedSourceElements = true
+          return source
+        }
+        // Each literal element is a mandatory witness in the full family.
+        // Reject an unusable witness before tracing the shared storage.
+        for (const element of literal.elements) {
+          if (!ts.isSpreadElement(element) && !ts.isOmittedExpression(element) && !storedType(element))
+            return denied('unresolved inline element', element)
+        }
+        const family = closedArrayStorageFamilyOf(
+          checker,
+          flow,
+          literal,
+          'all',
+          report &&
+            ((reason, site) => {
+              const file = site && (site.flags & ts.NodeFlags.Synthesized) === 0 ? site.getSourceFile() : undefined
+              const location =
+                file && site ? ` at ${file.fileName}:${file.getLineAndCharacterOfPosition(site.getStart(file)).line + 1}` : ''
+              report(`${reason}${location}`)
+            })
+        )
+        if (!family) return denied('storage family refused')
+        report?.(
+          `closed family allocations=${family.allocations.length} formals=${family.parameters.length} writers=${family.values.length}`
+        )
+        if (!family.values.length) return denied('complete family has no writers')
+        if (!family.onlyUnstatedParameterCells) return denied('family requires a stated formal or non-formal cell')
+        const allocations = family.allocations.filter(isUnstatedInlineArray)
+        const types: ts.Type[] = []
+        for (const value of family.values) {
+          const type = storedType(value)
+          if (!type) return denied('unresolved family element', value)
+          types.push(type)
+        }
+        const element = joinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)
+        if (!element) return denied('element carriers disagree')
+        let preservesIntrinsicStorage = true
+        for (const allocation of family.allocations) {
+          if (isUnstatedInlineArray(allocation)) continue
+          if (!family.intrinsicAllocations.has(allocation)) return denied('unmodelled allocation', allocation)
+          const type = checker.getTypeAtLocation(allocation)
+          const stored = checker.isArrayType(type) ? checker.getIndexTypeOfType(type, ts.IndexKind.Number) : undefined
+          if (!stored || !checker.isTypeAssignableTo(stored, element)) return denied('intrinsic result carrier does not fit')
+          if (stored !== element) {
+            report?.(`intrinsic element differs: ${checker.typeToString(stored)} versus ${checker.typeToString(element)}`)
+            preservesIntrinsicStorage = false
+          }
+          // Rebuild a fresh intrinsic result at its first consumer if the
+          // family's carrier differs from the operation's result carrier.
+          if (
+            stored !== element &&
+            (!ts.isCallExpression(allocation.parent) || !allocation.parent.arguments.some((argument) => argument === allocation))
+          )
+            return denied('different intrinsic carrier has no direct consumer')
+        }
+        if (usedSourceElements && !preservesIntrinsicStorage) return denied('source element requires identical intrinsic storage')
+        // A later census round can independently establish an element type
+        // that this round had to read from source. Keep publishing the
+        // formal layout when the same complete family and carriers fit.
+        return { element, allocations, formals: preservesIntrinsicStorage ? family.parameters : [] }
+      })
+      if (!proof.value) continue
+      report?.(`published ${checker.typeToString(proof.value.element)} for ${proof.value.formals.length} formals`)
+      for (const allocation of proof.value.allocations) inlineElements.set(allocation, proof.value.element)
+      inlineRequirements.push(...proof.requirements)
+      for (const parameter of proof.value.formals) {
+        arrayParameterElements.set(parameter, proof.value.element)
+        traceRelayPublication(parameter, 'inline-family-element')
+      }
+    }
+  }
+  ledger?.replace('collection-inline-array-elements', inlineRequirements)
+
   ledger?.replace('collection-never-stored-arrays', neverStoredRequirements)
+  ledger?.replace('collection-restored-member-arrays', restoredMemberRequirements)
+
+  const assignmentElements = new Map<ts.ArrayLiteralExpression, ts.Type>()
+  const arrayAllocationElement = (allocation: ts.ArrayLiteralExpression): ts.Type | null => {
+    const owner = arrayNodeOwner.get(allocation)
+    return (
+      initializedArrayElements.get(allocation) ??
+      assignmentElements.get(allocation) ??
+      (owner ? boundElement.get(owner) : inlineElements.get(allocation)) ??
+      null
+    )
+  }
+  const publishCallbackRelay = (
+    parameter: ts.ParameterDeclaration,
+    element: ts.Type,
+    absences: ReadonlySet<'null' | 'undefined'>,
+    writers: readonly ts.ObjectLiteralExpression[] | undefined
+  ): void => {
+    arrayParameterElements.set(parameter, element)
+    initializedArrayBindings.set(parameter, {
+      element,
+      absences: [...absences].map((absence) => (absence === 'null' ? checker.getNullType() : checker.getUndefinedType()))
+    })
+    if (writers) recordArrayWriters.set(parameter, writers)
+  }
+  if (ledger) {
+    const candidates = new Set(inlineEmptyAssignmentArrays)
+    const statesParameterType = (parameter: ts.ParameterDeclaration): boolean =>
+      !!parameter.type || !!ts.getJSDocType(parameter) || ts.getJSDocParameterTags(parameter).length > 0
+    for (const literal of candidates) {
+      if (assignmentElements.has(literal)) continue
+      const store = literal.parent
+      const report = ts.isBinaryExpression(store) ? assignedArrayReporter(literal, store.left) : undefined
+      const proof = ledger.capture(() => {
+        // The call consumes the same allocation that the assignment stored.
+        // Size the fresh array and all participating formals from one closed
+        // write set, before any of them picks an incompatible element ABI.
+        const family = closedArrayStorageFamilyOf(checker, flow, literal, 'all', report)
+        if (!family) {
+          report?.('storage family open')
+          return null
+        }
+        report?.(
+          `storage family parameters=${family.parameters.length} allocations=${family.allocations.length} writers=${family.values.length}`
+        )
+        if (!family.onlyParameterCells || !family.parameters.length) {
+          report?.('storage family requires a non-parameter cell or has no formal')
+          return null
+        }
+        if (family.allocations.some((allocation) => !ts.isArrayLiteralExpression(allocation) || !candidates.has(allocation))) {
+          report?.('storage family has an allocation outside the nominated assignments')
+          return null
+        }
+        const types: ts.Type[] = []
+        for (const value of family.values) {
+          const type = inlineStoredType(value)
+          if (!type) {
+            if (report) {
+              const file = (value.flags & ts.NodeFlags.Synthesized) === 0 ? value.getSourceFile() : undefined
+              const line = file?.getLineAndCharacterOfPosition(value.getStart(file)).line
+              report(
+                file && line !== undefined
+                  ? `unresolved writer ${file.fileName}:${line + 1} ${value.getText(file).replace(/\s+/g, ' ').slice(0, 100)}`
+                  : `unresolved writer ${ts.SyntaxKind[value.kind]}`
+              )
+            }
+            return null
+          }
+          types.push(type)
+        }
+        let statedElement: ts.Type | undefined
+        // A stated formal supplies the shared carrier only if every other
+        // stated formal agrees and every observed write fits that element.
+        for (const parameter of family.parameters.filter(statesParameterType)) {
+          const present = checker.getNonNullableType(checker.getTypeAtLocation(parameter))
+          const item = checker.isArrayType(present) ? checker.getIndexTypeOfType(present, ts.IndexKind.Number) : undefined
+          if (
+            !item ||
+            isUnusableEvidence(item) ||
+            (item.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeVariable | ts.TypeFlags.Conditional)) !== 0 ||
+            (statedElement && statedElement !== item)
+          ) {
+            report?.('stated formal element is open or disagrees')
+            return null
+          }
+          statedElement = item
+        }
+        if (statedElement && !types.every((type) => checker.isTypeAssignableTo(type, statedElement))) {
+          report?.('writer is incompatible with the stated formal element')
+          return null
+        }
+        const element =
+          statedElement ??
+          (types.length ? (joinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)) : checker.getUndefinedType())
+        report?.(element ? `selected element ${checker.typeToString(element)}` : 'writer element types do not join')
+        return element && { family, element }
+      })
+      if (!proof.value) {
+        report?.('no element published')
+        continue
+      }
+      report?.(`publishing assignment element with ${proof.requirements.length} requirements`)
+      const { family, element } = proof.value
+      for (const allocation of family.allocations) if (ts.isArrayLiteralExpression(allocation)) assignmentElements.set(allocation, element)
+      for (const parameter of family.parameters) {
+        if (statesParameterType(parameter)) continue
+        arrayParameterElements.set(parameter, element)
+        traceRelayPublication(parameter, 'inline-assignment-family-element')
+      }
+      arrayParameterRequirements.push(...proof.requirements)
+    }
+  }
+  for (const parameter of arrayRoots.keys()) {
+    const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const traceRelay = watch && ts.isParameter(parameter) && ts.isIdentifier(parameter.name) && parameter.name.text === watch
+    if (ts.isParameter(parameter) && arrayParameterElements.has(parameter)) {
+      if (traceRelay) traceRelayPublication(parameter, `prepublished initialized=${initializedArrayBindings.has(parameter)}`)
+      continue
+    }
+    if (
+      !ledger ||
+      !ts.isParameter(parameter) ||
+      !ts.isIdentifier(parameter.name) ||
+      parameter.type ||
+      parameter.dotDotDotToken ||
+      parameter.initializer ||
+      ts.getJSDocType(parameter) ||
+      ts.getJSDocParameterTags(parameter).length > 0
+    )
+      continue
+    // Share the carrier of an open family only after proving that every
+    // array reaching the formal is allocated in that same family. Only
+    // inspect open families when a settled nullable formal still describes
+    // that allocation as an empty array.
+    const openElement = ownerArrayRefusal.get(parameter) === 'array:element-unresolved'
+    const current = parameters.typeAt(parameter) ?? checker.getTypeAtLocation(parameter)
+    const present = checker.getNonNullableType(current)
+    if (openElement) {
+      if (!current.isUnion() || !current.types.some((arm) => (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0)) continue
+      const item = checker.isArrayType(present) ? checker.getIndexTypeOfType(present, ts.IndexKind.Number) : undefined
+      if (!item || (item.flags & (ts.TypeFlags.Never | ts.TypeFlags.Undefined)) === 0) continue
+    }
+    const element = boundElement.get(parameter) ?? (openElement ? checker.getAnyType() : null)
+    if (!element) {
+      if (traceRelay) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] relay-formal=${point(parameter)} no-element\n`)
+      continue
+    }
+    const root = rootOf(parameter)
+    const name = parameter.name
+    const traceFormal = name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const proof = ledger.capture(() => {
+      // The forward alias graph nominates potentially shared placements.
+      // An inferred formal can get its only array through another formal or
+      // a closed callback. A literal in the nominated family justifies
+      // opening the proof; the family must still close every actual below.
+      const currentArms = present.isUnion() ? present.types : [present]
+      if (!currentArms.some((arm) => checker.isArrayType(arm))) {
+        const owners = arrayComponents.get(root)
+        if (!owners || ![...owners].some((owner) => arraysByOwner.get(owner)?.length)) return null
+      }
+      const family = closedArrayStorageFamilyOf(checker, flow, name)
+      if (traceFormal) {
+        const foreign = family?.allocations.filter((allocation) => {
+          if (!ts.isArrayLiteralExpression(allocation)) return true
+          const owner = arrayNodeOwner.get(allocation)
+          return owner === undefined || rootOf(owner) !== root
+        })
+        const incompatible = family?.values.filter((value) => {
+          const type = argumentType(value)
+          return type === null ? !openElement : !checker.isTypeAssignableTo(type, element)
+        })
+        process.stderr.write(
+          `[ARRAY-STORAGE-ALTERNATIVES] formal=${point(parameter)} allocations=${family?.allocations.map(point).join(',') ?? 'open'} foreign=${foreign?.map(point).join(',') ?? ''} incompatible=${incompatible?.map(point).join(',') ?? ''}\n`
+        )
+      }
+      if (!family?.allocations.length) return null
+      const closed =
+        family.allocations.every((allocation) => {
+          if (!ts.isArrayLiteralExpression(allocation)) return false
+          const owner = arrayNodeOwner.get(allocation)
+          return owner !== undefined && rootOf(owner) === root
+        }) &&
+        family.values.every((value) => {
+          const type = argumentType(value)
+          return (
+            (type === null ? openElement : checker.isTypeAssignableTo(type, element)) ||
+            confirmedArrayWriterTypes(family, value)?.every((arm) => checker.isTypeAssignableTo(arm, element)) === true
+          )
+        })
+      return closed ? family : null
+    })
+    if (traceRelay)
+      process.stderr.write(
+        `[ARRAY-STORAGE-ALTERNATIVES] relay-formal=${point(parameter)} checked=${proof.value !== null} open=${openElement}\n`
+      )
+    if (!proof.value) continue
+    arrayParameterElements.set(parameter, element)
+    arrayParameterRequirements.push(...proof.requirements)
+    if (openElement) continue
+    for (const [relay, absences] of proof.value.unchangedCallbackRelays) {
+      const known = arrayParameterElements.get(relay)
+      if (initializedArrayBindings.has(relay) || (known && known !== element && !isUnusableEvidence(known))) continue
+      publishCallbackRelay(relay, element, absences, recordArrayWriters.get(parameter))
+      traceRelayPublication(relay, 'shared-component-relay')
+    }
+  }
+  if (ledger) {
+    for (const parameter of arrayRoots.keys()) {
+      if (!ts.isParameter(parameter) || !ts.isIdentifier(parameter.name) || initializedArrayBindings.has(parameter)) continue
+      const name = parameter.name
+      const owner = parameter.parent
+      if (!ts.isFunctionDeclaration(owner) || !owner.body) continue
+      // The forward component only nominates a relay. Check the actual
+      // callback frame before asking for the full storage family.
+      const reference = flow.referencesToDeclaration(parameter).find((use) => {
+        const position = outermostErasureOf(use)
+        const call = position.parent
+        return (
+          ts.isCallExpression(call) &&
+          ts.isExpression(position) &&
+          call.arguments.includes(position) &&
+          ts.isIdentifier(call.expression) &&
+          owner.parameters.some((formal) => formal === flow.targetOf(call.expression)?.declaration)
+        )
+      })
+      if (!reference) continue
+      const proof = ledger.capture(() => {
+        const position = outermostErasureOf(reference)
+        const call = position.parent
+        if (
+          !ts.isCallExpression(call) ||
+          !ts.isExpression(position) ||
+          !pairedCallbackArgumentTargetsOf(checker, flow, call, position)?.length
+        )
+          return null
+        const family = closedArrayStorageFamilyOf(checker, flow, name)
+        const absences = family?.unchangedCallbackRelays.get(parameter)
+        if (!family || !absences || !family.allocations.length) return null
+        let element: ts.Type | undefined
+        let writers: readonly ts.ObjectLiteralExpression[] | undefined
+        for (const allocation of family.allocations) {
+          if (!ts.isArrayLiteralExpression(allocation)) return null
+          const allocationOwner = arrayNodeOwner.get(allocation)
+          const selected = arrayAllocationElement(allocation)
+          if (!selected || isUnusableEvidence(selected) || (selected.flags & ts.TypeFlags.Unknown) !== 0) return null
+          const projected = allocationOwner ? recordArrayWriters.get(allocationOwner) : undefined
+          if (
+            element &&
+            (selected !== element ||
+              (projected?.length ?? 0) !== (writers?.length ?? 0) ||
+              projected?.some((writer, index) => writer !== writers?.[index]))
+          )
+            return null
+          element = selected
+          writers = projected
+        }
+        if (!element) return null
+        const carrier = element
+        const known = arrayParameterElements.get(parameter)
+        if (known && known !== carrier && !isUnusableEvidence(known)) return null
+        if (
+          !family.values.every((value) => {
+            const type = argumentType(value)
+            return (
+              (!!type &&
+                !isUnusableEvidence(type) &&
+                (type.flags & ts.TypeFlags.Unknown) === 0 &&
+                checker.isTypeAssignableTo(type, carrier)) ||
+              confirmedArrayWriterTypes(family, value)?.every((arm) => checker.isTypeAssignableTo(arm, carrier)) === true
+            )
+          })
+        )
+          return null
+        return { element: carrier, writers, absences }
+      })
+      if (!proof.value) continue
+      const { element, writers, absences } = proof.value
+      publishCallbackRelay(parameter, element, absences, writers)
+      traceRelayPublication(parameter, 'settled-allocation-relay')
+      arrayParameterRequirements.push(...proof.requirements)
+    }
+  }
+  ledger?.replace('collection-array-parameters', arrayParameterRequirements)
+
+  reportPhase('inline Array layouts and formal relays')
+  const arrayReadTypes = new Map<ts.ElementAccessExpression, ts.Type>()
+  const arrayReadRequirements: IntrinsicProtocolRequirement[] = []
+  if (ledger) {
+    for (const [literal, owner] of arrayNodeOwner) {
+      const element = boundElement.get(owner)
+      if (!element || (literal.flags & ts.NodeFlags.JavaScriptFile) === 0) continue
+      const positions = stridedArrayOf(flow, literal)
+      for (const read of positions?.reads ?? []) {
+        if (readsStatedDynamicValue(parameters.statedTypeAt, read)) continue
+        const proof = ledger.capture(() => computedSourceReadTypeOf(checker, flow, read, element))
+        if (!proof.value) continue
+        arrayReadTypes.set(read, proof.value)
+        arrayReadRequirements.push(...proof.requirements)
+      }
+    }
+    ledger.replace('collection-array-index-reads', arrayReadRequirements)
+  }
 
   for (const [node, owner] of arrayNodeOwner) {
     const reason = ownerArrayRefusal.get(owner)
@@ -1273,14 +3117,27 @@ export const censusCollectionBindings = (
     if (key === null && value === null && valueEvidence.length === 0) return null
     return { key, value, valueEvidence }
   }
+  const nativeSidecarArgumentsFor = (owner: ts.PropertyAccessExpression | undefined): CollectionTypeArguments | null => {
+    const key = owner && nativeSidecarSetElements.get(owner)
+    return key ? { key, value: null, valueEvidence: [] } : null
+  }
 
   return {
     typeArgumentsAt: (node) => {
+      const sidecar = nativeSidecarArgumentsFor(nativeSidecarAllocationOwners.get(node))
+      if (sidecar) return sidecar
       const owner = nodeOwner.get(node)
       if (!owner) return null
       return boundArgumentsFor(owner)
     },
-    boundCount: boundKey.size,
+    stockSetCallbackKeyAt: (node) => {
+      const owner = nodeOwner.get(node)
+      return owner ? (boundKey.get(owner) ?? null) : null
+    },
+    ...(deferNativeSidecarSets && { completeNativeSidecarSets }),
+    get boundCount() {
+      return boundKey.size + nativeSidecarSetElements.size
+    },
     refusals: censusRefusals,
     refusalOf: (node) => {
       const direct = nodeRefusal.get(node)
@@ -1288,11 +3145,9 @@ export const censusCollectionBindings = (
       const owner = nodeOwner.get(node)
       return owner ? (ownerRefusal.get(owner) ?? null) : null
     },
-    arrayElementAt: (node) => {
-      const owner = arrayNodeOwner.get(node)
-      if (!owner) return null
-      return boundElement.get(owner) ?? null
-    },
+    arrayElementAt: arrayAllocationElement,
+    initializedArrayStorageForBinding: (declaration) => initializedArrayBindings.get(declaration) ?? null,
+    arrayReadTypeAt: (node) => arrayReadTypes.get(node) ?? null,
     arrayRefusalOf: (node) => arrayNodeRefusal.get(node) ?? null,
     arrayHoldsUnjoinedWrites: (node) => {
       const reason = arrayNodeRefusal.get(node)
@@ -1300,18 +3155,48 @@ export const censusCollectionBindings = (
     },
     arrayElementForRead: (expression) => {
       const owner = ownerDeclOfExpr(expression)
-      return owner ? (boundElement.get(owner) ?? null) : null
+      return owner ? (initializedArrayBindings.get(owner)?.element ?? boundElement.get(owner) ?? null) : null
     },
-    arrayElementForOwner: (declaration) => boundElement.get(declaration) ?? null,
+    arrayElementForOwner: (declaration) => initializedArrayBindings.get(declaration)?.element ?? boundElement.get(declaration) ?? null,
+    arrayParameterElementAt: (node) => {
+      const owner = ts.isParameter(node) ? node : ownerDeclOfExpr(node)
+      return owner && ts.isParameter(owner) ? (arrayParameterElements.get(owner) ?? null) : null
+    },
+    recordArrayWritersAt: (node) => {
+      if (recordArrayWriters.size === 0) return null
+      const owner = ts.isArrayLiteralExpression(node)
+        ? arrayNodeOwner.get(node)
+        : ts.isVariableDeclaration(node) || ts.isParameter(node)
+          ? node
+          : ts.isIdentifier(node)
+            ? ownerDeclOfExpr(node)
+            : null
+      if (!owner) return null
+      if (ts.isParameter(owner) && !arrayParameterElements.has(owner)) {
+        if (recordArrayWriters.has(owner) && ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING)
+          process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] formal=${owner.name.text} has-writers=true has-element=false\n`)
+        return null
+      }
+      return recordArrayWriters.get(owner) ?? null
+    },
     arrayRefusalForOwner: (declaration) => ownerArrayRefusal.get(declaration) ?? null,
     arrayRefusalForRead: (expression) => {
       const owner = ownerDeclOfExpr(expression)
       return owner ? (ownerArrayRefusal.get(owner) ?? null) : null
     },
     typeArgumentsForOwner: (declaration) => {
+      if (ts.isPropertyAccessExpression(declaration)) {
+        const sidecar = nativeSidecarArgumentsFor(declaration)
+        if (sidecar) return sidecar
+      }
       return boundArgumentsFor(declaration) ?? parameterArguments.get(declaration) ?? null
     },
+    nativeSidecarSetOwnerOf: (access) => nativeSidecarCollectionOwners.get(access) ?? null,
     typeArgumentsForRead: (expression) => {
+      if (ts.isPropertyAccessExpression(expression)) {
+        const sidecar = nativeSidecarArgumentsFor(nativeSidecarCollectionOwners.get(expression))
+        if (sidecar) return sidecar
+      }
       const owner = ownerDeclOfExpr(expression)
       if (!owner) return null
       return boundArgumentsFor(owner) ?? parameterArguments.get(owner) ?? null

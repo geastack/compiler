@@ -65,3 +65,25 @@ export const finallyBlocksOf = (body: IrBody, graph: ControlFlowGraph): Readonly
   }
   return blocks
 }
+
+/** Blocks whose exception or cleanup placement must survive normal-path pruning. */
+export const exceptionRegionBlocksOf = (body: IrBody, graph: ControlFlowGraph): ReadonlySet<IrBlockId> => {
+  const blocks = new Set<IrBlockId>()
+  for (const region of body.tryRegions) {
+    const entries = [region.tryEntry, region.catchEntry, region.finallyEntry]
+    const stop = new Set(
+      [...entries, region.finallyExit, region.join, ...(region.externalTransferTargets ?? [])].filter(
+        (block): block is IrBlockId => block !== null
+      )
+    )
+    for (const entry of entries) {
+      if (entry === null) continue
+      stop.delete(entry)
+      for (const block of reachableWithin(graph, entry, stop)) blocks.add(block)
+      stop.add(entry)
+    }
+    if (region.finallyExit !== null) blocks.add(region.finallyExit)
+    if (region.join !== null) blocks.add(region.join)
+  }
+  return blocks
+}

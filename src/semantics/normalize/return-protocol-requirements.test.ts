@@ -14,6 +14,7 @@ import {
 import { createIdentityTable } from './identities.js'
 import { censusGlobalHostMutations } from './global-host-mutations.js'
 import { censusUnresolvableNames } from './unresolvable-names.js'
+import { compile } from '../../compiler.js'
 
 const makeProgram = (extra = '', body = 'return context[value]') => {
   const fileName = '/return-protocol-requirements.ts'
@@ -39,6 +40,58 @@ test('accepted return inference retains numeric absence requirements for later r
   const returns = censusReturnBindings(checker, [file], wholeProgram, emptyParameterBindingCensus, undefined, flow)
   assert.equal(returns.boundCount, 1)
   assert.ok(ledger.requirements().some((requirement) => requirement.intrinsic === 'Object' && requirement.prototypeKeys?.numeric === true))
+})
+
+test('a function returning an updated module cell retains both original native records', () => {
+  const entry = resolve('test/fixtures/binding-composition.js')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    javaScriptSources: true,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `// @ts-nocheck
+      export {};
+      let head = null;
+      function mount() { head = { initial: 1, next: null, value: 0 }; }
+      function update(reuse) {
+        if (!reuse) {
+          const clone = { count: 2, next: null, value: 1 };
+          head = head.next = clone;
+        }
+        return head;
+      }
+      function consume(record) {
+        record.value = 2;
+        return [record.value];
+      }
+      mount();
+      const current = update(Math.random() > 0.5);
+      console.log(consume(current)[0]);
+    `
+      ]
+    ])
+  })
+  assert.ok(result.certificate, JSON.stringify({ refusals: result.refusals, blockers: result.loweringBlockers }))
+  const combined = [...result.graph.operations.values()].some((operation) => {
+    if (operation.family !== 'invocation' || !operation.selectedSignature) return false
+    const shape = result.graph.structuralTypes.get(operation.selectedSignature.returnType)?.shape
+    if (shape?.kind !== 'union') return false
+    const names = new Set(
+      shape.members.flatMap((id) => {
+        const member = result.graph.structuralTypes.get(id)?.shape
+        return member?.kind === 'object' ? member.members.flatMap(({ key }) => (key.kind === 'string' ? [key.value] : [])) : []
+      })
+    )
+    return names.has('initial') && names.has('count')
+  })
+  assert.ok(combined)
+  const fields = [...result.graph.operations.values()].flatMap((operation) =>
+    operation.family === 'property' && operation.nativeOwnSlot?.key === 'value' ? [operation.nativeOwnSlot] : []
+  )
+  assert.ok(fields.some((slot) => slot.sealedOrdinaryRead))
+  assert.ok(fields.some((slot) => slot.sealedOrdinaryWrite))
 })
 
 test('return census scope replacement drops requirements from a withdrawn declaration', () => {

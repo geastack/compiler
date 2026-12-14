@@ -2,6 +2,8 @@ import type { Representation } from './model.js'
 import { canonicalIndexLiteral } from './array-index.js'
 
 /** Native prototype templates state their member domain before call certification. */
+export const dynamicObjectPrototypeBooleanResults: ReadonlySet<string> = new Set(['hasOwnProperty'])
+
 export const arrayBulkAppendMethodName = 'push'
 export const arrayPrototypeMethods: ReadonlySet<string> = new Set([
   arrayBulkAppendMethodName,
@@ -83,6 +85,28 @@ export const stringPrototypeMethods: ReadonlySet<string> = new Set([
   'at',
   'codePointAt',
   ...stringMethodShapes.keys()
+])
+
+/** Native String methods whose normal result is always a String. */
+export const stringPrototypeStringResults: ReadonlySet<string> = new Set([
+  'charAt',
+  'concat',
+  'normalize',
+  'padEnd',
+  'padStart',
+  'repeat',
+  'replace',
+  'replaceAll',
+  'slice',
+  'substr',
+  'substring',
+  'toLowerCase',
+  'toString',
+  'toUpperCase',
+  'trim',
+  'trimStart',
+  'trimEnd',
+  'valueOf'
 ])
 
 /** Intrinsic String prototype member names, including unimplemented Unicode/locale and Annex B members. */
@@ -187,7 +211,7 @@ export const dataViewPrototypeMethods: ReadonlySet<string> = new Set([
   )
 ])
 
-const strongMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete', 'clear', 'entries', 'keys', 'values'])
+const strongMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete', 'clear', 'entries', 'keys', 'values', 'forEach'])
 const strongSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete', 'clear', 'forEach'])
 const weakMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete'])
 const weakSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete'])
@@ -196,6 +220,15 @@ export type KeyedCollectionFamilyTag = 'map' | 'set' | 'weak-map' | 'weak-set'
 
 export const keyedCollectionPrototypeMethods = (family: KeyedCollectionFamilyTag): ReadonlySet<string> =>
   family === 'map' ? strongMapMethods : family === 'set' ? strongSetMethods : family === 'weak-map' ? weakMapMethods : weakSetMethods
+
+/** The first three callback arguments supplied by the strong collection. */
+export const keyedCollectionForEachArguments = (
+  carrier: Extract<Representation, { kind: 'keyed-collection' }>
+): readonly [Representation, Representation, Representation] | null => {
+  if (carrier.family === 'map' && carrier.value !== null) return [carrier.value, carrier.key, carrier]
+  if (carrier.family === 'set') return [carrier.key, carrier.key, carrier]
+  return null
+}
 
 /** All intrinsic collection members, including members not rendered as calls. */
 export const keyedCollectionIntrinsicMembers: Readonly<Record<KeyedCollectionFamilyTag, ReadonlySet<string>>> = {

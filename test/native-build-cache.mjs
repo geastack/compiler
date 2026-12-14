@@ -27,6 +27,14 @@ const contender = spawnSync(
 assert.equal(contender.status, 3)
 assert.match(contender.stderr, /Native output is locked/)
 release()
+if (process.platform === 'linux' && existsSync('/proc/sys/kernel/random/boot_id')) {
+  // Simulate PID reuse after WSL restarted. No process from that boot can
+  // still be writing this output, even though the recorded PID is live.
+  const lock = join(out, '.native-build.lock')
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, bootId: 'earlier-boot' }), { flag: 'wx' })
+  const recovered = await lockNativeOutput(out, { timeoutMs: 0 })
+  recovered()
+}
 await lockNativeOutput(out)
 console.log('PASS output lock rejects overlapping work and can be reacquired after release')
 const header = join(out, 'native-cache-test-runtime.h')

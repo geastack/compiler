@@ -2,13 +2,14 @@ import { usesRealmStorage } from '../realm-storage.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import type { StructuralTypeId } from '../../../identity/ids.js'
 import { isOpenDocument, representationKey } from '../../../representation/model.js'
-import { hostMemberTemplateOf, isArrayConstantOf } from '../../../representation/host-templates.js'
+import { hostMemberTemplateOf, hostReceiverProtocolOf, isArrayConstantOf } from '../../../representation/host-templates.js'
 import { isMapEntryPairCarrier } from '../../../representation/collections.js'
 import type { CallOperation, IrOperand } from '../../../ir/model.js'
 import {
   createCppEmitBlockedError,
   internSymbolKey,
   isFloatStorageValue,
+  nameOfValue,
   operandText,
   paddedArguments,
   type EmitContext
@@ -17,7 +18,7 @@ import { consoleArgumentsText, toStringRefusal, toStringText, toStringTextOver }
 import { classToNumberText, classToPrimitiveTextOf, toNumberRefusal, toNumberText } from '../emit-tonumber.js'
 import { booleanTestText } from '../emit-presence.js'
 import { hostArgumentText, hostMemberReceiverText } from './emit-host-arity.js'
-import { fillHostTemplate, hostMemberOf } from './host-members.js'
+import { checkedHostMethodArgumentCarrier, fillHostTemplate, fixedHostMethodAcceptsArity, hostMemberOf } from './host-members.js'
 import { isCompleteTemplateObjectCarrier } from '../../../representation/template-object.js'
 import {
   cppArrayExtensionStructName,
@@ -37,7 +38,7 @@ import { isStringObjectCarrier } from '../prototype/emit-prototype-regexp.js'
 import { cppStringObjectNativeType } from '../regexp-types.js'
 import { errorConstructorNames, isNativeError } from '../error-types.js'
 import { objectMemberText } from './emit-host-object.js'
-import { armAt, armIs, toStringLayoutsOf, unionPropertyLeaves } from '../emit-union-properties.js'
+import { armAt, armIs, dispatchedLeafExpression, toStringLayoutsOf, unionPropertyLeaves } from '../emit-union-properties.js'
 import { memberAccessOperator } from '../emit-carrier-members.js'
 import { recordFieldsOfShape } from '../records.js'
 import { typedArrayElementSpelling, typedArrayTargetSpelling } from '../emit-buffers.js'
@@ -836,8 +837,101 @@ const promiseRaceText = (ctx: EmitContext, operation: CallOperation): string => 
   )
 }
 
+const promiseAllSettledText = (ctx: EmitContext, operation: CallOperation): string => {
+  const site = 'host/emit-host-invoke.ts:promiseAllSettledText'
+  const refusal = (detail: string): never => {
+    throw createCppEmitBlockedError('host-member-call:PromiseConstructor.allSettled', detail)
+  }
+  const argument = operation.arguments[0]
+  const input = argument?.representation
+  const result = operation.result?.representation
+  if (!argument || (input?.kind !== 'array-object' && input?.kind !== 'record') || result?.kind !== 'promise')
+    return refusal('Promise.allSettled requires a native array or fixed tuple input and a promise result')
+  const resultValue = result.value
+  const callback = (outcome: Representation, status: 'fulfilled' | 'rejected', payload: Representation): string => {
+    if (outcome.kind !== 'tagged-union' || outcome.arms.length !== 2)
+      return refusal('Promise.allSettled requires distinct fulfilled and rejected result record arms')
+    const key = status === 'fulfilled' ? 'value' : 'reason'
+    const index = outcome.arms.findIndex(
+      ({ value }) => value.kind === 'record' && value.fields.some((field) => field.key === key && field.required)
+    )
+    const record = outcome.arms[index]?.value
+    if (record?.kind !== 'record' || record.fields.length !== 2) return refusal(`the ${status} arm must be a settled result record`)
+    const statusField = record.fields.find((field) => field.key === 'status' && field.required)
+    const payloadField = record.fields.find((field) => field.key === key && field.required)
+    if (statusField?.value.kind !== 'string' || !payloadField)
+      return refusal(`the ${status} arm has no required string status and ${key} fields`)
+    const stored = alignedValueText(ctx, site, payload, payloadField.value, 'gea_payload')
+    if (stored === null) return refusal(`the ${status} payload cannot be stored in its result field`)
+    const name = cppRecordStructName(record.shapeId)
+    const shared = record.ownership === 'shared-refcount'
+    const access = shared ? '->' : '.'
+    const declared = shared ? `auto gea_outcome = gea::makeRef<${name}>();` : `${name} gea_outcome{};`
+    return (
+      `[](const ${cppTypeOf(payload)}& gea_payload) { ${declared} ` +
+      `gea_outcome${access}${cppRecordFieldName('status')} = ${cppConstantLiteral(status, 'string', statusField.value)}; ` +
+      `gea_outcome${access}${cppRecordFieldName(key)} = ${stored}; ` +
+      `return ${cppTypeOf(outcome)}::ofArm<${index}>(std::move(gea_outcome)); }`
+    )
+  }
+  const reactions = (element: Representation, outcome: Representation): { resolver: string; fulfilled: string; rejected: string } => {
+    const awaited = awaitedRepresentation(element)
+    if (!awaited || (awaited.kind === 'void' && awaited.bottom)) return refusal('the input elements have no single settled carrier')
+    const settled: Representation = awaited.kind === 'void' ? { kind: 'undefined' } : awaited
+    return {
+      resolver: promiseAllResolverText(ctx, site, element),
+      fulfilled: callback(outcome, 'fulfilled', settled),
+      rejected: callback(outcome, 'rejected', { kind: 'dynamic', reason: 'declared-any-never-narrowed' })
+    }
+  }
+  if (input.kind === 'record') {
+    if (resultValue.kind !== 'record' || input.fields.length !== resultValue.fields.length)
+      return refusal('the fixed allSettled tuple must preserve its positional result layout')
+    const shared = resultValue.ownership === 'shared-refcount'
+    const name = cppRecordStructName(resultValue.shapeId)
+    const initial = shared ? `gea::makeRef<${name}>()` : `${name}{}`
+    const read = input.ownership === 'shared-refcount' ? '->' : '.'
+    const write = shared ? '->' : '.'
+    const entries = input.fields.map((field, index) => {
+      const target = resultValue.fields[index]!
+      if (field.key !== String(index) || target.key !== field.key || !field.required || !target.required)
+        return refusal('Promise.allSettled tuple fields must be required positional entries')
+      const { resolver, fulfilled, rejected } = reactions(field.value, target.value)
+      const member = cppRecordFieldName(field.key)
+      const settle = `[](auto& gea_tuple, auto gea_outcome) { gea_tuple${write}${member} = std::move(gea_outcome); }`
+      return `gea_attach((${resolver})(gea_input${read}${member}), ${fulfilled}, ${rejected}, ${settle});`
+    })
+    return (
+      `gea::host::PromiseConstructor::allSettledTuple(${initial}, ` +
+      `[&](auto gea_attach) { const auto& gea_input = ${operandText(ctx, argument)}; ${entries.join(' ')} })`
+    )
+  }
+  const outcome =
+    resultValue.kind === 'array-object' ? resultValue.element : resultValue.kind === 'record' ? resultValue.fields[0]?.value : undefined
+  if (!outcome) return refusal('the result has no typed settlement outcome')
+  const { resolver, fulfilled, rejected } = reactions(input.element, outcome)
+  const outcomeType = cppTypeOf(outcome)
+  let finish = '[](auto gea_outcomes) { return gea_outcomes; }'
+  if (resultValue.kind === 'record') {
+    // The positional carrier is valid only where each index stores this
+    // exact outcome type. Finish in the last element's reaction job.
+    const name = cppRecordStructName(resultValue.shapeId)
+    const shared = resultValue.ownership === 'shared-refcount'
+    const access = shared ? '->' : '.'
+    const declared = shared ? `auto gea_tuple = gea::makeRef<${name}>();` : `${name} gea_tuple{};`
+    const stores = resultValue.fields.map((field, index) => {
+      if (field.key !== String(index) || !field.required || representationKey(field.value) !== representationKey(outcome))
+        return refusal('Promise.allSettled cannot share one outcome carrier across all positional results')
+      return `gea_tuple${access}${cppRecordFieldName(field.key)} = gea_outcomes->readElementAt(${index});`
+    })
+    finish = `[](const auto& gea_outcomes) { ${declared} ${stores.join(' ')} return gea_tuple; }`
+  }
+  return `gea::host::PromiseConstructor::allSettled<${outcomeType}>(${operandText(ctx, argument)}, ${resolver}, ${fulfilled}, ${rejected}, ${finish})`
+}
+
 const promiseConstructorText = (ctx: EmitContext, member: string, operation: CallOperation): string => {
   if (member === 'all') return promiseAllText(ctx, operation)
+  if (member === 'allSettled') return promiseAllSettledText(ctx, operation)
   if (member === 'race') return promiseRaceText(ctx, operation)
   if (member === 'reject') {
     const result = operation.result?.representation
@@ -1772,6 +1866,44 @@ const passThroughArgumentText = (ctx: EmitContext, operation: CallOperation, arg
 }
 
 export const hostCallText = (ctx: EmitContext, operation: CallOperation): string | null => {
+  const read = ctx.hostMemberReads.get(operation.callee.value)
+  if (read?.presenceValue === undefined) return renderHostCall(ctx, operation)
+  const bound: EmitContext = {
+    ...ctx,
+    valueNames: new Map(ctx.valueNames),
+    deferredTexts: new Map(ctx.deferredTexts),
+    pendingPacks: new Map(ctx.pendingPacks)
+  }
+  const evaluated = operation.arguments.map((argument, ordinal) => {
+    const name = `gea_conditional_method_arg${ordinal}`
+    bound.valueNames.set(argument.value, name)
+    bound.deferredTexts.delete(argument.value)
+    bound.pendingPacks.delete(argument.value)
+    return `const auto ${name} = ${operandText(ctx, argument)}; (void)${name}; `
+  })
+  const member = hostMemberOf(ctx.hosts.members, read.protocol, read.member)
+  const strings = new Map<number, string>()
+  const converted = operation.arguments.flatMap((argument, ordinal) => {
+    if (member?.kind !== 'method' || typeof member.arity !== 'number' || !member.stringArguments?.includes(ordinal)) return []
+    const text = toStringText(operandText(bound, argument), argument.representation, ctx.classes, ctx.deriver)
+    if (text === null)
+      throw createCppEmitBlockedError(
+        `host-member-call:${read.protocol}.${read.member}`,
+        `argument ${ordinal + 1} cannot be stringified: ${toStringRefusal(argument.representation, ctx.classes, ctx.deriver)}`
+      )
+    const name = `gea_conditional_method_string${ordinal}`
+    strings.set(ordinal, name)
+    return [`const auto ${name} = ${text}; `]
+  })
+  const call = renderHostCall(bound, operation, strings)
+  if (call === null) throw new Error('an installed host method presence read has no direct invocation')
+  return (
+    `([&]() { ${evaluated.join('')}if (!${nameOfValue(ctx, read.presenceValue)}) ` +
+    `gea::host::throwRuntimeError("TypeError", "Value is not callable"); ${converted.join('')}return ${call}; })()`
+  )
+}
+
+const renderHostCall = (ctx: EmitContext, operation: CallOperation, strings?: ReadonlyMap<number, string>): string | null => {
   const numericRest = operation.numericRestHostCall
   if (numericRest !== undefined) {
     const host = hostMemberOf(ctx.hosts.members, numericRest.protocol, numericRest.member)
@@ -1841,6 +1973,63 @@ export const hostCallText = (ctx: EmitContext, operation: CallOperation): string
   // host's template with it (`hostMemberReceiverText`). Taken before the row is
   // checked so a receiver that refuses still refuses first, exactly as it did
   // when the access itself spelled it.
+  if (read.perNativeReceiver && read.receiver) {
+    const evaluated = operandText(ctx, read.receiver)
+    const leaves = unionPropertyLeaves(read.receiver.representation, 'gea_host_receiver')
+    const selected = hostMemberOf(ctx.hosts.members, read.protocol, read.member)
+    if (selected?.kind === 'method' && typeof selected.arity === 'number' && selected.perNativeReceiverResult) {
+      if (operation.argumentsAreSpread || operation.arguments.length !== selected.arity)
+        throw createCppEmitBlockedError(
+          `host-member-call:${read.protocol}.${read.member}`,
+          'the native receiver alternatives require the same fixed positional arguments'
+        )
+      const result = selected.perNativeReceiverResult
+      const argumentsText = operation.arguments.map((argument, ordinal) => {
+        const text = operandText(ctx, argument)
+        const carrier = argument.representation
+        if (!selected.stringArguments?.includes(ordinal)) return hostArgumentText(carrier, text)
+        const converted = strings?.get(ordinal) ?? toStringText(text, carrier, ctx.classes, ctx.deriver)
+        if (converted !== null) return converted
+        throw createCppEmitBlockedError(
+          `host-member-call:${read.protocol}.${read.member}`,
+          `argument ${ordinal + 1} cannot be stringified: ${toStringRefusal(carrier, ctx.classes, ctx.deriver)}`
+        )
+      })
+      const branches = leaves.map(({ representation, text }) => {
+        if (representation.kind === 'null' || representation.kind === 'undefined')
+          return `gea::host::throwGetPropertyOfNullish<${result}>("${representation.kind}")`
+        const protocol = hostReceiverProtocolOf(representation)?.protocol
+        const row = protocol === undefined ? undefined : hostMemberOf(ctx.hosts.members, protocol, read.member)
+        const call =
+          row?.kind === 'method' && row.arity === selected.arity && row.perNativeReceiverResult === result
+            ? fillHostTemplate(row.emit, text, argumentsText)
+            : null
+        if (call === null) throw new Error('an installed native receiver call lost its fixed result template')
+        return call
+      })
+      const dispatched = dispatchedLeafExpression(leaves, branches)
+      if (dispatched === null) throw new Error('an installed native receiver call has no receiver arm')
+      return `([&](const ${cppTypeOf(read.receiver.representation)}& gea_host_receiver) -> ${result} { return ${dispatched}; }(${evaluated}))`
+    }
+    const argumentsText = operation.arguments
+      .map((argument, ordinal) => passThroughArgumentText(ctx, operation, argument, ordinal))
+      .join(', ')
+    const branches = leaves.map(({ representation, text }) => {
+      if (representation.kind === 'null' || representation.kind === 'undefined')
+        return `gea::host::throwGetPropertyOfNullish<void>("${representation.kind}")`
+      const protocol = hostReceiverProtocolOf(representation)?.protocol
+      const row = protocol === undefined ? undefined : hostMemberOf(ctx.hosts.members, protocol, read.member)
+      const call =
+        row?.kind === 'method' && row.arity === 'pass-through' && row.perNativeReceiver
+          ? fillHostTemplate(row.emit, text, [], argumentsText)
+          : null
+      if (call === null) throw new Error('an installed host union call lost a native receiver template')
+      return call
+    })
+    const dispatched = dispatchedLeafExpression(leaves, branches)
+    if (dispatched === null) throw new Error('an installed host union call has no receiver arm')
+    return `([&](const ${cppTypeOf(read.receiver.representation)}& gea_host_receiver) { ${dispatched}; }(${evaluated}))`
+  }
   const receiverText = hostMemberReceiverText(ctx, read)
   const host = hostMemberOf(ctx.hosts.members, read.protocol, read.member)
   if (host?.kind === 'property' && host.numericDirectCall !== undefined) {
@@ -1966,7 +2155,7 @@ export const hostCallText = (ctx: EmitContext, operation: CallOperation): string
     }
     return rendered
   }
-  if (operation.arguments.length !== host.arity) {
+  if (!fixedHostMethodAcceptsArity(host, operation.arguments.length)) {
     throw createCppEmitBlockedError(
       `host-member-call:${read.protocol}.${read.member}`,
       `"${read.protocol}.${read.member}" is spelled for ${host.arity} argument(s); this call passes ${operation.arguments.length}`
@@ -1980,7 +2169,44 @@ export const hostCallText = (ctx: EmitContext, operation: CallOperation): string
     // A member is not a different boundary: `setVertexBytesLengthAtIndex`
     // declares `std::vector<double>` exactly as a free thunk would, and the
     // program's array is an `ArrayObject` either way.
-    operation.arguments.map((argument) => hostArgumentText(argument.representation, operandText(ctx, argument)))
+    operation.arguments.slice(0, host.arity).map((argument, ordinal) => {
+      const preparedString = strings?.get(ordinal)
+      if (preparedString !== undefined) return preparedString
+      const text = operandText(ctx, argument)
+      const carrier = argument.representation
+      const native = host.checkedNativeArguments?.[ordinal]
+      if (native !== undefined) {
+        const brandCheckClasses = host.nativeArgumentBrandChecks?.includes(ordinal) ? ctx.classes : undefined
+        if (!checkedHostMethodArgumentCarrier(carrier, native, brandCheckClasses))
+          throw createCppEmitBlockedError(
+            `host-member-call:${read.protocol}.${read.member}`,
+            `argument ${ordinal + 1} has no checked native ${native} carrier`
+          )
+        const leaves = unionPropertyLeaves(carrier, 'gea_host_argument')
+        const nullable = host.nullableNativeArguments?.includes(ordinal) === true
+        const terms = leaves.map(({ representation, text: arm }) =>
+          representation.kind === 'native-handle'
+            ? arm
+            : nullable && (representation.kind === 'null' || representation.kind === 'undefined')
+              ? `${native}()`
+              : `[]() -> ${native} { gea::host::throwRuntimeError("TypeError", "host method argument requires a native object"); }()`
+        )
+        const checked = dispatchedLeafExpression(leaves, terms)
+        if (checked === null) throw new Error('an evaluated host argument has no representation')
+        return checked === 'gea_host_argument'
+          ? text
+          : `([](const ${cppTypeOf(carrier)}& gea_host_argument) -> ${native} { return ${checked}; }(${text}))`
+      }
+      if (!host.stringArguments?.includes(ordinal)) return hostArgumentText(carrier, text)
+      const converted = toStringText(text, carrier, ctx.classes, ctx.deriver)
+      if (converted === null) {
+        throw createCppEmitBlockedError(
+          `host-member-call:${read.protocol}.${read.member}`,
+          `argument ${ordinal + 1} cannot be stringified: ${toStringRefusal(carrier, ctx.classes, ctx.deriver)}`
+        )
+      }
+      return converted
+    })
   )
   if (filled === null) {
     throw createCppEmitBlockedError(

@@ -1,8 +1,13 @@
-import type ts from '#typescript'
+import ts from '#typescript'
 import { createCallInvalidatedNarrowing } from './call-invalidated-narrowing.js'
 
 /** Each stable checker's memo of `getTypeAtLocation`, readable without asking. */
 const typeMemos = new WeakMap<ts.TypeChecker, WeakMap<ts.Node, ts.Type>>()
+const reopenedReturns = new WeakMap<ts.TypeChecker, WeakSet<ts.SignatureDeclaration>>()
+
+/** A source call invalidated the checker narrowing behind this inferred return. */
+export const inferredReturnWasInvalidated = (checker: ts.TypeChecker, declaration: ts.SignatureDeclaration): boolean =>
+  reopenedReturns.get(checker)?.has(declaration) === true
 
 /**
  * The type `checker.getTypeAtLocation(node)` already answered, without asking
@@ -27,10 +32,48 @@ export const withStableTypeQueries = (checker: ts.TypeChecker, program?: ts.Prog
   // one place a narrowing the language does not guarantee is taken back --
   // see `call-invalidated-narrowing.ts`.
   const invalidatedNarrowing = program ? createCallInvalidatedNarrowing(program, checker) : null
+  const absenceOnly = (type: ts.Type): boolean =>
+    type.isUnion() ? type.types.every(absenceOnly) : (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
+  const invalidatedReturns = new WeakMap<ts.SignatureDeclaration, boolean>()
+  const reopened = new WeakSet<ts.SignatureDeclaration>()
+  const invalidatesReturn = (declaration: ts.SignatureDeclaration): boolean => {
+    const cached = invalidatedReturns.get(declaration)
+    if (cached !== undefined) return cached
+    const body = 'body' in declaration ? declaration.body : undefined
+    if (!body || declaration.type || ts.getJSDocReturnType(declaration) || ts.getJSDocType(declaration)) return false
+    const invalidated = (expression: ts.Expression): boolean => {
+      while (ts.isParenthesizedExpression(expression)) expression = expression.expression
+      const corrected = invalidatedNarrowing?.(expression)
+      return corrected !== null && corrected !== undefined && !absenceOnly(corrected)
+    }
+    const visit = (node: ts.Node): true | undefined => {
+      if (ts.isReturnStatement(node)) return node.expression && invalidated(node.expression) ? true : undefined
+      if (ts.isFunctionLike(node)) return undefined
+      return ts.forEachChild(node, visit)
+    }
+    const answer = ts.isBlock(body) ? ts.forEachChild(body, visit) === true : invalidated(body)
+    invalidatedReturns.set(declaration, answer)
+    return answer
+  }
+  const getReturnTypeOfSignature = (signature: ts.Signature): ts.Type => {
+    const returned = checker.getReturnTypeOfSignature(signature)
+    const declaration = signature.declaration
+    // TypeScript's inferred signature still cites its original narrowed read.
+    // Reopen return inference when that read was invalidated by a source call.
+    if (invalidatedNarrowing && absenceOnly(returned) && declaration && ts.isFunctionLike(declaration) && invalidatesReturn(declaration)) {
+      reopened.add(declaration)
+      return checker.getAnyType()
+    }
+    return returned
+  }
   const getTypeAtLocation = (node: ts.Node): ts.Type => {
     const cached = types.get(node)
     if (cached) return cached
-    const type = invalidatedNarrowing?.(node) ?? checker.getTypeAtLocation(node)
+    let type = invalidatedNarrowing?.(node) ?? checker.getTypeAtLocation(node)
+    if (invalidatedNarrowing && absenceOnly(type) && ts.isCallExpression(node)) {
+      const signature = checker.getResolvedSignature(node)
+      if (signature) type = getReturnTypeOfSignature(signature)
+    }
     types.set(node, type)
     return type
   }
@@ -148,6 +191,7 @@ export const withStableTypeQueries = (checker: ts.TypeChecker, program?: ts.Prog
   const stable: ts.TypeChecker = {
     ...checker,
     getTypeAtLocation,
+    getReturnTypeOfSignature,
     getSymbolAtLocation,
     getApparentType,
     getNonNullableType,
@@ -157,5 +201,6 @@ export const withStableTypeQueries = (checker: ts.TypeChecker, program?: ts.Prog
     getSignaturesOfType
   }
   typeMemos.set(stable, types)
+  reopenedReturns.set(stable, reopened)
   return stable
 }

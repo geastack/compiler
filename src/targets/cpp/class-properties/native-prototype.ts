@@ -63,7 +63,7 @@ export const nativePrototypeObjectText = (
   for (const accessor of physicalAccessors(layout)) initialize.push(`gea_prototype->${cppRecordFieldPresenceName(accessor.key)} = true;`)
   for (const method of layout.methods) {
     const slot = classMethodOverrideOf(ctx.classes, declaration, method.key)
-    if (slot === null || method.callable === null) continue
+    if (slot === null || method.callable === null || method.deferredPrototypeInstall) continue
     const original = originalMethod(layout, method, 'gea_prototype->gea_method_state')
     const value = programConversionText(
       ctx,
@@ -143,12 +143,20 @@ export const nativePrototypeMethodFallbackText = (
   convert: NativeMethodReadConversion = (site, source, target, text) => alignedValueText(ctx, site, source, target, text)
 ): string => {
   if (receiver.kind !== 'class-ref') return original
+  const deferred = owner.methods.some((method) => method.key === key && method.deferredPrototypeInstall)
   const mutable = superAccess
     ? classPrototypeMethodMutableOf(ctx.classes, receiver.declaration, key)
     : classPrototypeMethodFamilyMutableOf(ctx.classes, receiver.declaration, key)
-  if (!mutable) return original
+  if (!mutable && !deferred) return original
   const slot = classMethodOverrideOf(ctx.classes, owner.declaration, key)
-  if (slot === null) return original
+  if (slot === null) {
+    if (deferred)
+      throw createCppEmitBlockedError(
+        'property-access:class-prototype:late-method',
+        `prototype method ${key} has no native assignment slot`
+      )
+    return original
+  }
   const type = cppTypeOf(valueRepresentation)
   const held = convert('native-prototype:live-method', slot.value, valueRepresentation, `gea_prototype.${cppRecordFieldName(key)}`)
   if (held === null)
@@ -158,5 +166,7 @@ export const nativePrototypeMethodFallbackText = (
     )
   const state = `${receiverText}->gea_method_state`
   const start = superAccess ? `gea::nativeClassPrototypeLookupStart<${cppClassName(receiver.declaration)}>(${state})` : state
-  return `gea::nativeClassPrototypeMethod<${cppClassName(owner.declaration)}>(${start}, ${original}, [](const ${cppClassName(owner.declaration)}& gea_prototype) -> std::optional<${type}> { if (gea_prototype.${cppRecordFieldPresenceName(key)}) return ${held}; return std::nullopt; })`
+  const originalInstalled = deferred ? ', false' : ''
+  const ownerName = cppClassName(owner.declaration)
+  return `gea::nativeClassPrototypeMethod<${ownerName}>(${start}, ${original}, [](const ${ownerName}& gea_prototype) -> std::optional<${type}> { if (gea_prototype.${cppRecordFieldPresenceName(key)}) return ${held}; return std::nullopt; }${originalInstalled})`
 }

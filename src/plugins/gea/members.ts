@@ -1,6 +1,14 @@
 import type { HostMember, HostMemberTable } from '../../targets/cpp/host/host-members.js'
+import type { Representation } from '../../representation/model.js'
 import { templateArity } from '../../targets/cpp/host/host-members.js'
-import { canvasSlotSpelling, geaCanvasContextCarrier, geaMemberTables, type GeaMemberBinding } from './host.js'
+import {
+  canvasSlotSpelling,
+  geaCanvasContextCarrier,
+  geaMemberTables,
+  geaNativeNonNullableCarriers,
+  geaNativeReferenceIdentities,
+  type GeaMemberBinding
+} from './host.js'
 
 /**
  * gea's host member spellings, from the package that generates them.
@@ -22,7 +30,7 @@ import { canvasSlotSpelling, geaCanvasContextCarrier, geaMemberTables, type GeaM
 const addRows = (
   rows: Map<string, HostMember>,
   table: Readonly<Record<string, readonly GeaMemberBinding[]>> | undefined,
-  member: (emit: string, existing: HostMember | undefined) => HostMember | null,
+  member: (emit: string, existing: HostMember | undefined, binding: GeaMemberBinding, name: string, carrier: string) => HostMember | null,
   defaultEmit?: (name: string) => string
 ): void => {
   for (const [name, bindings] of Object.entries(table ?? {})) {
@@ -36,7 +44,7 @@ const addRows = (
         // exists not to produce, so it is dropped here as it is for Apple.
         if (carrier === 'gea_cpp_value') continue
         const key = `${carrier}.${name}`
-        const row = member(emit, rows.get(key))
+        const row = member(emit, rows.get(key), binding, name, carrier)
         if (row) rows.set(key, row)
       }
     }
@@ -58,8 +66,75 @@ const addDocumentRows = (rows: Map<string, HostMember>, carrier: string | undefi
   for (const [name, method] of Object.entries(geaMemberTables()?.nativeDocumentMethods ?? {})) {
     const emit = method?.emit
     if (typeof emit !== 'string' || emit.length === 0) continue
-    rows.set(`${carrier}.${name}`, { kind: 'method', emit, arity: templateArity(emit) })
+    const arity = templateArity(emit)
+    const ignored = method.ignoredTrailingArguments
+    const unionSelector =
+      name === 'querySelectorAll' &&
+      carrier === 'gea::host::DocumentFacade' &&
+      method.returnType === 'std::vector<gea::embedded::ui::NodeHandle>' &&
+      arity === 1
+    const strings = method.stringArguments
+    rows.set(`${carrier}.${name}`, {
+      kind: 'method',
+      emit,
+      arity,
+      ...(unionSelector ? { perNativeReceiverResult: method.returnType } : {}),
+      ...(ignored !== undefined && Number.isSafeInteger(ignored) && ignored > 0 ? { ignoredTrailingArguments: ignored } : {}),
+      ...(Array.isArray(strings) && strings.every((ordinal) => Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < arity)
+        ? { stringArguments: strings }
+        : {})
+    })
   }
+}
+
+/** Recover only result carriers the package's return annotation identifies uniquely. */
+const getterResultOf = (binding: GeaMemberBinding, nativeTypes: Readonly<Record<string, string>>): Representation | undefined => {
+  const { returnType: type, resultDeclaration: declared, optionalResultAbsence } = binding
+  const arrayElement = binding.resultArrayElementDeclaration
+  if (arrayElement !== undefined) {
+    const native = nativeTypes[arrayElement]
+    if (
+      declared !== undefined ||
+      optionalResultAbsence !== undefined ||
+      !Object.hasOwn(nativeTypes, arrayElement) ||
+      native === undefined ||
+      type !== `gea::Ref<gea::ArrayObject<${native}>>`
+    )
+      return undefined
+    const element = getterResultOf({ returnType: native, resultDeclaration: arrayElement }, nativeTypes)
+    return element ? { kind: 'array-object', element, ownership: 'shared-refcount', extension: null } : undefined
+  }
+  if (optionalResultAbsence !== undefined)
+    return type === 'gea::Optional<std::string>' &&
+      declared === undefined &&
+      (optionalResultAbsence === 'null' || optionalResultAbsence === 'undefined')
+      ? { kind: 'optional', payload: { kind: 'string' }, absence: optionalResultAbsence }
+      : undefined
+  if (declared !== undefined) {
+    if (type === undefined || !Object.hasOwn(nativeTypes, declared) || nativeTypes[declared] !== type) return undefined
+    return {
+      kind: 'native-handle',
+      protocol: declared,
+      version: 1,
+      native: type,
+      referenceIdentity: geaNativeReferenceIdentities().has(type),
+      ...(geaNativeNonNullableCarriers().has(type) ? { nonNullableCarrier: true as const } : {}),
+      bases: [],
+      call: null,
+      construct: null
+    }
+  }
+  if (type === 'double') return { kind: 'scalar', domain: 'number' }
+  if (type === 'bool') return { kind: 'scalar', domain: 'boolean' }
+  if (type === 'std::string') return { kind: 'string' }
+  if (type === 'std::nullptr_t') return { kind: 'null' }
+  if (type === undefined) return undefined
+  const names = Object.keys(nativeTypes).filter((name) => nativeTypes[name] === type)
+  const name = names.length === 1 ? names[0] : undefined
+  // A shared native carrier does not identify which source protocol returned.
+  return name === undefined
+    ? undefined
+    : { kind: 'native-handle', protocol: name, version: 1, native: type, bases: [], call: null, construct: null }
 }
 
 /**
@@ -158,7 +233,32 @@ export const geaHostMembers = (): HostMemberTable => {
   addRows(
     rows,
     shims.nativeMemberMethods,
-    (emit, existing) => (existing ? null : { kind: 'method', emit, arity: emit.includes('{args}') ? 'pass-through' : templateArity(emit) }),
+    (emit, existing, binding, name, carrier) =>
+      existing
+        ? null
+        : emit.includes('{args}')
+          ? {
+              kind: 'method',
+              emit,
+              arity: 'pass-through',
+              ...(binding.perNativeReceiver === true && binding.returnType === 'void' ? { perNativeReceiver: true as const } : {})
+            }
+          : {
+              kind: 'method',
+              emit,
+              arity: templateArity(emit),
+              ...(name === 'querySelectorAll' &&
+              carrier === 'gea::embedded::ui::NodeHandle' &&
+              binding.returnType === 'std::vector<gea::embedded::ui::NodeHandle>' &&
+              templateArity(emit) === 1
+                ? { perNativeReceiverResult: binding.returnType }
+                : {}),
+              ...(binding.checkedNativeArguments ? { checkedNativeArguments: binding.checkedNativeArguments } : {}),
+              ...(binding.nullableNativeArguments ? { nullableNativeArguments: binding.nullableNativeArguments } : {}),
+              ...(binding.nativeArgumentBrandChecks ? { nativeArgumentBrandChecks: binding.nativeArgumentBrandChecks } : {}),
+              ...(binding.stringArguments ? { stringArguments: binding.stringArguments } : {}),
+              ...(binding.receiverPresenceTest ? { receiverPresenceTest: binding.receiverPresenceTest } : {})
+            },
     // A method row with NO template is not an incomplete row -- it is the
     // package saying this member is an ordinary native method, called the way
     // C++ calls one. The package's own comments say so in as many words
@@ -184,18 +284,41 @@ export const geaHostMembers = (): HostMemberTable => {
     // refuse by name.
     (name) => `({receiver}).${name}({args})`
   )
-  addRows(rows, shims.nativeMemberPropertyGetters, (emit, existing) =>
-    existing?.kind === 'property' ? (existing.emit === null ? { ...existing, emit } : null) : { kind: 'property', emit, store: null }
-  )
-  addRows(rows, shims.nativeMemberPropertySetters, (emit, existing) =>
-    existing?.kind === 'property'
+  addRows(rows, shims.nativeMemberPropertyGetters, (emit, existing, binding) => {
+    const representation = getterResultOf(binding, shims.nativeTypes ?? {})
+    const result = {
+      ...(representation === undefined ? {} : { unionResultRepresentation: representation }),
+      ...(binding.resultDeclaration !== undefined &&
+      binding.returnType !== undefined &&
+      shims.nativeTypes?.[binding.resultDeclaration] === binding.returnType
+        ? { unionResultBacking: binding.returnType }
+        : {}),
+      ...(binding.nullableNativeResult &&
+      typeof binding.nullableNativeResult.emit === 'string' &&
+      binding.nullableNativeResult.emit.length > 0 &&
+      Object.values(shims.nativeTypes ?? {}).includes(binding.nullableNativeResult.backing)
+        ? { nullableNativeResult: binding.nullableNativeResult }
+        : {})
+    }
+    return existing?.kind === 'property'
+      ? existing.emit === null
+        ? { ...existing, emit, ...result }
+        : null
+      : { kind: 'property', emit, store: null, ...result }
+  })
+  addRows(rows, shims.nativeMemberPropertySetters, (emit, existing, binding) => {
+    const store = {
+      store: emit,
+      ...(binding.storeArgument === 'nullable-dom-string' ? { storeArgument: binding.storeArgument } : {})
+    }
+    return existing?.kind === 'property'
       ? existing.store === null
-        ? { ...existing, store: emit }
+        ? { ...existing, ...store }
         : null
       : existing
         ? null
-        : { kind: 'property', emit: null, store: emit }
-  )
+        : { kind: 'property', emit: null, ...store }
+  })
   addDocumentRows(rows, shims.nativeTypes?.Document)
   const tagCollection = shims.nativeTypes?.HTMLCollection
   const tagElement = shims.nativeTypes?.Element

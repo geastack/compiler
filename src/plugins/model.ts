@@ -68,12 +68,141 @@ export interface NativeHostFunctionDeclaration extends HostOwnedDeclaration {
  * text, for the same reasons nothing else here does.
  */
 
+export interface HostAmbientEventPayload {
+  readonly owner: string
+  readonly key: string
+  /** A by-value native snapshot whose event name comes from this complete provider domain. */
+  readonly snapshot?: {
+    readonly declarationName: string
+    readonly nameKey: string
+    readonly names: readonly string[]
+  }
+}
+
+/** Source-visible publication performed by a provider-owned property setter. */
+export interface HostResultEventPublication {
+  readonly registration: string
+  readonly name: string
+  readonly argument: number
+  readonly target: string
+  /** Native node receiver at node phases, null in the provider's singleton phases. */
+  readonly currentTarget: string
+  /** Live event aliases supplied outside the callback argument. */
+  readonly ambientPayloads?: readonly HostAmbientEventPayload[]
+}
+
 /** One exact declaration a host supplies. */
 export interface HostOwnedDeclaration {
+  /** Complete numeric viewport surface that ambient clients may read as paths only. */
+  readonly ambientNumericPaths?: readonly string[]
   /** Absolute path of the host-owned declaration file. */
   readonly declarationFileName: string
   /** The value declaration's spelling in that file. */
   readonly declarationName: string
+  /** Argument positions whose provider validates this native carrier or a nullish value at runtime. */
+  readonly checkedNativeArgumentCarriers?: ReadonlyMap<number, string>
+  /** Explicit host brand checks for already dynamic inputs. Never a general conversion. */
+  readonly dynamicArgumentValidators?: ReadonlyMap<number, string>
+  /** Native carrier whose immutable property-presence facts apply to this owned singleton. */
+  readonly nativePropertyCarrier?: string
+  /** Every value of the stated native carrier denotes this same provider-owned singleton. */
+  readonly nativeCarrierHasSingletonIdentity?: true
+  /** This singleton has a fixed native surface and no script-owned property storage. */
+  readonly nativeSingletonHasNoSidecar?: true
+  /** Fixed singleton members whose provider-owned [[HasInstance]] never publishes its operand. */
+  readonly singletonInertInstanceTests?: readonly string[]
+  /** Carrier property-presence facts for the result of an authenticated singleton property or method. */
+  readonly resultPropertyPresence?: Readonly<Record<string, ReadonlyMap<string, boolean>>>
+  /** Exact provider-selected declaration of the backing carrier for an unresolved factory overload. */
+  readonly untypedResultBackingDeclarations?: Readonly<Record<string, HostOwnedDeclaration>>
+  /** String-valued reflected attributes present only under exact native receiver tags. */
+  readonly resultReflectedStringProperties?: Readonly<Record<string, HostReflectedStringProperty>>
+  /** Read-only properties of ordinary results returned by a singleton property or method. */
+  readonly resultProperties?: Readonly<
+    Record<string, Readonly<Record<string, HostResultScalarProperty | 'ordinary-or-null' | 'sidecar-owner-or-null'>>>
+  >
+  /** Ordinary result fields whose native membership lookup cannot execute source code. */
+  readonly resultInertPropertyMembership?: Readonly<Record<string, readonly string[]>>
+  /** Named native result getters that do not publish their receiver. */
+  readonly resultInertPropertyReads?: readonly string[]
+  /** Scalar and singleton properties on objects reached through an authenticated sidecar link. */
+  readonly linkedResultProperties?: Readonly<Record<string, Readonly<Record<string, HostResultScalarProperty>>>>
+  /** Writes handled by a native scalar setter without publishing its receiver. */
+  /** Fixed native boolean accessors on particular literal factory overloads. */
+  readonly resultBooleanAccessors?: Readonly<Record<string, readonly string[]>>
+  readonly resultScalarSetters?: readonly string[]
+  /** Plain native Sets that preserve the descriptor, even if they can enter source callbacks. */
+  readonly resultDescriptorPreservingSetters?: readonly string[]
+  readonly resultEventPublications?: Readonly<Record<string, HostResultEventPublication>>
+  readonly sourceEventRegistryDomain?: symbol
+  /** Scalar setters that consume the value only through string conversion. */
+  readonly resultStringCoercionSetters?: readonly string[]
+  /** Direct methods on native results that return undefined and do not pass
+   * their receiver into a source frame or a source-owned slot. Host links
+   * and registered callbacks have separate contracts. */
+  readonly resultVoidMethods?: readonly string[]
+  /** Direct methods whose host-owned argument flow or return alias is modeled. */
+  readonly resultMethods?: Readonly<Record<string, HostResultMethod>>
+  /** Direct singleton methods with the same normal completion and receiver contract. */
+  readonly singletonVoidMethods?: readonly string[]
+  readonly singletonResultMethods?: Readonly<Record<string, HostResultMethod>>
+  /** Fixed singleton overloads that either return or throw without
+   * reading further arguments or publishing source values when this input is a noncallable object. */
+  readonly singletonNoncallableObjectEffectFreeMethods?: Readonly<
+    Record<string, { readonly argument: number; readonly arity: number; readonly stringArguments: readonly number[] }>
+  >
+  /** Callback position and number of arguments supplied by the native dispatcher after registration returns.
+   * A registered ambient function uses its own declaration name as the key. */
+  readonly deferredCallbacks?: Readonly<
+    Record<
+      string,
+      {
+        readonly parameter: number
+        readonly arity: number
+        /** Declaration of the concrete native argument supplied by the dispatcher. */
+        readonly argumentTypes?: Readonly<Record<number, string>>
+        /** Direct native methods that cannot publish the argument or enter source code. */
+        readonly argumentVoidMethods?: Readonly<Record<number, readonly string[]>>
+        /** Fixed scalar data fields whose Get cannot publish the argument or run source code. */
+        readonly argumentScalarPropertyReads?: Readonly<Record<number, readonly string[]>>
+        /** Array data fields read as independent native snapshots without publishing the callback receiver. */
+        readonly argumentArrayPropertyReads?: Readonly<Record<number, readonly string[]>>
+        readonly unavailableArgumentConstructors?: readonly number[]
+        /** The provider invokes this callback only for these exact registration names. */
+        readonly registrationNameDelivery?: { readonly argument: number; readonly names: readonly string[] }
+        /** Fields absent on a native argument carrier that cannot acquire dynamic properties. */
+        readonly absentArgumentProperties?: Readonly<Record<number, readonly string[]>>
+        /** A declaration whose members enumerate every shape of a fixed native argument carrier. */
+        readonly closedArgumentPropertyMaps?: Readonly<Record<number, string>>
+        /** Object fields supplied by the dispatcher, with the same native shape as a declared host result. */
+        readonly argumentObjectProperties?: Readonly<
+          Record<number, Readonly<Record<string, { readonly resultShape: string; readonly nullable?: boolean }>>>
+        >
+      }
+    >
+  >
+  /** Read-only members which return another exact host global value. */
+  readonly singletonPropertyAliases?: Readonly<Record<string, string>>
+  /** Members whose ordinary results never denote the singleton itself. */
+  readonly resultsExcludeOwner?: readonly string[]
+  /** Members whose ordinary results start with an empty script-owned property sidecar. */
+  readonly resultsInitiallyClosedPropertySurface?: readonly string[]
+  /** Instances from this native constructor cannot denote a host sidecar owner. */
+  readonly constructionResultExcludesHostSidecars?: true
+  /** The native constructor returns a private fresh instance with the declared property surface. */
+  readonly constructionResultInitiallyClosedPropertySurface?: true
+  /** A zero-argument constructor creates two private, empty peers. Installing
+   * the callback never invokes it. Only a send through the opposite peer can
+   * enqueue a callback, and delivery is deferred until the send returns. */
+  readonly constructionCreatesDeferredChannel?: {
+    readonly endpoints: readonly [string, string]
+    readonly callbackProperty: string
+    readonly sendMethod: string
+  }
+  /** Native operations do not read values from the script-owned property sidecar. */
+  readonly sourceOwnsPropertySidecar?: true
+  /** The host starts with the declared members and an empty script-owned property sidecar. */
+  readonly initiallyClosedPropertySurface?: true
   /**
    * Other exact declarations that the host deliberately merges into this
    * checker Symbol.
@@ -87,6 +216,62 @@ export interface HostOwnedDeclaration {
    */
   readonly compatibleDeclarations?: readonly HostOwnedDeclaration[]
 }
+
+export interface HostResultMethod {
+  /** The normal result is independent of the receiver and arguments, aliases
+   * an input, or returns undefined. */
+  readonly result:
+    | 'void'
+    | 'independent'
+    | { readonly argument: number; readonly mayReturnNull?: true }
+    | {
+        readonly indexedElement: string
+        readonly namedIndexFallback?: true
+        /** Direct lookups on this result return the indexed element or null. */
+        readonly elementLookups?: Readonly<Record<string, 'number' | 'string'>>
+      }
+  /** Arguments observed only through the host's modeled native links and callbacks. */
+  readonly linkedArguments?: readonly number[]
+  /** Positional values that the native implementation neither reads nor retains. */
+  readonly ignoredArguments?: readonly number[]
+  /** Linked inputs whose native argument handling cannot publish or inspect
+   * a source-owned ordinary allocation. Result aliasing and target conversion
+   * remain separate checks.
+   */
+  readonly ordinaryArgumentsNeverPublish?: readonly number[]
+}
+
+export interface HostReflectedStringProperty {
+  readonly discriminator: string
+  readonly tags: readonly string[]
+  readonly caseNormalizedTags?: readonly string[]
+  /** Direct provider results that can have this descriptor. Links may reach any owner. */
+  readonly possibleOrigins?: readonly string[]
+  /** The installed getter does not publish its receiver, even when the value is unused. */
+  readonly getterDoesNotPublishReceiver?: true
+  readonly native: string
+  readonly attribute: string
+  readonly emit: string
+  /** Facts about result envelopes where the discriminator alone fixes presence. */
+  readonly totalOrigins: readonly string[]
+  /** Typed optional read when the receiver's native kind can still lack the reflected property. */
+  readonly optionalEmit: string
+}
+
+export interface HostReflectedStringRead {
+  readonly property: HostReflectedStringProperty
+  readonly optional: boolean
+}
+
+export type HostResultScalarProperty =
+  | readonly number[]
+  | { readonly stringValues: readonly (string | null)[] }
+  | 'owning-singleton'
+  | 'boolean'
+  | 'number'
+  | 'string'
+  | 'string-or-null'
+  | 'string-or-undefined'
 
 /** One exact declaration a host supplies for a CommonJS wrapper parameter. */
 export interface CommonJsWrapperDeclaration extends HostOwnedDeclaration {
@@ -130,6 +315,9 @@ export interface RuntimeDefinition {
 }
 
 export interface PluginCapabilities {
+  /** The owner exposes every installer through this compilation. An isolated
+   * peer cannot install into the same native event registry. */
+  readonly sourceEventRegistry?: { readonly domain: symbol; readonly role: 'owner' | 'isolated' }
   /** Native headers supply types; the complete checker declaration set authenticates their owner. */
   readonly nativeFunctionDeclarations?: readonly NativeHostFunctionDeclaration[]
   readonly runtimeHelpers: ReadonlySet<string>
@@ -195,6 +383,7 @@ export interface PluginCapabilities {
   readonly nativeTypes: ReadonlyMap<string, string>
   /** Native carriers with a stable identity() token retained by carrier copies. */
   readonly nativeReferenceIdentities?: ReadonlySet<string>
+  readonly nativeNonNullableCarriers?: ReadonlySet<string>
   /** Installed factory metadata; source integrity and IR certification are separate requirements. */
   readonly nativeIterableProviders?: ReadonlyMap<string, NativeIterableProvider>
   /**
@@ -251,6 +440,7 @@ export interface PluginCapabilities {
    * the backend then had no template for would certify at preflight and refuse
    * at emission, which is the one ordering the manifest exists to prevent.
    */
+  readonly nativeSingletonFieldReaders?: ReadonlySet<string>
   readonly hostMembers: HostMemberTable
   /** Ambient instance methods implemented by this host, resolved by declaration rather than storage carrier. */
   readonly hostMethodBindings?: HostMethodBindingTable
@@ -332,6 +522,8 @@ export interface PluginCapabilities {
    * is merged with a caller declaration.
    */
   readonly hostNamespaceRootDeclarations?: readonly HostOwnedDeclaration[]
+  /** Exact ambient declarations whose native effects are visible to source analysis. */
+  readonly hostEffectDeclarations?: readonly HostOwnedDeclaration[]
   /**
    * The type this host carries the one object behind each of those namespace
    * roots in, keyed by the root's own name -- `window` ->
@@ -377,6 +569,15 @@ export interface PluginCapabilities {
    * The spelling is a function of one argument, applied to the left operand.
    */
   readonly hostInstanceTests?: ReadonlyMap<string, string>
+  /** Exact, immutable HasProperty answers keyed by native carrier and literal key. */
+  readonly hostPropertyPresence?: ReadonlyMap<string, ReadonlyMap<string, boolean>>
+  /** Named native HasProperty templates. The host answers its own and native
+   * inherited storage, under an exact ordinary-prototype absence receipt. */
+  readonly hostNamedPropertyPresence?: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** Native HasProperty implementations for evaluated string keys. */
+  readonly hostStringPropertyPresence?: ReadonlyMap<string, string>
+  /** Native string-key/string-value setters. The template returns false for unsupported keys. */
+  readonly hostStringIndexStores?: ReadonlyMap<string, string>
   /**
    * The global names this host owns as SINGLETON OBJECTS: one instance the host
    * itself holds, reached by name and never loaded from a cell.
@@ -597,6 +798,11 @@ export interface PluginCapabilities {
    * finished -- so a reader always sees the whole answer for the one program
    * this plugin instance was created for.
    */
+  /** A host may invalidate a reactive read outside the source write graph. */
+  readonly reactiveReceiver?: (
+    context: Omit<ProducerContext, 'ordinals' | 'evaluationOrdinals'>,
+    type: import('#typescript').Type
+  ) => boolean
   readonly reactiveClassFields: ReadonlyMap<DeclarationId, ReadonlySet<string>>
   /**
    * The C++ cell a reactive field's storage is wrapped in, as a template whose
@@ -654,6 +860,7 @@ export const noPluginCapabilities: PluginCapabilities = Object.freeze({
   hostNamespaces: noHostNamespaces,
   hostNamespaceRootsByDeclaration: new Map(),
   hostNamespaceRootDeclarations: [],
+  hostEffectDeclarations: [],
   hostNamespaceRootTypes: new Map(),
   hostInstanceTests: new Map(),
   hostSingletons: new Set<string>(),

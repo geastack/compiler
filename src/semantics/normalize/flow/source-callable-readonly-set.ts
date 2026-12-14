@@ -47,6 +47,8 @@ export const sourceCallableReadonlySetOf = (access: Access, flow: ValueFlowIndex
   const assignment = left.parent
   if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || assignment.left !== left)
     return null
+  const namedKey = keyOf(access)
+  if (namedKey !== null && namedKey !== 'name' && namedKey !== 'length') return null
   const session = sourceValueSessionOf(checker, flow)
   type Point = { readonly owner: ts.SignatureDeclaration | ts.SourceFile; readonly node: ts.Node }
   type Entry = { readonly kind: 'entered'; readonly call: ts.CallExpression } | { readonly kind: 'unentered' }
@@ -123,7 +125,12 @@ export const sourceCallableReadonlySetOf = (access: Access, flow: ValueFlowIndex
         const candidate = session.candidateOrdinaryOwnCallableOperandsOf(entry.call)
         const admitted = session.ordinaryOwnCallableOperandsOf(entry.call)
         if (candidate !== admitted) return null
-        const frame = sourceInvocationFrameLayoutOf(flow, entry.call, owner as ts.SignatureDeclaration, admitted ?? undefined)
+        const frame = sourceInvocationFrameLayoutOf(
+          flow,
+          entry.call,
+          owner as ts.SignatureDeclaration,
+          admitted ?? session.explicitThisOperandsOf(entry.call) ?? undefined
+        )
         if (frame?.arguments.kind !== 'positional') return null
         const slot = frame.arguments.slots.find((one) => one.parameter === parameter)
         return slot?.kind === 'single' && slot.actual !== null && slot.defaultValue === null && complete.includes(slot.actual)

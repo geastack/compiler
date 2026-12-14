@@ -111,7 +111,10 @@ export const createCppTargetManifest = (
   // left carrier kind, which is what that capability's contract states the
   // spelling must accept; `emit-instanceof.ts`'s `hostInstanceTestText`
   // unwraps an optional or a union first and calls the predicate on each leaf.
-  hostInstanceTests: ReadonlyMap<string, string> = new Map<string, string>()
+  hostInstanceTests: ReadonlyMap<string, string> = new Map(),
+  hostPropertyPresence: ReadonlyMap<string, ReadonlyMap<string, boolean>> = new Map(),
+  hostStringPropertyPresence: ReadonlyMap<string, string> = new Map(),
+  hostNamedPropertyPresence: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map()
 ): TargetRuntimeManifest => {
   const spellable = new Set<string>()
   for (const representation of plan.selected.values()) {
@@ -151,8 +154,32 @@ export const createCppTargetManifest = (
     for (const getter of intrinsicAccessorGetters) runtimeHelpers.add(intrinsicAccessorGetterCapability(getter, representation))
   }
 
-  for (const native of hostInstanceTests.keys()) {
-    for (const left of cppInstanceofLeftKinds) runtimeHelpers.add(`computation:instanceof:${left}:native-record-ref(${native})`)
+  if (hostInstanceTests.size > 0) {
+    const operands = new Set(cppInstanceofLeftKinds)
+    const constructors = new Set([...hostInstanceTests.keys()].map((native) => `native-record-ref(${native})`))
+    for (const representation of plan.selected.values()) {
+      if (representation.kind !== 'native-handle') continue
+      const protocol = `native-handle(${representation.protocol})`
+      operands.add(protocol)
+      if (representation.native !== null && hostInstanceTests.has(representation.native)) constructors.add(protocol)
+    }
+    for (const constructor of constructors) for (const left of operands) runtimeHelpers.add(`computation:instanceof:${left}:${constructor}`)
+  }
+  for (const [native, answers] of hostPropertyPresence) {
+    for (const key of answers.keys()) runtimeHelpers.add(`computation:in:static-string:host(${JSON.stringify([native, key])})`)
+  }
+  for (const [native, answers] of hostNamedPropertyPresence) {
+    for (const key of answers.keys()) {
+      const family = `host-own(${JSON.stringify([native, key])})`
+      runtimeHelpers.add(`computation:in:static-string:${family}`)
+      runtimeHelpers.add(`computation:in:static-string:optional(${family})`)
+    }
+  }
+  for (const native of hostStringPropertyPresence.keys()) {
+    for (const key of ['static-string', 'string']) {
+      runtimeHelpers.add(`computation:in:${key}:host-string(${native})`)
+      runtimeHelpers.add(`computation:in:${key}:optional(host-string(${native}))`)
+    }
   }
 
   return {

@@ -120,7 +120,6 @@ function Body() {
     out
   )
 })
-
 // A component arm stays mounted too: its state-reading prop is a thunk of its own, which the invocation writes into
 // the props cell in place.
 test('an arm that is a component reading state in its props keeps its arm, and the prop is its own thunk', () => {

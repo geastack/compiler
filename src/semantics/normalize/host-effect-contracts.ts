@@ -49,6 +49,84 @@ export const symbolStatesHostInert = (symbol: ts.Symbol | undefined): boolean =>
   return declarations.length > 0 && declarations.every(declarationStatesHostInert)
 }
 
+const symbolStatesArgumentContract = (symbol: ts.Symbol, position: number, tagName: string): boolean => {
+  const declarations = symbol.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        isBodilessCallableDeclaration(declaration) &&
+        isAmbientDeclaration(declaration) &&
+        ts
+          .getJSDocTags(declaration)
+          .some((tag) => tag.tagName.text === tagName && typeof tag.comment === 'string' && tag.comment.trim() === String(position))
+    )
+  )
+}
+
+/** A native argument can remain in private host storage, but the operation
+ * does not pass its identity into source code or expose it in the result. */
+export const symbolBorrowsNativeArgument = (symbol: ts.Symbol, position: number): boolean =>
+  symbolStatesArgumentContract(symbol, position, 'gea-host-borrow-native-argument')
+
+/** The host does not inspect or publish a source-owned ordinary allocation
+ * at this native argument position. Native target conversion is separate. */
+export const symbolDoesNotPublishOrdinaryArgument = (symbol: ts.Symbol, position: number): boolean =>
+  symbolStatesArgumentContract(symbol, position, 'gea-host-ordinary-argument-no-publication')
+
+/** Reading this native property executes no source code and writes no source state. */
+export const symbolStatesHostReadInert = (symbol: ts.Symbol | undefined): boolean => {
+  const declarations = symbol?.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        ts.isPropertySignature(declaration) &&
+        isAmbientDeclaration(declaration) &&
+        ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-inert-read')
+    )
+  )
+}
+
+/** Declaration shape eligible for a separately authenticated carrier absence. */
+export const declarationCanDescribeAbsentHostMember = (declaration: ts.Declaration): boolean =>
+  ts.isPropertySignature(declaration) &&
+  declaration.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword) === true &&
+  (declaration.questionToken !== undefined || declaration.type?.kind === ts.SyntaxKind.UndefinedKeyword)
+
+/** Source assignment cannot replace the descriptor for this native result.
+ * A writable property still needs a configured setter for its value domain. */
+export const fixedNativeResultPropertyMode = (symbol: ts.Symbol): 'readonly' | 'writable' | null => {
+  const declarations = symbol.declarations ?? []
+  if (declarations.length === 0) return null
+  let readonly = 0
+  for (const declaration of declarations) {
+    if (
+      !ts.isPropertySignature(declaration) ||
+      !ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-fixed-result-property')
+    )
+      return null
+    if (declaration.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword)) readonly++
+  }
+  return readonly === 0 ? 'writable' : readonly === declarations.length ? 'readonly' : null
+}
+
+/** Formats arguments synchronously through string coercion and retains no
+ * source values. Callers must separately prove the coercion cannot re-enter
+ * program code before treating an argument as unescaped. */
+export const symbolStatesHostStringCoercionOnly = (symbol: ts.Symbol): boolean => {
+  const declarations = symbol.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        isBodilessCallableDeclaration(declaration) &&
+        isAmbientDeclaration(declaration) &&
+        ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-string-coercion-only')
+    )
+  )
+}
+
 /**
  * The SECOND, narrower host effect contract: `@gea-host-no-property-writes`.
  *
@@ -86,6 +164,95 @@ export const declarationStatesNoPropertyWrites = (declaration: ts.Declaration): 
   isBodilessCallableDeclaration(declaration) &&
   isAmbientDeclaration(declaration) &&
   ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === hostNoPropertyWritesTagName)
+
+/** Enqueueing the callback runs no source code during the host call. */
+export const symbolStatesDeferredCallback = (symbol: ts.Symbol): boolean => {
+  const declarations = symbol.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        declarationStatesNoPropertyWrites(declaration) &&
+        ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-deferred-callback')
+    )
+  )
+}
+
+/** Every normal result is a newly allocated ordinary object. This is a
+ * result-identity contract, independent of argument and callback effects. */
+export const declarationReturnsFreshOrdinaryObject = (declaration: ts.Declaration): boolean =>
+  (isBodilessCallableDeclaration(declaration) || (ts.isConstructorDeclaration(declaration) && !declaration.body)) &&
+  isAmbientDeclaration(declaration) &&
+  ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-fresh-ordinary-result')
+
+export const symbolReturnsFreshOrdinaryObject = (symbol: ts.Symbol | undefined): boolean => {
+  const declarations = symbol?.declarations ?? []
+  return declarations.length > 0 && declarations.every(declarationReturnsFreshOrdinaryObject)
+}
+
+const nativeOrdinaryReadTags = new Set(['gea-host-read-ordinary-result', 'gea-host-read-ordinary-or-null'])
+/** An authenticated native property returns an ordinary object and may
+ * explicitly admit null. Its identity may change between reads. */
+export const symbolReadsOrdinaryObject = (symbol: ts.Symbol): boolean => {
+  const declarations = symbol.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        ts.isPropertySignature(declaration) &&
+        isAmbientDeclaration(declaration) &&
+        ts.getJSDocTags(declaration).some((tag) => nativeOrdinaryReadTags.has(tag.tagName.text))
+    )
+  )
+}
+
+export const symbolOrdinaryReadMayBeNull = (symbol: ts.Symbol): boolean =>
+  symbol.declarations?.some((declaration) =>
+    ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-read-ordinary-or-null')
+  ) === true
+
+/** A native lookup returns an ordinary object or null and may return an existing object. */
+export const symbolReturnsOrdinaryObjectOrNull = (symbol: ts.Symbol): boolean => {
+  const declarations = symbol.declarations ?? []
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        isBodilessCallableDeclaration(declaration) &&
+        isAmbientDeclaration(declaration) &&
+        ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-call-ordinary-or-null')
+    )
+  )
+}
+
+/** A separate layout contract: freshness alone says nothing about initial enumerable properties. */
+export const freshResultHasNoEnumerableOwnProperties = (symbol: ts.Symbol): boolean =>
+  symbolReturnsFreshOrdinaryObject(symbol) &&
+  symbol.declarations!.every((declaration) =>
+    ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-fresh-result-no-enumerable-own-properties')
+  )
+
+/** Primitive coercion can only use stock hooks, including the brand read inside Object.prototype.toString. */
+export const freshResultUsesDefaultPrimitiveCoercion = (symbol: ts.Symbol): boolean =>
+  symbolReturnsFreshOrdinaryObject(symbol) &&
+  symbol.declarations!.every((declaration) =>
+    ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === 'gea-host-fresh-result-default-primitive-coercion')
+  )
+
+/** An allocated host object's initial own slots and host prototype chain
+ * omit this key. The caller separately proves Object.prototype absence and
+ * closes subsequent use of the allocation. */
+export const freshResultOmitsProperty = (symbol: ts.Symbol, key: string): boolean =>
+  symbolReturnsFreshOrdinaryObject(symbol) &&
+  symbol.declarations!.every((declaration) =>
+    ts
+      .getJSDocTags(declaration)
+      .some(
+        (tag) =>
+          tag.tagName.text === 'gea-host-fresh-result-absent-property' &&
+          (ts.getTextOfJSDocComment(tag.comment) ?? '').trim() === (key.startsWith('@@') ? `Symbol.${key.slice(2)}` : key)
+      )
+  )
 
 /**
  * Every declaration states one of the two contracts. `@gea-host-inert` is

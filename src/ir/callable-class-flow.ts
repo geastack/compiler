@@ -84,6 +84,7 @@ import { observesNativeCarrierOnly, operandsOfIrOperation, resultOfIrOperation, 
 import type { ProgramConversionRecipe } from './program-conversions.js'
 import { dataEqualFlowReuse, dataEqualValueAnswer } from './callable-flow-reuse.js'
 import { nativeCallablePrimitiveDataWritePreservesOwner } from './native-callable-data-flow.js'
+import { isNativeCallableCarrier } from '../representation/callable-object.js'
 
 /**
  * The collections an origin cell starts with. There is one cell per IR value
@@ -809,6 +810,8 @@ export interface NativeCallableFlow {
   readonly callablePublications: ReadonlyMap<FunctionId, ReadonlySet<IrOperation | null>>
   /** Returns in bodies whose complete entry domain stays native and closed. */
   readonly closedCallableReturns: ReadonlySet<IrOperation>
+  /** Own definitions that transport a Function into a tracked native record slot. */
+  readonly closedCallableFieldInstallations?: ReadonlySet<IrOperation>
   /** Every normal source installs the same original declared-any Document entry protocol. */
   readonly nativeDocumentEntryValues?: ReadonlyMap<IrValueId, { readonly entry: Representation; readonly views: readonly string[] }>
   readonly nativeDocumentArrayEntryValues?: ReadonlyMap<IrValueId, NativeDocumentArrayEntry>
@@ -868,27 +871,12 @@ const ownedOperationKinds: ReadonlySet<IrOperation['kind']> = new Set<IrOperatio
 ])
 
 /**
- * The conversion nodes whose field views the solve installs: the ones the
- * bodies cite, the program-level recipes', and everything they reach. This is
- * the only thing the solve reads of `programConversions` (`nativeCallableFlowOf`).
+ * Reaching definitions for private lexical cells, keyed by the read result.
+ * An ordinary CFG edge carries the current store around a loop just as it
+ * does through a branch. A path reaching entry without a store keeps that
+ * read open, as do shared cells and bodies with implicit resume edges.
  */
-/**
- * The writes that reach each binding read, for the reads where that set is
- * provable from one body's own control flow -- keyed by the read's result.
- *
- * A binding is one mutable cell, so linking every write of a declaration to
- * every read of it is always sound; it is also why `options = filter(options)`
- * made the filtered copy's reads answer for the caller's original too. This
- * narrows a read to the writes that can reach it, and only where nothing else
- * can write the cell between them: every read and write of the declaration in
- * one straight-line-or-branching body (no loop, no try/catch, no
- * iterator-close, generator or async resumption), no closure capturing it, no
- * per-iteration renewal, and a write on EVERY path from entry to the read (a
- * parameter, a hoisted `var` or function binding, or a read before the
- * initializer reaches the entry state, which the IR does not spell as a
- * write). Every other read is absent and keeps linking every write.
- */
-const exactReachingBindingWritesOf = (
+export const exactReachingBindingWritesOf = (
   bodies: readonly IrBody[],
   placements: ReadonlyMap<DeclarationId, BindingPlacement>
 ): ReadonlyMap<IrValueId, readonly IrValueId[]> => {
@@ -906,65 +894,69 @@ const exactReachingBindingWritesOf = (
         else if (owner !== body) owners.set(operation.declaration, null)
       }
   }
-  const tracked = (declaration: DeclarationId, body: IrBody): boolean =>
-    owners.get(declaration) === body &&
-    !shared.has(declaration) &&
-    ['local', 'region'].includes(placements.get(declaration)?.storage.kind ?? '')
   const exact = new Map<IrValueId, readonly IrValueId[]>()
-  const entryState = null
-  for (const body of bodies) {
+  bodyLoop: for (const body of bodies) {
     if (body.tryRegions.length > 0 || (body.iteratorCloseRegions?.length ?? 0) > 0) continue
     if (body.generator || body.async || body.generatorPrologueBoundary) continue
-    // Reverse postorder over an acyclic graph; a back edge (any loop) or a
-    // block the entry never reaches leaves the whole body on the fallback.
-    const order: IrBlockId[] = []
-    const state = new Map<IrBlockId, 'open' | 'done'>()
-    let acyclic = true
-    const visit = (id: IrBlockId): void => {
-      const block = body.blocks.get(id)
-      if (!block) {
-        acyclic = false
-        return
-      }
-      state.set(id, 'open')
-      for (const next of successorsOfTerminator(block.terminator)) {
-        const seen = state.get(next)
-        if (seen === 'open') acyclic = false
-        else if (seen === undefined) visit(next)
-        if (!acyclic) return
-      }
-      state.set(id, 'done')
-      order.push(id)
+    const tracked = (declaration: DeclarationId): boolean => {
+      const storage = placements.get(declaration)?.storage.kind
+      return (storage === 'local' || storage === 'region') && owners.get(declaration) === body && !shared.has(declaration)
     }
-    visit(body.entry)
-    if (!acyclic || order.length !== body.blocks.size) continue
-    order.reverse()
-    type Reaching = Map<DeclarationId, ReadonlySet<IrValueId | typeof entryState>>
-    const exits = new Map<IrBlockId, Reaching>()
+    const reachable = new Set([body.entry])
     const predecessors = new Map<IrBlockId, IrBlockId[]>()
-    for (const id of order)
-      for (const next of successorsOfTerminator(body.blocks.get(id)!.terminator))
-        predecessors.set(next, [...(predecessors.get(next) ?? []), id])
-    // A declaration absent from a block's exit still holds the entry state there.
-    for (const id of order) {
-      const incoming = (predecessors.get(id) ?? []).map((predecessor) => exits.get(predecessor)!)
-      const reaching: Reaching = new Map()
-      for (const declaration of new Set(incoming.flatMap((exit) => [...exit.keys()])))
-        reaching.set(declaration, new Set(incoming.flatMap((exit) => [...(exit.get(declaration) ?? [entryState])])))
-      for (const operation of body.blocks.get(id)!.operations) {
-        if (operation.kind === 'binding-write' && tracked(operation.declaration, body))
-          reaching.set(operation.declaration, new Set([operation.value.value]))
-        else if (operation.kind === 'binding-read' && tracked(operation.declaration, body)) {
-          const writes = reaching.get(operation.declaration)
-          if (writes && !writes.has(entryState)) exact.set(operation.result.id, [...writes] as IrValueId[])
+    const stores = new Map<IrBlockId, Map<DeclarationId, IrValueId>>()
+    for (const id of reachable) {
+      const block = body.blocks.get(id)
+      if (!block) continue bodyLoop
+      const last = new Map<DeclarationId, IrValueId>()
+      for (const operation of block.operations)
+        if (operation.kind === 'binding-write' && tracked(operation.declaration)) last.set(operation.declaration, operation.value.value)
+      stores.set(id, last)
+      for (const next of successorsOfTerminator(block.terminator)) {
+        reachable.add(next)
+        const incoming = predecessors.get(next)
+        if (incoming) incoming.push(id)
+        else predecessors.set(next, [id])
+      }
+    }
+    const entryCache = new Map<IrBlockId, Map<DeclarationId, readonly IrValueId[] | null>>()
+    const reachingAtEntry = (block: IrBlockId, declaration: DeclarationId): readonly IrValueId[] | null => {
+      if (block === body.entry) return null
+      let cache = entryCache.get(block)
+      if (!cache) entryCache.set(block, (cache = new Map()))
+      if (cache.has(declaration)) return cache.get(declaration) ?? null
+      const pending = new Set(predecessors.get(block))
+      const writes = new Set<IrValueId>()
+      for (const predecessor of pending) {
+        const held = stores.get(predecessor)?.get(declaration)
+        if (held !== undefined) writes.add(held)
+        else if (predecessor === body.entry) {
+          cache.set(declaration, null)
+          return null
+        } else {
+          for (const previous of predecessors.get(predecessor) ?? []) pending.add(previous)
         }
       }
-      exits.set(id, reaching)
+      const result = writes.size === 0 ? null : [...writes]
+      cache.set(declaration, result)
+      return result
+    }
+    for (const id of reachable) {
+      const latest = new Map<DeclarationId, IrValueId>()
+      for (const operation of body.blocks.get(id)!.operations) {
+        if (operation.kind === 'binding-write' && tracked(operation.declaration)) latest.set(operation.declaration, operation.value.value)
+        else if (operation.kind === 'binding-read' && tracked(operation.declaration)) {
+          const local = latest.get(operation.declaration)
+          const reaching = local === undefined ? reachingAtEntry(id, operation.declaration) : [local]
+          if (reaching !== null) exact.set(operation.result.id, reaching)
+        }
+      }
     }
   }
   return exact
 }
 
+/** The cited field-view conversions and every recipe they depend on. */
 const flowViewNodesOf = (
   bodies: readonly IrBody[],
   conversions: (Pick<ConversionCensus, 'nodeById'> & Partial<Pick<ConversionCensus, 'nodeFor'>>) | undefined,
@@ -978,13 +970,15 @@ const flowViewNodesOf = (
   return [...recipeClosureOf(citedViewNodes, conversions?.nodeById).values()]
 }
 
+type FieldFlowDeriver = Pick<RepresentationDeriver, 'layoutOf'> & Partial<Pick<RepresentationDeriver, 'derive'>>
+
 const computeNativeCallableFlow = (
   bodies: readonly IrBody[],
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   conversions?: Pick<ConversionCensus, 'nodeById'> & Partial<Pick<ConversionCensus, 'nodeFor'>>,
   trace?: (read: Extract<IrOperation, { kind: 'get' }>, reason: string) => void,
-  deriver?: Pick<RepresentationDeriver, 'layoutOf'> | null,
+  deriver?: FieldFlowDeriver | null,
   programConversions?: readonly ProgramConversionRecipe[],
   constructionTopology?: readonly IrBody[]
 ): NativeCallableFlow =>
@@ -1021,7 +1015,7 @@ const solveNativeCallableFlow = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   conversions?: Pick<ConversionCensus, 'nodeById'> & Partial<Pick<ConversionCensus, 'nodeFor'>>,
   trace?: (read: Extract<IrOperation, { kind: 'get' }>, reason: string) => void,
-  deriver?: Pick<RepresentationDeriver, 'layoutOf'> | null,
+  deriver?: FieldFlowDeriver | null,
   constructionTopology?: readonly IrBody[]
 ): NativeCallableFlow => {
   const propertyLayoutCache = new Map<string, boolean>()
@@ -2363,6 +2357,23 @@ const solveNativeCallableFlow = (
   // the read's result. A recipe matching none of those is not classified.
   type AccessView = { readonly node: ConversionNode; readonly over: 'receiver' | 'stored' | 'result' | 'unclassified' }
   const accessViews = new Map<IrOperation, readonly AccessView[]>()
+  const accessValueViewsOf = (
+    node: ConversionNode,
+    source: Representation,
+    target: Representation,
+    resolve: (id: ConversionNodeId) => ConversionNode | null
+  ): readonly ConversionNode[] => {
+    let sources: ReadonlySet<string> | undefined
+    let targets: ReadonlySet<string> | undefined
+    // Field callbacks own their conversions. A nested reader attaches when
+    // its field is read, and is not an installed view over the enclosing value.
+    return [...recipeClosureOf([node], resolve).values()].filter(
+      (child) =>
+        nativeFieldViewInstalledPlansOf(child).length > 0 &&
+        (sources ??= valuePartsOf(source, new Set())).has(representationKey(child.source)) &&
+        (targets ??= valuePartsOf(target, new Set())).has(representationKey(child.target))
+    )
+  }
   const accessRecipeViewsOf = (operation: IrOperation): readonly AccessView[] => {
     let held = accessViews.get(operation)
     if (held !== undefined) return held
@@ -2380,20 +2391,18 @@ const solveNativeCallableFlow = (
         if (operation.kind === 'get' && representationKey(recipe.target) === representationKey(operation.result.representation))
           overs.push('result')
         if (overs.length === 0) overs.push('unclassified')
-        for (const child of recipeClosureOf([node], conversions.nodeById).values())
-          if (nativeFieldViewInstalledPlansOf(child).length > 0)
-            for (const over of overs)
-              if (!found.some((entry) => entry.node === child && entry.over === over)) found.push({ node: child, over })
+        for (const child of accessValueViewsOf(node, recipe.source, recipe.target, conversions.nodeById))
+          for (const over of overs)
+            if (!found.some((entry) => entry.node === child && entry.over === over)) found.push({ node: child, over })
       }
     // A store through a live view converts the value into each slot carrier
     // it may land in: those views are stored, exactly as a recipe's.
     if (conversions && operation.kind === 'set')
       for (const target of operation.nativeFieldViewWrite?.targets ?? []) {
         const node = target.conversion === null ? null : conversions.nodeById(target.conversion)
-        if (!node) continue
-        for (const child of recipeClosureOf([node], conversions.nodeById).values())
-          if (nativeFieldViewInstalledPlansOf(child).length > 0 && !found.some((entry) => entry.node === child && entry.over === 'stored'))
-            found.push({ node: child, over: 'stored' })
+        if (!node || target.target === null) continue
+        for (const child of accessValueViewsOf(node, operation.value.representation, target.target, conversions.nodeById))
+          if (!found.some((entry) => entry.node === child && entry.over === 'stored')) found.push({ node: child, over: 'stored' })
       }
     accessViews.set(operation, (held = found))
     return held
@@ -2401,9 +2410,16 @@ const solveNativeCallableFlow = (
   // The stores whose stored views the solve placed on every slot they
   // reached, or whose value escaped to storage no reader follows.
   const coveredStores = new Set<IrOperation>()
-  // A resumed store (`resumedLinkFrom`) passes where its run resumed: every
-  // slot before that already holds the operation's stored views, since a
-  // cell's views only grow.
+  const callableFieldInstallations = new Map<IrOperation, readonly OriginCell[]>()
+  const watchedViewOrigins = process.env['GEA_NATIVE_FIELD_VIEW_ORIGIN_DEBUG']?.split(',').filter(Boolean)
+  const reportedViewOrigins = new Set<string>()
+  const reportViewOrigin = (id: ConversionNodeId, operation: IrOperation, route: string, upstream?: ConversionNodeId): void => {
+    if (!watchedViewOrigins?.some((pattern) => id.includes(pattern))) return
+    const fingerprint = `${operation.lineage}:${id}:${route}:${upstream ?? ''}`
+    if (reportedViewOrigins.has(fingerprint) || reportedViewOrigins.size >= 40) return
+    reportedViewOrigins.add(fingerprint)
+    console.error('[NATIVE-FIELD-VIEW-ORIGIN]', JSON.stringify({ at: operation.lineage, route, id, upstream }))
+  }
   const storeViews = (operation: IrOperation, targets: readonly OriginCell[], from = 0): void => {
     coveredStores.add(operation)
     for (const { node, over } of accessRecipeViewsOf(operation))
@@ -2411,6 +2427,7 @@ const solveNativeCallableFlow = (
         for (let at = from; at < targets.length; at++) {
           const cell = targets[at]!
           if (!cell.fieldViews.has(node.id)) {
+            reportViewOrigin(node.id, operation, 'stored field')
             ownSet(cell.fieldViews, emptyFieldViews, (own) => cell.installFieldViews(own)).add(node.id)
             changed(cell)
           }
@@ -2427,6 +2444,7 @@ const solveNativeCallableFlow = (
         if (over !== 'result') continue
         const cell = value(operation.result.id)
         if (!cell.fieldViews.has(node.id)) {
+          reportViewOrigin(node.id, operation, 'field read result')
           ownSet(cell.fieldViews, emptyFieldViews, (own) => cell.installFieldViews(own)).add(node.id)
           changed(cell)
         }
@@ -2573,6 +2591,7 @@ const solveNativeCallableFlow = (
                 if (at++ < doneViews) continue
                 for (const id of fieldReadViewsOf(view, viewKey, operation.result.representation))
                   if (!result.fieldViews.has(id)) {
+                    reportViewOrigin(id, operation, 'read through installed view', view)
                     ownSet(result.fieldViews, emptyFieldViews, (own) => result.installFieldViews(own)).add(id)
                     changed(result)
                   }
@@ -3074,6 +3093,7 @@ const solveNativeCallableFlow = (
               const startEpoch = heapEpoch
               const targets = slotsOf(operation.receiver, key, operation)
               if (targets === null) {
+                callableFieldInstallations.delete(operation)
                 untrusted(operation)
                 storeViews(operation, [])
                 return true
@@ -3082,6 +3102,12 @@ const solveNativeCallableFlow = (
               for (let at = from; at < targets.length; at++) link(value(operation.value.value), targets[at]!)
               storeViews(operation, targets, from)
               linkedThrough(progress, targets.length, startEpoch)
+              if (
+                operation.kind === 'define-own-property' &&
+                operation.receiver.representation.kind === 'record' &&
+                isNativeCallableCarrier(operation.value.representation.kind)
+              )
+                callableFieldInstallations.set(operation, targets)
               return targets.length > 0
             },
             undefined,
@@ -3154,6 +3180,7 @@ const solveNativeCallableFlow = (
         for (const view of convertViewsOf(operation)) {
           const cell = value(operation.result.id)
           if (!cell.fieldViews.has(view.id)) {
+            reportViewOrigin(view.id, operation, 'explicit conversion')
             ownSet(cell.fieldViews, emptyFieldViews, (own) => cell.installFieldViews(own)).add(view.id)
             changed(cell)
           }
@@ -3291,9 +3318,15 @@ const solveNativeCallableFlow = (
               ? classLayoutOfCopy(classes, target.target.classDeclaration)
               : undefined
         const ordinaryBody = constructor === null ? null : bodyById.get(constructor)
-        const ordinaryEntry = layout === undefined ? explicitObjectConstructEntryOf(operation, ordinaryBody?.abi ?? null) : undefined
+        const ordinaryEntry =
+          layout === undefined ? (operation.entry ?? explicitObjectConstructEntryOf(operation, ordinaryBody?.abi ?? null)) : undefined
         if (ordinaryEntry && constructMatchesAbi(operation, ordinaryEntry.abi, conversions)) {
-          invoke(ordinaryEntry.functionId, operation.arguments, null, value(operation.result.id))
+          invoke(
+            ordinaryEntry.functionId,
+            operation.arguments,
+            null,
+            ordinaryEntry.kind === 'discarded-ordinary-reflect' ? null : value(operation.result.id)
+          )
           break
         }
         if (layout === undefined && ordinaryBody && ordinaryConstructBodyMatches(operation, ordinaryBody, conversions)) {
@@ -4234,10 +4267,13 @@ const solveNativeCallableFlow = (
       else keys.push(null)
       const forwardedKeys =
         keys.length === 1 && keys[0] === null ? [...forwarded] : keys.filter((key): key is string => key !== null && forwarded.has(key))
+      // A literal name outside every possible owner's declared fields is
+      // still an ordinary extension of that owner, just like a computed miss.
+      // The legacy Object.prototype setter needs a prototype write protocol.
+      if (constant !== null && constant !== '__proto__' && open.homes.length > 0 && !open.named.has(constant)) forwardedKeys.push(constant)
       for (const key of forwardedKeys) nativeFieldViewForwardedWrites.add(nativeFieldViewForwardedWriteKey(operation.receiver.value, key))
-      // A key the descriptors name, but no source behind them declares, is
-      // all a constant key can add; a proven key set the descriptors name in
-      // full stores nothing else.
+      // A computed key can extend any ordinary owner outside the finite
+      // names above. Literal extensions are already in the exact-key set.
       const extending =
         constant === null && (operation.provenKeyTexts === undefined || operation.provenKeyTexts.some((key) => !open.named.has(key)))
       if (extending) nativeFieldViewOpenWriteValues.add(operation.receiver.value)
@@ -4259,10 +4295,100 @@ const solveNativeCallableFlow = (
   // selection, which a read copies only to add what is its own.
   const selectionNumbers = new Map<NativeHeap, number>()
   const fieldsBySelection = new Map<string, ReadonlyMap<string, readonly NativeFieldStorageDomain[]>>()
+  const watchedFieldReads = process.env['GEA_NATIVE_FIELD_READ_DEBUG']?.split(',').filter(Boolean)
+  const watchedFieldStores = process.env['GEA_NATIVE_FIELD_STORE_DOMAINS']?.split(',').filter(Boolean)
   for (const operation of operations) {
     if (operation.kind !== 'get' && operation.kind !== 'set') continue
     const key = keyOf(operation.key)
     const receiver = value(operation.receiver.value)
+    const exactAbsent = operation.kind === 'get' ? operation.exactAbsentMemberArms : undefined
+    const derive = deriver?.derive
+    if (key !== null && exactAbsent && derive) {
+      const absent = new Set(exactAbsent.map((arm) => representationKey(derive(arm))))
+      const routes = descriptorDomainsOf.namedReadWithAbsentArmsOf(operation.receiver.representation, key, absent)
+      if (routes !== null) {
+        // This is the complete descriptor domain for all record arms,
+        // including actual Document views. The absent arms are handled by the
+        // same exact absence receipt in the Get's per-arm dispatch.
+        nativeFieldOperationStorageValues.set(operation, new Map([[key, routes]]))
+        continue
+      }
+    }
+    const traceStore = operation.kind === 'set' && watchedFieldStores?.some((pattern) => operation.lineage.includes(pattern))
+    const traceRead = operation.kind === 'get' && watchedFieldReads?.some((pattern) => operation.lineage.includes(pattern))
+    if (key !== null && (traceRead || traceStore)) {
+      const carrier = valueCarriers.get(operation.receiver.value)
+      const describe = (representation: Representation): string => {
+        if (!traceStore) return representationKey(representation)
+        if (representation.kind === 'optional') return `${representation.absence}|${describe(representation.payload)}`
+        if (representation.kind === 'tagged-union') return representation.arms.map((arm) => describe(arm.value)).join('|')
+        if ('shapeId' in representation) return `${representation.kind}(${representation.shapeId})`
+        return representationKey(representation).slice(0, 180)
+      }
+      const domain = (fields: ReadonlyMap<string, readonly NativeFieldStorageDomain[]> | undefined | null) =>
+        fields
+          ?.get(key)
+          ?.map((route) => [
+            traceStore ? (route.write === null ? null : describe(route.write)) : describe(route.read),
+            route.declaredAnyEntry === true,
+            route.originalAbsent === true
+          ]) ?? (fields == null ? null : [])
+      const local = nativeFieldViewLiveLeavesOf(
+        [...receiver.fieldViews].flatMap((id) => {
+          const node = conversions?.nodeById(id)
+          return node && nativeFieldViewIdentityTransportOf(node) ? [node] : []
+        })
+      )
+      const installed = nativeFieldViewDomainsOf(
+        local,
+        deriver,
+        (id) => bodyById.get(id)?.abi ?? null,
+        classes,
+        expandoStoredOf,
+        sourcePlansOf
+      )
+      const operand = operation.receiver.representation
+      const layout = traceStore && operand.kind === 'native-record-ref' ? deriver?.layoutOf(operand.shapeId as StructuralTypeId) : operand
+      const own = traceStore && layout?.kind === 'record' ? layout.fields.find((field) => field.key === key)?.value : undefined
+      const heaps = [...receiver.heaps]
+      const views = [...receiver.fieldViews]
+      const report = JSON.stringify({
+        at: operation.lineage,
+        key,
+        carrier: carrier === undefined ? null : describe(carrier),
+        receiver: describe(operand),
+        source: operation.kind === 'set' ? describe(operation.value.representation) : undefined,
+        own: traceStore ? (own ? describe(own) : null) : undefined,
+        carried: domain(nativeFieldViewStorageValues.get(operation.receiver.value)),
+        global: domain(descriptorDomainsOf.fieldsOf(operation.receiver.representation)),
+        local: domain(installed.fieldsOf(operation.receiver.representation)),
+        unknown: receiver.unknown,
+        heapCount: receiver.heaps.size,
+        escaped: receiver.escaped,
+        heaps: (traceStore ? heaps.slice(0, 12) : heaps).map((heap) => {
+          const stored = heap.fields.get(key)
+          return {
+            layout: traceStore ? (heap.layoutKey?.slice(0, 180) ?? null) : heap.layoutKey,
+            ordinary: ordinaryAllocated(heap),
+            stored: stored && describe(stored.representation)
+          }
+        }),
+        installedViewCount: traceStore ? views.length : undefined,
+        installedViews: (traceStore ? views.slice(0, 12) : views).map((id) => {
+          const conversion = conversions?.nodeById(id)
+          return {
+            id,
+            source: conversion && describe(conversion.source),
+            target: conversion && describe(conversion.target)
+          }
+        }),
+        leaves: traceRead ? descriptorDomainsOf.debugFieldLeaves(operation.receiver.representation, key) : undefined
+      })
+      if (!reportedFieldDomainReads.has(report)) {
+        reportedFieldDomainReads.add(report)
+        console.error('[NATIVE-FIELD-DOMAINS]', report)
+      }
+    }
     if (key === null || receiver.unknown || receiver.heaps.size === 0) continue
     const { heaps, present } = heapSelectionAt(operation.receiver, key, operation)
     if (heaps === null || heaps.length === 0 || !heaps.every(ordinaryAllocated)) continue
@@ -4399,6 +4525,13 @@ const solveNativeCallableFlow = (
     if (!cell.unknown && cell.functions.size > 0 && cell.functions.toArray().every((functionId) => bodyById.has(functionId)))
       callableIdentityOrigins.set(id, cell.functions.toArray())
   const closedCallableReturns = new Set<IrOperation>()
+  const closedCallableFieldInstallations = new Set<IrOperation>()
+  for (const [operation, targets] of callableFieldInstallations) {
+    if (operation.kind !== 'define-own-property' || !callableIdentityOrigins.has(operation.value.value)) continue
+    const receiver = value(operation.receiver.value)
+    if (targets.length === 0 || receiver.unknown || receiver.escaped) continue
+    closedCallableFieldInstallations.add(operation)
+  }
   for (const operation of operations)
     if (
       operation.kind === 'return' &&
@@ -4452,6 +4585,7 @@ const solveNativeCallableFlow = (
     callableIdentityOrigins,
     callablePublications,
     closedCallableReturns,
+    closedCallableFieldInstallations,
     nativeDocumentEntryValues,
     nativeDocumentArrayEntryValues,
     nativeArrayViewValues,
@@ -4588,6 +4722,8 @@ const expandoStoredReaderOf =
     const any = byKey.get(null) ?? []
     return [...keyed, ...any.filter((value) => !keyed.some((one) => representationKey(one) === representationKey(value)))]
   }
+
+const reportedFieldDomainReads = new Set<string>()
 
 const descriptorDomainsOver = (
   viewNodes: Iterable<ConversionNode>,

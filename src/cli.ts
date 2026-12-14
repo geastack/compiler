@@ -92,6 +92,7 @@ const usage =
   '       geatsc compile-module-graph <manifest> --entry <file> --out-dir <dir> [compile options, including --closed-script-scope]\n' +
   '       --isolate-symbols gives every definition internal linkage, for builds that link several programs into one binary; a unit that cannot be isolated is refused\n' +
   '       --closed-script-scope asserts this compile is the complete classic-script lexical realm; it does not close globalThis or object mutation\n' +
+  '       --stated-module-set uses the input and its imports as the complete program, keeping project declaration files\n' +
   '       compile options include [--plugin <module>]... [--plugin-option <key>=<value>]...\n' +
   '       geatsc analyze <entry> --plugin <module>\n' +
   '       geatsc coverage <entry> [--project <tsconfig.json>] [--no-project] [--plugin <module>] [--json] [--no-derived] [--no-boxed]'

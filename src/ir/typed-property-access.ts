@@ -324,7 +324,8 @@ export const typedComputedWriteRecipeOf = (
   operation: PropertyOperation,
   receiver: Representation,
   deriver: RepresentationDeriver,
-  classes: ReadonlyMap<DeclarationId, ClassLayout>
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  keyCarrier?: Representation
 ): TypedComputedWriteRecipe | null => {
   // A literal's `[k]: v` is a definition, not a `[[Set]]`, but with the default
   // descriptor on a fresh data record the two install the same field.
@@ -335,7 +336,17 @@ export const typedComputedWriteRecipeOf = (
   if (!operandOf(operation, 'receiver')) return null
   const keyOperand = operandOf(operation, 'key')
   if (!keyOperand) return null
-  const keys = literalKeyTextsOf(graph, keyOperand.type)
+  // A sealed string key can identify one class field even when the
+  // checker reports string for the loop variable. An overriding subclass
+  // could replace the field with an accessor, so require a leaf class.
+  const sealed =
+    receiver.kind === 'class-ref' &&
+    keyCarrier?.kind === 'string' &&
+    operation.provenKeyTexts?.length === 1 &&
+    ![...classes.values()].some((layout) => layout.base === receiver.declaration)
+      ? operation.provenKeyTexts
+      : null
+  const keys = literalKeyTextsOf(graph, keyOperand.type) ?? sealed
   if (keys === null || keys.length === 0) return null
   if (keys.some((key) => key.startsWith('sym('))) return null
   for (const key of keys) {

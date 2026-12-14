@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { DeclarationId } from '../identity/ids.js'
+import { regionId } from '../identity/ids.js'
 import type { ClassLayout } from '../projection/classes.js'
 import { classMethodValueArmsOf } from '../projection/dispatch.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
@@ -10,7 +11,9 @@ import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
 import { classAllocationDomainOf } from './class-allocation-domain.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
 import { nativeClassConstructionOf } from './native-class-construction.js'
+import { createIrBodyBuilder } from './build.js'
 import type { IrBody, IrNonTerminatorOperation } from './model.js'
+import { shakeProgram } from './shake.js'
 
 const base = 'allocation-base' as DeclarationId
 const child = 'allocation-child' as DeclarationId
@@ -81,6 +84,79 @@ const flowOf = (bodies: readonly IrBody[], classes: ReadonlyMap<DeclarationId, C
   nativeCallableFlowOf(bodies, new Map(), classes, conversions, undefined, deriver)
 const domain = (operations: readonly IrNonTerminatorOperation[]) =>
   classAllocationDomainOf([body(operations)], classes, new Map(), deriver, flowOf([body(operations)], classes))
+
+test('shake records a retired native allocation only when all physical variants disappear', () => {
+  const record: Representation = { kind: 'record', shapeId: 'original', fields: [], accessors: [], ownership: 'shared-refcount' }
+  const shake = (published: boolean, ordinaryVariant = false) => {
+    const root = createIrBodyBuilder('test-allocations' as never, regionId(base, 'module-body'), null)
+    const entry = root.openBlock()
+    root.allocateRecord(entry, lineage, [], record)
+    const variant = ordinaryVariant ? root.allocateOrdinaryObject(entry, lineage, dynamic) : root.allocateRecord(entry, lineage, [], record)
+    root.return(entry, null, published ? { value: variant, representation: ordinaryVariant ? dynamic : record } : null)
+    const rootBody = root.seal()
+    return shakeProgram({
+      bodies: new Map([[rootBody.owner, rootBody]]),
+      placements: new Map(),
+      classes: new Map(),
+      deriver: { ...deriver, layoutOf: () => record },
+      computedMethodCanFill: () => false,
+      trackedRecordAllocations: new Set([lineage])
+    })
+  }
+  const dropped = shake(false)
+  assert.equal(dropped.refused, null)
+  assert.equal(dropped.retiredRecordAllocations?.get(lineage)?.length, 2)
+  const exported = shake(true)
+  assert.equal(exported.refused, null)
+  assert.equal(exported.retiredRecordAllocations?.has(lineage) ?? false, false)
+  assert.equal(shake(false, true).retiredRecordAllocations?.has(lineage) ?? false, false)
+})
+
+test('host method keys do not retain unrelated source class methods', () => {
+  const nativeHandle = (native: string | null, bases: readonly string[] = []): Representation => ({
+    kind: 'native-handle',
+    native,
+    bases,
+    protocol: native ?? 'Opaque',
+    version: 1,
+    call: null,
+    construct: null
+  })
+  const errorBase = { kind: 'native-record-ref', native: 'test::Error', shapeId: 'native-error', ownership: 'shared-refcount' } as const
+  const method = createIrBodyBuilder('test-method' as never, 'child-read' as never, null)
+  method.return(method.openBlock(), null, null)
+  const methodBody = method.seal()
+  const shake = (receiver: Representation, backing: ClassLayout['nativeBase'] = null, unobserved = false) => {
+    const root = createIrBodyBuilder('test-root' as never, regionId(base, 'module-body'), null)
+    const entry = root.openBlock()
+    const object = root.bindingRead(entry, lineage, 'test-receiver' as never, receiver)
+    const string = { kind: 'string' } as const
+    const key = root.constant(entry, lineage, 'read', 'string', string)
+    const result = root.get(entry, lineage, { value: object, representation: receiver }, { value: key, representation: string }, string)
+    root.return(entry, lineage, { value: result, representation: string })
+    const rootBody = root.seal()
+    const answer = shakeProgram({
+      bodies: new Map([
+        [rootBody.owner, rootBody],
+        [methodBody.owner, methodBody]
+      ]),
+      placements: new Map(),
+      classes: new Map([[child, { ...layout(child), base: null, nativeBase: backing }]]),
+      unobservedClasses: new Set(unobserved ? [child] : []),
+      deriver,
+      computedMethodCanFill: () => true
+    })
+    assert.equal(answer.refused, null)
+    return answer.bodies.has(methodBody.owner)
+  }
+  assert.equal(shake(nativeHandle('test::DOMNode')), false)
+  assert.equal(shake(nativeHandle(null)), true)
+  assert.equal(shake(instance(child)), true)
+  assert.equal(shake(nativeHandle('test::Error'), { protocol: 'Error', instance: errorBase }), true)
+  assert.equal(shake(nativeHandle('test::DerivedError', ['test::Error']), { protocol: 'Error', instance: errorBase }), true)
+  assert.equal(shake(dynamic), true)
+  assert.equal(shake(dynamic, null, true), false)
+})
 
 test('class evaluation and super initialization do not allocate a separate base instance', () => {
   const allocations = domain([

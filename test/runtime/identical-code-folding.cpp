@@ -84,12 +84,12 @@ using Call = gea::CallableObject<double(double)>;
 using Constructor = gea::CallableConstructorObject<double(double), gea::Ref<First>(double)>;
 double callUp(void*, double value) { return value + 7; }
 double callDown(void*, double value) { return value + 7; }
-gea::Ref<First> constructUp(void*, double value) {
+gea::Ref<First> constructUp(void*, const gea::Ref<gea::DynamicObject>&, double value) {
   auto made = gea::makeRef<First>();
   made->value = value;
   return made;
 }
-gea::Ref<First> constructDown(void*, double value) {
+gea::Ref<First> constructDown(void*, const gea::Ref<gea::DynamicObject>&, double value) {
   auto made = gea::makeRef<First>();
   made->value = -value;
   return made;

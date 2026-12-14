@@ -16,6 +16,8 @@ export interface NativeFieldStorageDomain {
   readonly write: Representation | null
   /** A selected checked view reader follows its original physical storage through chained views. */
   readonly checkedRead?: ConversionNode
+  /** The native view whose checked reader authenticates this dictionary entry. */
+  readonly checkedReceiver?: string
   readonly declaredAnyEntry?: true
   /** The actual ordinary allocation has no descriptor, and its intact prototype lacks this exact key. */
   readonly originalAbsent?: true
@@ -45,6 +47,13 @@ export interface NativeFieldStorageDomain {
 export interface NativeFieldViewDomains {
   /** The storage domains of every named descriptor of a live record carrier, or null for a carrier no view installs. */
   readonly fieldsOf: (receiver: Representation) => ReadonlyMap<string, readonly NativeFieldStorageDomain[]> | null
+  /** Named descriptor routes alongside Array and primitive arms whose absence is proved at this Get. */
+  readonly namedReadWithAbsentArmsOf: (
+    receiver: Representation,
+    key: string,
+    absent: ReadonlySet<string>
+  ) => readonly NativeFieldStorageDomain[] | null
+  readonly debugFieldLeaves: (receiver: Representation, key: string) => unknown
   /**
    * The routes of a static key no installed plan or layout of a live record
    * carrier names (`options.mapping` over a `setOptions( options = {} )`
@@ -273,6 +282,19 @@ export const nativeFieldViewDomainsOf = (
       (ordinary.kind === 'record' && ordinary.accessors.some((accessor) => accessor.key === key))
     )
   }
+  const plainExpandoReadsOf = (carrier: Representation, key: string): readonly Representation[] => {
+    const source = carrier.kind === 'optional' ? carrier.payload : carrier.kind === 'borrowed-ref' ? carrier.referent : carrier
+    if (source !== carrier) return plainExpandoReadsOf(source, key)
+    if (
+      (source.kind !== 'record' && source.kind !== 'native-record-ref') ||
+      source.ownership !== 'shared-refcount' ||
+      (source.kind === 'native-record-ref' && source.native !== null) ||
+      plans.has(source.shapeId) ||
+      ordinaryDeclares(source, key)
+    )
+      return []
+    return expandoStoredOf(source.shapeId, key)
+  }
   const domainsOf = (
     receiver: Representation,
     ordinaryArm = false,
@@ -324,12 +346,30 @@ export const nativeFieldViewDomainsOf = (
             const read: Representation = { kind: 'optional', payload: array.element, absence: 'undefined' }
             if (!routes.some((route) => route.arrayElement === true && representationKey(route.read) === representationKey(read)))
               routes.push({ read, write: null, arrayElement: true })
-          } else if (keyAbsentIn(objectArms[index]!.value, key, new Set())) {
+          } else {
+            // A live Document view can forward a key omitted from its public
+            // layout to the original dictionary. That entry is not an absent
+            // ordinary slot. Use the same complete per-record routes as an
+            // unlisted standalone Get, including possible plain allocations.
+            const open = via === null && !objectPrototypeMemberNames.has(key) ? absentRoutesOf(array, key) : null
+            if (open?.some((route) => route.declaredAnyEntry === true)) {
+              routes.push(...open)
+              continue
+            }
+            // A typed copy can install the key on a plain allocation
+            // without turning it into a declared layout member. Its expando
+            // carrier and possible miss both belong in the read domain.
+            const stored = via === null ? plainExpandoReadsOf(array, key) : []
+            if (stored.length === 0 && !keyAbsentIn(array, key, new Set())) {
+              complete = false
+              break
+            }
             if (!routes.some((route) => route.originalAbsent === true))
               routes.push({ read: { kind: 'undefined' }, write: null, originalAbsent: true })
-          } else {
-            complete = false
-            break
+            for (const read of stored) {
+              if (!routes.some((route) => route.write === null && representationKey(route.read) === representationKey(read)))
+                routes.push({ read, write: null })
+            }
           }
         }
         if (!complete || (entryArms.length > 0 && objectPrototypeMemberNames.has(key))) continue
@@ -450,6 +490,9 @@ export const nativeFieldViewDomainsOf = (
           read: domain.read,
           write: domain.write,
           ...(domain.checkedRead ? { checkedRead: domain.checkedRead } : {}),
+          ...(domain.checkedRead && domain.declaredAnyEntry && domain.read.kind === 'dynamic'
+            ? { checkedReceiver: representationKey(receiver) }
+            : {}),
           ...(domain.declaredAnyEntry ? { declaredAnyEntry: true } : {}),
           ...(domain.sourceAbsent ? { sourceAbsent: true } : {})
         })
@@ -538,9 +581,14 @@ export const nativeFieldViewDomainsOf = (
     if (!installed?.length || named === null || (key !== null && named.has(key))) return null
     const routes: NativeFieldStorageDomain[] = []
     const add = (route: NativeFieldStorageDomain): void => {
+      // An expando and a Document entry can share a carrier while answering
+      // different receivers. Keep the entry proof even if the expando came first.
       if (
         !routes.some(
-          (held) => representationKey(held.read) === representationKey(route.read) && held.originalAbsent === route.originalAbsent
+          (held) =>
+            representationKey(held.read) === representationKey(route.read) &&
+            held.originalAbsent === route.originalAbsent &&
+            held.declaredAnyEntry === route.declaredAnyEntry
         )
       )
         routes.push(route)
@@ -580,5 +628,59 @@ export const nativeFieldViewDomainsOf = (
     }
     return routes
   }
-  return { fieldsOf: (receiver) => domainsOf(receiver), absentRoutesOf }
+  const debugFieldLeaves = (receiver: Representation, key: string): unknown => {
+    if (receiver.kind === 'optional') return [receiver.absence, debugFieldLeaves(receiver.payload, key)]
+    if (receiver.kind === 'tagged-union') return receiver.arms.map((arm) => debugFieldLeaves(arm.value, key))
+    if (receiver.kind === 'undefined' || receiver.kind === 'null') return receiver.kind
+    const domains = domainsOf(receiver, true)
+    const id = 'shapeId' in receiver ? receiver.shapeId : undefined
+    const plansForLeaf = id === undefined ? [] : (plans.get(id) ?? [])
+    return {
+      kind: receiver.kind,
+      id,
+      layout: receiver.kind === 'native-record-ref' ? layoutOf?.layoutOf(receiver.shapeId as StructuralTypeId).kind : undefined,
+      routes: domains === null ? null : (domains.get(key)?.map((route) => representationKey(route.read)) ?? []),
+      expandoReads: plainExpandoReadsOf(receiver, key).map(representationKey),
+      absent: keyAbsentIn(receiver, key, new Set()),
+      open: absentRoutesOf(receiver, key)?.map((route) => [representationKey(route.read), route.declaredAnyEntry === true]) ?? null,
+      plans: plansForLeaf.map((plan) => [
+        representationKey(plan.source),
+        plan.fields.some((field) => field.key === key),
+        isDocumentPlan(plan)
+      ])
+    }
+  }
+  const namedReadWithAbsentArmsOf: NativeFieldViewDomains['namedReadWithAbsentArmsOf'] = (receiver, key, absent) => {
+    if (absent.size === 0) return null
+    let removed = false
+    const records = (carrier: Representation): Representation | null => {
+      if (carrier.kind === 'optional') return records(carrier.payload)
+      if (carrier.kind === 'tagged-union') {
+        const arms = carrier.arms.flatMap((arm) => {
+          const value = records(arm.value)
+          return value === null ? [] : [{ ...arm, value }]
+        })
+        if (arms.length === 0) return null
+        return arms.length === 1 ? arms[0]!.value : { ...carrier, arms }
+      }
+      if (carrier.kind === 'null' || carrier.kind === 'undefined') return null
+      if (
+        ((carrier.kind === 'array-object' && carrier.extension === null) ||
+          carrier.kind === 'scalar' ||
+          carrier.kind === 'string' ||
+          carrier.kind === 'symbol') &&
+        absent.has(representationKey(carrier))
+      ) {
+        // The per-arm Get answers this branch directly. It does not go
+        // through a record adapter, so its absence supplies no slot route.
+        removed = true
+        return null
+      }
+      return carrier
+    }
+    const projected = records(receiver)
+    if (!removed || projected === null) return null
+    return domainsOf(projected)?.get(key) ?? absentRoutesOf(projected, key)
+  }
+  return { fieldsOf: (receiver) => domainsOf(receiver), absentRoutesOf, debugFieldLeaves, namedReadWithAbsentArmsOf }
 }

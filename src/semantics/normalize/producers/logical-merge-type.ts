@@ -4,24 +4,29 @@ import { classOfConstructorType } from '../derived-expression-type.js'
 import { keptLeftPartTypeOf } from '../logical-result-type.js'
 import type { ProducerContext } from '../producer-context.js'
 
-const isNullish = (context: ProducerContext, id: StructuralTypeId): boolean => {
+type LogicalMergeContext = Pick<
+  ProducerContext,
+  'table' | 'types' | 'checker' | 'parameters' | 'logicalGuardTruthAt' | 'logicalLeftObjectTruthyAt'
+>
+
+const isNullish = (context: LogicalMergeContext, id: StructuralTypeId): boolean => {
   const shape = context.table.get(id).shape
   return shape.kind === 'primitive' && (shape.primitive === 'undefined' || shape.primitive === 'null')
 }
 
-const membersOf = (context: ProducerContext, id: StructuralTypeId): readonly StructuralTypeId[] => {
+const membersOf = (context: LogicalMergeContext, id: StructuralTypeId): readonly StructuralTypeId[] => {
   const shape = context.table.get(id).shape
   return shape.kind === 'union' ? shape.members : [id]
 }
 
 /** The union of `members` (each possibly a union itself), or the one member when they collapse to one. */
-const unionOf = (context: ProducerContext, members: readonly StructuralTypeId[]): StructuralTypeId => {
+const unionOf = (context: LogicalMergeContext, members: readonly StructuralTypeId[]): StructuralTypeId => {
   const distinct = [...new Set(members.flatMap((member) => membersOf(context, member)))]
   return distinct.length === 1 ? distinct[0]! : context.table.intern({ kind: 'union', members: distinct })
 }
 
 /** `type` less its `undefined`/`null` members, or `null` when nothing else is left. */
-const presentPartOf = (context: ProducerContext, type: StructuralTypeId): StructuralTypeId | null => {
+const presentPartOf = (context: LogicalMergeContext, type: StructuralTypeId): StructuralTypeId | null => {
   const members = membersOf(context, type)
   const present = members.filter((member) => !isNullish(context, member))
   if (present.length === members.length) return type
@@ -30,13 +35,21 @@ const presentPartOf = (context: ProducerContext, type: StructuralTypeId): Struct
 }
 
 /** The `undefined`/`null` members of `type`, or `null` when it has none. */
-const absentPartOf = (context: ProducerContext, type: StructuralTypeId): StructuralTypeId | null => {
+const absentPartOf = (context: LogicalMergeContext, type: StructuralTypeId): StructuralTypeId | null => {
   const absent = membersOf(context, type).filter((member) => isNullish(context, member))
   return absent.length === 0 ? null : unionOf(context, absent)
 }
 
+export const isRecordOrNullish = (context: LogicalMergeContext, type: StructuralTypeId): boolean => {
+  if (!context.table.reusable(type) || context.table.isOpen(type)) return false
+  const shape = context.table.get(type).shape
+  return shape.kind === 'union'
+    ? shape.members.every((member) => isRecordOrNullish(context, member))
+    : shape.kind === 'object' || shape.kind === 'object-anchor' || isNullish(context, type)
+}
+
 /** The members of `type` that can hold a falsy value: primitives and literals, never an object. */
-const falsyCapableMembersOf = (context: ProducerContext, type: StructuralTypeId): readonly StructuralTypeId[] =>
+const falsyCapableMembersOf = (context: LogicalMergeContext, type: StructuralTypeId): readonly StructuralTypeId[] =>
   membersOf(context, type).filter((member) => {
     const shape = context.table.get(member).shape
     if (shape.kind === 'literal') return true
@@ -57,7 +70,7 @@ const falsyCapableMembersOf = (context: ProducerContext, type: StructuralTypeId)
  * there: every declared arm must survive in it, so this never swaps the
  * checker's answer for a different one, only for a wider one.
  */
-export const guardedReceiverTypeOf = (context: ProducerContext, receiver: ts.Expression): StructuralTypeId => {
+export const guardedReceiverTypeOf = (context: LogicalMergeContext, receiver: ts.Expression): StructuralTypeId => {
   const raw = context.types.rawTypeAt(receiver)
   const checkerPresent = context.types.typeOf(context.checker.getNonNullableType(raw))
   const cited = context.types.typeAt(receiver)
@@ -87,13 +100,19 @@ export const guardedReceiverTypeOf = (context: ProducerContext, receiver: ts.Exp
  * (`protocol:iterator:get-method:array-object`).
  */
 export const logicalMergeTypeOf = (
-  context: ProducerContext,
+  context: LogicalMergeContext,
   operator: string,
   node: ts.BinaryExpression,
   leftType: StructuralTypeId,
   rightType: StructuralTypeId
 ): StructuralTypeId | null => {
+  if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+    const truth = context.logicalGuardTruthAt?.(node.left)
+    if (truth !== undefined && truth !== null) return truth === (operator === '&&') ? rightType : leftType
+  }
   if (operator === '||' || operator === '??') {
+    const selected = context.parameters.preferredTypeAt?.(node)
+    if (selected) return context.types.typeOf(selected)
     // `a ?? b` and `a || b` evaluate to the LEFT value when it is kept and the
     // RIGHT value otherwise, so the merge holds the union of the two cited
     // operand types -- the left one less the absences the operator discards,
@@ -127,7 +146,6 @@ export const logicalMergeTypeOf = (
       rightClass !== null &&
       !(checkerWhole.isUnion() ? checkerWhole.types : [checkerWhole]).some((arm) => classOfConstructorType(arm) === rightClass)
     const absorbsRight = absorbsClass || !context.checker.isTypeAssignableTo(checkerRight, checkerWhole)
-    if (rightType === context.types.typeOf(checkerRight) && !absorbsRight) return null
     // The LEFT half is read from the left operand's own cited type when a
     // census re-typed it too. An options parser that fills `const
     // parsed = Object.create(null)`, which the checker types `any` at
@@ -139,11 +157,55 @@ export const logicalMergeTypeOf = (
     // `||` also discards stay, a wider but sound arm.
     const checkerLeft = context.checker.getTypeAtLocation(node.left)
     const leftRetyped = leftType !== context.types.typeOf(checkerLeft)
-    const kept = leftRetyped ? presentPartOf(context, leftType) : context.types.typeOf(context.checker.getNonNullableType(checkerLeft))
+    // A contextual dictionary literal may cite an index signature instead
+    // of its own named fields. If the unchanged left union already supplies
+    // that exact dictionary, the fallback adds no new storage alternative.
+    // Preserve the checker's wider dictionary reader for both inputs.
+    if (
+      !leftRetyped &&
+      !absorbsRight &&
+      rightType !== context.types.typeOf(checkerRight) &&
+      checkerWhole.isUnion() &&
+      checkerWhole.types.some((arm) => arm.getStringIndexType() !== undefined)
+    ) {
+      const left = membersOf(context, leftType)
+      const right = membersOf(context, rightType)
+      if (
+        right.every((id) => left.includes(id)) &&
+        right.some((id) => {
+          const shape = context.table.get(id).shape
+          return shape.kind === 'object' && shape.index.length !== 0
+        })
+      )
+        return null
+    }
+    if (rightType === context.types.typeOf(checkerRight) && !absorbsRight && (!leftRetyped || !isRecordOrNullish(context, leftType)))
+      return null
+    // A cited descriptor read can be a nested union (payload sum plus
+    // undefined). Remove absence across every level, preserving actual leaves.
+    const presentRecords = (type: StructuralTypeId): readonly StructuralTypeId[] => {
+      const shape = context.table.get(type).shape
+      return shape.kind === 'union' ? shape.members.flatMap(presentRecords) : isNullish(context, type) ? [] : [type]
+    }
+    const records = leftRetyped && isRecordOrNullish(context, leftType) ? presentRecords(leftType) : null
+    const kept = records
+      ? records.length
+        ? unionOf(context, records)
+        : null
+      : leftRetyped
+        ? presentPartOf(context, leftType)
+        : context.types.typeOf(context.checker.getNonNullableType(checkerLeft))
     if (kept === null) return rightType
     return kept === rightType ? kept : context.table.intern({ kind: 'union', members: [kept, rightType] })
   }
   if (operator !== '&&') return null
+  const checkerWhole = context.checker.getTypeAtLocation(node)
+  if (
+    (checkerWhole.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+    rightType !== context.types.typeOf(checkerWhole) &&
+    context.logicalLeftObjectTruthyAt?.(node.left) === true
+  )
+    return rightType
   // `&&` is the same merge as `||` and `??` above, and its result alone kept
   // coming from a second checker query at the whole expression -- which is
   // exactly the query that cannot see what the operand censuses proved.

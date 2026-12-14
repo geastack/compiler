@@ -1,4 +1,6 @@
 import type { DeclarationId, FunctionId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
+import { recordFieldKeyOf } from '../representation/object-shape.js'
+import { recordObjectShapeOf } from '../representation/unwritten-record-members.js'
 import type { SealedRepresentationPlan } from '../representation/plan.js'
 import type { SemanticGraph } from './model/graph.js'
 import { identityOperandOf, operandOf, resultOf, type SemanticOperand, type SemanticResult } from './model/operands.js'
@@ -23,16 +25,28 @@ export const callableOriginsOf = (graph: SemanticGraph): ReadonlyMap<SemanticRes
   const origins = new Map<SemanticResultId, FunctionId>()
   const writes = new Map<DeclarationId, BindingOperation[]>()
 
+  const allocations = new Set<FunctionId>()
+
   for (const operation of graph.operations.values()) {
     if (operation.family === 'allocation' && operation.allocated === 'function-object' && operation.callable !== null) {
       const value = resultOf(operation, 'value')
-      if (value) origins.set(value.id, operation.callable)
+      if (value) {
+        origins.set(value.id, operation.callable)
+        allocations.add(operation.callable)
+      }
       continue
     }
     if (operation.family !== 'binding' || (operation.action !== 'initialize' && operation.action !== 'write')) continue
     const bucket = writes.get(operation.declaration)
     if (bucket) bucket.push(operation)
     else writes.set(operation.declaration, [operation])
+  }
+
+  for (const operation of graph.operations.values()) {
+    if (operation.family !== 'property' || operation.internalMethod !== 'get') continue
+    const source = operation.ordinaryLiteralCallableMember
+    const value = resultOf(operation, 'value')
+    if (source !== undefined && value && allocations.has(source)) origins.set(value.id, source)
   }
 
   const cells = new Map<DeclarationId, FunctionId>()
@@ -274,6 +288,8 @@ export interface CallableWriteTarget {
     readonly ordinal: number
     readonly source: SemanticOperand
     readonly roots: readonly import('./native-own-assignment.js').NativeOwnAssignment['sources'][number]['roots'][number][]
+    /** Exact object-literal donors that own this named source slot. */
+    readonly fixedDonorTypes?: readonly { readonly owner: StructuralTypeId; readonly field: StructuralTypeId }[]
     readonly values: readonly import('./native-own-assignment.js').NativeOwnAssignmentValue[]
     /** The slot is the described source carrier's own field of this key, not a closed value family. */
     readonly described?: true
@@ -327,6 +343,21 @@ export const callableWriteTargetsOf = (graph: SemanticGraph): readonly CallableW
         ])
         for (const key of keys) {
           const values = source.roots.flatMap((root) => root.slots.filter((slot) => slot.key === key).flatMap((slot) => slot.values))
+          const fixedDonorTypes = source.roots.flatMap((root) => {
+            if (!root.slots.some((slot) => slot.key === key)) return []
+            const id = graph.results.get(root.allocation)
+            const allocation = id === undefined ? undefined : graph.operations.get(id)
+            const result =
+              allocation?.family === 'allocation' && allocation.allocated === 'object-literal' ? resultOf(allocation, 'value') : undefined
+            if (result?.id !== root.allocation) return []
+            const shapeId = recordObjectShapeOf(graph.structuralTypes, result.type)
+            const shape = shapeId === null ? undefined : graph.structuralTypes.get(shapeId)?.shape
+            const field =
+              shape?.kind === 'object'
+                ? shape.members.find((member) => member.accessor === null && recordFieldKeyOf(member.key) === key)
+                : undefined
+            return field === undefined ? [] : [{ owner: result.type, field: field.type }]
+          })
           targets.push({
             result: lookupTarget.source.kind === 'result' ? lookupTarget.source.result : null,
             name: key,
@@ -343,6 +374,7 @@ export const callableWriteTargetsOf = (graph: SemanticGraph): readonly CallableW
               source: operand,
               roots: source.roots,
               values,
+              ...(fixedDonorTypes.length === 0 ? {} : { fixedDonorTypes }),
               ...(source.described === undefined ? {} : { described: true as const })
             }
           })
@@ -560,6 +592,9 @@ export const callableBuiltinResolution = (
   if (own?.has(member) || own?.has(unknownCallableOwnProperty)) return 'ordinary-property'
   return 'builtin'
 }
+
+export const ordinaryDirectBindMatches = (operation: SemanticOperation, functionId: FunctionId | null): boolean =>
+  functionId !== null && operation.family === 'property' && operation.ordinaryDirectBindTarget === functionId
 
 /**
  * `callableBuiltinResolution` for `bind` on one KNOWN Function object, with

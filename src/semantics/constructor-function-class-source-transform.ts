@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { isStrictContext } from './normalize/producers/shared.js'
 
 /**
  * A pre-class constructor function and the methods its script assigns onto
@@ -42,6 +43,11 @@ import ts from '#typescript'
  *   own, unrelated `prototype` and answers `false`.
  * - Class bodies are strict code. A sloppy-mode body that relied on sloppy
  *   semantics would change; neither package does.
+ * - For a chained store, the source Function and its installs stay in place.
+ *   The generated method declarations supply the checker and native slot
+ *   layout, and the compiler leaves their prototype properties absent until
+ *   the assignments. The shared rewrite requires strict code and checks that
+ *   construction can first occur after the installs.
  *
  * Refused, leaving the file as written: a prototype member that is not a
  * plain `function` expression (a data value, an arrow), one assigned twice or
@@ -63,6 +69,12 @@ interface Method {
   readonly statement: ts.ExpressionStatement
   readonly name: string
   readonly value: ts.FunctionExpression
+  readonly deferred?: true
+}
+
+interface PrototypeTarget {
+  readonly className: string
+  readonly name: string
 }
 
 interface Edit {
@@ -71,24 +83,38 @@ interface Edit {
   readonly text: string
 }
 
-/** `F.prototype.name = function (...) {...}` as a top-level statement. */
-const prototypeMethodOf = (statement: ts.Statement, className: string): Method | null => {
-  if (!ts.isExpressionStatement(statement)) return null
-  const assignment = statement.expression
-  if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null
-  const target = assignment.left
+const prototypeTargetOf = (target: ts.Expression): PrototypeTarget | null => {
   if (!ts.isPropertyAccessExpression(target) || !ts.isIdentifier(target.name)) return null
   const owner = target.expression
-  if (
-    !ts.isPropertyAccessExpression(owner) ||
-    owner.name.text !== 'prototype' ||
-    !ts.isIdentifier(owner.expression) ||
-    owner.expression.text !== className
-  )
-    return null
-  const value = unwrap(assignment.right)
-  if (!ts.isFunctionExpression(value)) return null
-  return { statement, name: target.name.text, value }
+  if (!ts.isPropertyAccessExpression(owner) || owner.name.text !== 'prototype' || !ts.isIdentifier(owner.expression)) return null
+  return { className: owner.expression.text, name: target.name.text }
+}
+
+/** One function allocation, with targets ordered as JavaScript performs the stores. */
+export const prototypeFunctionInstallOf = (
+  statement: ts.Statement
+): {
+  readonly value: ts.FunctionExpression
+  readonly targets: readonly PrototypeTarget[]
+} | null => {
+  if (!ts.isExpressionStatement(statement)) return null
+  const targets: PrototypeTarget[] = []
+  let value = statement.expression
+  while (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const target = prototypeTargetOf(value.left)
+    if (!target) return null
+    targets.push(target)
+    value = unwrap(value.right)
+  }
+  return targets.length > 0 && ts.isFunctionExpression(value) ? { value, targets: targets.reverse() } : null
+}
+
+/** The class method rewrite can only represent an installation into one slot. */
+const prototypeMethodOf = (statement: ts.Statement): (Method & PrototypeTarget) | null => {
+  if (!ts.isExpressionStatement(statement)) return null
+  const install = prototypeFunctionInstallOf(statement)
+  if (install?.targets.length !== 1) return null
+  return { statement, ...install.targets[0]!, value: install.value }
 }
 
 /** Whether `node` reads `name` as an identifier anywhere, ignoring property-name positions. */
@@ -155,7 +181,7 @@ const callGuardOf = (fn: ts.FunctionDeclaration, className: string): ts.IfStatem
   return first
 }
 
-type Use = 'construct' | 'call' | 'instanceof' | 'export' | 'declaration' | 'prototype-member' | 'other'
+type Use = 'construct' | 'call' | 'instanceof' | 'export' | 'declaration' | 'prototype-member' | 'prototype-identity' | 'other'
 
 /** How one read of the name `F` uses it. */
 const useOf = (identifier: ts.Identifier, fn: ts.FunctionDeclaration, methods: ReadonlySet<ts.Node>): Use => {
@@ -167,7 +193,16 @@ const useOf = (identifier: ts.Identifier, fn: ts.FunctionDeclaration, methods: R
     return 'instanceof'
   if (ts.isPropertyAccessExpression(parent) && parent.expression === identifier && parent.name.text === 'prototype') {
     const member = parent.parent
-    return ts.isPropertyAccessExpression(member) && methods.has(member.parent) ? 'prototype-member' : 'other'
+    if (!ts.isPropertyAccessExpression(member) || member.expression !== parent || ts.isPropertyAccessChain(member)) return 'other'
+    if (methods.has(member.parent)) return 'prototype-member'
+    const comparison = member.parent
+    if (
+      ts.isBinaryExpression(comparison) &&
+      (comparison.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        comparison.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+    )
+      return 'prototype-identity'
+    return 'other'
   }
   if (ts.isExportAssignment(parent)) return 'export'
   // `module.exports = F`, `exports.name = F`, `module.exports.name = F`.
@@ -179,7 +214,7 @@ const useOf = (identifier: ts.Identifier, fn: ts.FunctionDeclaration, methods: R
 }
 
 /** Every identifier reading `name` outside property-name positions. */
-const identifiersNamed = (file: ts.SourceFile, name: string): ts.Identifier[] => {
+const identifiersNamed = (scope: ts.Node, name: string): ts.Identifier[] => {
   const found: ts.Identifier[] = []
   const visit = (node: ts.Node): void => {
     if (ts.isIdentifier(node) && node.text === name) {
@@ -191,7 +226,7 @@ const identifiersNamed = (file: ts.SourceFile, name: string): ts.Identifier[] =>
     }
     ts.forEachChild(node, visit)
   }
-  visit(file)
+  visit(scope)
   return found
 }
 
@@ -216,19 +251,94 @@ const sliceWith = (file: ts.SourceFile, start: number, end: number, renames: rea
 const parameterListText = (parameters: ts.NodeArray<ts.ParameterDeclaration>, file: ts.SourceFile, renames: readonly Edit[]): string =>
   parameters.length === 0 ? '' : sliceWith(file, parameters[0]!.getStart(file), parameters.end, renames)
 
+const constructionAfterInstalls = (identifier: ts.Identifier, scope: ts.SourceFile | ts.Block, lastInstall: number): boolean => {
+  for (let node: ts.Node | undefined = identifier.parent; node && node !== scope; node = node.parent) {
+    if (ts.isFunctionExpression(node)) {
+      if (!ts.isSourceFile(scope)) return false
+      const assignment = node.parent
+      if (
+        !ts.isBinaryExpression(assignment) ||
+        assignment.right !== node ||
+        assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+        !/^(?:module\.exports|exports)\.[\w$]+$/.test(assignment.left.getText(scope))
+      )
+        return false
+      const statement = assignment.parent
+      return ts.isExpressionStatement(statement) && statement.parent === scope && statement.getStart(scope) >= lastInstall
+    }
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false
+    if (node.parent === scope) return node.getStart() >= lastInstall
+  }
+  return false
+}
+
+const nestedConstructionAfterInstalls = (scope: ts.Block, lastInstall: number) => {
+  type Local = ts.FunctionDeclaration | ts.VariableDeclaration
+  const checking = new Set<Local>()
+  const checked = new Map<Local, boolean>()
+  const usedAfter = (binding: Local, name: ts.Identifier): boolean => {
+    const previous = checked.get(binding)
+    if (previous !== undefined) return previous
+    // A recursive edge cannot begin a new activation by itself.
+    if (checking.has(binding)) return true
+    checking.add(binding)
+    const known = identifiersNamed(scope, name.text).every((reference) => reference === name || after(reference))
+    checking.delete(binding)
+    checked.set(binding, known)
+    return known
+  }
+  const earlyRecordOf = (site: ts.Node): (ts.VariableDeclaration & { readonly name: ts.Identifier }) | undefined => {
+    const property = site.parent
+    if (
+      ((ts.isPropertyAssignment(property) && property.initializer === site) ||
+        (ts.isShorthandPropertyAssignment(property) && property.name === site)) &&
+      (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) &&
+      property.name.text !== '__proto__'
+    ) {
+      const record = property.parent
+      const declaration = record.parent
+      if (
+        ts.isObjectLiteralExpression(record) &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer === record &&
+        ts.isIdentifier(declaration.name) &&
+        ts.isVariableDeclarationList(declaration.parent) &&
+        ts.isVariableStatement(declaration.parent.parent) &&
+        declaration.parent.parent.parent === scope &&
+        declaration.parent.parent.getStart() < lastInstall
+      )
+        return declaration as ts.VariableDeclaration & { readonly name: ts.Identifier }
+    }
+    return undefined
+  }
+  const after = (site: ts.Node): boolean => {
+    for (let node: ts.Node | undefined = site; node && node !== scope; node = node.parent) {
+      if (node === site || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+        const record = earlyRecordOf(node)
+        if (record) return usedAfter(record, record.name)
+      }
+      if (ts.isFunctionDeclaration(node) && node.parent === scope) {
+        if (!node.name) return false
+        return usedAfter(node, node.name)
+      }
+      // A function expression can run only after the enclosing expression
+      // creates it. Its first possible execution is that creation point.
+      if (node.parent === scope) return node.getStart() >= lastInstall
+    }
+    return false
+  }
+  return after
+}
+
 /** The rewrite of one constructor function, or null when any use falls outside what the class states. */
 const rewriteOf = (
   fn: ts.FunctionDeclaration,
-  file: ts.SourceFile
+  file: ts.SourceFile,
+  methods: readonly Method[],
+  scope: ts.SourceFile | ts.Block = file
 ): { readonly classText: string; readonly edits: readonly Edit[] } | null => {
   const className = fn.name!.text
   if (fn.typeParameters || fn.asteriskToken || fn.modifiers?.length) return null
-  const methods: Method[] = []
-  for (const statement of file.statements) {
-    const method = prototypeMethodOf(statement, className)
-    if (method) methods.push(method)
-  }
-  if (methods.length === 0) return null
   const names = new Set<string>()
   for (const method of methods) {
     if (method.name === 'constructor' || names.has(method.name)) return null
@@ -238,10 +348,39 @@ const rewriteOf = (
   }
   const guard = callGuardOf(fn, className)
   if (constructorBodyRefused(fn.body!, guard)) return null
-  const methodStatements = new Set<ts.Node>(methods.map((method) => method.statement.expression))
+  const methodStatements = new Set<ts.Node>()
+  for (const method of methods) {
+    let expression = method.statement.expression
+    while (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      methodStatements.add(expression)
+      expression = unwrap(expression.right)
+    }
+  }
   const uses = identifiersNamed(file, className).map((identifier) => ({ identifier, use: useOf(identifier, fn, methodStatements) }))
   if (uses.some(({ use }) => use === 'other')) return null
   if (!guard && uses.some(({ use }) => use === 'call')) return null
+  if (methods.some((method) => method.deferred)) {
+    if (guard) return null
+    const lastInstall = Math.max(...methods.map((method) => method.statement.end))
+    const constructedAfter = ts.isBlock(scope)
+      ? nestedConstructionAfterInstalls(scope, lastInstall)
+      : (name: ts.Identifier) => constructionAfterInstalls(name, scope, lastInstall)
+    if (
+      uses.some(
+        ({ identifier, use }) =>
+          use !== 'declaration' &&
+          use !== 'prototype-member' &&
+          !(
+            (use === 'construct' ||
+              (use === 'prototype-identity' &&
+                ts.isPropertyAccessExpression(identifier.parent.parent) &&
+                names.has(identifier.parent.parent.name.text))) &&
+            constructedAfter(identifier)
+          )
+      )
+    )
+      return null
+  } else if (uses.some(({ use }) => use === 'prototype-identity')) return null
   const instanceName = guard ? `${className}$class` : className
   if (guard && identifiersNamed(file, instanceName).length > 0) return null
   const renames: Edit[] = guard
@@ -263,17 +402,30 @@ const rewriteOf = (
     ...methods.map((method) => {
       const value = method.value
       const prefix = `${value.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''}${value.asteriskToken ? '*' : ''}`
-      return `${leadingText(method.statement, file)}${prefix}${method.name}(${parameterListText(value.parameters, file, renames)}) ${sliceWith(
-        file,
-        value.body.getStart(file),
-        value.body.end,
-        renames
-      )}`
+      const parameterTags = method.deferred
+        ? ts
+            .getJSDocTags(value)
+            .filter(ts.isJSDocParameterTag)
+            .map((tag) => tag.getText(file))
+        : []
+      const deferred = method.deferred
+        ? `/**\n   * @geaDeferredPrototypeInstall${parameterTags.map((tag) => `\n   * ${tag}`).join('')}\n   */\n  `
+        : ''
+      // A deferred method that returns no value needs only its parameter
+      // list for the slot signature. Analyzing copies of the real body
+      // invents extra receiver and call origins before the original store.
+      const methodBody =
+        method.deferred && !value.asteriskToken && !constructorBodyRefused(value.body, null)
+          ? '{}'
+          : sliceWith(file, value.body.getStart(file), value.body.end, renames)
+      return `${leadingText(method.statement, file)}${deferred}${prefix}${method.name}(${parameterListText(value.parameters, file, renames)}) ${methodBody}`
     })
   ]
   const classText = `class ${instanceName} {\n  ${members.join('\n\n  ')}\n}\n`
   const edits: Edit[] = [
-    ...methods.map((method) => ({ start: method.statement.getFullStart(), end: method.statement.end, text: '' })),
+    ...methods
+      .filter((method) => !method.deferred)
+      .map((method) => ({ start: method.statement.getFullStart(), end: method.statement.end, text: '' })),
     ...renames
       .filter((rename) => rename.start < fn.getFullStart() || rename.start >= fn.end)
       .filter((rename) => !methods.some((method) => rename.start >= method.statement.getFullStart() && rename.end <= method.statement.end)),
@@ -300,34 +452,166 @@ const headOf = (file: ts.SourceFile): number => {
   return at
 }
 
+const applyEdits = (text: string, edits: Edit[]): string => {
+  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end))
+    text = `${text.slice(0, edit.start)}${edit.text}${text.slice(edit.end)}`
+  return text
+}
+
+/** All owners of one shared Function have to change together. The original
+ * assignment stays in place, and the synthetic methods only describe slots. */
+const rewriteShared = (file: ts.SourceFile, scope: ts.SourceFile | ts.Block = file): string | null => {
+  const head = ts.isBlock(scope) ? nestedScopeHead(scope, file) : headOf(file)
+  if (
+    ts.isSourceFile(scope) &&
+    !ts.isExternalModule(file) &&
+    !file.statements.some(
+      (statement) =>
+        statement.end <= head &&
+        ts.isExpressionStatement(statement) &&
+        ts.isStringLiteral(statement.expression) &&
+        statement.expression.text === 'use strict'
+    )
+  )
+    return null
+  const installs = scope.statements.flatMap((statement) => {
+    if (!ts.isExpressionStatement(statement)) return []
+    const install = prototypeFunctionInstallOf(statement)
+    return install ? [{ statement, ...install }] : []
+  })
+  const shared = installs.filter(({ targets }) => targets.length > 1)
+  for (const seed of shared) {
+    const owners = new Set(seed.targets.map(({ className }) => className))
+    const group = new Set([seed])
+    let size = 0
+    while (size !== owners.size) {
+      size = owners.size
+      for (const install of shared) {
+        if (!install.targets.some(({ className }) => owners.has(className))) continue
+        group.add(install)
+        for (const { className } of install.targets) owners.add(className)
+      }
+    }
+    const rewrites = [...owners].map((owner) => {
+      const declaration = scope.statements.find(
+        (statement): statement is ts.FunctionDeclaration =>
+          ts.isFunctionDeclaration(statement) && statement.name?.text === owner && statement.body !== undefined
+      )
+      if (!declaration) return null
+      const methods = installs.flatMap(({ statement, targets, value }) =>
+        targets
+          .filter(({ className }) => className === owner)
+          .map(({ name }): Method =>
+            targets.length > 1 || ts.isBlock(scope) ? { statement, name, value, deferred: true } : { statement, name, value }
+          )
+      )
+      return rewriteOf(declaration, file, methods, scope)
+    })
+    if (rewrites.some((rewrite) => rewrite === null)) continue
+    const edits = rewrites.flatMap((rewrite) => rewrite!.edits)
+    for (const install of group) {
+      if (ts.getJSDocThisTag(install.value)) continue
+      const receiver = [...new Set(install.targets.map(({ className }) => className))].join(' | ')
+      const tags = ts.getJSDocTags(install.value)
+      const doc = tags.at(-1)?.parent
+      if (doc && ts.isJSDoc(doc)) {
+        // A second comment immediately before the expression shadows
+        // TypeScript's existing inline @param tags.
+        edits.push({ start: doc.end - 2, end: doc.end - 2, text: ` @this {${receiver}} ` })
+      } else {
+        edits.push({ start: install.value.getStart(file), end: install.value.getStart(file), text: `/** @this {${receiver}} */ ` })
+      }
+    }
+    edits.push({ start: head, end: head, text: `${head > 0 ? '\n' : ''}${rewrites.map((rewrite) => rewrite!.classText).join('')}` })
+    return applyEdits(file.text, edits)
+  }
+  return null
+}
+
 /**
  * One constructor per pass, re-parsed between passes: a second constructor's
  * body can name the first (`new Page(...)` inside `Pager`), and those renames
  * must land in the text the second rewrite slices, not in a region it deletes.
  */
-const rewriteOne = (fileName: string, text: string, done: ReadonlySet<string>): { readonly text: string; readonly name: string } | null => {
-  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+const rewriteOne = (file: ts.SourceFile, done: ReadonlySet<string>): { readonly text: string; readonly name: string } | null => {
+  const methodsByClass = new Map<string, Method[]>()
+  for (const statement of file.statements) {
+    const method = prototypeMethodOf(statement)
+    if (!method) continue
+    const methods = methodsByClass.get(method.className)
+    if (methods) methods.push(method)
+    else methodsByClass.set(method.className, [method])
+  }
   for (const statement of file.statements) {
     if (!ts.isFunctionDeclaration(statement) || !statement.name || !statement.body || done.has(statement.name.text)) continue
-    const rewrite = rewriteOf(statement, file)
+    const methods = methodsByClass.get(statement.name.text)
+    if (!methods) continue
+    const rewrite = rewriteOf(statement, file, methods)
     if (!rewrite) continue
     const head = headOf(file)
     const edits = [...rewrite.edits, { start: head, end: head, text: `${head > 0 ? '\n' : ''}${rewrite.classText}` }]
-    let rewritten = text
-    for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end))
-      rewritten = `${rewritten.slice(0, edit.start)}${edit.text}${rewritten.slice(edit.end)}`
-    return { text: rewritten, name: statement.name.text }
+    return { text: applyEdits(file.text, edits), name: statement.name.text }
   }
   return null
+}
+
+const nestedScopeHead = (scope: ts.Block, file: ts.SourceFile): number => {
+  let head = scope.getStart(file) + 1
+  for (const statement of scope.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break
+    head = statement.end
+  }
+  return head
+}
+
+const rewriteNested = (file: ts.SourceFile): string | null => {
+  const dynamicLookup = (node: ts.Node): boolean =>
+    ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval') || ts.forEachChild(node, dynamicLookup) === true
+  if (dynamicLookup(file)) return null
+  const visit = (node: ts.Node): string | undefined => {
+    if (ts.isBlock(node) && ts.isFunctionLike(node.parent) && isStrictContext(node, false)) {
+      const shared = rewriteShared(file, node)
+      if (shared !== null) return shared
+      const installs = node.statements.flatMap((statement) => {
+        const method = prototypeMethodOf(statement)
+        return method ? [method] : []
+      })
+      for (const statement of node.statements) {
+        if (!ts.isFunctionDeclaration(statement) || !statement.name || !statement.body) continue
+        const name = statement.name.text
+        const methods = installs.filter((method) => method.className === name).map((method) => ({ ...method, deferred: true as const }))
+        if (methods.length === 0) continue
+        const rewrite = rewriteOf(statement, file, methods, node)
+        if (!rewrite) continue
+        const head = nestedScopeHead(node, file)
+        return applyEdits(file.text, [...rewrite.edits, { start: head, end: head, text: `\n${rewrite.classText}` }])
+      }
+    }
+    return ts.forEachChild(node, visit)
+  }
+  return visit(file) ?? null
 }
 
 export const constructorFunctionClassSourceTransform = (input: { readonly fileName: string; readonly text: string }): string | null => {
   if (!isJavaScriptFile(input.fileName) || !input.text.includes('.prototype.')) return null
   const done = new Set<string>()
   let text = input.text
-  for (let pass = rewriteOne(input.fileName, text, done); pass; pass = rewriteOne(input.fileName, text, done)) {
+  for (;;) {
+    const file = ts.createSourceFile(input.fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+    const shared = rewriteShared(file)
+    if (shared !== null) {
+      text = shared
+      continue
+    }
+    const pass = rewriteOne(file, done)
+    if (pass === null) {
+      const nested = rewriteNested(file)
+      if (nested === null) break
+      text = nested
+      continue
+    }
     done.add(pass.name)
     text = pass.text
   }
-  return done.size === 0 ? null : text
+  return text === input.text ? null : text
 }

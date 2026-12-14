@@ -12,6 +12,7 @@ import {
   constructAbiOfCallee,
   hostTemplateSourceAdmitted,
   plannedHostTemplateOf,
+  sharedNativeHostMethodOf,
   type CalleeRenderingInput
 } from '../projection/callee.js'
 import { evaluatedResultIdentityOf, operandOf, resultOf } from '../semantics/model/operands.js'
@@ -24,6 +25,7 @@ import type {
   CallCalleeIdentity,
   CallOperation,
   ConstructOperation,
+  GetOperation,
   GetIteratorOperation,
   IrOperand,
   IrOperation
@@ -254,6 +256,86 @@ export const authenticatedTemplateCallEntry = (
   return false
 }
 
+/** A same-carrier host method still names its exact source Get and evaluated receiver. */
+export const sharedNativeHostMethodReadMatches = (
+  read: GetOperation,
+  source: SemanticOperation | null,
+  rendering: CalleeRenderingInput | undefined,
+  definitionOf: (value: IrOperand['value']) => IrOperation | null
+): boolean => {
+  if (
+    read.hostMethod?.sharedNativeReceiver !== true ||
+    source?.family !== 'property' ||
+    source.internalMethod !== 'get' ||
+    (!source.nativeUnchangedHostMethod && !source.nativeConditionalHostMethod) ||
+    rendering?.graph.operations.get(source.id) !== source ||
+    resultOf(source, 'value')?.id !== read.lineage
+  )
+    return false
+  const member = operandOf(source, 'key')?.source
+  const actualKey = definitionOf(read.key.value)
+  const receiver = operandOf(source, 'receiver')?.source
+  if (
+    member?.kind !== 'constant' ||
+    member.literal !== 'string' ||
+    actualKey?.kind !== 'constant' ||
+    actualKey.literal !== 'string' ||
+    actualKey.text !== member.text ||
+    receiver?.kind !== 'result'
+  )
+    return false
+  const plan = sharedNativeHostMethodOf(
+    read.receiver.representation,
+    member.text,
+    rendering.hostMembers,
+    source.nativeConditionalHostMethod === true
+  )
+  if (
+    plan === null ||
+    plan.protocol !== read.hostMethod.protocol ||
+    plan.member !== read.hostMethod.member ||
+    plan.perNativeReceiver !== read.hostMethod.perNativeReceiver ||
+    plan.receiverPresence !== read.hostMethod.receiverPresence
+  )
+    return false
+  const visited = new Set<IrOperand['value']>()
+  let current = read.receiver.value
+  while (!visited.has(current)) {
+    visited.add(current)
+    const operation = definitionOf(current)
+    if (operation === null) return false
+    if (operation.lineage === receiver.result) return true
+    if (operation.kind !== 'convert') return false
+    current = operation.source.value
+  }
+  return false
+}
+
+export const authenticatedSharedNativeHostMethodCall = (
+  call: CallOperation,
+  source: SemanticOperation | null,
+  rendering: CalleeRenderingInput | undefined,
+  definitionOf: (value: IrOperand['value']) => IrOperation | null
+): boolean => {
+  if (
+    source?.family !== 'invocation' ||
+    source.internalMethod !== 'call' ||
+    source.optionalChain ||
+    call.argumentsAreSpread ||
+    rendering?.graph.operations.get(source.id) !== source ||
+    resultOf(source, 'value')?.id !== call.lineage ||
+    calleeRenderingOf(rendering, source) !== 'template'
+  )
+    return false
+  const callee = operandOf(source, 'callee')?.source
+  const get = definitionOf(call.callee.value)
+  if (callee?.kind !== 'result' || get?.kind !== 'get' || get.lineage !== callee.result || get.result.id !== call.callee.value) return false
+  const readId = rendering.graph.results.get(callee.result)
+  return (
+    readId !== undefined && sharedNativeHostMethodReadMatches(get, rendering.graph.operations.get(readId) ?? null, rendering, definitionOf)
+  )
+}
+
 /**
  * A method read through a union of classes -- `shadowMaterial.dispose()` on a
  * `MeshDepthMaterial | MeshDistanceMaterial` -- reaches a convention whose
@@ -424,6 +506,9 @@ export const hostTemplateFrameOf = (
       : undefined
   }
   if (template === 'array-from') return operation.argumentsAreSpread ? undefined : arrayFromFrameOf(operation)
+  // The provider proves the actual result ABI, while argument and receiver
+  // publication still follow the ordinary host effect rules.
+  if (template === 'native-factory-backing') return undefined
   if (operation.argumentsAreSpread) return false
   if (template === 'json-stringify') {
     const argument = operation.arguments[0]

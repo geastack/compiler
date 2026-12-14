@@ -1005,6 +1005,13 @@ const classToJsonOf = (
   return { callable: direct.callable, result: direct.result }
 }
 
+const optionalStringifyArgumentPayloadOf = (operation: CallOperation): Representation | null => {
+  const result = operation.result?.representation
+  if (result?.kind !== 'optional' || result.absence !== 'undefined' || result.payload.kind !== 'string') return null
+  const argument = operation.arguments.length === 1 ? operation.arguments[0]?.representation : undefined
+  return argument?.kind === 'optional' && argument.absence === 'undefined' ? argument.payload : null
+}
+
 const jsonRootsOf = (bodies: readonly IrBody[], layouts: RecordLayoutPolicy | undefined): readonly JsonCallSite[] => {
   const sites: JsonCallSite[] = []
   for (const body of bodies) {
@@ -1039,7 +1046,13 @@ const jsonRootsOf = (bodies: readonly IrBody[], layouts: RecordLayoutPolicy | un
         if (member === 'stringify') {
           const argument: IrOperand | undefined = operation.arguments[0]
           if (argument) {
-            sites.push({ member, representation: classToJsonOf(layouts, argument.representation)?.result ?? argument.representation })
+            sites.push({
+              member,
+              representation:
+                classToJsonOf(layouts, argument.representation)?.result ??
+                optionalStringifyArgumentPayloadOf(operation) ??
+                argument.representation
+            })
           }
         } else if (operation.result) {
           sites.push({ member, representation: operation.result.representation })
@@ -1228,11 +1241,8 @@ const absentWhenUnserializableText = (ctx: EmitContext, operation: CallOperation
   // An optional whose payload has a native writer is the payload's document
   // or `undefined`; asked first, because the optional carrier itself has no
   // mapping and the data-tree refusal below would otherwise read it as one.
-  if (
-    representation.kind === 'optional' &&
-    representation.absence === 'undefined' &&
-    jsonUnsupportedReason(jsonWorldOf(ctx), representation.payload, emptyJsonCollected(), new Set(), 'write') === null
-  ) {
+  const payload = optionalStringifyArgumentPayloadOf(operation)
+  if (payload !== null && jsonUnsupportedReason(jsonWorldOf(ctx), payload, emptyJsonCollected(), new Set(), 'write') === null) {
     return `[&]() -> ${resultType} { const auto& gea_json_value = ${operandText(ctx, argument)}; if (!gea_json_value.has_value()) return ${resultType}(); ${writeText('*gea_json_value')} }()`
   }
   const unsupported =

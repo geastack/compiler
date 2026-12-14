@@ -1,4 +1,4 @@
-import { keyedCollectionPrototypeMethods } from '../../../representation/prototype-domains.js'
+import { keyedCollectionForEachArguments, keyedCollectionPrototypeMethods } from '../../../representation/prototype-domains.js'
 export {
   keyedCollectionPrototypeMethods,
   promisePrototypeMethods,
@@ -32,7 +32,13 @@ import { stringMethods, type NativeScalarCall } from './emit-prototype-string.js
 import { regexpMethodCallText } from './emit-prototype-regexp.js'
 import { dataViewCallText, typedArrayCallText, typedArrayElementSpelling } from '../emit-buffers.js'
 import { keyedTableKeyText } from '../emit-carrier-members.js'
-import { callableShapeCallText, dynamicObjectCallText, nativeHandleShapeCallText, objectShapeCallText } from '../host/object-protocol.js'
+import {
+  callableShapeCallText,
+  dynamicObjectCallText,
+  nativeHandleShapeCallText,
+  nativeOwnMembershipCallText,
+  objectShapeCallText
+} from '../host/object-protocol.js'
 
 /**
  * `String.prototype`/`Number.prototype`/`Array.prototype` calls that fuse a deferred `[[Get]]`
@@ -819,7 +825,6 @@ const promiseMethods: ReadonlyMap<string, PromiseCallRenderer> = new Map([
  * Deliberately absent from every family, each still refused BY NAME at its
  * access (`keyedCollectionMemberText`):
  *
- * - `Map.forEach` -- Set.forEach uses the native callback frame below.
  * - `getOrInsert` / `getOrInsertComputed` (ES2026), the ES2025
  *   `union`/`intersection`/`difference`/`isSubsetOf` family, and `Map.groupBy`
  *   / `Set.prototype.symmetricDifference` -- unbuilt, not refused on
@@ -889,41 +894,50 @@ const keyedCollectionCallText = (
   operation: CallOperation
 ): string => {
   const family = carrier.family
-  if (family === 'set' && member === 'forEach') {
+  if (member === 'forEach' && (family === 'map' || family === 'set')) {
     const callback = args[0]
     const abi = callback && callableObjectAbi(callback.representation)
-    if (!callback || !abi || args.length > 2 || abi.restFrom !== null) {
-      throw createCppEmitBlockedError(
-        'host-invocation:set.prototype.forEach',
-        'Set.forEach requires a callback with a fixed native call frame'
-      )
+    const argumentsFromCollection = keyedCollectionForEachArguments(carrier)
+    const refuse = (reason: string): never => {
+      if (family === 'map') throw createCppEmitBlockedError('host-invocation:map.prototype.forEach', reason)
+      throw createCppEmitBlockedError('host-invocation:set.prototype.forEach', reason)
     }
+    if (!callback || !abi || !argumentsFromCollection || args.length > 2 || abi.restFrom !== null) {
+      return refuse(`${family}.forEach requires a callback with a fixed native call frame`)
+    }
+    const prefix = `gea_${family}`
+    const receiver = `${prefix}_receiver`
+    const cursor = `${prefix}_cursor`
+    const item = `${prefix}_item`
+    const value = `${prefix}_value`
+    const key = family === 'map' ? `${prefix}_key` : value
+    const argumentNames = [value, key, receiver]
     const convert = (source: Representation, target: Representation, text: string): string => {
       const converted = operationConversionText(ctx, operation, 'prototype-callback', source, target, text)
-      if (converted === null) {
-        throw createCppEmitBlockedError('host-invocation:set.prototype.forEach', 'Set.forEach callback argument has no native conversion')
-      }
+      if (converted === null) return refuse(`${family}.forEach callback argument has no native conversion`)
       return converted
     }
     const argumentsText = abi.parameters.map((parameter, index) =>
-      index < 2
-        ? convert(carrier.key, parameter.value, 'gea_set_value')
-        : index === 2
-          ? convert(carrier, parameter.value, 'gea_set_receiver')
-          : convert({ kind: 'undefined' }, parameter.value, 'gea::Undefined{}')
+      convert(argumentsFromCollection[index] ?? { kind: 'undefined' }, parameter.value, argumentNames[index] ?? 'gea::Undefined{}')
     )
     if (abi.receiver !== null) {
-      const receiver = args[1]
+      const thisArgument = args[1]
       argumentsText.unshift(
-        convert(receiver?.representation ?? { kind: 'undefined' }, abi.receiver, receiver ? operandText(ctx, receiver) : 'gea::Undefined{}')
+        convert(
+          thisArgument?.representation ?? { kind: 'undefined' },
+          abi.receiver,
+          thisArgument ? operandText(ctx, thisArgument) : 'gea::Undefined{}'
+        )
       )
     }
-    // Insertion serials observe deletion, re-insertion and additions during a callback.
-    // Copy the current value before calling user code, which may invalidate Set storage.
+    // A serial cursor follows deletion, re-insertion and additions during
+    // callbacks. Copy the pair before running source code that can mutate it.
+    const next = family === 'map' ? 'entryAfter' : 'itemAfter'
+    const copy = family === 'map' ? `auto ${key} = ${item}->first; auto ${value} = ${item}->second; ` : `auto ${value} = *${item}; `
     return (
-      `([&]() { auto gea_set_receiver = ${receiverText}; auto gea_set_callback = ${operandText(ctx, callback)}; ` +
-      `std::uint64_t gea_set_cursor = 0; while (const auto* gea_set_item = gea_set_receiver->itemAfter(gea_set_cursor)) { ` +
-      `auto gea_set_value = *gea_set_item; gea_set_callback.call(${argumentsText.join(', ')}); } }())`
+      `([&]() { auto ${receiver} = ${receiverText}; auto ${prefix}_callback = ${operandText(ctx, callback)}; ` +
+      `std::uint64_t ${cursor} = 0; while (const auto* ${item} = ${receiver}->${next}(${cursor})) { ` +
+      `${copy}${prefix}_callback.call(${argumentsText.join(', ')}); } }())`
     )
   }
   const expected = member === 'set' ? 2 : member === 'clear' || member === 'entries' || member === 'keys' || member === 'values' ? 0 : 1
@@ -1215,7 +1229,29 @@ export const prototypeMethodCallText = (ctx: EmitContext, operation: CallOperati
   // Spelled here, not at the access that recorded the read: the record names
   // the receiver's operand (`PrototypeMethodReceiver`) and this is the call
   // that fuses with it.
-  return renderPrototypeMethodCall(ctx, read, prototypeMethodReceiverText(ctx, read.receiver), operation)
+  const receiver = exactBorrowedArrayReceiverOf(read, operation)
+  return renderPrototypeMethodCall(
+    ctx,
+    read,
+    receiver ? operandText(ctx, receiver) : prototypeMethodReceiverText(ctx, read.receiver),
+    operation
+  )
+}
+
+/** The original Get selects the method. A borrowed call forwards its own
+ * receiver, which can be a different allocation of the same native type. */
+export const exactBorrowedArrayReceiverOf = (read: PrototypeMethodRead, operation: CallOperation): IrOperand | null => {
+  const receiver = operation.thisArgument
+  if (
+    read.receiverKind !== 'array-object' ||
+    read.receiver.kind !== 'operand' ||
+    !read.arrayCarrier ||
+    receiver?.representation.kind !== 'array-object' ||
+    receiver.value === read.receiver.operand.value ||
+    representationKey(receiver.representation) !== representationKey(read.arrayCarrier)
+  )
+    return null
+  return receiver
 }
 
 /**
@@ -1291,13 +1327,22 @@ const renderPrototypeMethodCall = (
     return dictionaryCallText(ctx, read.member, receiverText, read.dictionaryTable, operation.arguments)
   }
   if (read.receiverKind === 'object-shape') {
+    if (read.nativeOwnMembership === true) return nativeOwnMembershipCallText(ctx, receiverText, operation.arguments[0])
     if (read.objectShapeFields === undefined || read.objectShapeAccessor === undefined) {
       throw createCppEmitBlockedError(
         `host-invocation:object-shape.${read.member}`,
         `"${read.member}" was recorded as a deferred object-shape read with no field list`
       )
     }
-    return objectShapeCallText(ctx, read.member, receiverText, read.objectShapeAccessor, read.objectShapeFields, operation.arguments)
+    return objectShapeCallText(
+      ctx,
+      read.member,
+      receiverText,
+      read.objectShapeAccessor,
+      read.objectShapeFields,
+      operation.arguments,
+      read.objectShapeOwnExtension
+    )
   }
   if (read.receiverKind === 'native-handle-shape') {
     if (read.intrinsicProtocol === undefined) {
@@ -1513,6 +1558,43 @@ const renderPrototypeMethodCall = (
     const walked = walkedMapCarrier(ctx, read.collectionCarrier, read.member, receiverText, operation.result)
     return keyedCollectionCallText(ctx, walked.carrier, read.member, walked.text, operation.arguments, operation.result, operation)
   }
+  if (read.member === 'push.apply') {
+    const targetArg = operation.arguments[0]
+    const donorArg = operation.arguments[1]
+    const carrier = read.arrayCarrier
+    const fallbackReceiver =
+      carrier && carrier.recursive && carrier.ownership === 'shared-refcount'
+        ? `static_cast<gea::Ref<gea::ArrayObject<${cppTypeOf(carrier.element)}>>>(${receiverText})`
+        : receiverText
+    const targetText =
+      targetArg && targetArg.representation.kind === 'array-object'
+        ? operandText(ctx, targetArg)
+        : targetArg && targetArg.representation.kind === 'optional' && targetArg.representation.payload.kind === 'array-object'
+          ? `(*(${operandText(ctx, targetArg)}))`
+          : fallbackReceiver
+    if (!donorArg) return `static_cast<double>(${targetText}->length())`
+    const donorText = operandText(ctx, donorArg)
+    const appendDonor = (rep: Representation, expr: string): string => {
+      if (rep.kind === 'array-object') return `__gea_t->appendRange(*(${expr}), 0);`
+      if (rep.kind === 'optional' && rep.payload.kind === 'array-object')
+        return `if ((${expr}).has_value()) __gea_t->appendRange(*(*(${expr})), 0);`
+      if (rep.kind === 'null' || rep.kind === 'undefined') return ''
+      if (rep.kind === 'dynamic')
+        return (
+          `{ const gea::Value __gea_dv = (${expr}); if (__gea_dv.tag() == gea::Value::Tag::Object) { ` +
+          'gea::Value __gea_l = __gea_dv.getProperty(gea::PropertyKey::string("length")); if (__gea_l.tag() == gea::Value::Tag::Number) { ' +
+          'std::size_t __gea_n = __gea_l.as<double>() > 0 ? static_cast<std::size_t>(__gea_l.as<double>()) : 0; ' +
+          'for (std::size_t __gea_i = 0; __gea_i < __gea_n; ++__gea_i) __gea_t->push(__gea_dv.getProperty(gea::PropertyKey::string(std::to_string(__gea_i)))); } } }'
+        )
+      if (rep.kind === 'tagged-union') {
+        return rep.arms
+          .map((arm, idx) => `if ((${expr}).template is<${idx}>()) { ${appendDonor(arm.value, `(${expr}).template get<${idx}>()`)} }`)
+          .join(' else ')
+      }
+      return ''
+    }
+    return `([&]() { const auto& __gea_t = ${targetText}; const auto& __gea_d = ${donorText}; ${appendDonor(donorArg.representation, '__gea_d')} return static_cast<double>(__gea_t->length()); })()`
+  }
   const render = arrayMethods.get(read.member)
   if (!render) {
     throw createCppEmitBlockedError(
@@ -1544,6 +1626,24 @@ const renderPrototypeMethodCall = (
     carrier.recursive && carrier.ownership === 'shared-refcount'
       ? `static_cast<gea::Ref<gea::ArrayObject<${cppTypeOf(carrier.element)}>>>(${receiverText})`
       : receiverText
+  if (operation.stockArrayPushApply) {
+    const packed = operation.arguments[0]
+    if (
+      read.member !== 'push' ||
+      packed?.representation.kind !== 'array-object' ||
+      representationKey(packed.representation.element) !== representationKey(carrier.element)
+    )
+      throw createCppEmitBlockedError(
+        'host-invocation:Array.prototype.push',
+        'native push.apply needs its original receiver and a matching argument snapshot'
+      )
+    const prepared = operandText(ctx, packed)
+    const snapshot =
+      packed.representation.recursive && packed.representation.ownership === 'shared-refcount'
+        ? `static_cast<gea::Ref<gea::ArrayObject<${cppTypeOf(carrier.element)}>>>(${prepared})`
+        : prepared
+    return `gea::runtime::array::pushFromApplyArguments(${receiver}, ${snapshot})`
+  }
   const produced = render(ctx, receiver, carrier.element, operation.arguments, operation.result, operation)
   // `join` and `toString` answer a fresh string whatever holds it. A borrowed
   // call -- `Array.prototype.join.call(arguments, ':')` -- is typed by

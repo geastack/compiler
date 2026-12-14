@@ -21,6 +21,7 @@ export interface SourceDescriptorOwnProtocol {
  * is recorded independently in the shared final protocol ledger.
  */
 const objectDefinitionOf = (checker: ts.TypeChecker, definition: ts.CallExpression): ts.Symbol | null => {
+  if (definition.arguments.length !== 3 || definition.arguments.some(ts.isSpreadElement)) return null
   const callee = unwrapErasedExpression(definition.expression)
   if (
     !ts.isPropertyAccessExpression(callee) ||
@@ -38,6 +39,9 @@ const objectDefinitionOf = (checker: ts.TypeChecker, definition: ts.CallExpressi
     ? owner
     : null
 }
+
+export const isSourceDescriptorDefinitionCandidate = (checker: ts.TypeChecker, call: ts.CallExpression): boolean =>
+  objectDefinitionOf(checker, call) !== null
 
 const literalOwnNamesOf = (descriptor: ts.ObjectLiteralExpression): readonly string[] | null => {
   const names = new Set<string>()
@@ -71,7 +75,6 @@ export const sourceDescriptorOwnProtocolOf = (
   definition: ts.CallExpression,
   snapshotOwnNamesOf?: (descriptor: ts.Expression) => readonly string[] | null
 ): SourceDescriptorOwnProtocol | null => {
-  if (definition.arguments.length !== 3 || definition.arguments.some(ts.isSpreadElement)) return null
   const owner = objectDefinitionOf(checker, definition)
   if (owner === null) return null
   const descriptor = unwrapErasedExpression(definition.arguments[2]!)

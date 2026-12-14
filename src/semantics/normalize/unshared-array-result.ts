@@ -353,16 +353,13 @@ const nonEscapingArrayUse = (checker: ts.TypeChecker, use: ts.Identifier): boole
   lengthRead(use) || fillingCall(use) || indexedStore(use) || elementRead(use) || iterated(use) || readingMemberCall(checker, use)
 
 /**
- * `return local`: the local array's last use (`isFreshOrLastUseOfFreshLocal`
- * over `arrayKind`), so its one holder dies here and the returned array
- * may be rebuilt at the declared carrier (`SemanticOperand.unsharedFreshArray`).
- * A literal returned directly already takes the slot's carrier from its own
- * allocation, so only the local form is asked.
+ * A fresh returned literal or a local array at its last use has no other
+ * holder, so it may be rebuilt at the result carrier. An inferred result
+ * can join several returns even when the checker did not contextualize
+ * each literal with that joined type.
  */
 export const unsharedReturnedArray = (checker: ts.TypeChecker, statement: ts.ReturnStatement): boolean =>
-  statement.expression !== undefined &&
-  ts.isIdentifier(statement.expression) &&
-  isFreshOrLastUseOfFreshLocal(checker, statement.expression, arrayKind(checker))
+  statement.expression !== undefined && isFreshOrLastUseOfFreshLocal(checker, statement.expression, arrayKind(checker))
 
 /** The one body a call runs, and the formal an argument binds; `null` without an exact target proof. */
 export type ArgumentFormalOf = (

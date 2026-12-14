@@ -58,12 +58,19 @@ export interface SeededOriginNode<K> {
 /** How many origin solvers this process has built; `GEA_PROOF_STATS` prints it. */
 let solversBuilt = 0
 export const seededOriginSolvers = (): number => solversBuilt
-export const seededOriginSolver = <K>(expand: (key: K) => SeededOriginNode<K>): ((key: K) => SeededOriginVerdict) => {
+export const seededOriginSolver = <K>(
+  expand: (key: K) => SeededOriginNode<K>,
+  stopOnRefusal = false
+): ((key: K) => SeededOriginVerdict) => {
   solversBuilt++
-  const solve = dependencyComponentSolver<K, never>((key) => {
-    const node = expand(key)
-    return { locallyComplete: node.admitted, seed: node.seed, dependencies: node.dependencies }
-  }, 'seeded-origin')
+  const solve = dependencyComponentSolver<K, never>(
+    (key) => {
+      const node = expand(key)
+      return { locallyComplete: node.admitted, seed: node.seed, dependencies: node.dependencies }
+    },
+    'seeded-origin',
+    stopOnRefusal
+  )
   return (key) => {
     const result = solve(key)
     return result.status === 'refused' ? 'refused' : result.grounded ? 'allocated' : 'vacuous'

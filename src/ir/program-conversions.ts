@@ -103,7 +103,20 @@ export const prototypePropertyDeclarationsOf = (
   const held = new Set<DeclarationId>()
   for (const declaration of classes.keys()) {
     const demand = reflection.classes.get(declaration)
-    if (demand !== undefined && (demand.level !== 'full' || demand.fieldOperations !== undefined)) continue
+    if (demand !== undefined) {
+      if (demand.level !== 'full') continue
+      // A finite key set narrows the lookup, but an own miss still
+      // dispatches to a prototype accessor through the actual receiver.
+      const fields = demand.fieldOperations
+      if (
+        fields &&
+        !classes.get(declaration)?.accessors.some(({ key }) => {
+          const uses = fields.get(key)
+          return uses?.has('read') || uses?.has('write')
+        })
+      )
+        continue
+    }
     for (let base: DeclarationId | null = declaration; base !== null && !held.has(base); base = classes.get(base)?.base ?? null)
       held.add(base)
   }

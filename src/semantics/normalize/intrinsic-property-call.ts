@@ -4,6 +4,21 @@ import { intrinsicObjectKeysIntact } from './host-mutation-keys.js'
 import type { ProducerContext } from './producer-context.js'
 import type { InvocationOperation } from '../model/operations.js'
 import { isGlobalArrayConstructor, isGlobalObjectConstructor, isStandardGlobalValue } from './derived-expression-type.js'
+import { unwrapErasedExpression } from './producers/erasure.js'
+
+/** Source identity of the borrowed Object tag algorithm. The caller still
+ * owes mutation checks and any proof about the receiver's tag lookup. */
+export const sourceObjectTagCallOf = (checker: ts.TypeChecker, node: ts.Node) => {
+  if (!ts.isCallExpression(node) || ts.isOptionalChain(node) || node.arguments.some(ts.isSpreadElement)) return null
+  const call = unwrapErasedExpression(node.expression)
+  if (!ts.isPropertyAccessExpression(call) || call.name.text !== 'call') return null
+  const method = unwrapErasedExpression(call.expression)
+  if (!ts.isPropertyAccessExpression(method) || method.name.text !== 'toString') return null
+  const prototype = unwrapErasedExpression(method.expression)
+  if (!ts.isPropertyAccessExpression(prototype) || prototype.name.text !== 'prototype') return null
+  const owner = prototype.expression
+  return isGlobalObjectConstructor(checker, owner, checker.getTypeAtLocation(owner)) ? { owner, prototype, method, call } : null
+}
 
 /** Declaration identity only; consumers must discharge the static-member
  * mutation obligation before using the operation's effects. Own-key queries
@@ -63,6 +78,7 @@ export const intrinsicPropertyCallOf = (
   | 'own-keys'
   | 'define-property'
   | 'carrier-predicate'
+  | 'construct'
   | NonNullable<InvocationOperation['intrinsicReflection']>
   | NonNullable<InvocationOperation['intrinsicObservation']>
   | null => {
@@ -99,7 +115,12 @@ export const intrinsicPropertyCallOf = (
   if (member === 'isArray' && isGlobalArrayConstructor(context.checker, owner, context.checker.getTypeAtLocation(owner)))
     return 'carrier-predicate'
   if (!isStandardGlobalValue(context.checker, owner, 'Reflect')) return null
-  return member === 'get' || member === 'set' || member === 'has' || member === 'deleteProperty' || member === 'getOwnPropertyDescriptor'
+  return member === 'get' ||
+    member === 'set' ||
+    member === 'has' ||
+    member === 'deleteProperty' ||
+    member === 'getOwnPropertyDescriptor' ||
+    member === 'construct'
     ? member
     : null
 }

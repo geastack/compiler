@@ -11,8 +11,16 @@ import { fixedDataDefinitionRecipeOf } from './fixed-data-definition.js'
 import { objectValueConversionsOf } from './object-value-conversions.js'
 import { pendingShortCircuitOf } from './lower-short-circuit.js'
 import { IrLoweringBlockedError } from './lower-graph.js'
+import type { FlowController } from './lower-flow.js'
 import { lowerProxyConstruct } from './lower-proxy.js'
 import { publishObjectAssignFieldConversions } from './call-entry.js'
+import {
+  discardedReflectDispatchMatches,
+  discardedReflectReceiptOf,
+  nativeExplicitNewTargetSupported,
+  reflectedConstructorReceiverSupported,
+  reflectedNewTargetPrototypeOf
+} from './construct-entry.js'
 import { plannedHostTemplateOf } from '../projection/callee.js'
 import {
   abiOfCallee,
@@ -46,6 +54,8 @@ import { calleeRenderingOf, deferredCalleeOf, numericRestHostCallOf, type Deferr
 import { fixedApplyArgumentFieldsOf } from '../projection/apply-arguments.js'
 import { callArgumentSlotOf } from '../projection/slots.js'
 import { nativeMethodReceiverAdmitted } from '../conversion/native-method.js'
+import { nativeTotalSelectionStepOf } from '../conversion/native-selection.js'
+import { nativeArrayBulkRestAbiOf } from './native-prototype-calls.js'
 
 /** A void call still evaluates to undefined when its optional expression is consumed. */
 const registerCallShortCircuit = (
@@ -78,9 +88,16 @@ const lowerDeferredFunctionBind = (
   block: IrBlockId,
   lineage: SemanticResultId,
   operation: InvocationOperation,
-  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'functionId' | 'unboxedMethod' | 'bindShadowGuard'>
+  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'functionId' | 'unboxedMethod' | 'bindShadowGuard' | 'appliedBindReceiver'>
 ): void => {
-  const source = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
+  let source = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
+  if (deferred.appliedBindReceiver) {
+    const converted = convertTo(ctx, block, lineage, source, deferred.appliedBindReceiver, 'finite-bound-callable')
+    if (converted === null) {
+      throw new IrLoweringBlockedError('the finite bind receiver alternatives do not accept every evaluated capture')
+    }
+    source = converted
+  }
   const result = requireResultRepresentation(ctx, operation, 'value', 'a Function.prototype.bind result')
   if (result.kind !== 'function-value-dispatch') {
     throw new IrLoweringBlockedError('a Function.prototype.bind result has no evaluated function-value dispatch convention')
@@ -100,10 +117,11 @@ const lowerDeferredFunctionBind = (
       'Function.prototype.bind between rest-taking native callable conventions is not yet a stated runtime protocol'
     )
   }
-  if (values.length > deferred.abi.parameters.length) {
-    throw new IrLoweringBlockedError('Function.prototype.bind captures more leading arguments than the source callable convention declares')
-  }
-  const remaining = deferred.abi.parameters.slice(values.length)
+  const parameterCount = deferred.abi.parameters.length
+  // The arguments have already been evaluated. A fixed frame with no rest or
+  // implicit arguments slot cannot observe surplus values when later invoked.
+  const prefix = values.slice(0, parameterCount)
+  const remaining = deferred.abi.parameters.slice(prefix.length)
   const boundRepresentation: Representation = {
     kind: 'function-value-dispatch',
     abi: { receiver: null, parameters: remaining, restFrom: null, result: deferred.abi.result }
@@ -126,10 +144,11 @@ const lowerDeferredFunctionBind = (
     deferred.abi,
     thisArgument,
     receiver,
-    values,
+    prefix,
     boundRepresentation,
     deferred.unboxedMethod,
-    deferred.bindShadowGuard
+    deferred.bindShadowGuard,
+    deferred.bindShadowGuard || deferred.unboxedMethod ? values.slice(parameterCount) : undefined
   )
   const published = convertTo(ctx, block, lineage, { value: bound, representation: boundRepresentation }, result, 'bound-callable-result')
   if (published === null) {
@@ -138,12 +157,21 @@ const lowerDeferredFunctionBind = (
   registerResult(ctx, operation, published.value)
 }
 
-/**
- * Rewriting `add.call(x, 3, 4)` into `add`'s own call, with `x` as the
- * receiver and `3, 4` packed against `add`'s own convention -- see
- * `deferredFunctionCallCalleeOf`'s comment for why this is a rewrite and not
- * an ordinary call through `.call`'s own declared signature.
- */
+/** An omitted explicit receiver is still undefined in the source call frame. */
+const explicitThisArgumentOf = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  slot: ArgumentSlot | undefined,
+  needsReceiver: boolean
+): IrOperand | undefined => {
+  if (slot !== undefined) return slot.value
+  if (!needsReceiver) return undefined
+  const representation = { kind: 'undefined' } as const
+  return { value: ctx.builder.constant(block, lineage, 'undefined', 'undefined', representation), representation }
+}
+
+/** Enter the callable's own convention with the forwarded receiver and arguments. */
 const lowerDeferredFunctionCall = (
   ctx: LoweringContext,
   block: IrBlockId,
@@ -154,12 +182,7 @@ const lowerDeferredFunctionCall = (
   const realCallee = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
   const evaluated = argumentSlotsOf(ctx, block, lineage, operation)
   const [thisArgSlot, ...tailSlots] = evaluated
-  if (!thisArgSlot) {
-    throw new IrLoweringBlockedError(
-      '"Function.prototype.call" was read with no this-argument to lower; every call needs at least one physical argument'
-    )
-  }
-  if (thisArgSlot.kind === 'spread') {
+  if (thisArgSlot?.kind === 'spread') {
     throw new IrLoweringBlockedError(
       'a call range-copies a spread argument into "Function.prototype.call"\'s own this-argument position; a spread contributes a ' +
         'runtime number of values and the this-argument is exactly one fixed position'
@@ -171,7 +194,8 @@ const lowerDeferredFunctionCall = (
   // parameter) ignores whatever `.call` passed for it, exactly as the
   // language does: `add.call(x, 3, 4)` calls `add(3, 4)` and `x` is never
   // observed.
-  const receiver = deferred.abi.receiver !== null ? thisArgSlot.value : null
+  const thisArgument = explicitThisArgumentOf(ctx, block, lineage, thisArgSlot, deferred.abi.receiver !== null)
+  const receiver = deferred.abi.receiver !== null ? (thisArgument ?? null) : null
   // A BOXED frame is not packed here: `Value::callWithReceiver` takes the flat
   // ECMA-262 argument list and the callee's own thunk fills its rest slot from
   // it. Packing against `deferred.abi` -- the underlying callable's PHYSICAL
@@ -208,7 +232,7 @@ const lowerDeferredFunctionCall = (
     undefined,
     undefined,
     deferred.shadowGuard,
-    thisArgSlot.value
+    thisArgument
   )
   registerResult(ctx, operation, returned)
   registerCallShortCircuit(ctx, block, operation, returned, representation)
@@ -224,25 +248,22 @@ const lowerDeferredFunctionCall = (
  * `.apply(thisArg)` -- no second argument -- is the language's own "no
  * arguments" form (`argArray` defaults to an empty list), so a missing
  * second argument packs an empty tail rather than being refused: nothing
- * about the physical argument count here is ambiguous, unlike a truly
- * missing this-argument, which has no such default.
+ * about the physical argument count here is ambiguous. With no first
+ * argument, the underlying call receives undefined as its this value.
  */
 const lowerDeferredFunctionApply = (
   ctx: LoweringContext,
+  flow: FlowController,
   block: IrBlockId,
   lineage: SemanticResultId,
   operation: InvocationOperation,
-  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'shadowGuard'>
+  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'shadowGuard' | 'stockArrayPushApply'>
 ): void => {
   const realCallee = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
   const evaluated = argumentSlotsOf(ctx, block, lineage, operation)
-  const [thisArgSlot, argsArraySlot, ...overflow] = evaluated
-  if (!thisArgSlot) {
-    throw new IrLoweringBlockedError(
-      '"Function.prototype.apply" was read with no this-argument to lower; every call needs at least one physical argument'
-    )
-  }
-  if (thisArgSlot.kind === 'spread') {
+  const [thisArgSlot, arrayArgument, ...overflow] = evaluated
+  let argsArraySlot: ArgumentSlot | undefined = arrayArgument
+  if (thisArgSlot?.kind === 'spread') {
     throw new IrLoweringBlockedError(
       'a call range-copies a spread argument into "Function.prototype.apply"\'s own this-argument position; a spread contributes a ' +
         'runtime number of values and the this-argument is exactly one fixed position'
@@ -260,7 +281,34 @@ const lowerDeferredFunctionApply = (
         'single array value for the language to spread, not a second spread of its own'
     )
   }
-  const receiver = deferred.abi.receiver !== null ? thisArgSlot.value : null
+  // apply treats a nullish argument list as empty. The call's operands
+  // have already evaluated, so only the subsequent rest packing is guarded.
+  const list = argsArraySlot?.value
+  if (list?.representation.kind === 'null' || list?.representation.kind === 'undefined') {
+    argsArraySlot = undefined
+  } else if (list?.representation.kind === 'optional' && list.representation.payload.kind === 'array-object') {
+    const array = list.representation.payload
+    const present = ctx.builder.test(block, lineage, list, 'is-present')
+    const branches = flow.splitOn(lineage, { value: present, representation: { kind: 'scalar', domain: 'boolean' } })
+    const live = convertTo(ctx, branches.whenTrue, lineage, list, array)
+    if (live === null) throw new IrLoweringBlockedError('the present apply argument list has no native array load')
+    const empty = ctx.builder.allocateArrayObject(branches.whenFalse, lineage, [], array)
+    ctx.builder.jump(branches.whenTrue, lineage, branches.join)
+    ctx.builder.jump(branches.whenFalse, lineage, branches.join)
+    block = branches.join
+    const value = ctx.builder.phi(
+      block,
+      lineage,
+      [
+        { block: branches.whenTrue, value: live },
+        { block: branches.whenFalse, value: { value: empty, representation: array } }
+      ],
+      array
+    )
+    argsArraySlot = { kind: 'value', value: { value, representation: array } }
+  }
+  const thisArgument = explicitThisArgumentOf(ctx, block, lineage, thisArgSlot, deferred.abi.receiver !== null)
+  const receiver = deferred.abi.receiver !== null ? (thisArgument ?? null) : null
   const argsOperand = operandOf(operation, 'argument', 1)
   const tupleFields =
     argsArraySlot && argsOperand
@@ -327,7 +375,14 @@ const lowerDeferredFunctionApply = (
     undefined,
     undefined,
     deferred.shadowGuard,
-    thisArgSlot.value
+    thisArgument,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    deferred.stockArrayPushApply
   )
   registerResult(ctx, operation, returned)
   registerCallShortCircuit(ctx, block, operation, returned, representation)
@@ -486,21 +541,132 @@ const argumentSlotsOf = (
   ctx: LoweringContext,
   block: IrBlockId,
   lineage: SemanticResultId,
-  operation: InvocationOperation
+  operation: InvocationOperation,
+  nativeRestElement?: Representation
 ): readonly ArgumentSlot[] => {
   const merged = [
     ...orderedOperandsOf(operation, 'argument').map((operand) => ({ ordinal: operand.ordinal, kind: 'value' as const, operand })),
     ...orderedOperandsOf(operation, 'spread-argument').map((operand) => ({ ordinal: operand.ordinal, kind: 'spread' as const, operand }))
   ].sort((left, right) => left.ordinal - right.ordinal)
-  return merged.map((entry) => {
-    const resolved = resolveRequiredOperand(ctx, block, lineage, entry.operand)
-    const value = entry.kind === 'value' ? enter(ctx, block, lineage, operation, entry.operand, resolved) : resolved
+  const dynamicHostArguments = operation.intrinsicConstructList !== undefined
+  const slotOf = (entry: (typeof merged)[number], resolved: IrOperand, entersNativeRest: boolean): ArgumentSlot => {
+    const value =
+      entry.kind === 'value' && !entersNativeRest && !dynamicHostArguments
+        ? enter(ctx, block, lineage, operation, entry.operand, resolved)
+        : resolved
     const slot = { kind: entry.kind, value, ...(entry.kind === 'value' ? { actualValue: resolved } : {}) }
     return entry.operand.from === undefined ? slot : { ...slot, from: entry.operand.from }
+  }
+  if (nativeRestElement === undefined) {
+    return merged.map((entry) => slotOf(entry, resolveRequiredOperand(ctx, block, lineage, entry.operand), false))
+  }
+  const resolvedArguments = merged.map((entry) => ({ entry, resolved: resolveRequiredOperand(ctx, block, lineage, entry.operand) }))
+  // The authenticated bulk operation enters its receiver's element slot
+  // directly. Its ambient any-shaped formal is not an intermediate storage.
+  const entersNativeRest = resolvedArguments.every(({ entry, resolved }) => {
+    const type = resolved.representation
+    return entry.kind === 'spread'
+      ? type.kind === 'array-object' && nativeTotalSelectionStepOf(type.element, nativeRestElement) !== null
+      : nativeTotalSelectionStepOf(type, nativeRestElement) !== null
   })
+  return resolvedArguments.map(({ entry, resolved }) => slotOf(entry, resolved, entersNativeRest))
 }
 
-export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operation: InvocationOperation): void => {
+/** CreateListFromArrayLike on a fresh dense literal is its evaluated list of
+ * own element values. Enter the same Construct operation that `new` uses.
+ */
+const lowerIntrinsicReflectConstruct = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  operation: InvocationOperation
+): boolean => {
+  if (operation.intrinsicConstructList === undefined) return false
+  const target = operandOf(operation, 'argument', 0)
+  const source = operandOf(operation, 'argument', 1)?.source
+  const list = source?.kind === 'result' ? ctx.graph.operations.get(operationOfResult(source.result)) : undefined
+  if (!target || list?.family !== 'allocation' || list.allocated !== 'array-literal') return false
+  const elements = orderedOperandsOf(list, 'element')
+  if (operandOf(list, 'spread') || elements.some((element) => element.source.kind === 'absent')) return false
+  const callee = resolveRequiredOperand(ctx, block, lineage, target)
+  const explicitNewTarget = operandOf(operation, 'argument', 2)
+  const discarded = discardedReflectReceiptOf(ctx.graph, operation)
+  if (discarded !== null && explicitNewTarget && !ctx.program.demandedResults.has(lineage)) {
+    const newTarget = resolveRequiredOperand(ctx, block, lineage, explicitNewTarget)
+    const abi = ctx.program.abis.get(discarded.target)
+    if (abi && newTarget.value !== callee.value && discardedReflectDispatchMatches(callee.representation, newTarget.representation, abi)) {
+      registerResult(
+        ctx,
+        operation,
+        ctx.builder.construct(
+          block,
+          lineage,
+          callee,
+          newTarget,
+          {
+            kind: 'exact',
+            target: { kind: 'function', functionId: discarded.target, constructable: true },
+            evidence: ['source-discarded-ordinary-reflect']
+          },
+          [],
+          { kind: 'void' },
+          undefined,
+          undefined,
+          { kind: 'discarded-ordinary-reflect', functionId: discarded.target, abi }
+        )
+      )
+      return true
+    }
+  }
+  const carrier = callee.representation
+  if (carrier.kind !== 'function-and-constructor' && carrier.kind !== 'constructor-family' && carrier.kind !== 'constructor-value-dispatch')
+    return false
+  const newTarget = explicitNewTarget ? resolveRequiredOperand(ctx, block, lineage, explicitNewTarget) : callee
+  const prototype =
+    newTarget.value !== callee.value && newTarget.representation.kind !== 'function-and-constructor'
+      ? reflectedNewTargetPrototypeOf(ctx.graph, operation)
+      : null
+  // A dynamic Reflect call still invokes the same native constructor body.
+  // Boxing it cannot make a direct field write honor an inherited setter.
+  if (newTarget.value !== callee.value && !reflectedConstructorReceiverSupported(carrier, newTarget.representation, ctx.graph, operation))
+    throw new IrLoweringBlockedError('the reflected constructor cannot honor the supplied prototype descriptors')
+  if (newTarget.value !== callee.value && !nativeExplicitNewTargetSupported(carrier, newTarget.representation, prototype !== null))
+    return false
+  const abi = constructAbiOfCallee(carrier)
+  if (abi === null) return false
+  if (
+    operation.intrinsicConstructList === 'observed' &&
+    representationKey(requireResultRepresentation(ctx, operation, 'value', 'a reflected construction')) !== representationKey(abi.result)
+  )
+    return false
+  const slots = elements.map((element, index): ArgumentSlot => {
+    const actualValue = resolveRequiredOperand(ctx, block, lineage, element)
+    const slot = callArgumentSlotOf(abi, carrier, index)
+    const value =
+      slot.kind === 'slot'
+        ? convertOrDrift(ctx, block, lineage, operation.id, 'argument', index, actualValue, slot.representation)
+        : actualValue
+    return { kind: 'value', value, actualValue }
+  })
+  const args = packRestArguments(ctx, block, lineage, operation.id, abi, slots)
+  const id = target.source.kind === 'result' ? ctx.program.callableOrigins.get(target.source.result) : undefined
+  const selected =
+    id !== undefined && ctx.program.constructs.has(id)
+      ? {
+          kind: 'exact' as const,
+          target: { kind: 'function' as const, functionId: id, constructable: true },
+          evidence: ['native-reflected-construct']
+        }
+      : { kind: 'open' as const, evidence: ['evaluated-native-constructor-entry'] }
+  registerResult(
+    ctx,
+    operation,
+    ctx.builder.construct(block, lineage, callee, newTarget, selected, args, abi.result, undefined, prototype ?? undefined)
+  )
+  return true
+}
+
+export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, block: IrBlockId, operation: InvocationOperation): void => {
   const lineage = requireLineage(operation)
   if (operation.commonJsRequire) {
     const representation = requireResultRepresentation(ctx, operation, 'value', 'a CommonJS module-record require')
@@ -526,6 +692,7 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
     return
   }
   if (operation.deadEventRegistration) return
+  if (lowerIntrinsicReflectConstruct(ctx, block, lineage, operation)) return
   // `add.call(x, 3, 4)` is sugar for a call to `add` itself, not a call
   // through `.call`'s own declared signature; `.apply` and `.bind` are the
   // same rewrite with their own argument frames (`projection/callee.ts`).
@@ -539,7 +706,8 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
       abis: ctx.program.abis,
       constructs: ctx.program.constructs,
       callableOrigins: ctx.program.callableOrigins,
-      classes: ctx.program.classes
+      classes: ctx.program.classes,
+      deriver: ctx.constantDeriver
     },
     operation
   )
@@ -548,7 +716,7 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
     return
   }
   if (deferred?.member === 'apply') {
-    lowerDeferredFunctionApply(ctx, block, lineage, operation, deferred)
+    lowerDeferredFunctionApply(ctx, flow, block, lineage, operation, deferred)
     return
   }
   if (deferred?.member === 'bind') {
@@ -561,7 +729,24 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
     registerResult(ctx, operation, lowerProxyConstruct(ctx, block, lineage, operation, constructed))
     return
   }
-  const evaluated = argumentSlotsOf(ctx, block, lineage, operation)
+  const nativeArrayRestCandidate = (() => {
+    if (!operation.stockArrayPush || operation.internalMethod !== 'call') return null
+    const instructions = ctx.builder.operationsOf(block)
+    const read = instructions.find((entry) => entry.kind === 'get' && entry.result.id === callee.value)
+    if (read?.kind !== 'get') return null
+    return nativeArrayBulkRestAbiOf(
+      read,
+      instructions.find((entry) => entry.kind === 'constant' && entry.result.id === read.key.value) ?? null
+    )
+  })()
+  const nativeArrayRest = nativeArrayRestCandidate?.parameters[0]?.value
+  const evaluated = argumentSlotsOf(
+    ctx,
+    block,
+    lineage,
+    operation,
+    nativeArrayRest?.kind === 'array-object' ? nativeArrayRest.element : undefined
+  )
   if (operation.freshOrdinaryObject === true && evaluated.length === 0) {
     const representation = requireResultRepresentation(ctx, operation, 'value', 'a fresh ordinary Object result')
     if (
@@ -634,6 +819,20 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
   // loose arguments -- `...arguments` forwarding shims read off a dynamic key.
   const invoked = callee.representation.kind === 'optional' ? callee.representation.payload : callee.representation
   const calleeAbi = abiOfCallee(invoked)
+  const nativeArrayRestAbi = (() => {
+    if (nativeArrayRest?.kind !== 'array-object') return null
+    // A native element can never be boxed simply to enter a rest pack.
+    // Keep an erased array lane only when its evaluated arguments already
+    // have that same genuine dynamic carrier.
+    const fits = (value: Representation): boolean => nativeTotalSelectionStepOf(value, nativeArrayRest.element) !== null
+    return evaluated.every(({ kind, value, actualValue }) =>
+      kind === 'spread'
+        ? value.representation.kind === 'array-object' && fits(value.representation.element)
+        : actualValue !== undefined && fits(actualValue.representation)
+    )
+      ? nativeArrayRestCandidate
+      : null
+  })()
   const restElement = calleeAbi?.restFrom === null || calleeAbi === null ? null : (calleeAbi.parameters[calleeAbi.restFrom]?.value ?? null)
   const textJoined = restElement?.kind === 'array-object' && restElement.element.kind === 'dynamic'
   // Only numeric operands use the borrowed host frame. Unknown values still
@@ -737,7 +936,7 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
               }
               return slot.value
             })
-          : packRestArguments(ctx, block, lineage, operation.id, calleeAbi, evaluated)
+          : packRestArguments(ctx, block, lineage, operation.id, nativeArrayRestAbi ?? calleeAbi, evaluated)
   // `operation.target` (the `SemanticTargetProof`) is never read here: `open`
   // is a complete answer that selects this same generic path, and a narrower
   // proof does not license skipping straight to a direct call this IR has no
@@ -819,6 +1018,7 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
     // on a native record, a host member) yields whatever the template
     // produces, which is the selected carrier itself.
     const physical = abiOfCallee(callee.representation)?.result ?? null
+    const materializesUndefined = operation.resultDivergence.kind === 'source-call-undefined-result' && physical?.kind === 'void'
     const narrows =
       calleeRenderingOf(ctx.program.slots.input, operation) === 'callable' &&
       representation !== null &&
@@ -830,7 +1030,7 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
       narrows || calleeRenderingOf(ctx.program.slots.input, operation) !== 'callable'
         ? null
         : unsharedArrayRebuildOf(ctx, operation, supplied?.representation ?? null, representation)
-    const produced = narrows ? physical : (rebuild?.body ?? representation)
+    const produced = narrows || materializesUndefined ? physical : (rebuild?.body ?? representation)
     const definitionKey = operandOf(operation, 'argument', 1)
     // An authenticated `Object.defineProperty` template returns its actual
     // target (`intrinsicReturnIdentity`), not the declared `any` result: the
@@ -906,7 +1106,9 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
         : undefined,
       calleeRenderingOf(ctx.program.slots.input, operation) === 'template' && wholeSpreadArgument === null
         ? nativeObjectDataSlotSchemasOf(ctx.graph).namedDataDefinitions.get(operation.id)
-        : undefined
+        : undefined,
+      operation.checkedNativeArguments,
+      calleeRenderingOf(ctx.program.slots.input, operation) === 'template' ? operation.borrowedOwnKeyCall : undefined
     )
     if (namespaceShape !== null && namespaceLookup !== null && representation !== null) {
       if (namespaceShape.accessors.length > 0) throw new IrLoweringBlockedError('a builtin module namespace type declares accessors')
@@ -935,8 +1137,9 @@ export const lowerInvocation = (ctx: LoweringContext, block: IrBlockId, operatio
       registerCallShortCircuit(ctx, block, operation, answered.value, representation)
       return
     }
-    const returned =
-      identityDefinition !== null && called !== null && identityTarget !== null && representation !== null
+    const returned = materializesUndefined
+      ? ctx.builder.constant(block, lineage, 'undefined', 'undefined', { kind: 'undefined' })
+      : identityDefinition !== null && called !== null && identityTarget !== null && representation !== null
         ? (convertTo(ctx, block, lineage, { value: called, representation: identityTarget }, representation, 'intrinsic-return-identity')
             ?.value ?? called)
         : narrows && called !== null && physical !== null && representation !== null

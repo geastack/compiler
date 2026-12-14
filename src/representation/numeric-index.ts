@@ -38,3 +38,27 @@ export const hasNativeNumericIndexArms = (value: Representation, resolve: (id: S
   value.arms.every(
     (arm) => arm.value.kind === 'null' || arm.value.kind === 'undefined' || nativeNumericIndexOf(arm.value, resolve) !== null
   )
+
+/** A numeric [[Get]] on a nullable String produces a code unit or undefined. */
+export const isNullableStringIndexRead = (receiver: Representation, key: Representation, result: Representation): boolean => {
+  if (
+    (receiver.kind !== 'tagged-union' && receiver.kind !== 'optional') ||
+    key.kind !== 'scalar' ||
+    key.domain !== 'number' ||
+    result.kind !== 'optional' ||
+    result.absence !== 'undefined' ||
+    result.payload.kind !== 'string'
+  )
+    return false
+  let present = false
+  const supported = (value: Representation): boolean => {
+    if (value.kind === 'tagged-union') return value.arms.every(({ value: arm }) => supported(arm))
+    if (value.kind === 'optional') return supported(value.payload)
+    if (value.kind === 'string') {
+      present = true
+      return true
+    }
+    return value.kind === 'null' || value.kind === 'undefined'
+  }
+  return supported(receiver) && present
+}

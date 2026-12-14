@@ -233,7 +233,7 @@ const directCallEdits = (file: ts.SourceFile, objectProtocolsClosed: boolean, pr
 }
 
 /** A name this file declares more than once, at any scope -- disqualifying a borrowed binding of that name from the rewrite below. */
-const multiplyDeclaredNames = (file: ts.SourceFile): ReadonlySet<string> => {
+const multiplyDeclaredNames = (scope: ts.Node): ReadonlySet<string> => {
   const seen = new Set<string>()
   const repeated = new Set<string>()
   const note = (name: string): void => {
@@ -248,12 +248,12 @@ const multiplyDeclaredNames = (file: ts.SourceFile): ReadonlySet<string> => {
     }
     ts.forEachChild(node, visit)
   }
-  ts.forEachChild(file, visit)
+  ts.forEachChild(scope, visit)
   return repeated
 }
 
 /** A name this file assigns to anywhere -- a borrowed binding that is ever reassigned is left alone, the same conservative call `thisConstructorSourceTransform` makes for a reassigned `.constructor`. */
-const assignedNames = (file: ts.SourceFile): ReadonlySet<string> => {
+const assignedNames = (scope: ts.Node): ReadonlySet<string> => {
   const found = new Set<string>()
   const visit = (node: ts.Node): void => {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
@@ -261,7 +261,7 @@ const assignedNames = (file: ts.SourceFile): ReadonlySet<string> => {
     }
     ts.forEachChild(node, visit)
   }
-  ts.forEachChild(file, visit)
+  ts.forEachChild(scope, visit)
   return found
 }
 
@@ -304,7 +304,9 @@ const hasObjectProtocolShadow = (file: ts.SourceFile): boolean => {
       (ts.isVariableDeclaration(node) ||
         ts.isParameter(node) ||
         ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
         ts.isClassDeclaration(node) ||
+        ts.isClassExpression(node) ||
         ts.isBindingElement(node) ||
         ts.isImportSpecifier(node) ||
         ts.isImportClause(node) ||
@@ -342,25 +344,372 @@ const ownQueryBindingCallsAreComplete = (file: ts.SourceFile, name: string): boo
   return closed
 }
 
+/** A private captured method with no value observer can use the native
+ * own-membership operation. Its original capture must have executed before
+ * every call, checked again against the final indexed source graph. */
+const capturedOwnKeyEdits = (file: ts.SourceFile, protocols: SourceTransformProtocol[]): readonly Edit[] => {
+  if (!isJavaScriptSource(file)) return []
+  const bind = (ts as typeof ts & { bindSourceFile?: (file: ts.SourceFile, options: ts.CompilerOptions) => void }).bindSourceFile
+  if (!bind) return []
+  bind(file, { allowJs: true })
+  if (!ts.isExternalModule(file) && !(file as ts.SourceFile & { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator) return []
+  const candidates = file.statements.flatMap((statement) =>
+    ts.isVariableStatement(statement) && !statement.modifiers?.some(({ kind }) => kind === ts.SyntaxKind.ExportKeyword)
+      ? statement.declarationList.declarations.filter((declaration) => {
+          const initializer = declaration.initializer
+          return (
+            ts.isIdentifier(declaration.name) &&
+            initializer !== undefined &&
+            ts.isPropertyAccessExpression(initializer) &&
+            !ts.isPropertyAccessChain(initializer) &&
+            initializer.name.text === 'hasOwnProperty' &&
+            ts.isPropertyAccessExpression(initializer.expression) &&
+            !ts.isPropertyAccessChain(initializer.expression) &&
+            initializer.expression.name.text === 'prototype' &&
+            ts.isIdentifier(initializer.expression.expression) &&
+            initializer.expression.expression.text === 'Object'
+          )
+        })
+      : []
+  )
+  const edits: Edit[] = []
+  let markerId = 0
+  for (const candidate of candidates) {
+    if (!candidate.initializer || !ts.isIdentifier(candidate.name)) continue
+    const name = candidate.name.text
+    const uses: ts.PropertyAccessExpression[] = []
+    let closed = true
+    const visit = (node: ts.Node): void => {
+      if (!closed) return
+      if (ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval')) {
+        closed = false
+        return
+      }
+      if (ts.isIdentifier(node) && node.text === name && node !== candidate.name) {
+        const member = node.parent
+        if (ts.isPropertyAccessExpression(member) && member.name === node) return
+        const call = member.parent
+        if (
+          !ts.isPropertyAccessExpression(member) ||
+          ts.isPropertyAccessChain(member) ||
+          member.name.text !== 'call' ||
+          !ts.isCallExpression(call) ||
+          ts.isCallChain(call) ||
+          call.expression !== member ||
+          call.arguments.length !== 2 ||
+          call.arguments.some(ts.isSpreadElement) ||
+          node.getStart(file) < candidate.end
+        ) {
+          closed = false
+          return
+        }
+        uses.push(member)
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(file, visit)
+    if (!closed || uses.length === 0) continue
+    while (file.text.includes(`@gea-own-key-capture-${markerId}:`)) markerId++
+    const marker = `@gea-own-key-capture-${markerId++}:`
+    protocols.push(...ownQueryProtocols('hasOwnProperty', false))
+    protocols.push({
+      intrinsic: 'Object',
+      member: 'hasOwn',
+      ownKeyCapture: { marker, calls: uses.length }
+    })
+    edits.push({ start: candidate.initializer.getStart(file), end: candidate.initializer.end, text: `(/*${marker}initializer*/null)` })
+    for (const [index, use] of uses.entries()) {
+      edits.push({ start: use.getStart(file), end: use.end, text: `Object./*${marker}${index}*/hasOwn` })
+    }
+  }
+  return edits
+}
+
+/** Canonicalize an unobservable module-local capture of Object.assign. The
+ * final mutation ledger must prove the capture and the later reads agree. */
+const capturedObjectAssignEdits = (
+  file: ts.SourceFile
+): {
+  readonly edits: readonly Edit[]
+  readonly capture: { readonly marker: string; readonly calls: number } | null
+} => {
+  const none = { edits: [], capture: null }
+  if (!isJavaScriptSource(file) || hasObjectProtocolShadow(file)) return none
+  const binding = ts as typeof ts & { bindSourceFile?: (file: ts.SourceFile, options: ts.CompilerOptions) => void }
+  if (!binding.bindSourceFile) return none
+  binding.bindSourceFile(file, { allowJs: true })
+  const commonJs = (file as ts.SourceFile & { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator !== undefined
+  if (!commonJs && !ts.isExternalModule(file)) return none
+  // An ESM dependency can call a hoisted export before this module evaluates.
+  if (file.statements.some((stmt) => ts.isImportDeclaration(stmt) || (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier))) return none
+
+  const prefixSafe = (stmt: ts.Statement): boolean =>
+    ts.isFunctionDeclaration(stmt) ||
+    (ts.isExpressionStatement(stmt) && ts.isStringLiteral(stmt.expression)) ||
+    (ts.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause !== undefined &&
+      ts.isNamedExports(stmt.exportClause) &&
+      stmt.exportClause.elements.length === 0) ||
+    (commonJs &&
+      ts.isVariableStatement(stmt) &&
+      stmt.declarationList.declarations.every(
+        ({ name, initializer }) =>
+          ts.isIdentifier(name) &&
+          (initializer === undefined ||
+            initializer.kind === ts.SyntaxKind.NullKeyword ||
+            (ts.isCallExpression(initializer) &&
+              ts.isIdentifier(initializer.expression) &&
+              initializer.expression.text === 'require' &&
+              initializer.arguments.length === 1 &&
+              ts.isStringLiteral(initializer.arguments[0]!)))
+      ))
+  let capture: ts.VariableDeclaration | undefined
+  for (const stmt of file.statements) {
+    if (ts.isVariableStatement(stmt) && !stmt.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) {
+      const first = stmt.declarationList.declarations[0]
+      const initializer = first?.initializer
+      if (
+        first &&
+        ts.isIdentifier(first.name) &&
+        initializer &&
+        ts.isPropertyAccessExpression(initializer) &&
+        ts.isIdentifier(initializer.expression) &&
+        initializer.expression.text === 'Object' &&
+        initializer.name.text === 'assign'
+      ) {
+        capture = first
+        break
+      }
+    }
+    if (!prefixSafe(stmt)) return none
+  }
+  if (!capture || !capture.initializer || !ts.isIdentifier(capture.name)) return none
+
+  const name = capture.name.text
+  let markerId = 0
+  while (file.text.includes(`@gea-assign-capture-${markerId}:`)) markerId++
+  const marker = `@gea-assign-capture-${markerId}:`
+  const calls: Edit[] = []
+  let closed = true
+  let keepsCapture = false
+  const visit = (node: ts.Node): void => {
+    if (!closed) return
+    if (ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval')) {
+      closed = false
+      return
+    }
+    if (
+      commonJs &&
+      ts.isIdentifier(node) &&
+      node.text === 'require' &&
+      !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+    ) {
+      // A shadowed or reassigned loader could call a private hoisted
+      // function before this binding's initializer.
+      closed = false
+      return
+    }
+    if (ts.isIdentifier(node) && node.text === name && node !== capture.name) {
+      const call = node.parent
+      if (ts.isPropertyAccessExpression(call) && call.name === node) return
+      if (!ts.isCallExpression(call) || call.expression !== node || call.questionDotToken || node.getStart(file) < capture.end) {
+        closed = false
+        return
+      }
+      // Other direct calls cannot rebind the capture. Preserve them and
+      // the initializer while canonicalizing the literal-target copies.
+      if (call.arguments.length >= 2 && ts.isObjectLiteralExpression(call.arguments[0]!) && !call.arguments.some(ts.isSpreadElement)) {
+        calls.push({ start: node.getStart(file), end: node.end, text: `Object./*${marker}${calls.length}*/assign` })
+      } else keepsCapture = true
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(file, visit)
+  if (!closed || calls.length === 0) return none
+  return {
+    capture: { marker, calls: calls.length },
+    edits: [
+      ...calls,
+      {
+        start: capture.initializer.getStart(file),
+        end: capture.initializer.end,
+        text: `(/*${marker}initializer*/${keepsCapture ? capture.initializer.getText(file) : 'null'})`
+      }
+    ]
+  }
+}
+
+const sourceFileFor = ({ fileName, text }: { readonly fileName: string; readonly text: string }): ts.SourceFile =>
+  ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, undefined)
+
+/** Methods copied to a private constructor prototype are checked against the
+ * receiving instance, while the original property copy retains its runtime order. */
+const prototypeAssignReceiverEditsIn = (scope: ts.SourceFile | ts.Block, file: ts.SourceFile): readonly Edit[] => {
+  const moduleScope =
+    scope === file &&
+    (ts.isExternalModule(file) || (file as ts.SourceFile & { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator !== undefined)
+  const owner = ts.isBlock(scope) ? scope.parent : scope
+  const captures = new Map<string, { name: ts.Identifier; end: number; direct: boolean }>()
+  for (const statement of scope.statements) {
+    if (!ts.isVariableStatement(statement)) continue
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (!initializer) continue
+      let value = initializer
+      while (ts.isParenthesizedExpression(value)) value = value.expression
+      if (
+        ts.isIdentifier(name) &&
+        ts.isPropertyAccessExpression(value) &&
+        value.name.text === 'assign' &&
+        ts.isIdentifier(value.expression) &&
+        value.expression.text === 'Object'
+      )
+        captures.set(name.text, { name, end: statement.end, direct: value === initializer })
+    }
+  }
+  if (captures.size === 0) return []
+  const repeated = multiplyDeclaredNames(owner)
+  const edits: Edit[] = []
+  for (const factory of scope.statements) {
+    if (!ts.isFunctionDeclaration(factory) || !factory.name || !factory.body || repeated.has(factory.name.text)) continue
+    const [ctor, install, returned, ...rest] = factory.body.statements
+    if (
+      rest.length ||
+      !ctor ||
+      !ts.isFunctionDeclaration(ctor) ||
+      !ctor.name ||
+      !ctor.body ||
+      !install ||
+      !ts.isExpressionStatement(install) ||
+      !ts.isCallExpression(install.expression) ||
+      !returned ||
+      !ts.isReturnStatement(returned) ||
+      !returned.expression ||
+      !ts.isIdentifier(returned.expression) ||
+      returned.expression.text !== ctor.name.text
+    )
+      continue
+    const call = install.expression
+    if (!ts.isIdentifier(call.expression) || call.questionDotToken || call.arguments.length !== 2) continue
+    const capture = captures.get(call.expression.text)
+    if (capture === undefined || repeated.has(capture.name.text)) continue
+    const [target, methods] = call.arguments
+    if (
+      !target ||
+      !ts.isPropertyAccessExpression(target) ||
+      target.name.text !== 'prototype' ||
+      !ts.isIdentifier(target.expression) ||
+      target.expression.text !== ctor.name.text ||
+      !methods ||
+      !ts.isObjectLiteralExpression(methods)
+    )
+      continue
+    const observedEarly = (node: ts.Node): boolean => {
+      if (ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval')) return true
+      if (ts.isIdentifier(node) && node.text === capture.name.text && node !== capture.name) {
+        const parent = node.parent
+        if (
+          !(ts.isPropertyAccessExpression(parent) && parent.name === node) &&
+          !(ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken)
+        )
+          return true
+      }
+      if (ts.isIdentifier(node) && node.text === factory.name!.text && node !== factory.name) {
+        const parent = node.parent
+        if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false
+        if (
+          !ts.isCallExpression(parent) ||
+          parent.expression !== node ||
+          !ts.isVariableDeclaration(parent.parent) ||
+          parent.parent.initializer !== parent ||
+          !ts.isVariableDeclarationList(parent.parent.parent) ||
+          !ts.isVariableStatement(parent.parent.parent.parent) ||
+          parent.parent.parent.parent.parent !== scope
+        )
+          return true
+        if (node.getStart(file) < capture.end) return true
+      }
+      return ts.forEachChild(node, observedEarly) === true
+    }
+    if (observedEarly(owner)) continue
+    // Canonicalize a capture whose only consumer is this proven install.
+    // Leave shared aliases in the original representation so their whole
+    // invocation inventory remains visible to the mutation census.
+    const hasOtherUse = (node: ts.Node): boolean =>
+      (ts.isIdentifier(node) &&
+        node.text === capture.name.text &&
+        node !== capture.name &&
+        node !== call.expression &&
+        !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) ||
+      ts.forEachChild(node, hasOtherUse) === true
+    // A prior capture rewrite already has consumers absent from this AST.
+    // Keep its prototype call through the surviving alias.
+    if (moduleScope && capture.direct && !hasOtherUse(file))
+      edits.push({ start: call.expression.getStart(file), end: call.expression.end, text: 'Object.assign' })
+    for (const property of methods.properties) {
+      if (
+        !ts.isPropertyAssignment(property) ||
+        !ts.isIdentifier(property.name) ||
+        !ts.isFunctionExpression(property.initializer) ||
+        ts.getJSDocThisTag(property.initializer)
+      )
+        continue
+      const start = property.initializer.getStart(file)
+      edits.push({ start, end: start, text: `/** @this {${ctor.name.text}} @gea-inferred-prototype-receiver */ ` })
+    }
+  }
+  return edits
+}
+
+const prototypeAssignReceiverEdits = (file: ts.SourceFile): readonly Edit[] => {
+  if (!isJavaScriptSource(file) || hasObjectProtocolShadow(file)) return []
+  const edits = [...prototypeAssignReceiverEditsIn(file, file)]
+  const visit = (node: ts.Node): void => {
+    if (ts.isBlock(node) && ts.isFunctionLike(node.parent) && 'body' in node.parent && node.parent.body === node) {
+      edits.push(...prototypeAssignReceiverEditsIn(node, file))
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(file, visit)
+  return edits
+}
+
+const applyAssignEdits = (input: string, edits: readonly Edit[], protocol: SourceTransformProtocol): SourceTransformOutput | null => {
+  if (edits.length === 0) return null
+  let text = input
+  for (const edit of [...edits].sort((a, b) => b.start - a.start)) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return { protocolVersion: 1, text, protocols: [protocol] }
+}
+
+export const capturedObjectAssignSourceTransform = (input: {
+  readonly fileName: string
+  readonly text: string
+}): SourceTransformOutput | null => {
+  if (!input.text.includes('Object.assign')) return null
+  const captured = capturedObjectAssignEdits(sourceFileFor(input))
+  return captured.capture
+    ? applyAssignEdits(input.text, captured.edits, { intrinsic: 'Object', member: 'assign', assignCapture: captured.capture })
+    : null
+}
+
+export const prototypeAssignReceiverSourceTransform = (input: {
+  readonly fileName: string
+  readonly text: string
+}): SourceTransformOutput | null =>
+  input.text.includes('Object.assign')
+    ? applyAssignEdits(input.text, prototypeAssignReceiverEdits(sourceFileFor(input)), { intrinsic: 'Object', member: 'assign' })
+    : null
+
 export const borrowedBuiltinCallBindSourceTransformWithProtocols = (input: {
   readonly fileName: string
   readonly text: string
 }): SourceTransformOutput | null => {
-  // Neither shape can appear without the word "bind" or the word "prototype"
-  // both occurring somewhere in the file -- one substring test each is what a
-  // file with neither idiom costs.
   if (!input.text.includes('prototype')) return null
-  const scriptKind = input.fileName.endsWith('.tsx')
-    ? ts.ScriptKind.TSX
-    : input.fileName.endsWith('.jsx')
-      ? ts.ScriptKind.JSX
-      : input.fileName.endsWith('.js') || input.fileName.endsWith('.mjs') || input.fileName.endsWith('.cjs')
-        ? ts.ScriptKind.JS
-        : ts.ScriptKind.TS
-  const file = ts.createSourceFile(input.fileName, input.text, ts.ScriptTarget.Latest, true, scriptKind)
+  const file = sourceFileFor(input)
   const protocols: SourceTransformProtocol[] = []
   const objectProtocolsClosed = !hasObjectProtocolShadow(file)
   const edits: Edit[] = [...directCallEdits(file, objectProtocolsClosed, protocols)]
+  if (objectProtocolsClosed) edits.push(...capturedOwnKeyEdits(file, protocols))
   const declarations = borrowedBindDeclarations(file)
   if (declarations.size > 0) {
     const disqualified = new Set([...multiplyDeclaredNames(file), ...assignedNames(file)])

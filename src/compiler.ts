@@ -20,7 +20,7 @@ import { publishNativeCallablePrivateSlots } from './ir/native-callable-own-prop
 import { publishNativeCallableDataSlots } from './ir/native-callable-data-slots.js'
 import { publishNativeObjectDataSlots } from './ir/native-object-data-slots.js'
 import { publishNativeDataDefinitions } from './ir/native-data-definition.js'
-import { publishNativeOwnAssignments } from './ir/native-own-assignment.js'
+import { nativeOwnAssignmentNestedAllocationOf, publishNativeOwnAssignments } from './ir/native-own-assignment.js'
 import { publishNativeAccessorDefinitions } from './ir/native-accessor-definition.js'
 import { publishNativeFieldViewFacts } from './ir/publish-native-field-view-facts.js'
 import { publishNativeArrayDescriptorSnapshots } from './ir/native-array-descriptor-snapshot.js'
@@ -63,20 +63,31 @@ import { createSubclassMemberOverlayTransform, type DeclarerReader } from './sem
 import { aliasThisFieldDeclarationTransform } from './semantics/alias-this-field-declaration-transform.js'
 import { definePropertySourceTransform } from './semantics/define-property-source-transform.js'
 import { prototypeInstallSourceTransform } from './semantics/prototype-install-source-transform.js'
+import { freshRecordFactorySourceTransform } from './semantics/fresh-record-factory-source-transform.js'
 import { constructorFunctionClassSourceTransform } from './semantics/constructor-function-class-source-transform.js'
 import { prototypeObjectClassSourceTransform } from './semantics/prototype-object-class-source-transform.js'
 import { jsdocNamepathTransform } from './semantics/jsdoc-namepath-transform.js'
 import { thisConstructorSourceTransform } from './semantics/this-constructor-source-transform.js'
 import { symbolKeyedExpandoSourceTransform } from './semantics/symbol-keyed-expando-source-transform.js'
 import { newCalleeClassTagSourceTransform } from './semantics/new-callee-class-tag-source-transform.js'
-import { borrowedBuiltinCallBindSourceTransformWithProtocols } from './semantics/borrowed-builtin-call-bind-source-transform.js'
+import {
+  borrowedBuiltinCallBindSourceTransformWithProtocols,
+  capturedObjectAssignSourceTransform,
+  prototypeAssignReceiverSourceTransform
+} from './semantics/borrowed-builtin-call-bind-source-transform.js'
 import type { SourceTransform } from './semantics/source-transform-protocol.js'
 import { borrowedMethodReceiverCopySourceTransform } from './semantics/borrowed-method-receiver-copy-source-transform.js'
+import { weakCollectionFeatureSourceTransform } from './semantics/weak-collection-feature-source-transform.js'
+import { reusedSwitchCallbackSourceTransform } from './semantics/reused-switch-callback-source-transform.js'
+import { reusedPostfixBindingSourceTransform } from './semantics/reused-postfix-binding-source-transform.js'
+import { reusedNumericLoopBindingSourceTransform } from './semantics/reused-numeric-loop-binding-source-transform.js'
+import { privateAccessorOwnerSourceTransform } from './semantics/private-accessor-owner-source-transform.js'
 import { runFrontend, type CensusAccounting } from './semantics/frontend.js'
 import type { CellFactsSummary } from './semantics/normalize/cells/index.js'
 import type { DiagnosticSourcePreparationAudit } from './semantics/diagnostic-source-preparation.js'
 import type { SemanticGraph } from './semantics/model/graph.js'
 import { installedProducers } from './semantics/normalize/producers/installed.js'
+import type { HostOwnedDeclaration } from './plugins/model.js'
 import type { CompilerPlugin, PluginInstance, PluginOptions } from './plugins/model.js'
 import { installedPlugins } from './plugins/installed.js'
 import type { IrLoweringBlocker } from './ir/lower.js'
@@ -91,7 +102,7 @@ import { elideReadOnlySpreadCopies, plainRecordFieldsOf } from './ir/spread-copy
 import { capturesNothing, publishCaptureFacts } from './ir/captures.js'
 import { recordAccessorBodiesOf, recordLayoutOfShapeId } from './projection/fields.js'
 import { fillCallDispatchTargets } from './ir/call-dispatch.js'
-import type { IrBody } from './ir/model.js'
+import type { IrBlockId, IrBody } from './ir/model.js'
 import { virtualDispatchVerdictOf } from './projection/dispatch.js'
 import { splitGeneratorBodies } from './ir/generator-split.js'
 import { shakeProgram } from './ir/shake.js'
@@ -188,10 +199,10 @@ export interface CompilationRequest {
    */
   readonly entrySymbol?: string | null
   /**
-   * The C++ name of a function that resets every module cell, or absent for
-   * none. A host that unloads a program while it keeps running (the ESP32
-   * `.geapp` Home) calls it before the program's static destructors so what
-   * the cells held can be collected while it is still intact.
+   * The C++ name of an `extern "C"` function resetting every module cell, or
+   * none when unset. A host that unloads a program and keeps running (the
+   * ESP32 `.geapp` Home) calls it before the program's static destructors so
+   * what the cells held can be collected while it is still intact.
    */
   readonly releaseGlobalsSymbol?: string | null
   /**
@@ -207,6 +218,8 @@ export interface CompilationRequest {
   readonly sourceOverlay?: ReadonlyMap<string, string>
   /** How each file's own import specifiers resolve, when the build is the authority. */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** Bundler-stated CommonJS edges, keyed by requiring file and specifier. */
+  readonly requireModuleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   /** Packages installed for their types only -- see `ProgramInput.typesOnlyPackages`. */
   readonly typesOnlyPackages?: ReadonlySet<string>
   /** Whether this request states the module set -- see `ProgramInput.statedModuleSet`. */
@@ -402,10 +415,6 @@ const declarerReaderFor = (plugins: readonly PluginInstance[]): DeclarerReader =
   }
 }
 
-// Every plugin's realizations in plugin order, a later plugin's entry winning a
-// shared name. Copied entry by entry rather than spread into an entry list: a
-// native build lays a `ReadonlyMap` field out as a declared record, and an
-// array literal has no range copy out of one.
 const ambientTypeRealizationsOf = (plugins: readonly PluginInstance[]): ReadonlyMap<string, AmbientTypeRealization> => {
   const realizations = new Map<string, AmbientTypeRealization>()
   // A `for...of` rather than `forEach`: a native build has no erased receiver
@@ -415,10 +424,25 @@ const ambientTypeRealizationsOf = (plugins: readonly PluginInstance[]): Readonly
   return realizations
 }
 
-export const sourceTransformsFor = (plugins: readonly PluginInstance[], rootFileNames: readonly string[]): readonly SourceTransform[] => [
-  // `import.meta.url` first: every later transform sees the module's own URL
-  // already spelled as the constant it is (see the transform's comment).
+export const sourceTransformsFor = (
+  plugins: readonly PluginInstance[],
+  rootFileNames: readonly string[],
+  dynamicFallback = false
+): readonly SourceTransform[] => [
   importMetaUrlTransform,
+  // Authenticate the capture's original module prefix before class rewrites
+  // insert declarations into it. The final ledger still owns intrinsic integrity.
+  capturedObjectAssignSourceTransform,
+  prototypeAssignReceiverSourceTransform,
+  freshRecordFactorySourceTransform,
+  reusedNumericLoopBindingSourceTransform,
+  privateAccessorOwnerSourceTransform,
+  reusedPostfixBindingSourceTransform,
+  reusedSwitchCallbackSourceTransform,
+  ...(!dynamicFallback &&
+  plugins.every(({ capabilities }) => !capabilities.absentGlobals.has('WeakMap') && !capabilities.absentGlobals.has('WeakSet'))
+    ? [weakCollectionFeatureSourceTransform]
+    : []),
   // A pre-class constructor function and its `F.prototype.m = function` methods
   // become the class they are, before anything below reads either as a class.
   constructorFunctionClassSourceTransform,
@@ -553,6 +577,48 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     ])
   )
   const hostNamespaceRootDeclarations = plugins.flatMap((plugin) => plugin.capabilities.hostNamespaceRootDeclarations ?? [])
+  const hostPropertyPresence = new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostPropertyPresence ?? [])]))
+  const hostNamedPropertyPresence = new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostNamedPropertyPresence ?? [])]))
+  // The backend row wins a collision. Inference and certification see the
+  // same host table, including properties backed by ordinary own storage.
+  const hostMembers: HostMemberTable = new Map([...plugins.flatMap((plugin) => [...plugin.capabilities.hostMembers]), ...coreHostMembers])
+  const hostNativeMethodKeys = new Set([...hostMembers].flatMap(([key, member]) => (member.kind === 'method' ? [key] : [])))
+  const hostConditionalMethodKeys = new Set(
+    [...hostMembers].flatMap(([key, member]) =>
+      member.kind === 'method' &&
+      member.arity !== 'call-site' &&
+      member.arity !== 'pass-through' &&
+      member.arity !== 'variadic' &&
+      member.receiverPresenceTest !== undefined
+        ? [key.slice(key.lastIndexOf('.') + 1)]
+        : []
+    )
+  )
+  const hostSidecarMembers = new Set(
+    [...hostMembers].flatMap(([key, member]) =>
+      member.kind === 'property' && member.sidecar && member.emit !== null && member.store !== null ? [key] : []
+    )
+  )
+  const hostScalarGetterResults = new Map<string, 'boolean' | 'number' | 'string'>()
+  const hostOptionalStringGetterAbsences = new Map<string, 'null' | 'undefined'>()
+  const hostWritableScalarGetters = new Set<string>()
+  const hostPropertySetters = new Set<string>()
+  const hostHandleGetterResults = new Map<string, string>()
+  const hostNullableHandleGetterBackings = new Map<string, string>()
+  for (const [key, member] of hostMembers) {
+    if (member.kind !== 'property' || member.sidecar) continue
+    if (member.store !== null) hostPropertySetters.add(key)
+    if (member.emit === null) continue
+    const result = member.resultRepresentation ?? member.unionResultRepresentation
+    if (result?.kind === 'string') hostScalarGetterResults.set(key, 'string')
+    if (result?.kind === 'optional' && result.payload.kind === 'string') hostOptionalStringGetterAbsences.set(key, result.absence)
+    if (result?.kind === 'scalar' && (result.domain === 'boolean' || result.domain === 'number'))
+      hostScalarGetterResults.set(key, result.domain)
+    if (member.store !== null && hostScalarGetterResults.has(key)) hostWritableScalarGetters.add(key)
+    if (result?.kind === 'native-handle' && result.native) hostHandleGetterResults.set(key, result.protocol)
+    if (member.nullableNativeResult) hostNullableHandleGetterBackings.set(key, member.nullableNativeResult.backing)
+  }
+  const hostStringPropertyPresence = new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostStringPropertyPresence ?? [])]))
   const hostProvidedNames = new Set([
     ...coreHostFunctions.keys(),
     ...coreHostConstants.keys(),
@@ -570,7 +636,30 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       ...[...plugin.capabilities.hostSingletonsByDeclaration.values()].flatMap((names) => [...names])
     ])
   ])
+  const hostGlobalFunctionDeclarations = new Map<string, HostOwnedDeclaration>()
+  for (const plugin of plugins) {
+    for (const [file, functions] of plugin.capabilities.hostFunctionsByDeclaration) {
+      for (const declarationName of functions.keys()) {
+        const configured = hostGlobalFunctionDeclarations.get(declarationName)
+        const declaration = { declarationName, declarationFileName: file }
+        if (!configured) hostGlobalFunctionDeclarations.set(declarationName, declaration)
+        else if (
+          configured.declarationFileName !== file &&
+          !configured.compatibleDeclarations?.some((known) => known.declarationFileName === file)
+        )
+          hostGlobalFunctionDeclarations.set(declarationName, {
+            ...configured,
+            compatibleDeclarations: [...(configured.compatibleDeclarations ?? []), declaration]
+          })
+      }
+    }
+  }
+  const registries = plugins.map((plugin) => plugin.capabilities.sourceEventRegistry)
+  const registryOwners = registries.filter((registry) => registry?.role === 'owner')
+  const registry = registryOwners.length === 1 ? registryOwners[0] : undefined
+  const closedSourceEventRegistry = registry && registries.every((peer) => peer?.domain === registry.domain) ? registry.domain : undefined
   const frontend = runFrontend({
+    hostGlobalFunctionDeclarations,
     nativeFunctionDeclarations: plugins.flatMap((plugin) => plugin.capabilities.nativeFunctionDeclarations ?? []),
     ...(request.packageSources ? { packageSources: request.packageSources } : {}),
     declarationModules: new Set(
@@ -582,9 +671,11 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     dynamicFallback: request.dynamicFallback ?? false,
     ...(request.sourceOverlay ? { sourceOverlay: request.sourceOverlay } : {}),
     ...(request.moduleResolution ? { moduleResolution: request.moduleResolution } : {}),
+    ...(request.requireModuleResolution ? { requireModuleResolution: request.requireModuleResolution } : {}),
     ...(request.typesOnlyPackages ? { typesOnlyPackages: request.typesOnlyPackages } : {}),
     ...(request.statedModuleSet ? { statedModuleSet: true } : {}),
     ...(request.closedScriptScope ? { closedScriptScope: true } : {}),
+    ...(closedSourceEventRegistry === undefined ? {} : { closedSourceEventRegistry }),
     producers: installedProducers((context) => plugins.flatMap((plugin) => plugin.producers(context))),
     hostTypedArrayDeclarations: plugins.flatMap((plugin) => plugin.capabilities.typedArrayDeclarations ?? []),
     nativeTypes,
@@ -605,10 +696,12 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // every other plugin table here is. `reachability.ts` keeps an instance
     // method only when live code names it, and a name only a lowering
     // synthesizes is one no walk over the source can see.
+    reactiveReceiver: (context, type) => plugins.some((plugin) => plugin.capabilities.reactiveReceiver?.(context, type)),
     hostReachedMemberKeys: new Set(plugins.flatMap((plugin) => [...plugin.capabilities.reachedMemberKeys])),
     hostProvidedNames,
     hostNamespaceRoots: new Set(['Reflect', ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.roots])]),
     hostNamespaceRootDeclarations,
+    hostEffectDeclarations: plugins.flatMap((plugin) => plugin.capabilities.hostEffectDeclarations ?? []),
     // Every leaf path a plugin's own namespace tables publish -- see
     // `FrontendInput.hostNamespacePaths` for what the frontend does with it.
     // Threaded from the identical `hostNamespaces.methods`/`.properties` maps
@@ -632,6 +725,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // only the frontend can turn a name a plugin states into the structural
     // type the checker resolved that name's value to, which is the key
     // `representation/derive.ts` can actually read.
+    hostPropertyPresence,
     hostNamespaceRootTypes: new Map([
       ['Reflect', 'gea::ReflectNamespace'],
       ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaceRootTypes])
@@ -660,7 +754,16 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // offered to two plugins is offered to the second the way the first left
     // it. Only a plugin that installs one appears here, so a compilation whose
     // plugins state only data parses each file once past this first pass.
-    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames)
+    hostNativeMethodKeys,
+    hostConditionalMethodKeys,
+    hostSidecarMembers,
+    hostScalarGetterResults,
+    hostOptionalStringGetterAbsences,
+    hostWritableScalarGetters,
+    hostPropertySetters,
+    hostHandleGetterResults,
+    hostNullableHandleGetterBackings,
+    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback)
   })
   // The frontend's host-protocol census reaches the deriver as a policy rather
   // than as a table the deriver reads: `derive.ts` may not know what a JSX
@@ -682,6 +785,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       ...(plugin.capabilities.nativeReferenceIdentities == null ? [] : [...plugin.capabilities.nativeReferenceIdentities])
     ])
   )
+  const nativeNonNullableCarriers = new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeNonNullableCarriers ?? [])]))
   const hostViews = new Map(
     plugins.flatMap((plugin) => [...(plugin.capabilities.nativeViews == null ? [] : [...plugin.capabilities.nativeViews])])
   )
@@ -719,6 +823,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       forDeclaration: (declaration) => frontend.hostProtocols.get(declaration) ?? null,
       basesOf: (native) => hostBaseChain(native),
       referenceIdentityOf: (native) => native !== null && hostReferenceIdentities.has(native),
+      nonNullableCarrierOf: (native) => native !== null && nativeNonNullableCarriers.has(native),
       viewsInto: (native) => (native === null ? new Map<string, string>() : (hostViews.get(native) ?? new Map<string, string>()))
     },
     {
@@ -881,7 +986,6 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // does, for the same reason it cannot remove a capability row. Built before
   // the manifest because the manifest publishes this table's keys
   // (`hostMembers`) for certification to check host member reads against.
-  const hostMembers: HostMemberTable = new Map([...plugins.flatMap((plugin) => [...plugin.capabilities.hostMembers]), ...coreHostMembers])
   // Listed, not generated: an iterator is not the `Iterable` the manifest
   // declares. The manifest reads the typeof operands before the ObjectTag ones
   // and derives nothing first, so the derivation order is unchanged.
@@ -903,7 +1007,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     typeofOperands,
     coreHostMembers,
     objectTagOperands,
-    new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostInstanceTests ?? new Map<string, string>())]))
+    new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostInstanceTests ?? new Map<string, string>())])),
+    hostPropertyPresence,
+    hostStringPropertyPresence,
+    hostNamedPropertyPresence
   )
   // A plugin's capabilities are unioned in, never allowed to remove a row. A
   // plugin installs a runtime of its own -- helpers the backend alone does not
@@ -949,7 +1056,20 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // name; the later one wins, which is the identical last-write precedence
   // every other table on `hosts` already takes for a collision.
   const intrinsicMembers = new Map(
-    [...frontend.hostProtocols.values()].flatMap((binding) => (binding.members ? [[binding.protocol, binding.members] as const] : []))
+    [...frontend.hostProtocols.values()].flatMap(({ protocol, members }) =>
+      members
+        ? [
+            [
+              protocol,
+              members.filter(({ name }) => {
+                const row = hostMembers.get(`${protocol}.${name}`)
+                // This declaration describes a writable extension, not an initial own property.
+                return row?.kind !== 'property' || !row.sidecar
+              })
+            ] as const
+          ]
+        : []
+    )
   )
   // The construct half of the same union. There is no core table to merge on
   // top: the protocols this backend constructs itself (`Error`, `String`,
@@ -960,6 +1080,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // claims the protocol.
   const hosts: HostSpellings = {
     members: hostMembers,
+    nativeSingletonFieldReaders: new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeSingletonFieldReaders ?? [])])),
+    propertyPresence: hostPropertyPresence,
+    namedPropertyPresence: hostNamedPropertyPresence,
+    stringPropertyPresence: hostStringPropertyPresence,
     intrinsicMembers,
     voidResults: new Set(plugins.flatMap((plugin) => [...plugin.capabilities.hostMemberVoidResults])),
     constructors: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostConstructors])),
@@ -1004,6 +1128,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         // The key-array carrier belongs to this call's native recipe; there
         // is no single runtime function ABI to materialize for this template.
         ['Reflect.ownKeys', { kind: 'template', emit: 'gea::reflectOwnKeys({arg0})' }],
+        ['Reflect.construct', { kind: 'path', text: 'gea::reflectConstruct', arguments: 'dynamic', result: 'dynamic' }],
         ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.methods])
       ]),
       properties: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.properties])),
@@ -1228,6 +1353,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         plan: representations.plan,
         deriver: representations.deriver,
         abis: abis.abis,
+        unenteredCallableBodies: frontend.unenteredCallableBodies,
+        unallocatedCallableBodies: frontend.unallocatedCallableBodies,
         constructs: abis.constructs,
         callableOrigins: abis.callableOrigins,
         callableOwnPropertyWrites: abis.callableOwnPropertyWrites,
@@ -1340,8 +1467,26 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
             bodies: prunedBodies!,
             placements: splitPlacements,
             classes,
+            unobservedClasses: frontend.unobservedClasses,
             conversions: conversionCensus,
             deriver: representations.deriver,
+            trackedRecordAllocations: new Set(
+              [...frontend.graph.operations.values()].flatMap((operation) => {
+                if (operation.family === 'property' && operation.nativeOwnSlot?.sealedOrdinaryRead)
+                  return operation.nativeOwnSlot.roots.map(({ allocation }) => allocation)
+                if (operation.family !== 'invocation' || !operation.nativeOwnAssignment) return []
+                const copy = operation.nativeOwnAssignment
+                const donors = copy.sources.flatMap((source) => source.roots)
+                const values = [...donors, ...copy.targetSlots].flatMap((root) => root.slots.flatMap((slot) => slot.values))
+                return [
+                  ...donors.map((root) => root.allocation),
+                  ...values.flatMap((value) => {
+                    const origin = nativeOwnAssignmentNestedAllocationOf(frontend.graph, value)
+                    return origin === null ? [] : [origin]
+                  })
+                ]
+              })
+            ),
             // A computed class read keeps only methods the C++ callable
             // conversion authority can actually publish at that read's ABI.
             // Passing the question in keeps the generic IR shaker free of C++
@@ -1363,6 +1508,21 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       : null
   // An incomplete program has no shaken list, so it certifies the pruned one.
   if (shakeResult) prunedBodies = null
+  const executableSlotDrift = inFrame(() => {
+    if (!shakeResult || shakeResult.refused !== null || shakeResult.droppedBodies === 0 || prunedSlotDrift.length === 0)
+      return prunedSlotDrift
+    // A drift row can outlive the entire block that recorded it. Follow the
+    // same physical block inventory as emission, keeping every surviving row.
+    const pending = new Set(prunedSlotDrift.map((row) => row.block))
+    const live = new Set<IrBlockId>()
+    for (const body of shakeResult.bodies.values()) {
+      for (const block of body.blockOrder) {
+        if (pending.delete(block)) live.add(block)
+      }
+      if (pending.size === 0) return prunedSlotDrift
+    }
+    return prunedSlotDrift.filter((row) => live.has(row.block))
+  })
   let shakenBodies = inFrame(() => shakeResult?.bodies ?? null)
   // Named field by field rather than spread and overwritten: a spread copy
   // would first hold the body map in a slot typed `null`.
@@ -1374,6 +1534,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         unreferencedCells: shakeResult.unreferencedCells,
         droppedBodies: shakeResult.droppedBodies,
         droppedOperations: shakeResult.droppedOperations,
+        retiredRecordAllocations: shakeResult.retiredRecordAllocations,
         refused: shakeResult.refused
       }
   )
@@ -1509,7 +1670,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         conversions: conversionCensus,
         placements: splitPlacements,
         selected: representations.plan.selected,
-        calleeRendering: slotsForClasses(operationClasses).input
+        calleeRendering: slotsForClasses(operationClasses).input,
+        ...(shaken?.retiredRecordAllocations ? { retiredRecordAllocations: shaken.retiredRecordAllocations } : {})
       })
     )
     bodies = keepUnchangedBodies(
@@ -1527,10 +1689,12 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       bodies,
       publishNativeFieldViewFacts({
         bodies,
+        graph: frontend.graph,
         placements: splitPlacements,
         classes: operationClasses,
         conversions: conversionCensus,
         deriver: representations.deriver,
+        ...(shaken?.retiredRecordAllocations ? { retiredRecordAllocations: shaken.retiredRecordAllocations } : {}),
         ...(nativeProgramConversions ? { programConversions: nativeProgramConversions } : {})
       })
     )
@@ -1733,12 +1897,12 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           // the ownership pass produced its own.
           const input = fieldOwnership?.bodies ?? finalizedReads!
           finalizedReads = null
-          return pruneProvenBranches(input, frontend.graph, prunedSlotDrift, {
+          return pruneProvenBranches(input, frontend.graph, executableSlotDrift, {
             conversions: conversionCensus,
             placements: splitPlacements
           })
         })
-      : { bodies: null, slotDrift: prunedSlotDrift }
+      : { bodies: null, slotDrift: executableSlotDrift }
   const normalResultSlotDrift = inFrame(() => normalResultPruned!.slotDrift)
   let finalizedBodies = inFrame(() => (normalResultPruned!.bodies ? withPresenceChecks(normalResultPruned!.bodies, readsUnchecked) : null))
   normalResultPruned = null
@@ -1889,6 +2053,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           deriver: representations.deriver,
           classes: executableClasses,
           abis: abis.abis,
+          ...(shaken?.retiredRecordAllocations ? { retiredRecordAllocations: shaken.retiredRecordAllocations } : {}),
           hosts,
           ...(reflection ? { reflection } : {}),
           externalBindings: new Set(frontend.externalBindings.keys()),
