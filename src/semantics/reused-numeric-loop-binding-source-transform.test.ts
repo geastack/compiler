@@ -5238,3 +5238,25 @@ test('a guarded collection call has independent storage from its earlier event n
   const capture = input.replace('const result = [role];', 'const result = [role]; const observe = () => role;')
   assert.doesNotMatch(transform(capture) ?? capture, /const __gea_loop_role =/)
 })
+
+test('a plugin package adaptation sees the library text a live-range split would rename', async () => {
+  const { sourceTransformsFor } = await import('../compiler.js')
+  const shipped = '\t\toptions = Object.assign( { depth: 1 }, options );'
+  const library = `export class Target {\n\tconstructor( width = 1, options = {} ) {\n${shipped}\n\t\tthis.depth = options.depth;\n\t}\n}\n`
+  assert.notEqual(transform(library), null, 'the split must claim this reassigned parameter for the order to matter')
+  const seen: string[] = []
+  const plugin = {
+    transformSource: ({ text }: { readonly fileName: string; readonly text: string }) => {
+      seen.push(text)
+      return text.includes(shipped) ? text.replace(shipped, `${shipped} // adapted`) : null
+    },
+    capabilities: { absentGlobals: new Set<string>(), ambientTypeRealizations: new Map() }
+  } as unknown as Parameters<typeof sourceTransformsFor>[0][number]
+  let text = library
+  for (const one of sourceTransformsFor([plugin], [])) {
+    const output = one({ fileName: '/pkg/three/src/core/Target.js', text })
+    if (typeof output === 'string') text = output
+  }
+  assert.ok(seen.some((input) => input.includes(shipped)))
+  assert.match(text, /\/\/ adapted/)
+})

@@ -185,6 +185,47 @@ test('standalone ambient method checks require native production and intact meth
   assert.equal(admitted(run('({} as Element)')), 1)
 })
 
+test('an element held where flow cannot trace its producer keeps a native presence-checked host call', () => {
+  const entry = resolve(root, 'test/fixtures/host-document.ts')
+  const run = (extra) =>
+    compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      closedScriptScope: true,
+      sourceOverlay: new Map([[entry, readFileSync(entry, 'utf8') + extra]])
+    })
+  // A JSX ref lands in a field, gets copied into a module binding, and is
+  // narrowed before the call: no host producer is visible to the read.
+  const held = run(`
+    class Panel { input: Element | null = null }
+    const panel = new Panel()
+    let held: Element | null = null
+    export function adopt(): void { held = panel.input }
+    export function clear(): void {
+      const el = held
+      if (el === null) return
+      el.setAttribute('value', '')
+      el.removeAttribute('hidden')
+    }
+    panel.input = document.querySelector('input')
+    adopt()
+    clear()
+  `)
+  assert.ok(held.certificate, JSON.stringify(held.refusals))
+  assert.deepEqual(held.emissionRefusals, [])
+  const clear = held.source.slice(held.source.indexOf('"value"') - 2000, held.source.indexOf('"hidden"') + 600)
+  assert.match(clear, /nodeType\) == 1[^]*"value"[^]*Value is not callable[^]*domSetAttribute/)
+  assert.match(clear, /nodeType\) == 1[^]*"hidden"[^]*Value is not callable[^]*domRemoveAttribute/)
+  assert.doesNotMatch(clear, /gea::Value/)
+  // A detached method value still needs a real function and stays refused.
+  const detached = run(`
+    let held: Element | null = document.querySelector('input')
+    export function clear(): void { const el = held; if (el === null) return; const set = el.setAttribute; set('value', '') }
+    clear()
+  `)
+  assert.ok(detached.emissionRefusals.some((refusal) => refusal.key === 'host-invocation:Element.setAttribute:value'))
+})
+
 test('a conditionally present host method keeps the original receiver and evaluates arguments before a missing call', () => {
   const core = resolve(root, '../core/packages/core')
   const entry = resolve(fixture, 'native-operators.js')
