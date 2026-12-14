@@ -435,7 +435,6 @@ export const sourceTransformsFor = (
   capturedObjectAssignSourceTransform,
   prototypeAssignReceiverSourceTransform,
   freshRecordFactorySourceTransform,
-  reusedNumericLoopBindingSourceTransform,
   privateAccessorOwnerSourceTransform,
   reusedPostfixBindingSourceTransform,
   reusedSwitchCallbackSourceTransform,
@@ -507,7 +506,13 @@ export const sourceTransformsFor = (
   // package states, as data, that an ambient name a library documents is
   // realised by a concrete class the package ships; nothing here names one.
   createAmbientTypeRealizationTransform(ambientTypeRealizationsOf(plugins)),
-  ...plugins.flatMap((plugin) => (plugin.transformSource ? [plugin.transformSource] : []))
+  ...plugins.flatMap((plugin) => (plugin.transformSource ? [plugin.transformSource] : [])),
+  // A live-range split renames a reassigned local only so the checker types
+  // each range on its own, and it reads any spelling of the function. A
+  // plugin's package adaptation instead asserts the library's exact text
+  // (three's `RenderTarget` reassigns its `options` parameter), so the split
+  // runs on the adapted file rather than ahead of the adaptation.
+  reusedNumericLoopBindingSourceTransform
 ]
 
 const compileRequest = (request: CompilationRequest): CompilationResult => {
