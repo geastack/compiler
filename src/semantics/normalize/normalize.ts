@@ -1,6 +1,7 @@
 import type { OperationFamily, OperationId, RegionId, SemanticResultId } from '../../identity/ids.js'
 import { operationFamilies } from '../../identity/ids.js'
 import { operationOfResult } from '../../identity/ids.js'
+import { progressed } from '../frontend-timing.js'
 import type { GatedOperations, GateLink, GateScope, SemanticEdge, StatedEdge } from '../model/edges.js'
 import { compactStatedEdges, edgeSource, edgesStatedBy, gateScopeSealer, SemanticEdgeTable } from '../model/edges.js'
 import type { SemanticGraph, SemanticRegion } from '../model/graph.js'
@@ -116,7 +117,9 @@ export const normalizeProgram = (input: NormalizationInput): NormalizationResult
   // Sealed as each candidate contributes rather than once all have: the
   // unsealed copies of every operation's identities and facts were otherwise
   // all alive together at the end of publication, the frontend's peak.
-  const published = publishProgram(operationFamilies, producersFor, drained, internSealedFacts())
+  const published = progressed('normalization producers', () =>
+    publishProgram(operationFamilies, producersFor, drained, internSealedFacts())
+  )
   // Every producer set exists by now -- each first candidate asked for its own
   // -- so this is answered from the cache, which then goes with the counters
   // its producers closed over, before the graph's tables are built.

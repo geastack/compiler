@@ -37,7 +37,7 @@ import { classPrototypeReadOf } from '../../projection/class-prototype.js'
 import { intrinsicMemberValueOf } from './host/emit-host-object.js'
 import { toStringText } from './emit-tostring.js'
 import { alignedValueText, dynamicCarrierBoxText, dynamicTagFor, recipeText, unboxedLoadText } from './emit-narrowing.js'
-import { certifiedConversionText } from './emit-certified-conversion.js'
+import { certifiedConversionText, operationConversionText } from './emit-certified-conversion.js'
 import { dictionaryTableOf } from './emit-properties.js'
 import { keyedTableKeyText, memberAccessOperator, recordIndexSidecarTableOf, recordIndexAttributeKeyText } from './emit-carrier-members.js'
 import {
@@ -48,6 +48,7 @@ import {
   tailAwareFieldReadText
 } from './records.js'
 import { classStaticFieldStorageKeysOf, classMemberOf } from './class-layout.js'
+import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
 import { classConstructorStaticMemberTextFor, computedClassPrototypeMethodText } from './class-properties/emit-class-properties.js'
 import { hostMemberOf } from './host/host-members.js'
 import { cppRegExpNativeTypes } from './regexp-types.js'
@@ -60,6 +61,7 @@ import { arrayPrototypeMethods } from './prototype/emit-prototype-array.js'
 import { nativeAbsentPropertyReadOf } from '../../ir/native-absent-property.js'
 import { compatibilityFieldReadSourcesOf } from '../../ir/property-read-conversions.js'
 import { nativeCallableTypedDataReadRequiresAuthority } from '../../ir/native-callable-data-reads.js'
+import { retainsNativeConstructorPrototype } from '../../ir/native-callable-prototype.js'
 
 /**
  * Property access over a genuinely dynamic receiver, and over the dynamic
@@ -190,10 +192,8 @@ const dynamicReceiverText = (ctx: EmitContext, receiver: IrOperand): string | nu
  * usually a value whose type the program never stated, and the box comes back
  * as it is. But a narrowing can state one: `Array.isArray(v)` proves `v` is
  * `any[]`, and `v.length` inside that branch is a `number` the checker really
- * did settle. That result reads through the tag-checked unboxing load
- * `convertedValueText` installs -- which ABORTS BY NAME on a box holding
- * something else, rather than reinterpreting its bytes -- so the narrowing's
- * claim is enforced at the read instead of assumed.
+ * did settle. The operation's certified field-read conversion checks the
+ * returned value before reading its concrete carrier.
  *
  * A carrier that load has no answer for is still refused here rather than
  * `static_cast`-ed into a plausible wrong answer.
@@ -229,9 +229,10 @@ export const dynamicGetText = (ctx: EmitContext, operation: GetOperation): strin
   // name, the same fix `unboxedLoadText`'s own callable-ABI branch already
   // uses for an unrelated case of this identical hazard.
   const materialized = 'gea_get_result'
-  const converted = alignedValueText(
+  const converted = operationConversionText(
     ctx,
-    'emit-dynamic-properties.ts:170',
+    operation,
+    'field-read',
     { kind: 'dynamic', reason: 'declared-any-never-narrowed' },
     produced,
     materialized
@@ -411,7 +412,7 @@ const nativeSidecarReceiver = (ctx: EmitContext, receiver: IrOperand, contextDes
 }
 
 /** A generated record has complete fixed-field and index hooks; host records deliberately do not impersonate that protocol. */
-const generatedNativeSidecarReceiver = (ctx: EmitContext, receiver: IrOperand, contextDescription: string): string | null => {
+export const generatedNativeSidecarReceiver = (ctx: EmitContext, receiver: IrOperand, contextDescription: string): string | null => {
   const representation = receiver.representation
   const generated =
     representation.kind === 'record' ||
@@ -1354,6 +1355,13 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
     // exactly the absent key it was meant to spell.
     if (representation.kind === 'record' && operation.result.representation.kind === 'undefined')
       return { text: 'gea::Undefined{}', spelling: null }
+    if (
+      representation.kind === 'native-record-ref' &&
+      representation.native !== null &&
+      representation.ownership === 'owned' &&
+      operation.result.representation.kind === 'dynamic'
+    )
+      return { text: 'gea::Value{}', spelling: null }
   }
   const site = staticKey === undefined ? 'a computed "get" on a native receiver' : 'a dynamic-view "get" on a native receiver'
   const finiteUnion = finiteRecordUnionGetText(ctx, operation, operandText(ctx, operation.receiver))
@@ -1433,20 +1441,28 @@ export const emitNativeSidecarSet = (ctx: EmitContext, lines: string[], operatio
     const site = ctx.staticKeyTexts.has(operation.key.value)
       ? 'an own "set" on a callable receiver'
       : 'a computed "set" on a callable receiver'
-    const key = propertyKeyText(ctx, operation.key, site)
-    const value = boxedValueText(ctx, operation.value, site)
-    // CallableConstructorObject has the same identity-owned Function table as
-    // CallableObject, but must first materialize its non-configurable own
-    // `prototype` before an ordinary Set/Delete can observe it. Keep this as
-    // a native table operation; widening the constructor itself would erase
-    // its independently typed [[Call]] and [[Construct]] entries.
-    const write =
-      operation.receiver.representation.kind === 'function-and-constructor'
-        ? `([&]() -> bool { const auto& __gea_callable = ${callable}; gea::installCallableOwnFacts(__gea_callable.functionObjectIdentity(), __gea_callable.name(), __gea_callable.length()); ` +
-          `const gea::PropertyKey __gea_key = ${key}; ` +
-          `if (!__gea_key.isSymbol() && __gea_key.text() == "prototype") gea::installCallableConstructorPrototype(__gea_callable); ` +
-          `return __gea_callable.functionObjectIdentity()->properties->setWithReceiver(__gea_key, ${value}, [&] { return gea::Value::box(gea::Value::Tag::Function, __gea_callable); }); })()`
-        : `gea::callableDynamicSet(${callable}, ${key}, ${value})`
+    let write: string
+    if (
+      retainsNativeConstructorPrototype(
+        operation.receiver.representation,
+        operation.value.representation,
+        ctx.staticKeyTexts.get(operation.key.value) ?? null
+      )
+    ) {
+      write = `gea::callableNativePrototypeSet(${callable}, ${operandText(ctx, operation.value)})`
+    } else {
+      const key = propertyKeyText(ctx, operation.key, site)
+      const value = boxedValueText(ctx, operation.value, site)
+      // A callable constructor's own non-configurable prototype is installed
+      // before a dynamic write observes the Function table.
+      write =
+        operation.receiver.representation.kind === 'function-and-constructor'
+          ? `([&]() -> bool { const auto& __gea_callable = ${callable}; gea::installCallableOwnFacts(__gea_callable.functionObjectIdentity(), __gea_callable.name(), __gea_callable.length()); ` +
+            `const gea::PropertyKey __gea_key = ${key}; ` +
+            `if (!__gea_key.isSymbol() && __gea_key.text() == "prototype") gea::installCallableConstructorPrototype(__gea_callable); ` +
+            `return __gea_callable.functionObjectIdentity()->properties->setWithReceiver(__gea_key, ${value}, [&] { return gea::Value::box(gea::Value::Tag::Function, __gea_callable); }); })()`
+          : `gea::callableDynamicSet(${callable}, ${key}, ${value})`
+    }
     if (operation.strict) {
       lines.push(`if (!${write}) gea::host::throwRuntimeError("TypeError", "Cannot assign to read-only Function own property");`)
     } else lines.push(`${write};`)
@@ -1659,7 +1675,7 @@ export const nativeHandleSidecarDeleteText = (
   const keep = fixed.length === 0 ? 'false' : `(!__gea_key.isSymbol() && (${fixed.join(' || ')}))`
   return (
     `([&]() -> bool { const gea::PropertyKey __gea_key = ${propertyKeyText(ctx, key, computedSite)}; if (${keep}) return false; ` +
-    `gea::detail::hostIntrinsicSidecar(${cppStringLiteral(memberProtocol)}).remove(__gea_key); return true; })()`
+    `return gea::detail::hostIntrinsicSidecar(${cppStringLiteral(memberProtocol)}).remove(__gea_key); })()`
   )
 }
 
@@ -1690,7 +1706,14 @@ const emitNativeHandleDelete = (ctx: EmitContext, lines: string[], operation: De
     return true
   }
   const host = hostMemberOf(ctx.hosts.members, memberProtocol, staticKey)
-  const answer = host === undefined ? 'true' : host.kind === 'property' ? 'false' : null
+  const answer =
+    host === undefined
+      ? 'true'
+      : host.kind !== 'property'
+        ? null
+        : host.sidecar
+          ? nativeHandleSidecarDeleteText(ctx, representation, operation.key)
+          : 'false'
   if (answer === null) {
     throw createCppEmitBlockedError(
       'property-access:native-handle:delete:false',
@@ -1742,6 +1765,20 @@ const emitCallableSidecarDelete = (ctx: EmitContext, lines: string[], operation:
 }
 
 export const emitDeleteOperation = (ctx: EmitContext, lines: string[], operation: DeleteOperation): void => {
+  if (operation.nativeDomExtensionDelete !== undefined) {
+    const receiver = operandText(ctx, operation.receiver)
+    const key = propertyKeyText(ctx, operation.key, 'typed DOM sidecar deletion')
+    const leaves = unionPropertyLeaves(operation.receiver.representation, receiver)
+    const answers = leaves.map(({ representation, text }) =>
+      representation.kind === 'null' || representation.kind === 'undefined'
+        ? '([]() -> bool { gea::host::throwRuntimeError("TypeError", "Cannot delete a property on a nullish DOM node"); })()'
+        : `gea::host::element::deleteOwnNativeProperty(${text}, ${key})`
+    )
+    const answer = dispatchedLeafExpression(leaves, answers)
+    if (answer === null) throw new Error('a certified DOM sidecar deletion has no receiver arm')
+    emitDeleteOutcome(ctx, lines, operation, answer)
+    return
+  }
   if (emitDynamicDelete(ctx, lines, operation)) return
   if (emitCallableSidecarDelete(ctx, lines, operation)) return
   if (emitDictionaryDelete(ctx, lines, operation)) return

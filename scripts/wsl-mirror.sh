@@ -50,7 +50,15 @@ while [ $# -gt 0 ]; do
 done
 
 wsl() { ssh "$HOST" 'wsl -d Ubuntu-24.04 -- bash -s'; }
-mirror() { rsync -a --delete --mkpath --rsync-path="$WSL_RSYNC" -e ssh "$@"; }
+# macOS ships openrsync as /usr/bin/rsync, which has no --mkpath; take the
+# first rsync on PATH (or Homebrew's) that is the real one.
+RSYNC=
+for candidate in $(which -a rsync 2>/dev/null) /opt/homebrew/bin/rsync /usr/local/bin/rsync; do
+  version=$("$candidate" --version 2>/dev/null || true)
+  if [ -x "$candidate" ] && [[ $version == rsync\ * ]]; then RSYNC=$candidate; break; fi
+done
+[ -n "$RSYNC" ] || { echo "wsl-mirror: needs rsync 3.2.3+ (brew install rsync); /usr/bin/rsync is openrsync" >&2; exit 1; }
+mirror() { "$RSYNC" -a --delete --mkpath --rsync-path="$WSL_RSYNC" -e ssh "$@"; }
 
 if [ $sync = 1 ]; then
   # A test fixture's own node_modules IS the fixture (a package the test
@@ -74,7 +82,7 @@ if [ $sync = 1 ]; then
   for d in core native-webgl-angle node-compat parallel benchmarks examples demos cli targets linux simulator windows debugger apple; do
     extra=()
     [ $d = benchmarks ] && extra=(--exclude=/package.json --exclude=/package-lock.json --exclude=results/)
-    mirror --include=.env.example --filter=':- .gitignore' --exclude=.git --exclude=node_modules --exclude=.DS_Store "${extra[@]}" \
+    mirror --include=.env.example --filter=':- .gitignore' --exclude=.git --exclude=node_modules --exclude=managed_components --exclude=.DS_Store ${extra[@]+"${extra[@]}"} \
       "$geastack/$d/" "$HOST:/home/dashersw/geastack/$d/"
   done
   echo "compiler mirrored"

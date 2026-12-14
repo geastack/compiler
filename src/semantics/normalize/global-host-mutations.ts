@@ -1,17 +1,27 @@
-import { progress } from '../frontend-timing.js' // WIP-SOLVER-TIMING: not for commit
-import { callableCompletionSummaryOf } from './flow/callable-completions.js'
+import { progress, progressed } from '../frontend-timing.js' // WIP-SOLVER-TIMING: not for commit
+import { prototypeFunctionInstallOf } from '../constructor-function-class-source-transform.js'
+import { callableCompletionSummaryOf, callableCompletionValuesOf } from './flow/callable-completions.js'
 import { relative } from 'node:path'
 import ts from '#typescript'
 import type { DeclarationId } from '../../identity/ids.js'
 import { globalSymbolBehindModuleAmbientConst, isAmbientDeclaration, moduleAmbientGlobalSatisfiesDeclaration } from '../ambient.js'
 import type { IdentityTable } from './identities.js'
 import type { UnresolvableNameCensus } from './unresolvable-names.js'
+import { absentGlobalGuardExcludedChild } from './absent-globals.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
+import { isStrictContext } from './producers/shared.js'
+import {
+  sourceCommonJsCallableInstallationOf,
+  sourceCommonJsScopeIsClosed,
+  sourceCommonJsUnreadCallableStoreOf
+} from './flow/source-commonjs-exports.js'
+import { commonJsExportPublicationReads, reportCommonJsActivation } from './commonjs-callable-activation.js'
+import { expressionResultIsDiscarded } from './flow/expression-result.js'
 import { scriptGlobalValueRedefinitionOf } from './script-global-redefinition.js'
 import type { ExplicitThisCallFrame, ReceiverReference, ValueFlowIndex, ValueWrite } from './flow/model.js'
 import { reflectiveDefinitionMayInstallGetterOf, sourceClassDataMemberPlanOf } from './flow/source-class-data.js'
 import { sourceRecordSlotValuesOf } from './flow/source-record-data.js'
-import { isRealCallableDeclaration, runtimeParametersOf } from './flow/targets.js'
+import { isRealCallableDeclaration, runtimeParametersOf, statedModuleSetOf } from './flow/targets.js'
 import { isVacuousOrigin, seededOriginSolver, type SeededOriginNode } from './flow/seeded-origins.js'
 import {
   closedCallableAuthorityOf,
@@ -19,19 +29,36 @@ import {
   hasClosedValueUses,
   sourceInvocationFactHasJointTargets
 } from './flow/callable-reach.js'
-import { sourceValueSessionOf } from './flow/source-value-session.js'
-import { sourceBindingValuesOf } from './flow/value-provenance.js'
-import { sourceExecutingParameterValuesOf } from './flow/source-executing-parameter-values.js'
+import { primitiveBinaryResults, sourceValueSessionOf } from './flow/source-value-session.js'
+import {
+  dominatingBindingValueOf,
+  localBranchOverwriteBefore,
+  sequencedBindingOverwriteBefore,
+  sequencedBindingValueOf,
+  sourceBindingValuesOf
+} from './flow/value-provenance.js'
+import { directParameterArgumentUpperBoundOf, sourceExecutingParameterValuesOf } from './flow/source-executing-parameter-values.js'
 import { standardPrototypeMethodSourceOf } from './flow/standard-prototype-method-source.js'
 import { sourceCallableObjectOf, sourceCallableOwnDataWriteOf } from './flow/source-callable-own-data.js'
 import { sourceIntrinsicMemberInvocationOf } from './flow/source-intrinsic-member-data.js'
 import type { SourceInvocationFact, SourceInvocationFrame } from './flow/invocation-facts.js'
 import { sourceConstructorSelectionsOf, sourceConstructorReturnValuesOf } from './flow/member-call-forwarding.js'
 import { wholeProgram, type ProgramReachability } from './reachability.js'
-import { createPropertyKeyDomains, type PropertyKeyDomain } from './property-key-domain.js'
+import { stockArrayEffectMemberOf, stockArrayEffectRealmRequirements, stockLiteralStringSplitOf } from './stock-array-operation.js'
+import {
+  createPropertyKeyDomains,
+  privateDirectArgumentSourcesOf,
+  privateDirectArgumentsOf,
+  privateDirectStringPropertyKeysOf,
+  sourcePrefixedPropertyKey,
+  statementCompletionPrecedesRead,
+  testedFirstCharacterOf,
+  type PropertyKeyDomain
+} from './property-key-domain.js'
 import {
   HostMutationTaint,
   everyKey,
+  isCanonicalNumericKey,
   keySetTouches,
   namedKey,
   numericKeys,
@@ -46,13 +73,27 @@ import {
   createDeferredIntrinsicProtocolLedger,
   deferredIntrinsicProtocolLedgerOf,
   failedIntrinsicProtocolRequirements,
-  type IntrinsicProtocolRequirement,
-  captureAnswer
+  intrinsicProtocolRequirementKind,
+  intrinsicProtocolValidator,
+  isStandardGlobalBindingName,
+  type IntrinsicProtocolRequirement
 } from './deferred-intrinsic-protocols.js'
-import { symbolIsStandardLibraryMutator, symbolStatesHostInert, symbolWritesNoIntrinsicProperty } from './host-effect-contracts.js'
+import {
+  declarationCanDescribeAbsentHostMember,
+  symbolIsStandardLibraryMutator,
+  symbolReturnsFreshOrdinaryObject,
+  symbolReturnsOrdinaryObjectOrNull,
+  symbolStatesHostInert,
+  symbolWritesNoIntrinsicProperty
+} from './host-effect-contracts.js'
 import { createMutationKeyReader, hostAccessorNamesOf, keyOfName } from './host-mutation-key-reader.js'
 import { programSymbolOriginOf } from './callable-data-write.js'
 import { intrinsicAccessorGetterChainOf } from './intrinsic-accessor-getter.js'
+import { explainIntrinsicProtocolFailure } from './intrinsic-prototype.js'
+import { stockReflectFallbackGuardOf } from './flow/private-initial-condition.js'
+import { literalSymbolRegistryMemberOf, startupIntrinsicCallHasNoUserEffects } from './startup-intrinsic-effects.js'
+import { literalScalarStaticMemberOf } from './intrinsic-static-member.js'
+import { sourceNativeGlobalMember, sourceNativeGlobalMemberName, sourceNativeGlobalOf } from '../host-declaration-provenance.js'
 
 export type { GlobalHostMutationTaint } from './host-mutation-keys.js'
 
@@ -108,19 +149,13 @@ class SmallSet<T> implements Iterable<T> {
     this.list = null
     this.members = null
   }
-  values(): Generator<T> {
+  values(): Iterator<T> {
     return this[Symbol.iterator]()
-  }
-  /** The members as a plain array, in insertion order (a native build has no range copy for a user iterable). */
-  toArray(): T[] {
-    if (this.members !== null) return [...this.members]
-    if (this.list !== null) return [...this.list]
-    return this.first === absent ? [] : [this.first]
   }
   // Each form holds the earlier form's members first and in order, so a
   // visit that sees the set grow into the next form resumes at the same
   // position in it.
-  *[Symbol.iterator](): Generator<T> {
+  *[Symbol.iterator](): Iterator<T> {
     let visited = 0
     for (;;) {
       if (this.members !== null) break
@@ -222,22 +257,99 @@ const isIntrinsicGlobalThis = (node: ts.Expression, names: UnresolvableNameCensu
  * - `objectPrototypeKeys`: every key the previous run may have written on
  *   Object.prototype. A `for-in` key set (`host-mutation-computed-keys.ts`)
  *   holds all of them.
- * - `noComputedKeys`: a key set's intrinsic assumption failed against the
- *   census's own result; every computed key is unknown.
+ * - `rejectedComputedKeyProofs`: computed keys whose own assumptions failed
+ *   against the census's result.
  */
 type CensusSeed = {
   readonly names: ReadonlySet<string>
   readonly all: boolean
   readonly objectPrototypeKeys: MutationKeySet
-  readonly noComputedKeys: boolean
+  readonly rejectedComputedKeyProofs: ReadonlySet<ts.Expression>
   readonly rejectedCallableProofs: ReadonlySet<ts.Node>
+  readonly rejectedUnenteredBodyProofs: ReadonlySet<ts.FunctionDeclaration>
+  /** Omit these bodies provisionally, then verify every first-entry premise against the rebuilt census. */
+  readonly unenteredBodies?: ReadonlyMap<ts.FunctionDeclaration, readonly IntrinsicProtocolRequirement[]>
+  /** Accepted once from a full opaque census. Replay may only withdraw them. */
+  readonly startupIntrinsicCalls?: ReadonlySet<ts.CallExpression>
+  /** Ordinary intrinsic operations whose provisional argument stamps were checked as a group. */
+  readonly ordinaryIntrinsicArgumentEffects?: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>
+  /** Array effects whose validation also preserved an exact source invocation. */
+  readonly earlyArrayArgumentEffects?: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>
+  /** Argument wildcard stamps whose calls lie inside a proved unentered private body. */
+  readonly passivePrototypeArgumentEffects?: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>
 }
 const initialCensusSeed: CensusSeed = {
   names: new Set(),
   all: false,
   objectPrototypeKeys: { names: new Set(), numeric: false, every: false },
-  noComputedKeys: false,
-  rejectedCallableProofs: new Set()
+  rejectedComputedKeyProofs: new Set(),
+  rejectedCallableProofs: new Set(),
+  rejectedUnenteredBodyProofs: new Set()
+}
+
+// Replaying mutation obligations changes the accepted effects, while the
+// checker's lexical binding for a source identifier remains the same.
+const lexicalValueSymbols = new WeakMap<ts.TypeChecker, WeakMap<ts.Identifier, ts.Symbol | undefined>>()
+
+const lexicalValueSymbolOf = (checker: ts.TypeChecker, identifier: ts.Identifier): ts.Symbol | undefined => {
+  let symbols = lexicalValueSymbols.get(checker)
+  if (!symbols) {
+    symbols = new WeakMap()
+    lexicalValueSymbols.set(checker, symbols)
+  }
+  if (!symbols.has(identifier)) {
+    symbols.set(
+      identifier,
+      checker.getSymbolsInScope(identifier, ts.SymbolFlags.Value).find((candidate) => candidate.name === identifier.text) ??
+        checker.getSymbolAtLocation(identifier)
+    )
+  }
+  return symbols.get(identifier)
+}
+
+/** A fixed native call that can neither observe options nor publish a source value on this noncallable branch. */
+export const hostNoncallableObjectEffectFreeRequirementsOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  call: ts.CallExpression
+): readonly IntrinsicProtocolRequirement[] | null => {
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  if (!ledger) return null
+  const callee = unwrapErasedExpression(call.expression)
+  if (!ts.isPropertyAccessExpression(callee) || ts.isPropertyAccessChain(callee) || ts.isCallChain(call)) return null
+  const owner = unwrapErasedExpression(callee.expression)
+  if (!ts.isIdentifier(owner)) return null
+  const host = sourceNativeGlobalOf(flow, owner)
+  const contract = host?.singletonNoncallableObjectEffectFreeMethods?.[callee.name.text]
+  if (
+    !host?.nativeSingletonHasNoSidecar ||
+    !contract ||
+    call.arguments.length !== contract.arity ||
+    call.arguments.some(ts.isSpreadElement) ||
+    !contract.stringArguments.every((index) => {
+      const operand = call.arguments[index]
+      return operand !== undefined && ts.isStringLiteralLike(unwrapErasedExpression(operand))
+    })
+  )
+    return null
+  const member = sourceNativeGlobalMember(checker, owner, host, callee.name.text)
+  if (!member || member.declarations?.some((declaration) => flow.writesToDeclaration(declaration).length > 0)) return null
+  const proof = ledger.capture(() => {
+    const actual = call.arguments[contract.argument]
+    if (!actual) return false
+    const value = unwrapErasedExpression(actual)
+    const binding = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : null
+    const origins =
+      binding && ts.isVariableDeclaration(binding) && ts.isIdentifier(value)
+        ? sourceBindingValuesOf(checker, flow, binding, undefined, value)
+        : [value]
+    // Properties, including accessors, cannot make an ordinary literal
+    // object callable. Avoid asking the object-escape question here:
+    // it needs the very host argument effect this call is proving.
+    if (!origins?.length || !origins.every((origin) => ts.isObjectLiteralExpression(unwrapErasedExpression(origin)))) return false
+    return ledger.include([{ intrinsic: 'HostGlobal', hostGlobalBinding: host, member: callee.name.text, location: owner }])
+  })
+  return proof.value ? proof.requirements : null
 }
 
 /**
@@ -255,9 +367,9 @@ export const censusGlobalHostMutations = (
   hostBindings: ReadonlySet<DeclarationId>,
   flow: ValueFlowIndex,
   reachable: ProgramReachability = wholeProgram,
-  nativeReceiverDeclarations: ReadonlySet<DeclarationId> = new Set<DeclarationId>(),
-  nativeReceiverSymbols: ReadonlySet<ts.Symbol> = new Set<ts.Symbol>(),
-  nativeConstructorSymbols: ReadonlySet<ts.Symbol> = new Set<ts.Symbol>(),
+  nativeReceiverDeclarations: ReadonlySet<DeclarationId> = new Set(),
+  nativeReceiverSymbols: ReadonlySet<ts.Symbol> = new Set(),
+  nativeConstructorSymbols: ReadonlySet<ts.Symbol> = new Set(),
   // The completed inference pipeline owns the value type. Declaration and
   // alias identity still come from the checker and the shared flow index.
   publishedTypeAt: (expression: ts.Expression) => ts.Type = (expression) => checker.getTypeAtLocation(expression),
@@ -282,14 +394,12 @@ export const censusGlobalHostMutations = (
    * `unknownCalleeStampIsNarrowed` and the alias graph's call rule.
    */
   staticCommonJsRequireOutcomeOf: (call: ts.CallExpression) => StaticRequireOutcome['kind'] | null = () => null,
-  trustSeed: CensusSeed = initialCensusSeed,
-  // A type's prototype names are the checker's answer alone, never the seed's,
-  // so a re-run under a wider distrust seed reads the first run's instead of
-  // walking every property graph again.
-  inheritedPrototypeNames: WeakMap<ts.Type, ReadonlySet<string>> = new WeakMap<ts.Type, ReadonlySet<string>>()
+  hostSidecarMembers: ReadonlySet<string> = new Set(),
+  trustSeed: CensusSeed = initialCensusSeed
 ): HostMutationTaint => {
   const tainted = new HostMutationTaint()
   const invocationRequirements = new Map<ts.Node, readonly IntrinsicProtocolRequirement[]>()
+  const deferredRegistrationRequirements = new Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>()
   const invocationLedger = deferredIntrinsicProtocolLedgerOf(flow) ?? createDeferredIntrinsicProtocolLedger()
   if (!deferredIntrinsicProtocolLedgerOf(flow)) attachDeferredIntrinsicProtocolLedger(flow, invocationLedger)
   const retainRequirements = (node: ts.Node, requirements: readonly IntrinsicProtocolRequirement[]): void => {
@@ -301,27 +411,54 @@ export const censusGlobalHostMutations = (
   // `IntrinsicTrustSeed`.
   const trustedIntrinsicNames = new Set<string>()
   const visitWrittenKeys = new HostMutationTaint()
-  const noteWritten = (key: MutationKey): void => visitWrittenKeys.taintSurface(key)
+  const argumentWrittenKeys = new HostMutationTaint()
+  const fixedNamespaceWrites = new Map<DeclarationId, { readonly name: string; readonly keys: Set<string> }>()
+  const noteWritten = (key: MutationKey, receiver?: ts.Expression): void => {
+    visitWrittenKeys.taintSurface(key)
+    if (receiver && key.kind === 'name' && key.name !== '__proto__' && key.name !== 'prototype') {
+      const current = unwrapErasedExpression(receiver)
+      const namespace = ts.isIdentifier(current) ? intrinsicConstructorSeedOf(current) : null
+      const declaration = namespace && identities.symbolValueDeclarationId(namespace, current)
+      if (namespace && declaration) {
+        let writes = fixedNamespaceWrites.get(declaration)
+        if (!writes) fixedNamespaceWrites.set(declaration, (writes = { name: namespace.name, keys: new Set() }))
+        writes.keys.add(key.name)
+        return
+      }
+    }
+    argumentWrittenKeys.taintSurface(key)
+  }
   // Every key this program may have put on Object.prototype: through a
   // receiver that may be any intrinsic, or on Object.prototype's own identity.
-  const objectPrototypeKeysOf = (taint: HostMutationTaint): MutationKeySet => {
+  const objectPrototypeId = (): DeclarationId | null => {
     const anchor = files[0]
     const object = anchor ? checker.resolveName('Object', anchor, ts.SymbolFlags.Value, false) : undefined
     const prototype = object && anchor ? checker.getTypeOfSymbolAtLocation(object, anchor).getProperty('prototype') : undefined
-    const id = prototype ? identities.symbolDeclarationId(prototype) : null
+    return prototype ? identities.symbolDeclarationId(prototype) : null
+  }
+  const objectPrototypeKeysOf = (taint: HostMutationTaint): MutationKeySet => {
+    const id = objectPrototypeId()
     const own: MutationKeySet | undefined = id === null ? { names: new Set<string>(), numeric: false, every: true } : taint.keysOf(id)
     const surface = taint.surfaceKeys
     return {
-      names: new Set([...surface.names, ...(own?.names == null ? [] : [...own?.names])]),
+      names: new Set([...surface.names, ...(own?.names ?? [])]),
       numeric: surface.numeric || (own?.numeric ?? false),
       programSymbols: surface.programSymbols === true || own?.programSymbols === true,
-      every: surface.every || (own?.every ?? false)
+      every: surface.every || (own?.every ?? false) || !!surface.prefixes?.size || !!own?.prefixes?.size
     }
   }
   const debugSite = (node: ts.Node, reason: string): void => {
     const file = node.getSourceFile()
     const position = file.getLineAndCharacterOfPosition(node.getStart(file))
-    process.stderr.write(`${file.fileName}:${position.line + 1}:${position.character + 1}: ${reason}: ${node.getText(file)}\n`)
+    process.stderr.write(
+      `${file.fileName}:${position.line + 1}:${position.character + 1}: ${reason}: ${node.getText(file).replace(/\s+/g, ' ')}\n`
+    )
+  }
+  const watchedMutationKey = process.env['GEA_DEBUG_MUTATION_KEY']
+  const writeIntrinsicKeyAt = (object: DeclarationId, key: MutationKey, node: ts.Node, reason: string): void => {
+    if (watchedMutationKey && key.kind === 'name' && key.name === watchedMutationKey)
+      debugSite(node, `[INTRINSIC-KEY-WRITE] ${key.name} on ${object} (${reason})`)
+    tainted.taintObject(object, key, key.kind === 'name' || key.kind === 'every' ? node : undefined)
   }
   /**
    * Whether reflection still says what the program's text says.
@@ -347,6 +484,7 @@ export const censusGlobalHostMutations = (
   const callRunsOnlyProgramBodies = (call: ts.CallExpression): boolean =>
     programBodyCallsEnabled &&
     ((programBodyOnlyCalls.has(call) && intrinsicReflectionIsIntact()) ||
+      lexicalProgramBodyCalls.has(call) ||
       sourceIntrinsicReplacementCalls.has(call) ||
       sourceJointInvocationIsClosed(call))
 
@@ -357,7 +495,7 @@ export const censusGlobalHostMutations = (
   const programBodyRejections: string[] = []
   /** `GEA_PROGRAM_BODY_DEBUG=1`: the first site that taints each named surface key, with how many sites repeat it. */
   const surfaceKeyOrigins = new Map<string, { count: number; site: string }>()
-  const markWildcard = (node: ts.Node, reason: string): void => {
+  const markWildcard = (node: ts.Node, reason: string, argumentCall?: ts.CallExpression): void => {
     if (process.env['GEA_DEBUG_GLOBAL_MUTATION']) debugSite(node, reason)
     if (process.env['GEA_PROGRAM_BODY_DEBUG']) {
       wildcardReasonCounts.set(reason, (wildcardReasonCounts.get(reason) ?? 0) + 1)
@@ -366,7 +504,8 @@ export const censusGlobalHostMutations = (
       const where = `${displayPath(file.fileName)}:${position.line + 1}`
       wildcardSites.push(`${reason} :: ${where} ${node.getText(file).slice(0, 90).replace(/\s+/g, ' ')}`)
     }
-    tainted.taintSurface(everyKey)
+    if (argumentCall) tainted.taintArgumentSurfaceWildcard(argumentCall)
+    else tainted.taintSurface(everyKey, node)
   }
   const hostAccessorNames = hostAccessorNamesOf(declarationFiles, files)
   const reachableStatements = new Map<ts.SourceFile, ReadonlySet<ts.Statement>>()
@@ -378,12 +517,44 @@ export const censusGlobalHostMutations = (
     return statements
   }
   const reachableFlowSites = new Map<ts.Node, boolean>()
+  const unenteredBlocks = new Set<ts.Node>()
+  for (const body of trustSeed.unenteredBodies?.keys() ?? []) if (body.body) unenteredBlocks.add(body.body)
+  const absentHostBranches = new WeakMap<ts.Node, boolean>()
+  const absentHostBranch = (node: ts.Node): boolean => {
+    const parent = node.parent
+    if (
+      !parent ||
+      (!(ts.isIfStatement(parent) && parent.expression !== node) &&
+        !(ts.isConditionalExpression(parent) && parent.condition !== node) &&
+        !(
+          ts.isBinaryExpression(parent) &&
+          parent.right === node &&
+          (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || parent.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        )) ||
+      trustSeed.rejectedCallableProofs.has(node)
+    )
+      return false
+    const known = absentHostBranches.get(node)
+    if (known !== undefined) return known
+    const proof = invocationLedger.capture(() => {
+      const location = absentGlobalGuardExcludedChild(flow, node)
+      if (location) return invocationLedger.include([{ intrinsic: 'AbsentHostGlobal', location }])
+      return (
+        ts.isIfStatement(parent) &&
+        parent.thenStatement === node &&
+        sourceValueSessionOf(checker, flow).absentNativeMemberThenBranch(parent)
+      )
+    })
+    absentHostBranches.set(node, proof.value)
+    if (proof.value) retainRequirements(node, proof.requirements)
+    return proof.value
+  }
   const flowSiteIsReachable = (site: ts.Node): boolean => {
     const known = reachableFlowSites.get(site)
     if (known !== undefined) return known
     let current = site
     while (current.parent && !ts.isSourceFile(current.parent)) {
-      if (reachable.memberIsPruned(current)) {
+      if (unenteredBlocks.has(current) || reachable.memberIsPruned(current) || absentHostBranch(current)) {
         reachableFlowSites.set(site, false)
         return false
       }
@@ -438,6 +609,7 @@ export const censusGlobalHostMutations = (
   for (const file of files) {
     if (file.isDeclarationFile) continue
     const collect = (node: ts.Node): void => {
+      if (unenteredBlocks.has(node) || absentHostBranch(node)) return
       nodes.push(node)
       if (reachable.memberIsPruned(node)) return
       ts.forEachChild(node, collect)
@@ -472,6 +644,16 @@ export const censusGlobalHostMutations = (
   // silently cleared their fail-closed expectation.
   const namesDottedTypeRatherThanValue = (identifier: ts.Identifier): boolean => ts.isQualifiedName(identifier.parent)
   let intrinsicGlobalThis: ts.Identifier | null = null
+  const abruptWriteExclusions = new WeakMap<ts.Expression, boolean>()
+  const abruptHostExcludesEffect = (site: ts.Expression): boolean => {
+    if (trustSeed.rejectedCallableProofs.has(site)) return false
+    const known = abruptWriteExclusions.get(site)
+    if (known !== undefined) return known
+    const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).abruptHostPredecessorExcludes(site))
+    abruptWriteExclusions.set(site, proof.value)
+    if (proof.value) retainRequirements(site, proof.requirements)
+    return proof.value
+  }
   for (const node of nodes) {
     if (!ts.isExpression(node)) continue
     const current = unwrapErasedExpression(node)
@@ -703,7 +885,13 @@ export const censusGlobalHostMutations = (
     const type = checker.getTypeOfSymbolAtLocation(symbol, location)
     // Call-only factories and namespace objects own replaceable members too;
     // their aliases must participate in the same mutation authority as constructors.
-    if (type.getConstructSignatures().length > 0 || symbol.name === 'Reflect' || symbol.name === 'Symbol' || symbol.name === 'JSON') {
+    if (
+      type.getConstructSignatures().length > 0 ||
+      symbol.name === 'Reflect' ||
+      symbol.name === 'Symbol' ||
+      symbol.name === 'JSON' ||
+      symbol.name === 'Math'
+    ) {
       canonicalConstructors.set(symbol, symbol)
       const declaration = identities.symbolValueDeclarationId(symbol, location)
       if (declaration !== null) canonicalConstructorIds.add(declaration)
@@ -806,22 +994,18 @@ export const censusGlobalHostMutations = (
     const current = unwrapErasedExpression(expression)
     if (!ts.isIdentifier(current)) return new Set()
     const declaration = bindingOf(current)
-    return declaration === null ? new Set<IntrinsicConstructor>() : (constructorAliases.get(declaration) ?? new Set<IntrinsicConstructor>())
+    return declaration === null ? new Set() : (constructorAliases.get(declaration) ?? new Set())
   }
   // Namespace intrinsics also own mutable members. The constructor alias
   // census above identifies the receiver even through a local alias.
   // The owner records the key; an existing member it names is replaced whole.
-  const taintIntrinsicMember = (target: ts.Expression, keys: readonly MutationKey[], solvedBulk = false): void => {
+  const taintIntrinsicMember = (target: ts.Expression, keys: readonly MutationKey[], site: ts.Expression, solvedBulk = false): void => {
     const facts = constructorFactsOf(target)
     if (facts.size === 0) {
       // A merged or host-owned surface may lack a canonical constructor
       // identity. Its solved bulk keys still invalidate trust; absence from
       // the constructor alias table is not proof that the write is harmless.
-      if (solvedBulk && isIntrinsicSurface(target))
-        for (const key of keys) {
-          noteWritten(key)
-          tainted.taintSurface(key)
-        }
+      if (solvedBulk && isIntrinsicSurface(target)) deferReflectiveWrite(target, keys, 'surface')
       return
     }
     for (const [symbol, name] of canonicalConstructors) {
@@ -829,11 +1013,18 @@ export const censusGlobalHostMutations = (
       const owner = identities.symbolValueDeclarationId(symbol, target)
       const type = checker.getTypeOfSymbolAtLocation(symbol, target)
       for (const key of keys) {
-        noteWritten(key)
-        if (owner !== null) tainted.taintObject(owner, key)
-        const member = key.kind === 'name' ? type.getProperty(key.name) : undefined
-        const declaration = member ? identities.symbolDeclarationId(member) : null
-        if (declaration !== null) tainted.taintObject(declaration, everyKey)
+        noteWritten(key, target)
+        if (owner !== null) writeIntrinsicKeyAt(owner, key, site, 'namespace receiver')
+        const members =
+          key.kind === 'prefix'
+            ? type.getProperties().filter((one) => one.name.startsWith(key.prefix))
+            : key.kind === 'name'
+              ? [type.getProperty(key.name)]
+              : []
+        for (const member of members) {
+          const declaration = member ? identities.symbolDeclarationId(member) : null
+          if (declaration !== null) tainted.taintObject(declaration, everyKey, site)
+        }
       }
     }
   }
@@ -903,7 +1094,7 @@ export const censusGlobalHostMutations = (
    * An argument whose own type is primitive as well reaches nothing at all
    * (`primitiveArgumentReachesNothing` below).
    */
-  const NO_SCALAR_POSITIONS: ReadonlyMap<number, ts.Type> = new Map<number, ts.Type>()
+  const NO_SCALAR_POSITIONS: ReadonlyMap<number, ts.Type> = new Map()
   const hostNativeScalarParametersOf = (call: ts.CallExpression): ReadonlyMap<number, ts.Type> => {
     if (call.arguments.some(ts.isSpreadElement)) return NO_SCALAR_POSITIONS
     const signature = checker.getResolvedSignature(call)
@@ -1026,6 +1217,220 @@ export const censusGlobalHostMutations = (
     const key = staticKeyOf(expression)
     return key === null ? null : actualSymbol(checker.getPropertyOfType(checker.getTypeAtLocation(expression.expression), key))
   }
+  // A write through an erased alias can miss the checker's member symbol.
+  // The inferred fallback cannot authenticate that name through such a write.
+  const unresolvedMemberWrites = tainted.unresolvedMemberWrites
+  const freshNativeMemberOf = (expression: ts.PropertyAccessExpression | ts.ElementAccessExpression): ts.Symbol | null => {
+    const key = staticKeyOf(expression)
+    if (key === null) return null
+    const receiver = publishedTypeAt(expression.expression)
+    if (!nativeResult(receiver, expression.expression)) return null
+    const member = actualSymbol(checker.getPropertyOfType(checker.getNonNullableType(receiver), key))
+    return symbolReturnsFreshOrdinaryObject(member ?? undefined) ? member : null
+  }
+  let sourceDefinedOrWrittenPropertyNames: Set<string> | null = null
+  const exclusiveFreshNativeMembers = new Map<string, boolean>()
+  const exclusiveOrdinaryNativeMembers = new Map<string, boolean>()
+  const exclusiveIndexedHostNativeMembers = new Map<string, boolean>()
+  const isRegisteredOrdinaryHostType = (type: ts.Type): boolean => {
+    const present = checker.getNonNullableType(type)
+    if (present.isUnion()) return present.types.length > 0 && present.types.every(isRegisteredOrdinaryHostType)
+    if (
+      (present.flags &
+        (ts.TypeFlags.StringLike |
+          ts.TypeFlags.NumberLike |
+          ts.TypeFlags.BooleanLike |
+          ts.TypeFlags.BigIntLike |
+          ts.TypeFlags.ESSymbolLike |
+          ts.TypeFlags.Null |
+          ts.TypeFlags.Undefined |
+          ts.TypeFlags.Void |
+          ts.TypeFlags.Never)) !==
+      0
+    )
+      return true
+    const symbol = present.getSymbol()
+    const decl = symbol && identities.symbolDeclarationId(symbol)
+    if (present.getCallSignatures().length !== 0 || present.getConstructSignatures().length !== 0) return false
+    if (decl && nativeReceiverDeclarations.has(decl)) return true
+    if (
+      symbol &&
+      symbol.declarations &&
+      symbol.declarations.length > 0 &&
+      symbol.declarations.every((d) => d.getSourceFile().isDeclarationFile) &&
+      (!intrinsicGlobalType || !checker.isTypeAssignableTo(intrinsicGlobalType, present)) &&
+      present.getStringIndexType() === undefined &&
+      present.getNumberIndexType() === undefined &&
+      checker.getPropertiesOfType(present).length > 0
+    )
+      return true
+    if (
+      symbol &&
+      /^(?:ArrayBuffer|ArrayBufferView|SharedArrayBuffer|DataView|Uint8Array|Int8Array|Uint16Array|Int16Array|Uint32Array|Int32Array|Float32Array|Float64Array|Uint8ClampedArray|BigInt64Array|BigUint64Array|ReadableStream|Blob|FormData|URLSearchParams)$/.test(
+        symbol.getName()
+      )
+    )
+      return true
+    return false
+  }
+  const isIndexedHostCollectionSymbol = (symbol: ts.Symbol): boolean => {
+    for (const declaration of symbol.declarations ?? []) {
+      if (!ts.isMethodSignature(declaration) && !ts.isMethodDeclaration(declaration)) return false
+      const signature = checker.getSignatureFromDeclaration(declaration)
+      if (!signature) return false
+      const returned = checker.getNonNullableType(signature.getReturnType())
+      const element = checker.getIndexTypeOfType(returned, ts.IndexKind.Number)
+      if (!element || !isRegisteredOrdinaryHostType(element)) return false
+    }
+    return (symbol.declarations?.length ?? 0) > 0
+  }
+  const isOrdinaryHostPropertySymbol = (symbol: ts.Symbol): boolean => {
+    for (const declaration of symbol.declarations ?? []) {
+      if (!ts.isPropertySignature(declaration) && !ts.isPropertyDeclaration(declaration)) return false
+      if (!isRegisteredOrdinaryHostType(checker.getTypeOfSymbolAtLocation(symbol, declaration))) return false
+    }
+    return (symbol.declarations?.length ?? 0) > 0
+  }
+  const exclusiveOrdinaryHostProperties = new Map<string, boolean>()
+  const exclusiveOrdinaryHostProperty = (key: string): boolean => {
+    if (
+      dynamicCodeCalleeExists() ||
+      unresolvedMemberWrites.has(key) ||
+      keySetTouches(tainted.surfaceKeys, { names: [key] }) ||
+      keySetTouches(visitWrittenKeys.surfaceKeys, { names: [key] })
+    )
+      return false
+    const cached = exclusiveOrdinaryHostProperties.get(key)
+    if (cached !== undefined) return cached
+    if (sourceDefinedOrWrittenPropertyNames === null) exclusiveFreshNativeMember(key)
+    if (sourceDefinedOrWrittenPropertyNames?.has(key)) {
+      exclusiveOrdinaryHostProperties.set(key, false)
+      return false
+    }
+    let found = false
+    let foundNonHost = false
+    const scanDecl = (node: ts.Node): void => {
+      if (foundNonHost) return
+      if (
+        (ts.isMethodSignature(node) || ts.isPropertySignature(node) || ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+        (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+        node.name.text === key
+      ) {
+        const symbol = checker.getSymbolAtLocation(node.name)
+        if (symbol && isOrdinaryHostPropertySymbol(symbol)) found = true
+        else foundNonHost = true
+        return
+      }
+      ts.forEachChild(node, scanDecl)
+    }
+    for (const file of declarationFiles) {
+      if (foundNonHost) break
+      scanDecl(file)
+    }
+    const ok = found && !foundNonHost
+    exclusiveOrdinaryHostProperties.set(key, ok)
+    return ok
+  }
+  const isOrdinaryHostResultSymbol = (symbol: ts.Symbol, allowOrdinaryHostResult: boolean): boolean => {
+    if (symbolReturnsFreshOrdinaryObject(symbol)) return true
+    if (!allowOrdinaryHostResult) return false
+    if (symbolReturnsOrdinaryObjectOrNull(symbol)) return true
+    for (const declaration of symbol.declarations ?? []) {
+      if (!ts.isMethodSignature(declaration) && !ts.isMethodDeclaration(declaration)) return false
+      const signature = checker.getSignatureFromDeclaration(declaration)
+      if (!signature) return false
+      if (!isRegisteredOrdinaryHostType(signature.getReturnType())) return false
+    }
+    return (symbol.declarations?.length ?? 0) > 0
+  }
+  const exclusiveFreshNativeMember = (key: string, allowOrdinaryHostResult = false, indexedElement = false): boolean => {
+    if (
+      unresolvedMemberWrites.has(key) ||
+      keySetTouches(tainted.surfaceKeys, { names: [key] }) ||
+      keySetTouches(visitWrittenKeys.surfaceKeys, { names: [key] })
+    )
+      return false
+    const cache = indexedElement
+      ? exclusiveIndexedHostNativeMembers
+      : allowOrdinaryHostResult
+        ? exclusiveOrdinaryNativeMembers
+        : exclusiveFreshNativeMembers
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+    if (sourceDefinedOrWrittenPropertyNames === null) {
+      sourceDefinedOrWrittenPropertyNames = new Set<string>()
+      const recordName = (name: ts.PropertyName | undefined): void => {
+        if (!name) return
+        if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
+          sourceDefinedOrWrittenPropertyNames!.add(name.text)
+      }
+      const scan = (node: ts.Node): void => {
+        if (reachable.memberIsPruned(node)) return
+        if (
+          ts.isPropertyAssignment(node) ||
+          ts.isShorthandPropertyAssignment(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node) ||
+          ts.isPropertyDeclaration(node)
+        ) {
+          recordName(node.name)
+        } else if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          const left = unwrapErasedExpression(node.left)
+          if (ts.isPropertyAccessExpression(left)) sourceDefinedOrWrittenPropertyNames!.add(left.name.text)
+          else if (ts.isElementAccessExpression(left) && ts.isStringLiteralLike(left.argumentExpression))
+            sourceDefinedOrWrittenPropertyNames!.add(left.argumentExpression.text)
+        }
+        ts.forEachChild(node, scan)
+      }
+      for (const file of files) if (!file.isDeclarationFile) for (const statement of reachableStatementsOf(file)) scan(statement)
+    }
+    if (sourceDefinedOrWrittenPropertyNames.has(key)) {
+      cache.set(key, false)
+      return false
+    }
+    let foundFresh = false
+    let foundNonFresh = false
+    const scanDecl = (node: ts.Node): void => {
+      if (foundNonFresh) return
+      if (
+        (ts.isMethodSignature(node) || ts.isPropertySignature(node) || ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+        (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+        node.name.text === key
+      ) {
+        const symbol = checker.getSymbolAtLocation(node.name)
+        if (
+          symbol &&
+          (indexedElement
+            ? isIndexedHostCollectionSymbol(symbol)
+            : isOrdinaryHostResultSymbol(symbol, allowOrdinaryHostResult) &&
+              (nativeResult(checker.getTypeAtLocation(node.parent), node) ||
+                sourceNativeGlobalMemberName(
+                  checker,
+                  flow,
+                  key,
+                  (member, receiver) =>
+                    sourceNativeGlobalOf(flow, receiver)?.nativeCarrierHasSingletonIdentity === true && member === symbol
+                )))
+        )
+          foundFresh = true
+        else foundNonFresh = true
+        return
+      }
+      ts.forEachChild(node, scanDecl)
+    }
+    for (const file of declarationFiles) {
+      if (foundNonFresh) break
+      scanDecl(file)
+    }
+    const ok = foundFresh && !foundNonFresh
+    cache.set(key, ok)
+    return ok
+  }
   const isDefinitelyNumericElementKey = (expression: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean => {
     if (!ts.isElementAccessExpression(expression)) return false
     // The key reader consumes the settled physical type and complete finite
@@ -1045,42 +1450,94 @@ export const censusGlobalHostMutations = (
   // asks of a symbol's own declarations rather than scanning every assignment
   // target of the program on each question.
   const overwrittenDeclarations = new Set<ts.Declaration>()
-  const overwriteIntrinsicSymbol = (symbol: ts.Symbol): void => {
+  const overwriteIntrinsicSymbol = (symbol: ts.Symbol, site: ts.Expression): void => {
     overwrittenIntrinsicSymbols.add(symbol)
+    if (
+      symbolReturnsFreshOrdinaryObject(symbol) ||
+      symbol.declarations?.some((declaration) => isAmbientDeclaration(declaration) && declarationCanDescribeAbsentHostMember(declaration))
+    ) {
+      const member = identities.symbolDeclarationId(symbol)
+      if (member !== null) tainted.taintObject(member, everyKey, site)
+    }
     for (const declaration of symbol.declarations ?? []) overwrittenDeclarations.add(declaration)
   }
   const propertyKeyDomains = createPropertyKeyDomains(checker, flow, flowSiteIsReachable, publishedTypeAt)
   // A computed key set, with Object.prototype's possible enumerable keys
   // added when it leans on them; its assumptions are checked at the end.
   let inheritedObjectPrototypeKeys = false
-  const computedKeyRequirements: IntrinsicProtocolRequirement[] = []
+  const computedKeyRequirements = new Map<ts.Expression, Set<IntrinsicProtocolRequirement>>()
+  const lexicalHostKeyUpperBound = process.env.GEA_HOST_COMPUTED_KEY_LEXICAL_UPPER_BOUND === '1'
+  const retainComputedKeyRequirements = (key: ts.Expression, requirements: readonly IntrinsicProtocolRequirement[]): void => {
+    if (requirements.length === 0) return
+    let retained = computedKeyRequirements.get(key)
+    if (!retained) computedKeyRequirements.set(key, (retained = new Set()))
+    for (const requirement of requirements) retained.add(requirement)
+  }
   const keyReader = createMutationKeyReader(
     checker,
     (key) => {
-      if (trustSeed.noComputedKeys) return null
-      const answer = computedKeysOf(key)
-      if (!answer) return null
-      computedKeyRequirements.push(...answer.requirements)
+      if (trustSeed.rejectedComputedKeyProofs.has(key)) return null
+      const upperBound = (): ReturnType<CensusComputedKeysOf> => {
+        if (!lexicalHostKeyUpperBound || flow.hasComputedAccessorName) return null
+        const access = key.parent
+        if (!access || !ts.isElementAccessExpression(access) || access.argumentExpression !== key) return null
+        const left = outermostErasureOf(access)
+        const write = left.parent
+        if (!ts.isBinaryExpression(write) || write.left !== left || write.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null
+        const bounds = computedKeysOf(key, 'lexical-upper-bound')
+        if (!bounds) return null
+        const inherited = trustSeed.objectPrototypeKeys
+        if (bounds.inheritsObjectPrototypeKeys && (inherited.every || inherited.numeric || inherited.programSymbols)) return null
+        const ordinary = (name: string): boolean =>
+          name !== '__proto__' &&
+          name !== 'prototype' &&
+          name !== 'globalThis' &&
+          !hostAccessorNames.has(name) &&
+          !flow.accessorNames.has(name)
+        if (![...bounds.keys].every(ordinary) || (bounds.inheritsObjectPrototypeKeys && ![...inherited.names].every(ordinary))) return null
+        // This is a conservative write inventory. It can taint an extra
+        // key, but it never replaces the exact computed-key query for IR.
+        return bounds
+      }
+      const answer = upperBound() ?? computedKeysOf(key)
+      if (!answer) {
+        if (ts.isIdentifier(unwrapErasedExpression(key)) && dynamicCodeCalleeExists()) return null
+        const direct = privateDirectStringPropertyKeysOf(checker, flow, key)
+        if (direct) return direct.map(keyOfName)
+        const prefixed = sourcePrefixedPropertyKey(checker, flow, key)
+        if (
+          !prefixed ||
+          'globalThis'.startsWith(prefixed.prefix) ||
+          'prototype'.startsWith(prefixed.prefix) ||
+          [...hostAccessorNames].some((name) => name.startsWith(prefixed.prefix))
+        )
+          return null
+        const prefix: MutationKey = { kind: 'prefix', prefix: prefixed.prefix }
+        return prefixed.possiblyUndefined ? [prefix, namedKey('undefined')] : [prefix]
+      }
       const keys = [...answer.keys].map(keyOfName)
       if (answer.inheritsObjectPrototypeKeys) {
-        inheritedObjectPrototypeKeys = true
         const inherited = trustSeed.objectPrototypeKeys
+        // No finite result consumes this proof when every inherited key
+        // is possible, so a change to its assumptions cannot require a replay.
         if (inherited.every) return null
+        inheritedObjectPrototypeKeys = true
         for (const name of inherited.names) keys.push(keyOfName(name))
         if (inherited.numeric) keys.push(numericKeys)
         if (inherited.programSymbols) keys.push(programSymbolKeys)
       }
+      retainComputedKeyRequirements(key, answer.requirements)
       return keys
     },
     publishedTypeAt,
     (key) => {
-      if (trustSeed.noComputedKeys) return false
+      if (trustSeed.rejectedComputedKeyProofs.has(key)) return false
       const origin = programSymbolOriginOf(key, {
         checker,
         isStandardLibraryDeclaration: (declaration) => declaration.getSourceFile().hasNoDefaultLib
       })
       if (origin === null) return false
-      computedKeyRequirements.push(...origin.requirements)
+      retainComputedKeyRequirements(key, origin.requirements)
       return true
     }
   )
@@ -1197,6 +1654,44 @@ export const censusGlobalHostMutations = (
     const symbol = actualSymbol(checker.getSymbolAtLocation(current))
     return !!symbol && hasStandardLibraryDeclaration(symbol)
   }
+  const restoresIntrinsicExtension = (target: ts.PropertyAccessExpression, value: ts.Expression): boolean => {
+    if (!ts.isIdentifier(value) || !ts.isIdentifier(target.expression) || dynamicCodeCalleeExists()) return false
+    const snapshot = bindingOf(value)
+    if (!snapshot || !ts.isVariableDeclaration(snapshot) || !snapshot.initializer) return false
+    const read = unwrapErasedExpression(snapshot.initializer)
+    if (!ts.isPropertyAccessExpression(read) || read.name.text !== target.name.text || !ts.isIdentifier(read.expression)) return false
+    const builtin = actualSymbol(checker.getSymbolAtLocation(target.expression))
+    if (
+      !builtin ||
+      !hasStandardLibraryDeclaration(builtin) ||
+      actualSymbol(checker.getSymbolAtLocation(read.expression)) !== builtin ||
+      intrinsicSymbolIsOverwritten(builtin)
+    )
+      return false
+    const statement = snapshot.parent.parent
+    if (!ts.isVariableStatement(statement) || !ts.isBlock(statement.parent)) return false
+    const block = statement.parent
+    const owner = ts.findAncestor(statement, ts.isFunctionLike)
+    if (!owner || ts.findAncestor(target, ts.isFunctionLike) !== owner) return false
+    if (
+      ts.findAncestor(target, (node) => (node === block ? 'quit' : ts.isIterationStatement(node, false))) ||
+      ts.findAncestor(target, (node) => (node === owner ? 'quit' : ts.isWithStatement(node)))
+    )
+      return false
+    const enclosing = ts.findAncestor(target, (node) => node.parent === block)
+    if (!enclosing || !ts.isStatement(enclosing) || block.statements.indexOf(enclosing) <= block.statements.indexOf(statement)) return false
+    // Descendants can execute before the restore even when spelled later.
+    // A write in the same activation after it is immaterial to the capture.
+    return !flow
+      .writesToDeclaration(snapshot)
+      .some(
+        (write) =>
+          write.slot === 'whole' &&
+          write.site !== snapshot &&
+          (ts.findAncestor(write.site, ts.isFunctionLike) !== owner ||
+            (write.site.getStart() >= snapshot.end && write.site.getStart() < target.getStart()))
+      )
+  }
   const invalidateAllIntrinsicTrust = (node: ts.Node): void => {
     if (process.env['GEA_DEBUG_GLOBAL_MUTATION'] && !allIntrinsicTrustInvalidated) {
       const file = node.getSourceFile()
@@ -1207,6 +1702,74 @@ export const censusGlobalHostMutations = (
     }
     allIntrinsicTrustInvalidated = true
   }
+  let dynamicCodeCalleeAnswer: boolean | null = null
+  const dynamicCodeCalleeExists = (): boolean => {
+    if (dynamicCodeCalleeAnswer !== null) return dynamicCodeCalleeAnswer
+    dynamicCodeCalleeAnswer = false
+    for (const node of nodes) {
+      if (!ts.isIdentifier(node) || (node.text !== 'eval' && node.text !== 'Function')) continue
+      let operand: ts.Expression = node
+      while (ts.isExpression(operand.parent) && unwrapErasedExpression(operand.parent) === node) operand = operand.parent
+      const invoked = (ts.isCallExpression(operand.parent) || ts.isNewExpression(operand.parent)) && operand.parent.expression === operand
+      if (invoked) {
+        dynamicCodeCalleeAnswer = true
+        break
+      }
+    }
+    return dynamicCodeCalleeAnswer
+  }
+  /** A local write immediately before a containing statement dominates reads
+   * in that statement, provided no later or captured write can replace it. */
+  const freshLocalStoredBefore = (read: ts.Identifier, declaration: ts.VariableDeclaration): ts.Expression | null => {
+    const owner = ts.findAncestor(read.parent, ts.isFunctionLike)
+    if (
+      !owner ||
+      ts.findAncestor(declaration.parent, ts.isFunctionLike) !== owner ||
+      ts.findAncestor(read.parent, (node) => (node === owner ? 'quit' : ts.isWithStatement(node))) ||
+      dynamicCodeCalleeExists()
+    )
+      return null
+    for (let child: ts.Node = read; child !== owner; child = child.parent) {
+      const block = child.parent
+      if (!ts.isBlock(block) || !ts.isStatement(child)) continue
+      const previous = block.statements[block.statements.indexOf(child) - 1]
+      if (!previous) continue
+      let stored: ts.Expression
+      if (
+        ts.isVariableStatement(previous) &&
+        previous.declarationList.declarations.length === 1 &&
+        previous.declarationList.declarations[0] === declaration &&
+        declaration.initializer
+      ) {
+        stored = declaration.initializer
+      } else if (ts.isExpressionStatement(previous)) {
+        const assignment = unwrapErasedExpression(previous.expression)
+        if (
+          !ts.isBinaryExpression(assignment) ||
+          assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+          !ts.isIdentifier(assignment.left) ||
+          bindingOf(assignment.left) !== declaration
+        )
+          continue
+        stored = assignment.right
+      } else continue
+      const value = unwrapErasedExpression(stored)
+      if (!ts.isObjectLiteralExpression(value) && !ts.isArrayLiteralExpression(value)) return null
+      if (
+        flow
+          .writesToDeclaration(declaration)
+          .some(
+            (write) =>
+              write.slot === 'whole' &&
+              (ts.findAncestor(write.site, ts.isFunctionLike) !== owner ||
+                (write.site.getStart() >= previous.end && write.site.getStart() < block.end))
+          )
+      )
+        return null
+      return value
+    }
+    return null
+  }
   // Structural compatibility cannot turn a fresh allocation into an existing
   // host object: {} is assignable to almost every native interface. Follow
   // every reachable whole-cell write before using that conservative type test.
@@ -1215,6 +1778,9 @@ export const censusGlobalHostMutations = (
     if (ts.isObjectLiteralExpression(current)) return { seed: true, admitted: true, dependencies: [] }
     if (ts.isConditionalExpression(current)) return { seed: false, admitted: true, dependencies: [current.whenTrue, current.whenFalse] }
     const declaration = ts.isIdentifier(current) ? bindingOf(current) : null
+    const stored =
+      ts.isIdentifier(current) && declaration && ts.isVariableDeclaration(declaration) ? freshLocalStoredBefore(current, declaration) : null
+    if (stored) return { seed: true, admitted: true, dependencies: [] }
     if (
       !declaration ||
       !ts.isVariableDeclaration(declaration) ||
@@ -1357,7 +1923,7 @@ export const censusGlobalHostMutations = (
       seen.delete(binding)
     }
   }
-  const isIntrinsicSurface = (expression: ts.Expression, seen: ReadonlySet<ts.Node> = new Set<ts.Node>(), byType = true): boolean => {
+  const isIntrinsicSurface = (expression: ts.Expression, seen: ReadonlySet<ts.Node> = new Set(), byType = true): boolean => {
     const current = unwrapErasedExpression(expression)
     if (hasFreshLiteralIdentity(current)) return false
     // A value that is always the program's own fresh allocation (a literal,
@@ -1424,15 +1990,24 @@ export const censusGlobalHostMutations = (
     return result
   }
   const intrinsicPrototypeDeclarationOf = (current: ts.Expression): DeclarationId | null => {
-    if (
-      !(ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) ||
-      staticKeyOf(current) !== 'prototype' ||
-      !isIntrinsicSurface(current.expression)
-    )
+    if (!(ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) || staticKeyOf(current) !== 'prototype')
       return null
-    const symbol =
-      memberSymbolOf(current) ??
-      checker.getPropertyOfType(checker.getTypeAtLocation(unwrapErasedExpression(current.expression)), 'prototype')
+    const owner = unwrapErasedExpression(current.expression)
+    const ownerType = checker.getTypeAtLocation(owner)
+    const ownerSymbol = actualSymbol(ownerType.getSymbol())
+    const ownerDeclaration = ownerSymbol?.valueDeclaration
+    if (
+      ownerSymbol &&
+      ownerDeclaration &&
+      ts.isClassDeclaration(ownerDeclaration) &&
+      ownerDeclaration.getSourceFile().isDeclarationFile &&
+      ownerType.getConstructSignatures().length !== 0
+    ) {
+      const id = identities.symbolValueDeclarationId(ownerSymbol, owner)
+      if (id !== null && hostBindings.has(id)) return id
+    }
+    if (!isIntrinsicSurface(owner)) return null
+    const symbol = memberSymbolOf(current) ?? checker.getPropertyOfType(ownerType, 'prototype')
     return symbol && hasStandardLibraryDeclaration(symbol) ? identities.symbolDeclarationId(symbol) : null
   }
   // A primordial method is itself a mutable Function object. Its own slots
@@ -1453,10 +2028,10 @@ export const censusGlobalHostMutations = (
     return identities.symbolDeclarationId(symbol)
   }
   const markIntrinsicPrototypeMutation = (target: ts.Expression): void => {
-    for (const id of intrinsicPrototypesOf(target)) tainted.add(id)
+    for (const id of intrinsicPrototypesOf(target)) tainted.taintObject(id, everyKey, target)
   }
   const markIntrinsicPrototypeKeys = (target: ts.Expression, keys: readonly MutationKey[]): void => {
-    for (const id of intrinsicPrototypesOf(target)) for (const key of keys) tainted.taintObject(id, key)
+    for (const id of intrinsicPrototypesOf(target)) for (const key of keys) writeIntrinsicKeyAt(id, key, target, 'intrinsic origin')
   }
   /**
    * A write of an unknown key through a receiver only the STRUCTURAL fallback
@@ -1475,8 +2050,19 @@ export const censusGlobalHostMutations = (
    * object, a cell holding one) is not deferred: nothing downstream could
    * clear it, and a re-run would only cost the time.
    */
-  const deferredSurfaceWrites: ts.Expression[] = []
+  const deferredSurfaceWrites = new Map<ts.Expression, ts.Node>()
   const deferredDescriptorTargets = new Set<ts.Expression>()
+  type ReflectiveWrite = { readonly keys: readonly MutationKey[]; readonly surface: boolean; readonly opaque: boolean }
+  const deferredReflectiveWrites = new Map<ts.Expression, ReflectiveWrite>()
+  const deferReflectiveWrite = (target: ts.Expression, keys: readonly MutationKey[], kind: 'surface' | 'opaque'): void => {
+    if (keys.length === 0) return
+    const previous = deferredReflectiveWrites.get(target)
+    deferredReflectiveWrites.set(target, {
+      keys,
+      surface: kind === 'surface' || previous?.surface === true,
+      opaque: kind === 'opaque' || previous?.opaque === true
+    })
+  }
   const isIntrinsicAccessorGetterDescriptorCall = (call: ts.CallExpression): boolean => {
     let current: ts.Node = call
     for (let depth = 0; depth < 4 && current.parent !== undefined; depth++) {
@@ -1489,7 +2075,7 @@ export const censusGlobalHostMutations = (
   const invalidateForSurfaceWrite = (receiver: ts.Expression, site: ts.Node): void => {
     if (allIntrinsicTrustInvalidated) return
     if (isIntrinsicSurface(receiver, new Set(), false)) invalidateAllIntrinsicTrust(site)
-    else deferredSurfaceWrites.push(receiver)
+    else deferredSurfaceWrites.set(receiver, site)
   }
   /** A proven stock program symbol names no string-resolved member. Its
    * inherited symbol interception remains visible in the program-symbol domain.
@@ -1499,27 +2085,101 @@ export const censusGlobalHostMutations = (
     const keys = keyReader.keysOfKeyExpression(expression)
     return keys.length > 0 && keys.every((key) => key.kind === 'program-symbol')
   }
-  const markOverwrittenMember = (target: ts.Expression, key: string | null, keyExpression?: ts.Expression): void => {
-    markIntrinsicPrototypeKeys(
-      target,
-      key === null ? keyReader.keysOfKeyExpression(keyExpression) : [key === '__proto__' ? everyKey : namedKey(key)]
-    )
+  const watchedGuardedKey = process.env['GEA_GUARDED_KEY_DEBUG']
+  const guardedEnumerationKeyDomain = (access: ts.ElementAccessExpression): PropertyKeyDomain | null => {
+    const watched = watchedGuardedKey !== undefined && access.getText() === watchedGuardedKey
+    const report = (reason: string): null => {
+      if (watched) debugSite(access, `guarded enumeration key: ${reason}`)
+      return null
+    }
+    const key = unwrapErasedExpression(access.argumentExpression)
+    const parameter = ts.isIdentifier(key) ? bindingOf(key) : null
+    if (!parameter || !ts.isParameter(parameter) || trustSeed.rejectedComputedKeyProofs.has(key))
+      return report('parameter or census not available')
+    const owner = parameter.parent
+    const character = testedFirstCharacterOf(access, parameter, bindingOf)
+    if (character === null || dynamicCodeCalleeExists() || nodes.some(ts.isWithStatement))
+      return report('character guard or lexical closure missing')
+    const observesArguments = (node: ts.Node): boolean =>
+      (ts.isIdentifier(node) && node.text === 'arguments') || ts.forEachChild(node, observesArguments) === true
+    if (observesArguments(owner)) return report('arguments object is observable')
+    const direct = ts.isIdentifier(key) ? privateDirectArgumentsOf(checker, flow, parameter, key) : null
+    const proof =
+      direct === null
+        ? invocationLedger.capture(() => sourceValueSessionOf(checker, flow).parameterSourceExpressionsOf(parameter))
+        : { value: direct, requirements: [] }
+    const isEnumerationKey = (source: ts.Expression): boolean => {
+      const value = unwrapErasedExpression(source)
+      if (!ts.isIdentifier(value)) return false
+      const declaration = bindingOf(value)
+      if (!declaration || !ts.isVariableDeclaration(declaration)) return false
+      const scope = ts.findAncestor(declaration, ts.isFunctionLike)
+      if (!scope || ts.findAncestor(value, ts.isFunctionLike) !== scope) return false
+      const writes = flow.writesToDeclaration(declaration).filter((write) => write.slot === 'whole')
+      if (writes.length > 0 && writes.every((write) => write.iterationOrigin?.mode === 'keys')) return true
+      for (let child: ts.Node = value, parent = value.parent; parent && parent !== scope; child = parent, parent = parent.parent) {
+        if (!ts.isForInStatement(parent) || parent.statement !== child) continue
+        const head = parent.initializer
+        const names = ts.isVariableDeclarationList(head) ? head.declarations.map((entry) => entry.name) : [head]
+        if (!names.some((name) => ts.isIdentifier(name) && bindingOf(name) === declaration)) continue
+        const body = parent.statement
+        return writes.every(
+          (write) => ts.findAncestor(write.site, ts.isFunctionLike) === scope && !ts.findAncestor(write.site, (node) => node === body)
+        )
+      }
+      return false
+    }
+    if (!proof.value?.length || !proof.value.every(isEnumerationKey))
+      return watched ? report(`open caller inputs: ${proof.value?.map((source) => source.getText()).join(', ') ?? '(unresolved)'}`) : null
+    retainComputedKeyRequirements(key, proof.requirements)
+    // A nonempty string owns index zero. An empty string can inherit it,
+    // so keep that possible key even when the character check succeeds.
+    return {
+      kind: 'union',
+      members: [
+        { kind: 'literal', value: '' },
+        { kind: 'concat', left: { kind: 'literal', value: character }, right: { kind: 'unknown' } }
+      ]
+    }
+  }
+  const markOverwrittenMember = (target: ts.Expression, key: string | null, site: ts.Expression, keyExpression?: ts.Expression): void => {
+    const keys = key === null ? keyReader.keysOfKeyExpression(keyExpression) : [key === '__proto__' ? everyKey : namedKey(key)]
+    markIntrinsicPrototypeKeys(target, keys)
     if (key === null) {
+      // A computed descriptor key can still name a finite set. Record each
+      // member precisely, as for a computed assignment, instead of revoking
+      // unrelated intrinsics merely because the argument is not a literal.
+      if (keys.every((entry) => entry.kind === 'name' && entry.name !== '__proto__' && entry.name !== 'prototype')) {
+        for (const entry of keys) if (entry.kind === 'name') markOverwrittenMember(target, entry.name, site)
+        return
+      }
       if (!isProgramSymbolKeyExpression(keyExpression) && isIntrinsicSurface(target)) invalidateForSurfaceWrite(target, target)
       return
     }
     const symbol = actualSymbol(checker.getPropertyOfType(checker.getTypeAtLocation(target), key))
-    if (symbol) overwriteIntrinsicSymbol(symbol)
+    if (symbol) overwriteIntrinsicSymbol(symbol, site)
+    else {
+      const current = unwrapErasedExpression(target)
+      // The key can be new while its receiver is already known. Reflection
+      // on a fresh literal changes that allocation's descriptors only.
+      if (!ts.isObjectLiteralExpression(current) && !ts.isArrayLiteralExpression(current)) tainted.noteUnresolvedMemberWrite(key, target)
+    }
   }
   for (const node of nodes) {
     if (ts.isIdentifier(node) && isDirectAssignmentTarget(node)) {
       const symbol = actualSymbol(checker.getSymbolAtLocation(node))
-      if (symbol) overwriteIntrinsicSymbol(symbol)
+      if (symbol) overwriteIntrinsicSymbol(symbol, node)
       continue
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isDirectAssignmentTarget(node)) {
-      markIntrinsicPrototypeKeys(node.expression, keyReader.keysOfAccess(node))
-      // `X.prototype = v` replaces the prototype itself.
+      if (abruptHostExcludesEffect(node)) continue
+      const actualKeys = keyReader.keysOfAccess(node)
+      // The reader represents an unknown key with `every`. An empty set
+      // means no execution of this write can name a property.
+      if (actualKeys.length === 0) continue
+      markIntrinsicPrototypeKeys(node.expression, actualKeys)
+      // Replacing a prototype or intrinsic callable invalidates the old
+      // slot value's identity at this exact source operation.
       markIntrinsicPrototypeMutation(node)
       // `delete Math.SQRT2` reaches here too (`isDirectAssignmentTarget` treats
       // a delete operand as a write, correctly, so the key itself still gets
@@ -1540,26 +2200,65 @@ export const censusGlobalHostMutations = (
       // .toString.call(x)` and it fell to a dynamic property read on a boxed
       // native handle with no field dispatcher: a certified program that
       // aborts at run time (`static-intrinsic-reflection.runtime.js`).
-      if (!ts.isDeleteExpression(node.parent) && replacesStandardGlobalMember(node.expression)) intrinsicSurfaceMemberReplaced = true
-      const symbol = memberSymbolOf(node)
-      if (symbol) overwriteIntrinsicSymbol(symbol)
+      const symbol = memberSymbolOf(node) ?? freshNativeMemberOf(node)
+      // An ambient augmentation describes a host extension without making it
+      // a standard library callable.
+      const extension =
+        symbol === null ||
+        symbol.declarations?.every(
+          (declaration) => declaration.getSourceFile().isDeclarationFile && !isStandardLibraryDeclaration(declaration)
+        )
+      const preservesExtensionCallables =
+        extension &&
+        ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.name.text !== '__proto__' &&
+        node.name.text !== 'prototype' &&
+        !hostAccessorNames.has(node.name.text) &&
+        !flow.accessorNames.has(node.name.text) &&
+        ts.isBinaryExpression(node.parent) &&
+        node.parent.left === node &&
+        node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        (() => {
+          const value = unwrapErasedExpression(node.parent.right)
+          return isVacuousOrigin(flow, value) || restoresIntrinsicExtension(node, value)
+        })()
+      // Clearing an extension or restoring its captured value
+      // introduces no new callable. The key still changes property presence
+      // or descriptors, and remains in the normal mutation census.
+      if (!ts.isDeleteExpression(node.parent) && !preservesExtensionCallables && replacesStandardGlobalMember(node.expression)) {
+        if (!intrinsicSurfaceMemberReplaced && process.env['GEA_DEBUG_GLOBAL_MUTATION'])
+          debugSite(node, 'first intrinsic surface replacement invalidates reflection trust')
+        intrinsicSurfaceMemberReplaced = true
+      }
+      const writtenKey = staticKeyOf(node)
+      if (symbol === null) {
+        for (const key of actualKeys) {
+          if (key.kind === 'name') tainted.noteUnresolvedMemberWrite(key.name, node)
+        }
+      }
+      if (symbol) overwriteIntrinsicSymbol(symbol, node)
       else if (
-        staticKeyOf(node) === null &&
+        writtenKey === null &&
         !isDefinitelyNumericElementKey(node) &&
         !isDefinitelyProgramSymbolElementKey(node) &&
         isIntrinsicSurface(node.expression)
       ) {
-        const actualKeys = keyReader.keysOfAccess(node)
-        // `: boolean`: an inferred type predicate would retype the keys as an array of a narrower union.
-        if (actualKeys.length > 0 && actualKeys.every((key): boolean => key.kind !== 'every')) {
+        if (actualKeys.length > 0 && actualKeys.every((key) => key.kind !== 'every')) {
           for (const key of actualKeys) {
+            if (key.kind === 'prefix') {
+              computedIntrinsicKeys.add({ kind: 'concat', left: { kind: 'literal', value: key.prefix }, right: { kind: 'unknown' } })
+              continue
+            }
             if (key.kind !== 'name') continue
             const member = actualSymbol(checker.getPropertyOfType(checker.getTypeAtLocation(node.expression), key.name))
-            if (member) overwriteIntrinsicSymbol(member)
+            if (member) overwriteIntrinsicSymbol(member, node)
           }
           continue
         }
-        const domain = ts.isElementAccessExpression(node) ? propertyKeyDomains.of(node.argumentExpression) : null
+        const domain = ts.isElementAccessExpression(node)
+          ? (guardedEnumerationKeyDomain(node) ?? propertyKeyDomains.of(node.argumentExpression))
+          : null
         // A prototype replacement can affect every method, regardless of its
         // name. Other computed writes invalidate only the names they can reach.
         if (domain === null || propertyKeyDomains.mayName(domain, '__proto__') || propertyKeyDomains.mayName(domain, 'prototype'))
@@ -1581,7 +2280,7 @@ export const censusGlobalHostMutations = (
       mutator === 'Reflect.deleteProperty'
     ) {
       const key = node.arguments[1] ? staticKeyExpression(node.arguments[1]) : null
-      markOverwrittenMember(target, key, node.arguments[1])
+      markOverwrittenMember(target, key, node, node.arguments[1])
     } else if (mutator === 'Object.assign' || mutator === 'Object.defineProperties') {
       const sources = mutator === 'Object.assign' ? node.arguments.slice(1) : node.arguments.slice(1, 2)
       for (const source of sources) {
@@ -1594,7 +2293,7 @@ export const censusGlobalHostMutations = (
           continue
         }
         for (const property of current.properties) {
-          if (!ts.isSpreadAssignment(property)) markOverwrittenMember(target, staticPropertyName(property.name))
+          if (!ts.isSpreadAssignment(property)) markOverwrittenMember(target, staticPropertyName(property.name), node)
         }
       }
     }
@@ -1604,7 +2303,7 @@ export const censusGlobalHostMutations = (
     const declaration = bindingOf(expression)
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return null
     if (trustSeed.rejectedCallableProofs.has(declaration)) return null
-    const proof = captureAnswer(invocationLedger, () => sourceBindingValuesOf(checker, flow, declaration))
+    const proof = invocationLedger.capture(() => sourceBindingValuesOf(checker, flow, declaration))
     if (proof.value?.length !== 1 || proof.value[0] !== declaration.initializer) return null
     retainRequirements(declaration, proof.requirements)
     return declaration.initializer
@@ -1614,15 +2313,13 @@ export const censusGlobalHostMutations = (
     if (allIntrinsicTrustInvalidated || trustSeed.rejectedCallableProofs.has(current)) return false
     const method = standardPrototypeMethodSourceOf(checker, current, isStandardLibraryDeclaration)
     if (method === null) return false
-    const proof = captureAnswer(invocationLedger, () =>
-      invocationLedger.requirePrototypeKeys(method.intrinsic, { names: [method.key] }, current)
-    )
+    const proof = invocationLedger.capture(() => invocationLedger.requirePrototypeKeys(method.intrinsic, { names: [method.key] }, current))
     if (!proof.value) return false
     retainRequirements(current, proof.requirements)
     invocationLedger.include(proof.requirements)
     return true
   }
-  const authenticatedNativeConstructor = (expression: ts.Expression, seen: Set<ts.Node> = new Set<ts.Node>()): boolean => {
+  const authenticatedNativeConstructor = (expression: ts.Expression, seen: Set<ts.Node> = new Set()): boolean => {
     const current = unwrapErasedExpression(expression)
     if (!ts.isIdentifier(current)) return false
     const symbol = actualSymbol(checker.getSymbolAtLocation(current))
@@ -1641,7 +2338,7 @@ export const censusGlobalHostMutations = (
     seen.add(declaration)
     return authenticatedNativeConstructor(initializer, seen)
   }
-  const standardGlobalValue = (expression: ts.Expression, seen: Set<ts.Node> = new Set<ts.Node>()): boolean => {
+  const standardGlobalValue = (expression: ts.Expression, seen: Set<ts.Node> = new Set()): boolean => {
     const current = unwrapErasedExpression(expression)
     if (ts.isIdentifier(current)) {
       const symbol = actualSymbol(checker.getSymbolAtLocation(current))
@@ -1673,7 +2370,7 @@ export const censusGlobalHostMutations = (
   const authenticatedCallable = (
     expression: ts.Expression,
     declaration: ts.SignatureDeclaration | ts.JSDocSignature,
-    seen: Set<ts.Node> = new Set<ts.Node>()
+    seen: Set<ts.Node> = new Set()
   ): boolean => {
     const current = unwrapErasedExpression(expression)
     if (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
@@ -1686,9 +2383,7 @@ export const censusGlobalHostMutations = (
       )
     }
     if (!ts.isIdentifier(current)) return false
-    const namedSymbol =
-      checker.getSymbolsInScope(current, ts.SymbolFlags.Value).find((candidate) => candidate.name === current.text) ??
-      checker.getSymbolAtLocation(current)
+    const namedSymbol = lexicalValueSymbolOf(checker, current)
     const symbol = actualSymbol(namedSymbol)
     if (symbol && hasStandardLibraryDeclaration(symbol) && !allIntrinsicTrustInvalidated && !intrinsicSymbolIsOverwritten(symbol))
       return true
@@ -1743,8 +2438,7 @@ export const censusGlobalHostMutations = (
       intrinsicSymbolIsOverwritten(proxyConstructorSymbol)
     )
       return null
-    const target = construct.arguments?.[0]
-    const handler = construct.arguments?.[1]
+    const [target, handler] = construct.arguments ?? []
     if (construct.arguments?.length !== 2 || !target || !handler || ts.isSpreadElement(target) || ts.isSpreadElement(handler)) return null
     const literal = unwrapErasedExpression(handler)
     if (!ts.isObjectLiteralExpression(literal)) return null
@@ -1924,7 +2618,7 @@ export const censusGlobalHostMutations = (
   const declaredCallableRepresentation = (
     expression: ts.Expression,
     construct: boolean,
-    seen: Set<ts.Node> = new Set<ts.Node>()
+    seen: Set<ts.Node> = new Set()
   ): PublishedRepresentation | null => {
     const current = unwrapErasedExpression(expression)
     const bound = boundCallableTarget(current)
@@ -1987,6 +2681,14 @@ export const censusGlobalHostMutations = (
     return [...values]
   }
   const sourceClassConstructionIsFresh = (expression: ts.Expression): boolean => sourceConstructionReturnsOf(expression)?.length === 0
+  const constructionResultOriginsOf = (construction: ts.NewExpression): readonly ts.Expression[] | null => {
+    const classReturns = sourceConstructionReturnsOf(construction.expression)
+    if (classReturns !== null || trustSeed.rejectedCallableProofs.has(construction)) return classReturns
+    // Ordinary function construction does not require the class field family.
+    const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).sourceFunctionConstructionReturnsOf(construction))
+    if (proof.value !== null) retainRequirements(construction, proof.requirements)
+    return proof.value
+  }
   const sourceClassThisIsRepresented = (expression: ts.Expression): boolean => {
     // `super` inside an instance member denotes the identical receiver `this`
     // does there -- home-object lookup changes which body runs, never which
@@ -2051,7 +2753,7 @@ export const censusGlobalHostMutations = (
     expression: ts.Expression,
     construct: boolean,
     expected: PublishedRepresentation,
-    seen: ReadonlySet<ts.Node> = new Set<ts.Node>(),
+    seen: ReadonlySet<ts.Node> = new Set(),
     /**
      * The signature the checker resolved at the call this question is asked
      * for, when there is one. A callee's TYPE can carry more signatures than
@@ -2074,10 +2776,22 @@ export const censusGlobalHostMutations = (
     if (bound) {
       return receiverHasPublishedRepresentation(bound.receiver) && callablePublishesRepresentation(bound.target, construct, expected, seen)
     }
+    const access = ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current) ? current : null
+    const statedMember = access === null ? null : memberSymbolOf(access)
+    const inferredMember =
+      access !== null &&
+      statedMember === null &&
+      !construct &&
+      expected === 'native' &&
+      !unresolvedMemberWrites.has(staticKeyOf(access) ?? '')
+        ? freshNativeMemberOf(access)
+        : null
     const resolvedSignature = resolved && !ts.isJSDocSignature(resolved) ? checker.getSignatureFromDeclaration(resolved) : undefined
+    const callableType =
+      inferredMember === null ? checker.getTypeAtLocation(current) : checker.getTypeOfSymbolAtLocation(inferredMember, current)
     const signatures = resolvedSignature
       ? [resolvedSignature]
-      : checker.getSignaturesOfType(checker.getTypeAtLocation(current), construct ? ts.SignatureKind.Construct : ts.SignatureKind.Call)
+      : checker.getSignaturesOfType(callableType, construct ? ts.SignatureKind.Construct : ts.SignatureKind.Call)
     if (
       signatures.length === 0 ||
       !signatures.every((signature) => typePublishesRepresentation(checker.getReturnTypeOfSignature(signature), current, expected))
@@ -2090,7 +2804,7 @@ export const censusGlobalHostMutations = (
     }
     if (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
       const declaration = signatures[0]?.declaration
-      const symbol = memberSymbolOf(current)
+      const symbol = statedMember ?? inferredMember
       if (!declaration || !symbol || allIntrinsicTrustInvalidated || intrinsicSymbolIsOverwritten(symbol)) return false
       if (hasStandardLibraryDeclaration(symbol)) return authenticatedCallable(current, declaration)
       if (localCallablePublishesRepresentation(declaration, expected)) return receiverHasPublishedRepresentation(current.expression)
@@ -2100,9 +2814,7 @@ export const censusGlobalHostMutations = (
       )
     }
     if (!ts.isIdentifier(current)) return false
-    const namedSymbol =
-      checker.getSymbolsInScope(current, ts.SymbolFlags.Value).find((candidate) => candidate.name === current.text) ??
-      checker.getSymbolAtLocation(current)
+    const namedSymbol = lexicalValueSymbolOf(checker, current)
     const symbol = actualSymbol(namedSymbol)
     // A symbol merged from the library and the host answers by the
     // declaration the call resolved to: the intrinsic rule when that is the
@@ -2114,10 +2826,7 @@ export const censusGlobalHostMutations = (
     const declaredValue =
       resolved && ts.isFunctionDeclaration(resolved)
         ? resolved
-        : [
-            ...(namedSymbol?.declarations == null ? [] : [...namedSymbol?.declarations]),
-            ...(symbol?.declarations == null ? [] : [...symbol?.declarations])
-          ].find(
+        : [...(namedSymbol?.declarations ?? []), ...(symbol?.declarations ?? [])].find(
             (declaration) =>
               ts.isVariableDeclaration(declaration) ||
               ts.isFunctionDeclaration(declaration) ||
@@ -2346,7 +3055,7 @@ export const censusGlobalHostMutations = (
     } else if (ts.isCallExpression(current) || ts.isNewExpression(current)) {
       const call = reachableCallOfNode.get(current)
       const declaration = executableDeclarationOf(callDeclarationAt(current))
-      const constructionReturns = ts.isNewExpression(current) ? sourceConstructionReturnsOf(current.expression) : null
+      const constructionReturns = ts.isNewExpression(current) ? constructionResultOriginsOf(current) : null
       const sourceFact = ts.isCallExpression(current) && sourceFrameOwnedCalls.has(current) ? sourceInvocationFacts.get(current) : undefined
       const localReturns =
         constructionReturns ??
@@ -2368,7 +3077,7 @@ export const censusGlobalHostMutations = (
           !declaration.getSourceFile().isDeclarationFile &&
           !!(declaration as ts.FunctionLikeDeclarationBase).body &&
           localReturns.length === 0) ||
-          sourceClassConstructionIsFresh(current.expression))
+          constructionReturns?.length === 0)
       const provenResult = expected ?? (freshLocalConstruction ? 'object' : null)
       const localRepresentations = localReturns.map(publishedRepresentationOf)
       const localRepresentation = localRepresentations[0] ?? null
@@ -2463,7 +3172,7 @@ export const censusGlobalHostMutations = (
   const noPublicationDependencies: readonly ts.Expression[] = Object.freeze([])
   const publicationVerdict = seededOriginSolver<ts.Expression>((expression) => {
     const recorded = publicationDependencies.get(expression)
-    const dependencies = recorded === undefined ? noPublicationDependencies : recorded.toArray()
+    const dependencies = recorded === undefined ? noPublicationDependencies : [...recorded]
     return {
       admitted: publishedRepresentations.get(expression) != null,
       seed: (dependencies.length === 0 || publicationAllocations.has(expression)) && publishedRepresentations.get(expression) != null,
@@ -2636,29 +3345,40 @@ export const censusGlobalHostMutations = (
     return facts !== undefined && (facts.size !== 1 || facts.has('UNKNOWN'))
   }
 
-  const invalidateIntrinsicMember = (target: ts.Expression, key: string | null, keyExpression?: ts.Expression): void => {
+  const invalidateIntrinsicMember = (
+    target: ts.Expression,
+    key: string | null,
+    site: ts.CallExpression,
+    keyExpression?: ts.Expression
+  ): void => {
     if (!isIntrinsicSurface(target) && !standardGlobalValue(target)) return
     if (key === null) {
-      const actualKeys: readonly MutationKey[] = keyExpression === undefined ? [] : keyReader.keysOfKeyExpression(keyExpression)
-      // `: boolean`: an inferred type predicate would retype the keys as an array of a narrower union.
-      if (actualKeys.length > 0 && actualKeys.every((one): boolean => one.kind !== 'every')) {
+      const actualKeys = keyExpression === undefined ? [] : keyReader.keysOfKeyExpression(keyExpression)
+      if (keyExpression !== undefined && actualKeys.every((one) => one.kind !== 'every')) {
         markIntrinsicPrototypeKeys(target, actualKeys)
-        for (const actual of actualKeys) if (actual.kind === 'name') markOverwrittenMember(target, actual.name)
+        for (const actual of actualKeys) {
+          if (actual.kind === 'name') markOverwrittenMember(target, actual.name, site)
+          else if (actual.kind === 'prefix') {
+            for (const member of checker.getPropertiesOfType(checker.getTypeAtLocation(target))) {
+              if (member.name.startsWith(actual.prefix)) markOverwrittenMember(target, member.name, site)
+            }
+          }
+        }
         return
       }
       if (standardGlobalValue(target)) invalidateAllIntrinsicTrust(target)
       else if (!isProgramSymbolKeyExpression(keyExpression)) invalidateForSurfaceWrite(target, target)
       return
     }
-    markOverwrittenMember(target, key)
+    markOverwrittenMember(target, key, site)
   }
-  const invalidateBulkSource = (target: ts.Expression, source: ts.Expression): void => {
+  const invalidateBulkSource = (target: ts.Expression, source: ts.Expression, site: ts.CallExpression): void => {
     if (!isIntrinsicSurface(target) && !standardGlobalValue(target)) return
     const current = unwrapErasedExpression(source)
     if (!ts.isObjectLiteralExpression(current)) return
     for (const property of current.properties) {
       if (ts.isSpreadAssignment(property)) continue
-      invalidateIntrinsicMember(target, staticPropertyName(property.name))
+      invalidateIntrinsicMember(target, staticPropertyName(property.name), site)
     }
   }
   for (const node of nodes) {
@@ -2674,13 +3394,13 @@ export const censusGlobalHostMutations = (
         mutator === 'Reflect.set' ||
         mutator === 'Reflect.deleteProperty'
       ) {
-        invalidateIntrinsicMember(target, node.arguments[1] ? staticKeyExpression(node.arguments[1]) : null, node.arguments[1])
+        invalidateIntrinsicMember(target, node.arguments[1] ? staticKeyExpression(node.arguments[1]) : null, node, node.arguments[1])
       } else if (mutator === 'Object.assign') {
-        for (const source of node.arguments.slice(1)) invalidateBulkSource(target, source)
+        for (const source of node.arguments.slice(1)) invalidateBulkSource(target, source, node)
       } else if (mutator === 'Object.defineProperties') {
         const source = node.arguments[1]
-        if (source) invalidateBulkSource(target, source)
-        else invalidateIntrinsicMember(target, null)
+        if (source) invalidateBulkSource(target, source, node)
+        else invalidateIntrinsicMember(target, null, node)
       }
       continue
     }
@@ -2888,6 +3608,7 @@ export const censusGlobalHostMutations = (
    * is the same evidence `sourceOwnedOrdinaryCall` weighs.
    */
   const programBodyOnlyCalls = new Set<ts.CallExpression>()
+  const lexicalProgramBodyCalls = new Set<ts.CallExpression>()
 
   /** `GEA_PROGRAM_BODY_DEBUG=1` attributes every rejected site to the guard that rejected it. */
   const programBodyGuardCounts = {
@@ -2911,6 +3632,9 @@ export const censusGlobalHostMutations = (
   // that walk, once the shared layout grows per-binding-element slots.
   const frameForwardingIsModelled = (frame: SourceInvocationFrame): boolean =>
     frame.forwarding.kind === 'values' || frame.forwarding.reason === 'destructured-parameter'
+  const watchedInvocationFact = process.env['GEA_CLOSED_CALLEE_WATCH']
+  const watchesInvocationFact = (call: ts.Node): boolean =>
+    watchedInvocationFact !== undefined && (watchedInvocationFact === '*' || call.getText().includes(watchedInvocationFact))
   let wipSites = 0 // WIP-SOLVER-TIMING
   let wipClosedMs = 0
   let wipSlowest = 0
@@ -2949,6 +3673,22 @@ export const censusGlobalHostMutations = (
     // external. `explicitThis` stays excluded because `f.call( receiver, ... )`
     // re-points the receiver without renaming the callee.
     if (!site.operands.explicitThis && ts.isCallExpression(site.call) && !trustSeed.rejectedCallableProofs.has(site.call)) {
+      const callee = unwrapErasedExpression(site.call.expression)
+      if (ts.isIdentifier(callee)) {
+        const declaration = flow.targetOf(callee)?.declaration
+        const file = callee.getSourceFile()
+        // A prototype write cannot replace an unchanged lexical binding.
+        // Script globals and dynamic lookup do not have that guarantee.
+        if (
+          declaration &&
+          ts.isFunctionDeclaration(declaration) &&
+          (ts.isExternalModule(file) || sourceCommonJsScopeIsClosed(flow, file)) &&
+          isStrictContext(callee, flow.buildIsStrict) &&
+          !dynamicCodeCalleeExists() &&
+          sourceCallableObjectOf(checker, flow, callee) === declaration
+        )
+          lexicalProgramBodyCalls.add(site.call)
+      }
       const compiledBody = (declaration: ts.Node | undefined | null): declaration is ts.SignatureDeclaration =>
         declaration !== undefined &&
         declaration !== null &&
@@ -3126,7 +3866,19 @@ export const censusGlobalHostMutations = (
     let invocationFact: SourceInvocationFact | null = null
     if (ts.isCallExpression(site.call) && !trustSeed.rejectedCallableProofs.has(site.call)) {
       const call = site.call
-      const proof = captureAnswer(invocationLedger, () => callableFrames.invocationFactOf(call))
+      const proof = invocationLedger.capture(() => callableFrames.invocationFactOf(call))
+      if (watchesInvocationFact(call)) {
+        const fact = proof.value
+        debugSite(
+          call,
+          `[HOST-INVOCATION-FACT] frames=${fact?.frames.length ?? 'open'} joint=${fact !== null && sourceInvocationFactHasJointTargets(flow, fact)} forwarded=${fact?.frames.every(frameForwardingIsModelled) ?? false} receipts=${proof.requirements.length}`
+        )
+        for (const requirement of proof.requirements.slice(0, 4))
+          debugSite(
+            requirement.location,
+            `[HOST-INVOCATION-RECEIPT] captured ${requirement.intrinsic} ${intrinsicProtocolRequirementKind(requirement) ?? 'whole'}`
+          )
+      }
       if (proof.value !== null && proof.value.frames.length > 0) {
         invocationFact = proof.value
         sourceInvocationFacts.set(call, proof.value)
@@ -3153,7 +3905,7 @@ export const censusGlobalHostMutations = (
       ts.isCallExpression(site.call) && invocationFact !== null && !invocationFact.operands.explicitThis ? invocationFact : null
     if (frameFact !== null && frameFact.frames.every(frameForwardingIsModelled)) {
       if (sourceInvocationFactHasJointTargets(flow, frameFact)) sourceJointInvocationCalls.add(frameFact.call)
-      const proof = captureAnswer(invocationLedger, () => sourceIntrinsicMemberInvocationOf(checker, flow, frameFact))
+      const proof = invocationLedger.capture(() => sourceIntrinsicMemberInvocationOf(checker, flow, frameFact))
       if (proof.value !== null) {
         sourceIntrinsicReplacementCalls.add(frameFact.call)
         sourceIntrinsicInstallations.add(proof.value.installation)
@@ -3273,8 +4025,8 @@ export const censusGlobalHostMutations = (
     while (enclosing && !(isRealCallableDeclaration(enclosing) && !ts.isArrowFunction(enclosing))) enclosing = enclosing.parent
     if (!enclosing || !isRealCallableDeclaration(enclosing) || trustSeed.rejectedCallableProofs.has(enclosing)) return null
     const declaration = enclosing
-    const proof = captureAnswer(invocationLedger, () => callableFrames.receiverValuesOf?.(declaration) ?? null)
-    if (proof.value !== null) invocationRequirements.set(enclosing, proof.requirements)
+    const proof = invocationLedger.capture(() => callableFrames.receiverValuesOf?.(declaration) ?? null)
+    if (proof.value !== null) retainRequirements(enclosing, proof.requirements)
     return proof.value
   }
 
@@ -3294,15 +4046,40 @@ export const censusGlobalHostMutations = (
    * exported, uses `arguments`/spread, or has a rest parameter anywhere in
    * its list. This function does not re-derive any of that; it only asks.
    */
-  const enumeratedParameterValuesOf = (parameter: ts.ParameterDeclaration): readonly ts.Expression[] | null => {
+  const executingParameterValues = new Map<ts.ParameterDeclaration, readonly ts.Expression[] | null>()
+  const enumeratedParameterValuesOf = (parameter: ts.ParameterDeclaration, use?: ts.Node): readonly ts.Expression[] | null => {
     const owner = parameter.parent
     if (!isRealCallableDeclaration(owner) || trustSeed.rejectedCallableProofs.has(owner)) return null
     try {
-      const executing = captureAnswer(invocationLedger, () => sourceExecutingParameterValuesOf(checker, flow, parameter))
-      if (executing.value !== null) {
-        retainRequirements(owner, executing.requirements)
-        return executing.value
+      let values = use === undefined ? executingParameterValues.get(parameter) : undefined
+      if (values === undefined) {
+        // Storage already links every staged input. When the closed-frame
+        // authority confirms that set covers the formal, the execution
+        // solver can neither add a new origin nor remove a staged edge.
+        const staged = use === undefined ? stagedWhole.get(parameter) : undefined
+        if (staged?.length) {
+          let coverage:
+            { readonly value: readonly ts.Expression[] | null; readonly requirements: readonly IntrinsicProtocolRequirement[] } | undefined
+          try {
+            coverage = invocationLedger.capture(() => callableFrames.parameterValuesOf(parameter))
+          } catch {
+            // The closed-frame authority can refuse legacy constructor shapes.
+          }
+          if (coverage?.value?.length && coverage.value.every((value) => staged.includes(value))) {
+            retainRequirements(owner, coverage.requirements)
+            executingParameterValues.set(parameter, coverage.value)
+            return coverage.value
+          }
+        }
+        if (process.env['GEA_DEBUG_PARAMETER_ORIGIN']) debugSite(parameter, 'solving parameter origin')
+        const executing = invocationLedger.capture(() => sourceExecutingParameterValuesOf(checker, flow, parameter, use))
+        values = executing.value
+        if (values !== null) retainRequirements(owner, executing.requirements)
+        // Expansion can see one formal through many identifier nodes.
+        // Register its requirements on the owner once per census.
+        if (use === undefined) executingParameterValues.set(parameter, values)
       }
+      if (values !== null) return values
       // `callableFrames.parameterValuesOf` is a live, actively-edited proof
       // (`flow/callable-reach.ts`'s `closedCallerSitesUncached` /
       // `baseMemberOf`); measured against a bare `new`-invoked JS constructor
@@ -3314,7 +4091,7 @@ export const censusGlobalHostMutations = (
       // the same outcome a clean `null` would have produced, instead of
       // taking the whole compiler down over a question nothing asked before
       // this fix existed.
-      const proof = captureAnswer(invocationLedger, () => callableFrames.parameterValuesOf(parameter))
+      const proof = invocationLedger.capture(() => callableFrames.parameterValuesOf(parameter))
       if (proof.value !== null) retainRequirements(owner, proof.requirements)
       return proof.value
     } catch {
@@ -3498,7 +4275,7 @@ export const censusGlobalHostMutations = (
   // Most declarations have none of most write kinds; a kept list is copied at
   // its exact length, since `push` left each with room for seventeen.
   const noExpressions: readonly ts.Expression[] = []
-  const noMemberWrites: ReadonlyMap<string, readonly ts.Expression[]> = new Map<string, readonly ts.Expression[]>()
+  const noMemberWrites: ReadonlyMap<string, readonly ts.Expression[]> = new Map()
   const keptExpressions = (values: ts.Expression[]): readonly ts.Expression[] => (values.length === 0 ? noExpressions : values.slice())
   const noStagedMembers: readonly StagedMemberWrite[] = []
   const noStagedBulk: readonly StagedBulkWrite[] = []
@@ -3655,39 +4432,18 @@ export const censusGlobalHostMutations = (
   type Component = {
     out: SmallSet<Component>
     terms: TermSet | null
+    propagatedTerms: number
   }
   type TermSet = SharedList<AliasTerm> | SmallSet<AliasTerm>
   // Most nodes and components never get an edge, and every node's seeds and
-  // edges are spent once the graph is condensed: an empty set is one
+  // edges are spent once the graph is condensed: an empty set is this one
   // frozen instance, which a write would throw on, and a set is built on the
-  // first member (`ownSet`). One frozen instance per member type: a set of
-  // `never` held where a set of nodes is declared is a different class
-  // instantiation to a native build, with no conversion between them.
-  const noValueNodes = new SmallSet<ValueNode>()
-  const noComponents = new SmallSet<Component>()
-  const noSeeds = new SmallSet<AliasTerm>()
-  // Frozen apart from the declarations: `Object.freeze` returns a `Readonly` view type, not the class.
-  Object.freeze(noValueNodes)
-  Object.freeze(noComponents)
-  Object.freeze(noSeeds)
-  const ownSet = <T>(set: SmallSet<T>, empty: SmallSet<T>): SmallSet<T> => (set === empty ? new SmallSet<T>() : set)
+  // first member (`ownSet`).
+  const noMembers = Object.freeze(new SmallSet<never>()) as SmallSet<never>
+  const ownSet = <T>(set: SmallSet<T>): SmallSet<T> => (set === noMembers ? new SmallSet<T>() : set)
   const addSeed = (node: ValueNode, term: AliasTerm): void => {
-    node.seeds = ownSet(node.seeds, noSeeds).add(term)
+    node.seeds = ownSet(node.seeds).add(term)
   }
-  // A term set is either form; each is read through its own class, never
-  // through the union, whose members a native build cannot dispatch to.
-  const termsHave = (terms: TermSet | null, term: AliasTerm): boolean =>
-    terms === null ? false : terms instanceof SmallSet ? terms.has(term) : terms.has(term)
-  const termCount = (terms: TermSet | null): number => (terms === null ? 0 : terms instanceof SmallSet ? terms.size : terms.size)
-  /** Visits `terms` as iterating the set itself would: a `SmallSet` live, a `SharedList` (never written) as its members. */
-  const forEachTerm = (terms: TermSet | null, visit: (term: AliasTerm) => void): void => {
-    if (terms === null) return
-    if (terms instanceof SmallSet) for (const term of terms) visit(term)
-    else for (const term of terms.members) visit(term)
-  }
-  const noTermMembers: readonly AliasTerm[] = []
-  const termMembers = (terms: TermSet | null): readonly AliasTerm[] =>
-    terms === null ? noTermMembers : terms instanceof SmallSet ? terms.toArray() : terms.members
   // Each short term set is the one shared list of exactly its members in their
   // order, reached from the list one member shorter. A transition is keyed by
   // that list's index and the added term's, both counted up from zero.
@@ -3696,9 +4452,9 @@ export const censusGlobalHostMutations = (
   const sharedTermLists = new Map<number, SharedList<AliasTerm>>()
   const noTerms = new SharedList<AliasTerm>([], 0)
   let sharedTermListCount = 1
-  const ownTerms = (terms: SharedList<AliasTerm>, term: AliasTerm): SmallSet<AliasTerm> => {
+  const ownTerms = (terms: Iterable<AliasTerm>, term: AliasTerm): SmallSet<AliasTerm> => {
     const own = new SmallSet<AliasTerm>()
-    for (const member of terms.members) own.add(member)
+    for (const member of terms) own.add(member)
     return own.add(term)
   }
   /** `terms` with `term` added, which it does not hold: a long set is private and grows in place. */
@@ -3732,13 +4488,14 @@ export const censusGlobalHostMutations = (
     readonly key: string | null
     readonly target: Component
     readonly mode: SelectorMode
-    /** The terms already scheduled through it: one field, not a table entry per selector. */
-    expanded: TermSet | null
+    /** Number of source terms scheduled when this selector was installed. */
+    readonly initialTerms: number
   }
 
   const inheritedPrototypeTerms = new Map<DeclarationId, AliasTerm>()
   const constructorsByPrototype = new Map<DeclarationId, DeclarationId>()
   const prototypesByConstructor = new Map<DeclarationId, DeclarationId>()
+  const inheritedPrototypeNames = new WeakMap<ts.Type, ReadonlySet<string>>()
   const prototypeNamesOf = (type: ts.Type): ReadonlySet<string> => {
     const cached = inheritedPrototypeNames.get(type)
     if (cached) return cached
@@ -3895,9 +4652,9 @@ export const censusGlobalHostMutations = (
     const node: ValueNode = {
       expression,
       component: null,
-      out: noValueNodes,
-      incoming: noValueNodes,
-      seeds: noSeeds,
+      out: noMembers,
+      incoming: noMembers,
+      seeds: noMembers,
       expanded: expression === null
     }
     allValueNodes.push(node)
@@ -3915,9 +4672,9 @@ export const censusGlobalHostMutations = (
   const syntheticValueNode = (): ValueNode => newValueNode(null)
   const link = (source: ValueNode, target: ValueNode): void => {
     if (source === target || source.out.has(target)) return
-    source.out = ownSet(source.out, noValueNodes)
+    source.out = ownSet(source.out)
     source.out.add(target)
-    target.incoming = ownSet(target.incoming, noValueNodes)
+    target.incoming = ownSet(target.incoming)
     target.incoming.add(source)
   }
   const select = (source: ValueNode, key: string | null, target: ValueNode, mode: SelectorMode = 'own'): void => {
@@ -4309,12 +5066,12 @@ export const censusGlobalHostMutations = (
         addSeed(node, { kind: 'proxy', reads: proxy.reads.map(valueNodeOf) })
         return
       }
-      const constructionReturns = sourceConstructionReturnsOf(current.expression)
+      const constructionReturns = constructionResultOriginsOf(current)
       for (const value of constructionReturns ?? []) link(valueNodeOf(value), node)
       const declaration = executableDeclarationOf(callDeclarationAt(current))
       const body = declaration && ts.isFunctionLike(declaration) ? (declaration as ts.FunctionLikeDeclarationBase).body : undefined
       if (publishedRepresentationOf(current) !== null) addSeed(node, representedNonGlobalTerm)
-      else if (constructionReturns !== null && constructionReturns.length > 0) {
+      else if (constructionReturns !== null) {
         // All inherited completion origins were linked above.
       } else if (!declaration || declaration.getSourceFile().isDeclarationFile || !body || !constructedChainIsSourceOwned(current))
         addSeed(node, opaqueTerm)
@@ -4337,7 +5094,10 @@ export const censusGlobalHostMutations = (
       link(valueNodeOf(current.whenFalse), node)
       return
     }
-    if (ts.isBinaryExpression(current) && current.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    if (
+      ts.isBinaryExpression(current) &&
+      (current.operatorToken.kind === ts.SyntaxKind.CommaToken || current.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+    ) {
       link(valueNodeOf(current.right), node)
       return
     }
@@ -4490,19 +5250,15 @@ export const censusGlobalHostMutations = (
   for (const root of allValueNodes) {
     if (visited.has(root)) continue
     visited.add(root)
-    // Each frame walks a snapshot of its edges: the graph is frozen here, so
-    // a snapshot visits what a live iterator would, and a native build has a
-    // typed reader for an array but not for a hand-driven generator.
-    const stack: { readonly node: ValueNode; readonly outgoing: readonly ValueNode[]; next: number }[] = [
-      { node: root, outgoing: root.out.toArray(), next: 0 }
-    ]
+    const stack: { readonly node: ValueNode; readonly outgoing: Iterator<ValueNode> }[] = [{ node: root, outgoing: root.out.values() }]
     while (stack.length > 0) {
       const frame = stack[stack.length - 1]!
-      if (frame.next < frame.outgoing.length) {
-        const target = frame.outgoing[frame.next++]!
+      const next = frame.outgoing.next()
+      if (!next.done) {
+        const target = next.value
         if (!visited.has(target)) {
           visited.add(target)
-          stack.push({ node: target, outgoing: target.out.toArray(), next: 0 })
+          stack.push({ node: target, outgoing: target.out.values() })
         }
       } else {
         finishOrder.push(frame.node)
@@ -4515,7 +5271,7 @@ export const censusGlobalHostMutations = (
   // it every component, nearly all of one node, would keep an array.
   const componentNodes = process.env['GEA_HOST_MUTATION_SCALE_DEBUG'] === '1' ? new Map<Component, readonly ValueNode[]>() : null
   // Marks a node the walk below has claimed before its component exists.
-  const claimed: Component = { out: noComponents, terms: null }
+  const claimed: Component = { out: noMembers, terms: null, propagatedTerms: 0 }
   for (let finishIndex = finishOrder.length - 1; finishIndex >= 0; finishIndex--) {
     const root = finishOrder[finishIndex]!
     if (root.component !== null) continue
@@ -4531,7 +5287,7 @@ export const censusGlobalHostMutations = (
         stack.push(incoming)
       }
     }
-    const component: Component = { out: noComponents, terms: null }
+    const component: Component = { out: noMembers, terms: null, propagatedTerms: 0 }
     components.push(component)
     componentNodes?.set(component, members)
     for (const member of members) member.component = component
@@ -4541,7 +5297,7 @@ export const censusGlobalHostMutations = (
     for (const targetNode of node.out) {
       const target = targetNode.component!
       if (source !== target) {
-        source.out = ownSet(source.out, noComponents)
+        source.out = ownSet(source.out)
         source.out.add(target)
       }
     }
@@ -4549,8 +5305,8 @@ export const censusGlobalHostMutations = (
   // The condensation is done: the node edges, the walk's own state and the
   // expansion queue are spent, and only components carry edges from here.
   for (const node of allValueNodes) {
-    node.out = noValueNodes
-    node.incoming = noValueNodes
+    node.out = noMembers
+    node.incoming = noMembers
   }
   // Every question from here names an expression and wants its component, so
   // the tables answer that directly and the nodes go once they are seeded --
@@ -4632,7 +5388,7 @@ export const censusGlobalHostMutations = (
     )
     for (const [component, count] of top) {
       process.stderr.write(
-        `  count=${count} selectors=${selectorTargets.get(component)?.length ?? 0} terms=${termCount(component.terms)} :: ${sampleTextOf(component)}\n`
+        `  count=${count} selectors=${selectorTargets.get(component)?.length ?? 0} terms=${component.terms?.size ?? 0} :: ${sampleTextOf(component)}\n`
       )
     }
     if (top[0]) {
@@ -4668,7 +5424,7 @@ export const censusGlobalHostMutations = (
   }
   const addTerm = (component: Component, term: AliasTerm): void => {
     const terms = component.terms
-    if (!termsHave(terms, term)) {
+    if (terms === null || !terms.has(term)) {
       component.terms = withTerm(terms, term)
       pendingTermComponents.push(component)
       pendingTerms.push(term)
@@ -4683,12 +5439,9 @@ export const censusGlobalHostMutations = (
     }
     if (targets.has(target)) return
     targets.add(target)
-    forEachTerm(source.terms, (term) => addTerm(target, term))
+    for (const term of source.terms ?? []) addTerm(target, term)
   }
   const scheduleSelection = (selector: Selector, term: AliasTerm): void => {
-    const expanded = selector.expanded
-    if (termsHave(expanded, term)) return
-    selector.expanded = withTerm(expanded, term)
     pendingSelectors.push(selector)
     pendingSelections.push(term)
     if (scaleDebug) {
@@ -4711,7 +5464,7 @@ export const censusGlobalHostMutations = (
     if (!modes) deepComponents.set(source, (modes = [undefined, undefined, undefined]))
     const existing = modes[selectorModeSlot[mode]]
     if (existing) return existing
-    const deep: Component = { out: noComponents, terms: null }
+    const deep: Component = { out: noMembers, terms: null, propagatedTerms: 0 }
     components.push(deep)
     modes[selectorModeSlot[mode]] = deep
     addSelector(source, null, deep, mode)
@@ -4751,10 +5504,10 @@ export const censusGlobalHostMutations = (
       if (knownTargets.has(target)) return
       knownTargets.add(target)
     } else if (targets?.some((known) => known.key === key && known.target === target && known.mode === mode)) return
-    const selector: Selector = { source, key, target, mode, expanded: null }
+    const selector: Selector = { source, key, target, mode, initialTerms: source.terms?.size ?? 0 }
     if (targets) targets.push(selector)
     else selectorTargets.set(source, [selector])
-    forEachTerm(source.terms, (term) => scheduleSelection(selector, term))
+    for (const term of source.terms ?? []) scheduleSelection(selector, term)
   }
   const addLiteralSelection = (
     literal: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression,
@@ -4954,7 +5707,7 @@ export const censusGlobalHostMutations = (
           // selector is the terminating answer: it matches EVERY key, so it
           // over-approximates the enumeration it replaces rather than dropping
           // any of it.
-          if (term.rest.offset > 0 && termsHave(source.terms, term)) addSelector(source, null, target, selector.mode)
+          if (term.rest.offset > 0 && source.terms?.has(term)) addSelector(source, null, target, selector.mode)
           else addSelector(source, String(index + term.rest.offset), target, selector.mode)
         }
       }
@@ -4976,11 +5729,15 @@ export const censusGlobalHostMutations = (
       if (pendingIndex < pendingTerms.length) {
         const component = pendingTermComponents[pendingIndex]!
         const term = pendingTerms[pendingIndex++]!
-        if (!termsHave(component.terms, term)) continue
+        // addTerm queues distinct terms in insertion order. A newly added
+        // selector has already scheduled the prefix it saw at installation,
+        // including terms whose propagation is still pending.
+        const ordinal = ++component.propagatedTerms
         for (const target of component.out) addTerm(target, term)
-        const dynamicTargets = dynamicOut.get(component)
-        if (dynamicTargets !== undefined) for (const target of dynamicTargets) addTerm(target, term)
-        for (const selector of selectorTargets.get(component) ?? []) scheduleSelection(selector, term)
+        for (const target of dynamicOut.get(component) ?? []) addTerm(target, term)
+        for (const selector of selectorTargets.get(component) ?? []) {
+          if (ordinal > selector.initialTerms) scheduleSelection(selector, term)
+        }
         continue
       }
       const selector = pendingSelectors[pendingSelectionIndex]!
@@ -5004,14 +5761,16 @@ export const censusGlobalHostMutations = (
   for (const node of allValueNodes) {
     const component = node.component!
     for (const seed of node.seeds) addTerm(component, seed)
-    node.seeds = noSeeds
+    node.seeds = noMembers
   }
   // Every node is seeded and reached through its expression's entry from
   // here; the list is kept only as the frozen graph's size, which a node
   // minted now would still change.
   allValueNodes.length = 0
   graphNodeCount = 0
+  progress(`host-mutations alias graph built; solving ${components.length} components`)
   solve()
+  progress('host-mutations initial alias solve finished')
   type AliasFacts = {
     readonly global: boolean
     readonly opaque: boolean
@@ -5056,18 +5815,17 @@ export const censusGlobalHostMutations = (
     selectorTargets.clear()
     selectorTargetsByKey.clear()
     dynamicOut.clear()
-    for (const component of components) component.out = noComponents
+    for (const component of components) component.out = noMembers
     for (const component of components) {
       let global = false
       let opaque = false
       let represented = false
       let prototypes: Set<DeclarationId> | null = null
-      // The solve is over: nothing adds to the set while this reads its members.
-      for (const term of termMembers(component.terms)) {
+      for (const term of component.terms ?? []) {
         opaque ||= term.kind === 'OPAQUE_UNKNOWN'
         global ||= term.kind === 'GLOBAL_TRUE'
         represented ||= term.kind === 'REPRESENTED_NON_GLOBAL'
-        if (term.kind === 'INTRINSIC_OBJECT') (prototypes ??= new Set<DeclarationId>()).add(term.declaration)
+        if (term.kind === 'INTRINSIC_OBJECT') (prototypes ??= new Set()).add(term.declaration)
       }
       factsByComponent.set(
         component,
@@ -5434,7 +6192,7 @@ export const censusGlobalHostMutations = (
     // the fail-closed answer its provenance already earned.
     return receiverTypeIsAssertionSeeded(current) || typeMayReachGlobal(checker.getTypeAtLocation(current))
   }
-  const authenticatedCalleeIdentity = (expression: ts.Expression, seen: Set<ts.Node> = new Set<ts.Node>()): boolean => {
+  const authenticatedCalleeIdentity = (expression: ts.Expression, seen: Set<ts.Node> = new Set()): boolean => {
     const current = unwrapErasedExpression(expression)
     const bound = boundCallableTarget(current)
     if (bound) return receiverHasPublishedRepresentation(bound.receiver) && authenticatedCalleeIdentity(bound.target, seen)
@@ -5522,13 +6280,11 @@ export const censusGlobalHostMutations = (
     const cached = ownKeysByComponent.get(root)
     if (cached) return cached
     const keys = new Set<string>()
-    const pending: AliasTerm[] = root.terms == null ? [] : root.terms instanceof SmallSet ? root.terms.toArray() : [...root.terms.members]
+    const pending: AliasTerm[] = [...(root.terms ?? [])]
     const seen = new Set<AliasTerm>()
     let unknown = false
     const addExpression = (value: ts.Expression): void => {
-      forEachTerm(componentOfExpression(value).terms, (term) => {
-        pending.push(term)
-      })
+      for (const term of componentOfExpression(value).terms ?? []) pending.push(term)
     }
     while (pending.length > 0) {
       const term = pending.pop()!
@@ -5649,9 +6405,20 @@ export const censusGlobalHostMutations = (
       return
     }
     if (key.kind === 'program-symbol') return
+    if (key.kind === 'prefix') {
+      noteWritten(key)
+      tainted.taintSurface(key)
+      for (const symbol of checker.getSymbolsInScope(site, ts.SymbolFlags.Value)) {
+        if (!symbol.name.startsWith(key.prefix)) continue
+        tainted.writtenGlobalNames.add(symbol.name)
+        for (const id of globalBindingsNamed(symbol.name, site)) tainted.taintBinding(id)
+      }
+      return
+    }
     for (const name of key.kind === 'numeric' ? ['NaN', 'Infinity'] : [key.name]) {
       noteWritten(namedKey(name))
-      for (const id of globalBindingsNamed(name, site)) tainted.taintObject(id, everyKey)
+      tainted.writtenGlobalNames.add(name)
+      for (const id of globalBindingsNamed(name, site)) tainted.taintBinding(id)
     }
   }
   /**
@@ -5687,7 +6454,7 @@ export const censusGlobalHostMutations = (
       }
     }
     noteWritten(key)
-    tainted.taintSurface(key)
+    tainted.taintSurface(key, site)
     taintGlobalKey(key, site, unknownReason)
   }
   const taintReceiverKeys = (
@@ -5697,7 +6464,21 @@ export const censusGlobalHostMutations = (
     reason: string,
     unknownReason: string
   ): void => {
-    const facts = aliasFacts(receiver)
+    const expression = unwrapErasedExpression(receiver)
+    const binding = ts.isIdentifier(expression) ? bindingOf(expression) : null
+    if (
+      binding &&
+      ts.isVariableDeclaration(binding) &&
+      ts.isIdentifier(expression) &&
+      (freshLocalStoredBefore(expression, binding) || freshAliasCopyBefore(expression, binding))
+    )
+      return
+    const stored =
+      binding && ts.isIdentifier(expression) && (ts.isVariableDeclaration(binding) || ts.isParameter(binding)) && !dynamicCodeCalleeExists()
+        ? (sequencedBindingValueOf(flow, expression, binding) ?? dominatingBindingValueOf(flow, expression, binding))
+        : null
+    const actualReceiver = stored ?? receiver
+    const facts = aliasFacts(actualReceiver)
     // `facts.opaque` is a per-COMPONENT union: true the moment ANY flow ever
     // merged into this cell (a shared parameter, a pooled array slot, a
     // pre-class constructor function's `this` reached through a different
@@ -5717,7 +6498,7 @@ export const censusGlobalHostMutations = (
     // surface it would taint. Asking the same question here closes that gap;
     // when `published` is null (the receiver is genuinely unplaceable) this
     // reduces to the previous, unconditional check.
-    const surfaceIsUnproven = facts.opaque && publishedRepresentationOf(receiver) === null
+    const surfaceIsUnproven = facts.opaque && publishedRepresentationOf(actualReceiver) === null
     for (const key of keys) {
       // A proven `globalThis` alias can add an exact ordinary expando without
       // changing a host binding; replacing `globalThis` itself changes them all.
@@ -5731,8 +6512,25 @@ export const censusGlobalHostMutations = (
   }
   const taintAccess = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression): void =>
     taintReceiverKeys(access.expression, keyReader.keysOfAccess(access), access, 'opaque assignment receiver', 'dynamic assignment key')
-  const taintMutationKeys = (target: ts.Expression, keys: readonly MutationKey[]): void =>
-    taintReceiverKeys(target, keys, target, 'opaque mutator receiver', 'dynamic mutator key')
+  const taintMutationKeys = (target: ts.Expression, keys: readonly MutationKey[]): void => {
+    if (keys.length === 0) return
+    if (aliasFacts(target).opaque) deferReflectiveWrite(target, keys, 'opaque')
+    else taintReceiverKeys(target, keys, target, 'opaque mutator receiver', 'dynamic mutator key')
+  }
+  const recordReflectiveWrite = (target: ts.Expression, write: ReflectiveWrite): void => {
+    if (write.surface)
+      for (const key of write.keys) {
+        noteWritten(key)
+        // The reflective write cannot occur before its target operand is
+        // evaluated. Preserve that site when recording an open key range.
+        tainted.taintSurface(key, target)
+      }
+    if (write.surface && process.env['GEA_PROGRAM_BODY_DEBUG']) {
+      const names = write.keys.map((key) => (key.kind === 'name' ? key.name : key.kind)).join(',')
+      debugSite(target, `[SURFACE-KEY] bulk target: ${names}`)
+    }
+    if (write.opaque) taintReceiverKeys(target, write.keys, target, 'opaque mutator receiver', 'dynamic mutator key')
+  }
   /** The keys a direct intrinsic mutator writes on its target, with sources' own keys from the solved graph. */
   const mutatorTargetKeys = (call: ts.CallExpression, mutator: MutatorPath): readonly MutationKey[] => {
     if (mutator !== 'Object.assign' && mutator !== 'Object.defineProperties') return staticMutatorKeys(call, mutator)
@@ -5748,7 +6546,41 @@ export const censusGlobalHostMutations = (
     return keys
   }
 
+  const hostNoncallableObjectCallHasNoEffects = (call: ts.CallExpression): boolean => {
+    if (trustSeed.rejectedCallableProofs.has(call)) return false
+    const requirements = hostNoncallableObjectEffectFreeRequirementsOf(checker, flow, call)
+    if (!requirements) return false
+    retainRequirements(call, requirements)
+    return true
+  }
   const containsGlobalAsked = new Map<ts.CallExpression, boolean>()
+  const lexicalArrayAppendCandidate = (call: ts.CallExpression): boolean => {
+    const callee = stockArrayEffectMemberOf(call)
+    if (callee?.name.text !== 'push') return false
+    return invocationLedger.capture(() => {
+      const receiver = unwrapErasedExpression(callee.expression)
+      let origins: readonly ts.Expression[] | null = [receiver]
+      if (ts.isIdentifier(receiver)) {
+        const binding = flow.targetOf(receiver)?.declaration
+        if (binding && ts.isParameter(binding)) origins = privateDirectArgumentSourcesOf(checker, flow, binding, receiver)
+        else if (binding && ts.isVariableDeclaration(binding)) origins = sourceBindingValuesOf(checker, flow, binding, undefined, receiver)
+      }
+      return (
+        !!origins?.length &&
+        origins.every(
+          (origin) =>
+            ts.isArrayLiteralExpression(origin) || (ts.isCallExpression(origin) && stockLiteralStringSplitOf(checker, origin) !== null)
+        )
+      )
+    }).value
+  }
+  const nativeDeferredRegistrationHasNoArgumentEffects = (call: ts.CallExpression): boolean => {
+    if (trustSeed.rejectedCallableProofs.has(call) || !ts.isIdentifier(unwrapErasedExpression(call.expression))) return false
+    const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).nativeDeferredGlobalRegistration(call))
+    if (!proof.value || proof.requirements.length === 0) return false
+    deferredRegistrationRequirements.set(call, proof.requirements)
+    return true
+  }
   const callAsksContainsGlobal = (node: ts.CallExpression): boolean => {
     const known = containsGlobalAsked.get(node)
     if (known !== undefined) return known
@@ -5757,11 +6589,20 @@ export const censusGlobalHostMutations = (
     // A call whose callee cell only ever holds `null`/`undefined` throws
     // before any body runs (an unset `item.onUpdate( item )` hook): nothing
     // receives the arguments, so there is no callee to authenticate.
+    // The compiler consumes a static require specifier itself. No callee
+    // receives it, and any loaded module body is censused separately.
     const asks =
+      trustSeed.startupIntrinsicCalls?.has(node) !== true &&
+      trustSeed.ordinaryIntrinsicArgumentEffects?.has(node) !== true &&
+      trustSeed.earlyArrayArgumentEffects?.has(node) !== true &&
+      staticCommonJsRequireOutcomeOf(node) === null &&
       directMutator(node.expression) === null &&
       (isUntrustedMutator(node.expression) || !callHasAuthenticatedExternalEffect(node)) &&
+      !hostNoncallableObjectCallHasNoEffects(node) &&
+      !sourceValueSessionOf(checker, flow).directArgumentsCountExcludesCall(node) &&
       callableFrames.callThroughUncallable?.(node) !== true &&
-      !callRunsOnlyProgramBodies(node)
+      !callRunsOnlyProgramBodies(node) &&
+      !nativeDeferredRegistrationHasNoArgumentEffects(node)
     // TEMPORARY INSTRUMENT -- not for landing. `GEA_DEBUG_GLOBAL_MUTATION=asks`
     // names WHICH of the four disjuncts made a call ask, per call site. The
     // three refusal channels this question has are logged separately and none
@@ -5824,20 +6665,6 @@ export const censusGlobalHostMutations = (
    *   they land on is unknown, and the per-object narrowing below would
    *   silently claim otherwise.
    */
-  let dynamicCodeCalleeAnswer: boolean | null = null
-  const dynamicCodeCalleeExists = (): boolean => {
-    if (dynamicCodeCalleeAnswer !== null) return dynamicCodeCalleeAnswer
-    dynamicCodeCalleeAnswer = false
-    for (const node of nodes) {
-      if (!ts.isIdentifier(node) || (node.text !== 'eval' && node.text !== 'Function')) continue
-      const invoked = (ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent)) && node.parent.expression === node
-      if (invoked) {
-        dynamicCodeCalleeAnswer = true
-        break
-      }
-    }
-    return dynamicCodeCalleeAnswer
-  }
   /**
    * A reflection mutator with an unplaceable target was a THIRD whole-program
    * veto on the narrowing, and it was wrong: it double-counted an event the
@@ -6028,7 +6855,7 @@ export const censusGlobalHostMutations = (
     if (trustSeed.rejectedCallableProofs.has(read)) return false
     const known = ownCallableReadAnswers.get(read)
     if (known !== undefined) return known
-    const proof = captureAnswer(invocationLedger, () => {
+    const proof = invocationLedger.capture(() => {
       const owner = sourceCallableObjectOf(checker, flow, read.expression)
       const key = staticKeyOf(read)
       if (owner === null || key === null || sourceCallableOwnDataWriteOf(checker, flow, owner, key, read) === null) return false
@@ -6101,6 +6928,7 @@ export const censusGlobalHostMutations = (
   const literalElementAccessCallableOf = (node: ts.StringLiteralLike): ts.Symbol | null => {
     const access = node.parent
     if (!ts.isElementAccessExpression(access) || access.argumentExpression !== node) return null
+    if (onlyProbesCallable(access)) return null
     if (sourceOwnCallableReadIsClosed(access)) return null
     const outer = access.parent
     if ((ts.isCallExpression(outer) || ts.isNewExpression(outer)) && outer.expression === access) return null
@@ -6157,8 +6985,28 @@ export const censusGlobalHostMutations = (
   // the function it returns has its receiver's body, not one the library
   // minted, and the receiver is counted here instead.
   const FORWARDING_MEMBERS: ReadonlySet<string> = new Set(['bind', 'call', 'apply'])
+  const onlyProbesCallable = (expression: ts.Expression): boolean => {
+    let current = outermostErasureOf(expression)
+    let parent = current.parent
+    while (
+      ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      current = outermostErasureOf(parent)
+      parent = current.parent
+    }
+    return (
+      (ts.isTypeOfExpression(parent) && parent.expression === current) ||
+      (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) ||
+      ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === current) ||
+      ((ts.isForStatement(parent) || ts.isConditionalExpression(parent)) && parent.condition === current)
+    )
+  }
   const isNonValuePosition = (node: ts.Identifier): boolean => {
     const parent = node.parent
+    if (onlyProbesCallable(ts.isPropertyAccessExpression(parent) && parent.name === node ? parent : node)) return true
     if (ts.isPropertyAccessExpression(parent) && parent.expression === node && FORWARDING_MEMBERS.has(parent.name.text)) return false
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) return true
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && parent.right === node) return true
@@ -6193,7 +7041,7 @@ export const censusGlobalHostMutations = (
    * `toString`/`subarray`, whose implementation is the native carrier -- is
    * not, and keeps needing a stated contract.
    */
-  const ambientCallableIsProgramSupplied = (symbol: ts.Symbol, seen: ReadonlySet<ts.Symbol> = new Set<ts.Symbol>()): boolean => {
+  const ambientCallableIsProgramSupplied = (symbol: ts.Symbol, seen: ReadonlySet<ts.Symbol> = new Set()): boolean => {
     const declaration = symbol.declarations?.[0]
     if (!declaration) return false
     const inherited = classChainMemberOfMergedSignature(symbol)
@@ -6334,7 +7182,7 @@ export const censusGlobalHostMutations = (
     let closed = false
     let requirements: readonly IntrinsicProtocolRequirement[] = []
     try {
-      const proof = captureAnswer(invocationLedger, () => {
+      const proof = invocationLedger.capture(() => {
         if (!retainLibrarySourceProtocol(root)) return false
         const terminal = (reference: ts.Expression): boolean | null => {
           const current = outermostErasureOf(reference) as ts.Expression
@@ -6385,7 +7233,63 @@ export const censusGlobalHostMutations = (
       retainedLibraryCallableAnswers.set(root, { closed, requirements })
     }
   }
-  const retainedLibraryEscapeIsClosed = (escape: HostCallableEscape): boolean => {
+  const retainedSidecarValueIsClosed = (root: ts.PropertyAccessExpression): boolean => {
+    if (ts.isPropertyAccessChain(root) || trustSeed.rejectedCallableProofs.has(root)) return false
+    const owner = intrinsicConstructorSeedOf(root.expression)
+    const protocol = checker.getTypeAtLocation(root.expression).getSymbol()?.getName()
+    const intrinsic = owner?.getName()
+    if (!intrinsic || !isStandardGlobalBindingName(intrinsic) || !protocol || !hostSidecarMembers.has(`${protocol}.${root.name.text}`))
+      return false
+    const saved = outermostErasureOf(root)
+    const binding = saved.parent
+    if (!ts.isVariableDeclaration(binding) || binding.initializer !== saved || !ts.isIdentifier(binding.name)) return false
+    // The target publishes this property as an own data table. A value saved
+    // and restored to that exact table can stay private even if its declared
+    // type is callable. Use the source publication walk to reject other uses.
+    const proof = invocationLedger.capture(() => {
+      if (!invocationLedger.requireStandardGlobalBinding(intrinsic, root.expression)) return false
+      return hasClosedValueUses(
+        checker,
+        flow,
+        [root],
+        (reference) => {
+          const value = outermostErasureOf(reference)
+          const assignment = value.parent
+          if (value === saved || value === binding.name) return value === saved ? null : true
+          if (
+            ts.isIdentifier(reference) &&
+            flow.targetOf(reference)?.declaration === binding &&
+            sequencedBindingOverwriteBefore(flow, reference, binding)
+          )
+            return true
+          if (onlyProbesCallable(reference)) return true
+          if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false
+          if (assignment.left === value && ts.isIdentifier(value)) return null
+          if (assignment.right !== value) return false
+          const target = unwrapErasedExpression(assignment.left)
+          if (!ts.isPropertyAccessExpression(target) || ts.isPropertyAccessChain(target)) return false
+          if (target.name.text !== root.name.text || intrinsicConstructorSeedOf(target.expression) !== owner) return false
+          return expressionResultIsDiscarded(assignment) && invocationLedger.requireStandardGlobalBinding(intrinsic, target.expression)
+        },
+        publishedTypeAt,
+        (declaration) => argumentsUsesByOwner.get(declaration)
+      )
+    })
+    if (proof.value) {
+      retainRequirements(root, proof.requirements)
+      invocationLedger.include(proof.requirements)
+    }
+    return proof.value
+  }
+  const retainedCallableEscapeIsClosed = (escape: HostCallableEscape): boolean => {
+    if (
+      !escape.library &&
+      ts.isIdentifier(escape.source) &&
+      ts.isPropertyAccessExpression(escape.source.parent) &&
+      escape.source.parent.name === escape.source &&
+      retainedSidecarValueIsClosed(escape.source.parent)
+    )
+      return true
     if (!escape.library || !escape.mutator || escape.kind === 'ReturnsCallable') return false
     const node = escape.source
     if (ts.isIdentifier(node)) {
@@ -6398,7 +7302,7 @@ export const censusGlobalHostMutations = (
   const untaggedHostCallableEscapesAsValue = (): boolean => {
     if (hostCallableEscapeAnswer !== null) return hostCallableEscapeAnswer
     hostCallableEscapeAnswer = true
-    const returnsCallable = new Set<ts.Symbol>()
+    const returnsCallable = new Set<ts.Declaration>()
     for (const node of nodes) {
       if (ts.isStringLiteralLike(node) && !insideTypeContext(node)) {
         const keyed = literalElementAccessCallableOf(node)
@@ -6421,10 +7325,6 @@ export const censusGlobalHostMutations = (
       }
       // A referenced host callable that can HAND BACK a callable is counted
       // once, at the declaration, not once per call site.
-      if (returnsCallable.has(symbol)) continue
-      returnsCallable.add(symbol)
-      const declaration = symbol.declarations?.[0]
-      if (!declaration) continue
       // The DECLARED return type, read off the declaration's own type node --
       // not the instantiated one at the use site. `handlers.splice( ... )`
       // resolves to a symbol whose type is already `Handler[]`, so asking the
@@ -6440,7 +7340,20 @@ export const censusGlobalHostMutations = (
       // row did not even name, and `bind` alone refused every call in a
       // program that binds its handlers.
       if (forwardingLibraryMember(node, symbol)) continue
-      if (symbol.declarations?.some(returnHandsBackCallable)) noteHostCallableEscape(declaration, symbol, 'ReturnsCallable')
+      const callee = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node
+      const invocation = callee.parent
+      const selected =
+        ts.isCallExpression(invocation) || ts.isNewExpression(invocation)
+          ? checker.getResolvedSignature(invocation)?.getDeclaration()
+          : undefined
+      const declarations = symbol.declarations ?? []
+      // The declaration of the overload called is enough. Another overload's
+      // callable return does not escape through this invocation.
+      for (const declaration of selected && declarations.includes(selected) ? [selected] : declarations) {
+        if (returnsCallable.has(declaration)) continue
+        returnsCallable.add(declaration)
+        if (returnHandsBackCallable(declaration)) noteHostCallableEscape(declaration, symbol, 'ReturnsCallable')
+      }
     }
     // A STANDARD-LIBRARY callable escaping as a value is inert for this stamp
     // unless it is one of the built-ins ECMA-262 specifies to write a property
@@ -6451,7 +7364,7 @@ export const censusGlobalHostMutations = (
     // code -- censused where that code is written -- not installing a key.
     const counted = hostCallableEscapes.filter(
       (escape) =>
-        (!escape.library || escape.mutator) && !(ignoresLibraryEscapes && escape.library) && !retainedLibraryEscapeIsClosed(escape)
+        (!escape.library || escape.mutator) && !(ignoresLibraryEscapes && escape.library) && !retainedCallableEscapeIsClosed(escape)
     )
     hostCallableEscapeAnswer = counted.length > 0
     return hostCallableEscapeAnswer
@@ -6465,6 +7378,29 @@ export const censusGlobalHostMutations = (
   const argumentStampRefusals = new Map<string, number>()
   const hostNativeCallees = new Map<string, number>()
   const everyStampOrigins = new Map<DeclarationId, Set<string>>()
+  const opaqueArgumentEffectSites = new Set<ts.CallExpression>()
+  const opaqueArgumentSurfaceSites = new Set<ts.CallExpression>()
+  const narrowedArgumentWildcardSites = new Set<ts.CallExpression>()
+  const watchedPassiveEffects = process.env['GEA_DEBUG_PASSIVE_PROTOTYPE_EFFECTS']?.split(',')
+  const tracePassiveEffect = watchedPassiveEffects
+    ? (call: ts.CallExpression, reason: string, evidence?: HostMutationTaint): void => {
+        const callee = unwrapErasedExpression(call.expression)
+        if (!ts.isPropertyAccessExpression(callee) || !watchedPassiveEffects.includes(callee.name.text)) return
+        debugSite(call, `[PROTOTYPE-ENTRY-EFFECT] ${reason}`)
+        if (!evidence) return
+        const prototype = objectPrototypeId()
+        for (const [source, sites] of [
+          ['surface', evidence.surfaceWildcardSites],
+          ['Object.prototype', prototype === null ? undefined : evidence.objectWildcardSitesOf(prototype)]
+        ] as const) {
+          if (sites === null) debugSite(call, `[PROTOTYPE-ENTRY-EFFECT] remaining ${source} wildcard has no source site`)
+          else if (sites) {
+            debugSite(call, `[PROTOTYPE-ENTRY-EFFECT] remaining ${source} wildcard covers ${sites.size} sites`)
+            if (sites.has(call)) debugSite(call, `[PROTOTYPE-ENTRY-EFFECT] retained ${source} wildcard at the nominated call`)
+          }
+        }
+      }
+    : undefined
   const stampRefusal = (reason: string): false => {
     argumentStampRefusals.set(reason, (argumentStampRefusals.get(reason) ?? 0) + 1)
     return false
@@ -6473,22 +7409,6 @@ export const censusGlobalHostMutations = (
     if (!intrinsicReflectionIsIntact()) return stampRefusal('intrinsic-reflection-broken')
     if (dynamicCodeCalleeExists()) return stampRefusal('eval-or-function-callee')
     if (untaggedHostCallableEscapesAsValue()) return stampRefusal('host-callable-escapes-as-value')
-    // A static CommonJS `require( 'x' )` is not a call of the ambient
-    // `require` declaration at all. The producer lowers it to a
-    // `commonjs-require` operation with NO operands -- the specifier is
-    // resolved at compile time -- which the backend spells as a call of the
-    // target module's own generated initializer. So nothing this call's
-    // argument reaches is handed to any code (and a string literal carries no
-    // object), and the only code it runs is a compiled module body, whose
-    // writes this census reads in that module's own file, exactly as for any
-    // other program body. What it returns is that module's exports record,
-    // which the alias graph handles as the call's result, not here. A require
-    // of a package absent from the build runs no code at all: it throws a
-    // fresh `Error` carrying `code: 'MODULE_NOT_FOUND'` and nothing else. A require
-    // the producer does NOT lower that way -- a possibly reassigned or
-    // unauthenticated loader, a computed specifier, an unresolved one --
-    // falls through and keeps the host-native refusal.
-    if (staticCommonJsRequireOutcomeOf(call) !== null) return true
     // A method read off a receiver that is no host object cannot BE an
     // untagged host native. The escape check above already proved no such
     // native is ever held as a value, so the only way to reach one is to read
@@ -6563,15 +7483,43 @@ export const censusGlobalHostMutations = (
    * a source-order dependence with no meaning. The flush is beside the visit
    * loop that ends it.
    */
-  const narrowedArgumentStamps = new Set<DeclarationId>()
+  const narrowedArgumentStamps = new Map<DeclarationId, Set<ts.CallExpression>>()
   const flushNarrowedArgumentStamps = (): void => {
-    const written = visitWrittenKeys.surfaceKeys
-    for (const declaration of narrowedArgumentStamps) {
+    // A write to a fixed namespace operates on that binding even when the
+    // enclosing body is invoked indirectly. Only a possible binding change
+    // can redirect the write to an object supplied by the caller.
+    for (const [declaration, writes] of fixedNamespaceWrites) {
+      if (!tainted.reboundBindings.has(declaration) && !keySetTouches(tainted.surfaceKeys, { names: [writes.name] })) continue
+      for (const name of writes.keys) argumentWrittenKeys.taintSurface(namedKey(name))
+    }
+    const written = argumentWrittenKeys.surfaceKeys
+    if (tracePassiveEffect) {
+      const description = written.every
+        ? 'flushes a located argument wildcard'
+        : `flushes finite argument keys names=${[...written.names].join(',') || '-'} numeric=${written.numeric}`
+      const traced = new Set<ts.CallExpression>()
+      for (const calls of narrowedArgumentStamps.values()) {
+        for (const call of calls) {
+          if (traced.has(call)) continue
+          traced.add(call)
+          tracePassiveEffect(call, description)
+        }
+      }
+    }
+    for (const [declaration, calls] of narrowedArgumentStamps) {
       if (written.every) {
-        tainted.add(declaration)
+        for (const call of calls) {
+          tainted.taintArgumentWildcard(declaration, call)
+          narrowedArgumentWildcardSites.add(call)
+        }
         continue
       }
-      for (const name of written.names) tainted.taintObject(declaration, namedKey(name))
+      // These effects reach the prototype through the argument of this call.
+      // Narrowing the key set does not lose that earliest observation site.
+      for (const name of written.names) {
+        const key = namedKey(name)
+        for (const call of calls) tainted.taintObject(declaration, key, call)
+      }
       if (written.numeric) tainted.taintObject(declaration, numericKeys)
     }
     // Printed AFTER the stamping, so `objects` is what was actually written
@@ -6646,7 +7594,7 @@ export const censusGlobalHostMutations = (
    * already treat as where identity is decided), not the expression as a
    * whole.
    */
-  const receiverTypeIsAssertionSeeded = (expression: ts.Expression, seen: Set<ts.Node> = new Set<ts.Node>()): boolean => {
+  const receiverTypeIsAssertionSeeded = (expression: ts.Expression, seen: Set<ts.Node> = new Set()): boolean => {
     let current: ts.Expression = expression
     for (;;) {
       if (ts.isAsExpression(current) || ts.isTypeAssertionExpression(current)) {
@@ -6784,12 +7732,13 @@ export const censusGlobalHostMutations = (
   const flushAmbientGlobalFunctionCalls = (): void => {
     const written = visitWrittenKeys.surfaceKeys
     for (const { call, key } of ambientGlobalFunctionCalls)
-      if (written.every || written.names.has(key)) markWildcard(call, 'global method receiver whose key the program writes')
+      if (keySetTouches(written, { names: [key] })) markWildcard(call, 'global method receiver whose key the program writes')
   }
 
   const visit = (node: ts.Node): void => {
-    if (reachable.memberIsPruned(node)) return
+    if (unenteredBlocks.has(node) || reachable.memberIsPruned(node) || absentHostBranch(node)) return
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isDirectAssignmentTarget(node)) {
+      if (abruptHostExcludesEffect(node)) return
       const keys = keyReader.keysOfAccess(node)
       // An authenticated standard own writable data descriptor intercepts
       // this exact store. It changes the namespace's own member, not a key on
@@ -6798,10 +7747,10 @@ export const censusGlobalHostMutations = (
       if (!sourceIntrinsicInstallations.has(node))
         for (const declaration of aliasFacts(node.expression).prototypes)
           for (const key of keys) {
-            noteWritten(key)
-            tainted.taintObject(declaration, key)
+            noteWritten(key, node.expression)
+            writeIntrinsicKeyAt(declaration, key, node, 'assignment receiver')
           }
-      taintIntrinsicMember(node.expression, keys)
+      taintIntrinsicMember(node.expression, keys, node)
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && mayAliasGlobal(node.expression)) {
       if (isDirectAssignmentTarget(node)) taintAccess(node)
@@ -6810,7 +7759,9 @@ export const censusGlobalHostMutations = (
     if (ts.isIdentifier(node) && isDirectAssignmentTarget(node)) {
       const symbol = checker.getSymbolAtLocation(node)
       const declaration = symbol ? identities.symbolValueDeclarationId(symbol, node) : null
-      if (declaration !== null && (hostBindings.has(declaration) || canonicalConstructorIds.has(declaration))) tainted.add(declaration)
+      if (!symbol) tainted.writtenGlobalNames.add(node.text)
+      if (declaration !== null && (hostBindings.has(declaration) || canonicalConstructorIds.has(declaration)))
+        tainted.taintBinding(declaration)
     }
 
     if (ts.isCallExpression(node)) {
@@ -6836,7 +7787,12 @@ export const censusGlobalHostMutations = (
         // replaced (`setPrototypeOf` records every key) -- the only way it
         // could become a Proxy.
         const target = node.arguments[0]
-        if (target && aliasFacts(target).opaque && !isIntrinsicAccessorGetterDescriptorCall(node)) deferredDescriptorTargets.add(target)
+        if (target && !isIntrinsicAccessorGetterDescriptorCall(node)) {
+          // A formal annotation is not a guard against a caller supplying a Proxy.
+          const actual = unwrapErasedExpression(target)
+          const binding = ts.isIdentifier(actual) ? bindingOf(actual) : null
+          if (aliasFacts(target).opaque || (binding && ts.isParameter(binding))) deferredDescriptorTargets.add(target)
+        }
       }
       const mutator = directMutator(node.expression)
       if (mutator) {
@@ -6848,10 +7804,10 @@ export const censusGlobalHostMutations = (
           if (target) {
             for (const declaration of aliasFacts(target).prototypes)
               for (const key of keys) {
-                noteWritten(key)
-                tainted.taintObject(declaration, key)
+                noteWritten(key, target)
+                writeIntrinsicKeyAt(declaration, key, node, 'reflective receiver')
               }
-            taintIntrinsicMember(target, keys, mutator === 'Object.assign' || mutator === 'Object.defineProperties')
+            taintIntrinsicMember(target, keys, node, mutator === 'Object.assign' || mutator === 'Object.defineProperties')
           }
         }
       }
@@ -6957,9 +7913,17 @@ export const censusGlobalHostMutations = (
           // family, not a wider builtin table here.
           const narrowed = unknownCalleeStampIsNarrowed(node)
           for (const declaration of facts?.prototypes ?? []) {
-            if (narrowed) narrowedArgumentStamps.add(declaration)
-            else {
-              tainted.add(declaration)
+            if (narrowed) {
+              tracePassiveEffect?.(node, `narrowed argument stamp on ${declaration}`)
+              if (watchedMutationKey && !narrowedArgumentStamps.has(declaration))
+                debugSite(node, `[INTRINSIC-KEY-WRITE] inferred callee effects on ${declaration}`)
+              let calls = narrowedArgumentStamps.get(declaration)
+              if (!calls) narrowedArgumentStamps.set(declaration, (calls = new Set()))
+              calls.add(node)
+            } else if (trustSeed.passivePrototypeArgumentEffects?.has(node) !== true) {
+              tainted.taintArgumentWildcard(declaration, node)
+              opaqueArgumentEffectSites.add(node)
+              tracePassiveEffect?.(node, `opaque argument stamp on ${declaration}`)
               // WHICH call put `every` on WHICH intrinsic. `GEA_WILDCARD_STACK`
               // names the RULE and `[KEY-BLOCK]` names the blocked object, but
               // between them sits the only question left once the rule is known
@@ -6992,7 +7956,7 @@ export const censusGlobalHostMutations = (
             )
           }
         }
-        if (node.arguments.some((argument) => containsGlobal(argument))) {
+        if (trustSeed.passivePrototypeArgumentEffects?.has(node) !== true && node.arguments.some((argument) => containsGlobal(argument))) {
           // Which of the three reasons this call was not authenticated, since
           // they call for three different fixes: an intrinsic whose binding the
           // program may have replaced, a source call whose shared proof refused,
@@ -7004,7 +7968,8 @@ export const censusGlobalHostMutations = (
                 `refused=${refusedSourceInvocationCalls.has(node)} incomplete=${incompleteSourceInvocationCalls.has(node)} ` +
                 `calleeIdentity=${authenticatedCalleeIdentity(reachableCallOfNode.get(node)?.callable ?? node.expression)}`
             )
-          markWildcard(node, 'global contained in unknown call argument')
+          markWildcard(node, 'global contained in unknown call argument', node)
+          opaqueArgumentSurfaceSites.add(node)
         }
       }
       const callee = unwrapErasedExpression(node.expression)
@@ -7405,19 +8370,449 @@ export const censusGlobalHostMutations = (
     if (reflectiveDefinitionMayInstallGetterOf(checker, flow, key, (target) => freshDefinitionTarget(target) !== 'refused')) return null
     return store.right
   }
+  /** The incoming alias is replaced on the equality arm. Every other
+   * reaching write installs an ordinary object allocated in this function. */
+  const freshAliasCopyBefore = (read: ts.Identifier, declaration: ts.VariableDeclaration): ts.Expression | null => {
+    if (!declaration.initializer || allIntrinsicTrustInvalidated || dynamicCodeCalleeExists()) return null
+    const initial = unwrapErasedExpression(declaration.initializer)
+    if (!ts.isIdentifier(initial)) return null
+    const original = bindingOf(initial)
+    const owner = ts.findAncestor(read.parent, ts.isFunctionLike)
+    if (
+      !original ||
+      !ts.isParameter(original) ||
+      !owner ||
+      original.parent !== owner ||
+      ts.findAncestor(declaration.parent, ts.isFunctionLike) !== owner ||
+      !neverReassigned(original)
+    )
+      return null
+    const observesArgumentCells = (node: ts.Node): boolean =>
+      ts.isWithStatement(node) ||
+      (ts.isIdentifier(node) && node.text === 'arguments') ||
+      ts.forEachChild(node, observesArgumentCells) === true
+    if (observesArgumentCells(owner)) return null
+    for (let child: ts.Node = read; child !== owner; child = child.parent) {
+      const block = child.parent
+      if (!ts.isBlock(block) || !ts.isStatement(child)) continue
+      const previous = block.statements[block.statements.indexOf(child) - 1]
+      if (!previous || !ts.isExpressionStatement(previous)) continue
+      const sequence = unwrapErasedExpression(previous.expression)
+      if (!ts.isBinaryExpression(sequence) || sequence.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken) continue
+      const test = unwrapErasedExpression(sequence.left)
+      const assignment = unwrapErasedExpression(sequence.right)
+      if (
+        !ts.isBinaryExpression(test) ||
+        test.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        !ts.isIdentifier(test.left) ||
+        !ts.isIdentifier(test.right) ||
+        !ts.isBinaryExpression(assignment) ||
+        assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+        !ts.isIdentifier(assignment.left) ||
+        bindingOf(assignment.left) !== declaration ||
+        !ts.isCallExpression(assignment.right)
+      )
+        continue
+      const pair = [bindingOf(test.left), bindingOf(test.right)]
+      if (!pair.includes(declaration) || !pair.includes(original)) continue
+      const call = assignment.right
+      const target = call.arguments[0]
+      if (
+        !target ||
+        !ts.isObjectLiteralExpression(target) ||
+        (!trustedObjectStatic(call.expression, 'assign') && directMutator(call.expression) !== 'Object.assign')
+      )
+        return null
+      if (
+        writesOf(declaration).some(
+          (write) =>
+            write.slot === 'whole' &&
+            (ts.findAncestor(write.site, ts.isFunctionLike) !== owner ||
+              (write.value !== declaration.initializer &&
+                write.value !== call &&
+                (write.value === null || !hasFreshLiteralIdentity(write.value))))
+        )
+      )
+        return null
+      return target
+    }
+    return null
+  }
   // Two solvers over one rule: the reflective-definition question
   // `valueStoredJustBefore` asks about definition targets must not re-enter
   // the solver that is asking it, so the one answering it proves targets
   // without store-then-read reasoning -- strictly fewer origins, still sound.
+  const watchedOrdinaryOrigin = process.env['GEA_DEBUG_ORDINARY_ORIGIN']
   const originRuleOf =
     (storedReads: boolean) =>
     (key: ts.Node): SeededOriginNode<ts.Node> => {
       const refused = { seed: false, admitted: false, dependencies: [] }
-      const through = (dependencies: readonly ts.Node[]) => ({ seed: false, admitted: true, dependencies })
+      const through = (dependencies: readonly ts.Node[]) => {
+        if (storedReads && watchedOrdinaryOrigin && key.getText() === watchedOrdinaryOrigin)
+          debugSite(key, `ordinary origin dependencies: ${dependencies.map((value) => value.getText()).join(', ')}`)
+        return { seed: false, admitted: true, dependencies }
+      }
       if (ts.isParameter(key)) {
         if (key.dotDotDotToken) return refused
-        const values = enumeratedParameterValuesOf(key)
-        return values === null ? refused : through(values)
+        const values = enumeratedParameterValuesOf(key) ?? (storedReads ? directParameterArgumentUpperBoundOf(checker, flow, key) : null)
+        if (values !== null) return through(values)
+        if (
+          storedReads &&
+          !dynamicCodeCalleeExists() &&
+          !tainted.surfaceKeys.every &&
+          ts.isMethodDeclaration(key.parent) &&
+          (ts.isIdentifier(key.parent.name) || ts.isStringLiteralLike(key.parent.name))
+        ) {
+          const methodName = key.parent.name.text
+          const hostCallbackMethods = new Set([
+            'then',
+            'toString',
+            'valueOf',
+            'toJSON',
+            'handleEvent',
+            'next',
+            'return',
+            'throw',
+            'get',
+            'set'
+          ])
+          if (!hostCallbackMethods.has(methodName) && !tainted.surfaceKeys.names.has(methodName)) {
+            const paramIndex = key.parent.parameters.indexOf(key)
+            const methodArgs: ts.Expression[] = []
+            let allDirectMethodCalls = true
+            const scanMethodCalls = (node: ts.Node): void => {
+              if (!allDirectMethodCalls || reachable.memberIsPruned(node)) return
+              if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node) && node.name.text === methodName) {
+                const p = node.parent
+                if (p && ts.isCallExpression(p) && p.expression === node && !p.arguments.some(ts.isSpreadElement)) {
+                  const arg = p.arguments[paramIndex]
+                  if (arg) methodArgs.push(arg)
+                  return
+                }
+                // Ignore `.bind(...)` only if we also see its args; otherwise fail closed.
+                allDirectMethodCalls = false
+                return
+              }
+              ts.forEachChild(node, scanMethodCalls)
+            }
+            for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scanMethodCalls(stmt)
+            if (allDirectMethodCalls) return through(methodArgs)
+          }
+        }
+        if (
+          storedReads &&
+          !dynamicCodeCalleeExists() &&
+          !tainted.surfaceKeys.every &&
+          ts.isFunctionDeclaration(key.parent) &&
+          key.parent.name
+        ) {
+          const innerFn = key.parent
+          const factoryFn = ts.findAncestor(innerFn.parent, ts.isFunctionLike)
+          if (factoryFn && ts.isFunctionDeclaration(factoryFn) && factoryFn.name) {
+            const innerRefsOk = flow.referencesToDeclaration(innerFn).every((ref) => {
+              if (ref === innerFn.name) return true
+              const p = ref.parent
+              if (p && ts.isReturnStatement(p) && unwrapErasedExpression(p.expression!) === ref) return true
+              if (p && ts.isPropertyAccessExpression(p) && p.expression === ref && p.name.text === 'prototype') return true
+              return false
+            })
+            if (innerRefsOk) {
+              const paramIndex = innerFn.parameters.indexOf(key)
+              const ctorArgs: ts.Expression[] = []
+              const worklist: ts.VariableDeclaration[] = []
+              const seenVars = new Set<ts.VariableDeclaration>()
+              let factoryOk = true
+              for (const fRef of flow.referencesToDeclaration(factoryFn)) {
+                if (fRef === factoryFn.name) continue
+                const call = fRef.parent
+                if (!call || !ts.isCallExpression(call) || call.expression !== fRef) {
+                  factoryOk = false
+                  break
+                }
+                const vDecl = call.parent
+                if (!vDecl || !ts.isVariableDeclaration(vDecl) || vDecl.initializer !== call || !neverReassigned(vDecl)) {
+                  factoryOk = false
+                  break
+                }
+                if (!seenVars.has(vDecl)) {
+                  seenVars.add(vDecl)
+                  worklist.push(vDecl)
+                }
+              }
+              while (factoryOk && worklist.length > 0) {
+                const vDecl = worklist.pop()!
+                for (const vRef of flow.referencesToDeclaration(vDecl)) {
+                  if (vRef === vDecl.name) continue
+                  const p = vRef.parent
+                  if (
+                    p &&
+                    (ts.isNewExpression(p) || ts.isCallExpression(p)) &&
+                    p.expression === vRef &&
+                    !(p.arguments && p.arguments.some(ts.isSpreadElement))
+                  ) {
+                    const arg = p.arguments?.[paramIndex]
+                    if (arg) ctorArgs.push(arg)
+                    continue
+                  }
+                  if (p && ts.isVariableDeclaration(p) && p.initializer === vRef) {
+                    if (!seenVars.has(p)) {
+                      seenVars.add(p)
+                      worklist.push(p)
+                    }
+                    continue
+                  }
+                  if (
+                    p &&
+                    ts.isBinaryExpression(p) &&
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    unwrapErasedExpression(p.right) === vRef &&
+                    ts.isIdentifier(unwrapErasedExpression(p.left))
+                  ) {
+                    const alias = bindingOf(unwrapErasedExpression(p.left))
+                    if (alias && ts.isVariableDeclaration(alias)) {
+                      if (!seenVars.has(alias)) {
+                        seenVars.add(alias)
+                        worklist.push(alias)
+                      }
+                      continue
+                    }
+                  }
+                  if (
+                    p &&
+                    ts.isBinaryExpression(p) &&
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    unwrapErasedExpression(p.left) === vRef
+                  )
+                    continue
+                  factoryOk = false
+                  break
+                }
+              }
+              if (factoryOk && seenVars.size > 0) return through(ctorArgs)
+            }
+          }
+          // Direct calls and `.bind(thisArg, arg0, ...)` calls that permanently fix `paramIndex`.
+          {
+            const fn = key.parent
+            const paramIndex = fn.parameters.indexOf(key)
+            const collectedArgs: ts.Expression[] = []
+            const aliasWorklist: ts.VariableDeclaration[] = []
+            const seenAliases = new Set<ts.VariableDeclaration>()
+            let allBoundOrDirect = true
+            let sawAny = false
+            const visitRef = (ref: ts.Node): void => {
+              const p = ref.parent
+              if (p && ts.isCallExpression(p) && p.expression === ref && !p.arguments.some(ts.isSpreadElement)) {
+                sawAny = true
+                const arg = p.arguments[paramIndex]
+                if (arg) collectedArgs.push(arg)
+                return
+              }
+              if (
+                p &&
+                ts.isPropertyAccessExpression(p) &&
+                !ts.isPropertyAccessChain(p) &&
+                p.expression === ref &&
+                p.name.text === 'bind' &&
+                p.parent &&
+                ts.isCallExpression(p.parent) &&
+                p.parent.expression === p &&
+                !p.parent.arguments.some(ts.isSpreadElement) &&
+                1 + paramIndex < p.parent.arguments.length
+              ) {
+                sawAny = true
+                collectedArgs.push(p.parent.arguments[1 + paramIndex]!)
+                return
+              }
+              if (p && ts.isVariableDeclaration(p) && p.initializer === ref) {
+                if (!seenAliases.has(p)) {
+                  seenAliases.add(p)
+                  aliasWorklist.push(p)
+                }
+                return
+              }
+              if (
+                p &&
+                ts.isBinaryExpression(p) &&
+                p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                unwrapErasedExpression(p.right) === ref &&
+                ts.isIdentifier(unwrapErasedExpression(p.left))
+              ) {
+                const alias = bindingOf(unwrapErasedExpression(p.left))
+                if (alias && ts.isVariableDeclaration(alias)) {
+                  if (!seenAliases.has(alias)) {
+                    seenAliases.add(alias)
+                    aliasWorklist.push(alias)
+                  }
+                  return
+                }
+              }
+              if (
+                p &&
+                ts.isBinaryExpression(p) &&
+                p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                unwrapErasedExpression(p.left) === ref
+              )
+                return
+              if (
+                p &&
+                ((ts.isBinaryExpression(p) &&
+                  (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+                    p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                    p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+                    p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) &&
+                  unwrapErasedExpression(p.left) === ref) ||
+                  (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) ||
+                  (ts.isIfStatement(p) && unwrapErasedExpression(p.expression) === ref))
+              )
+                return
+              if (
+                p &&
+                ts.isCallExpression(p) &&
+                p.arguments.includes(ref as ts.Expression) &&
+                !p.arguments.some(ts.isSpreadElement) &&
+                ts.isIdentifier(unwrapErasedExpression(p.expression))
+              ) {
+                const helperFn = bindingOf(unwrapErasedExpression(p.expression))
+                const cbIdx = p.arguments.indexOf(ref as ts.Expression)
+                if (
+                  helperFn &&
+                  ts.isFunctionDeclaration(helperFn) &&
+                  cbIdx >= 0 &&
+                  cbIdx < helperFn.parameters.length &&
+                  !helperFn.parameters[cbIdx]!.dotDotDotToken
+                ) {
+                  const cbParam = helperFn.parameters[cbIdx]!
+                  const forwardedArgs: ts.Expression[] = []
+                  let helperOk = true
+                  let sawInvoke = false
+                  for (const hRef of flow.referencesToDeclaration(cbParam)) {
+                    if (hRef === cbParam.name) continue
+                    const hp = hRef.parent
+                    if (hp && ts.isCallExpression(hp) && hp.expression === hRef && !hp.arguments.some(ts.isSpreadElement)) {
+                      sawInvoke = true
+                      const fwd = hp.arguments[paramIndex]
+                      if (!fwd) continue
+                      const fwdInner = unwrapErasedExpression(fwd)
+                      if (ts.isIdentifier(fwdInner)) {
+                        const fwdDecl = bindingOf(fwdInner)
+                        const fwdIdx =
+                          fwdDecl && ts.isParameter(fwdDecl) && fwdDecl.parent === helperFn ? helperFn.parameters.indexOf(fwdDecl) : -1
+                        if (fwdIdx >= 0 && !helperFn.parameters[fwdIdx]!.dotDotDotToken) {
+                          const outerArg = p.arguments[fwdIdx]
+                          if (outerArg) forwardedArgs.push(outerArg)
+                          continue
+                        }
+                      }
+                      forwardedArgs.push(fwd)
+                      continue
+                    }
+                    // Allow recursive self-forwarding `helperFn(..., cbParam, ...)` preserving `cbIdx` and all other params.
+                    if (
+                      hp &&
+                      ts.isCallExpression(hp) &&
+                      hp.arguments[cbIdx] === hRef &&
+                      ts.isIdentifier(unwrapErasedExpression(hp.expression)) &&
+                      bindingOf(unwrapErasedExpression(hp.expression)) === helperFn
+                    )
+                      continue
+                    helperOk = false
+                    break
+                  }
+                  if (helperOk && sawInvoke) {
+                    sawAny = true
+                    collectedArgs.push(...forwardedArgs)
+                    return
+                  }
+                }
+              }
+              allBoundOrDirect = false
+            }
+            for (const ref of flow.referencesToDeclaration(fn)) {
+              if (!allBoundOrDirect) break
+              if (ref === fn.name) continue
+              visitRef(ref)
+            }
+            while (allBoundOrDirect && aliasWorklist.length > 0) {
+              const alias = aliasWorklist.pop()!
+              for (const ref of flow.referencesToDeclaration(alias)) {
+                if (!allBoundOrDirect) break
+                if (ref === alias.name) continue
+                visitRef(ref)
+              }
+            }
+            if (allBoundOrDirect && sawAny) return through(collectedArgs)
+          }
+        }
+        if (
+          storedReads &&
+          !dynamicCodeCalleeExists() &&
+          !tainted.surfaceKeys.every &&
+          (ts.isFunctionExpression(key.parent) || ts.isArrowFunction(key.parent)) &&
+          key.parent.parameters.indexOf(key) === 0
+        ) {
+          const cb = key.parent
+          const call = cb.parent
+          if (
+            call &&
+            ts.isCallExpression(call) &&
+            call.arguments[0] === cb &&
+            ts.isPropertyAccessExpression(unwrapErasedExpression(call.expression)) &&
+            !ts.isPropertyAccessChain(unwrapErasedExpression(call.expression))
+          ) {
+            const forEachAccess = unwrapErasedExpression(call.expression) as ts.PropertyAccessExpression
+            if (forEachAccess.name.text === 'forEach') {
+              const recv = unwrapErasedExpression(forEachAccess.expression)
+              if (ts.isIdentifier(recv)) {
+                const setDecl = bindingOf(recv)
+                if (setDecl && ts.isVariableDeclaration(setDecl) && setDecl.initializer && neverReassigned(setDecl)) {
+                  const init = unwrapErasedExpression(setDecl.initializer)
+                  if (
+                    ts.isNewExpression(init) &&
+                    ts.isIdentifier(unwrapErasedExpression(init.expression)) &&
+                    (unwrapErasedExpression(init.expression) as ts.Identifier).text === 'Set' &&
+                    (!init.arguments || init.arguments.length === 0)
+                  ) {
+                    const added: ts.Expression[] = []
+                    let setOk = true
+                    for (const ref of flow.referencesToDeclaration(setDecl)) {
+                      if (ref === setDecl.name) continue
+                      const p = ref.parent
+                      if (
+                        p &&
+                        ts.isPropertyAccessExpression(p) &&
+                        !ts.isPropertyAccessChain(p) &&
+                        p.expression === ref &&
+                        p.parent &&
+                        ts.isCallExpression(p.parent) &&
+                        p.parent.expression === p
+                      ) {
+                        const m = p.name.text
+                        if (m === 'add' && p.parent.arguments.length >= 1) {
+                          added.push(p.parent.arguments[0]!)
+                          continue
+                        }
+                        if (m === 'has' || m === 'forEach' || m === 'delete' || m === 'clear') continue
+                      }
+                      if (p && ts.isPropertyAccessExpression(p) && p.expression === ref && p.name.text === 'size') continue
+                      setOk = false
+                      break
+                    }
+                    if (setOk) {
+                      retainRequirements(call, [{ intrinsic: 'Set', prototypeKeys: { names: ['add', 'forEach'] }, location: call }])
+                      return through(added)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (storedReads && watchedOrdinaryOrigin && key.name.getText() === watchedOrdinaryOrigin)
+          debugSite(key, 'ordinary origin refused: callers could not be enumerated')
+        return refused
       }
       if (ts.isVariableDeclaration(key)) {
         const values: ts.Expression[] = []
@@ -7436,7 +8831,14 @@ export const censusGlobalHostMutations = (
       }
       if (!ts.isExpression(key)) return refused
       const current = unwrapErasedExpression(key)
-      if (ts.isObjectLiteralExpression(current) || ts.isArrayLiteralExpression(current))
+      if (
+        ts.isObjectLiteralExpression(current) ||
+        ts.isArrayLiteralExpression(current) ||
+        ts.isFunctionExpression(current) ||
+        ts.isArrowFunction(current) ||
+        ts.isClassExpression(current) ||
+        ts.isRegularExpressionLiteral(current)
+      )
         return { seed: true, admitted: true, dependencies: [] }
       if (
         isVacuousOrigin(flow, current) ||
@@ -7446,9 +8848,32 @@ export const censusGlobalHostMutations = (
         ts.isBigIntLiteral(current) ||
         ts.isTypeOfExpression(current) ||
         current.kind === ts.SyntaxKind.TrueKeyword ||
-        current.kind === ts.SyntaxKind.FalseKeyword
+        current.kind === ts.SyntaxKind.FalseKeyword ||
+        ts.isPrefixUnaryExpression(current) ||
+        ts.isTypeOfExpression(current) ||
+        ts.isVoidExpression(current)
       )
         return through([])
+      if (storedReads) {
+        const primitiveFlags =
+          ts.TypeFlags.StringLike |
+          ts.TypeFlags.NumberLike |
+          ts.TypeFlags.BooleanLike |
+          ts.TypeFlags.BigIntLike |
+          ts.TypeFlags.ESSymbolLike |
+          ts.TypeFlags.Null |
+          ts.TypeFlags.Undefined |
+          ts.TypeFlags.Void |
+          ts.TypeFlags.Never
+        const isPurePrimitive = (t: ts.Type): boolean =>
+          t.isUnion() ? t.types.length > 0 && t.types.every(isPurePrimitive) : (t.flags & primitiveFlags) !== 0
+        // A formal's annotation cannot certify an unknown actual argument.
+        // Let the parameter origin walk inspect every caller below.
+        if (isPurePrimitive(publishedTypeAt(current))) {
+          const binding = ts.isIdentifier(current) ? bindingOf(current) : null
+          if (!binding || !ts.isParameter(binding)) return through([])
+        }
+      }
       if (ts.isConditionalExpression(current)) return through([current.whenTrue, current.whenFalse])
       if (ts.isBinaryExpression(current)) {
         const operator = current.operatorToken.kind
@@ -7459,15 +8884,640 @@ export const censusGlobalHostMutations = (
         )
           return through([current.left, current.right])
         if (operator === ts.SyntaxKind.CommaToken || operator === ts.SyntaxKind.EqualsToken) return through([current.right])
+        // Coercion can execute code, but no normally completed operation in
+        // this set forwards its operand's object identity to the result.
+        if (primitiveBinaryResults.has(operator)) return through([])
         return refused
+      }
+      const allOwnReturnExpressionsOf = (fn: ts.FunctionLikeDeclaration): readonly ts.Expression[] | null => {
+        if (fn.asteriskToken || fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) || !fn.body) return null
+        if (!ts.isBlock(fn.body)) return [fn.body]
+        const results: ts.Expression[] = []
+        const scan = (node: ts.Node): void => {
+          if (ts.isFunctionLike(node) && node !== fn) return
+          if (ts.isReturnStatement(node)) {
+            if (node.expression) results.push(node.expression)
+            return
+          }
+          ts.forEachChild(node, scan)
+        }
+        scan(fn.body)
+        return results
+      }
+      const commaAssignedBefore = (ident: ts.Identifier, decl: ts.Node): ts.Expression | null => {
+        const owner = ts.findAncestor(ident, ts.isFunctionLike)
+        const idStart = ident.getStart()
+        const idEnd = ident.getEnd()
+        const containsId = (n: ts.Node): boolean => n.getStart() <= idStart && n.getEnd() >= idEnd
+        const extractAssignRhs = (expr: ts.Expression): ts.Expression | null => {
+          const inner = unwrapErasedExpression(expr)
+          if (ts.isBinaryExpression(inner)) {
+            if (inner.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+              return extractAssignRhs(inner.right) ?? extractAssignRhs(inner.left)
+            }
+            if (inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+              const lhs = unwrapErasedExpression(inner.left)
+              if (ts.isIdentifier(lhs) && bindingOf(lhs) === decl) return inner.right
+              return extractAssignRhs(inner.right)
+            }
+          }
+          return null
+        }
+        for (let cursor: ts.Node | undefined = ident.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+          if (ts.isBinaryExpression(cursor) && cursor.operatorToken.kind === ts.SyntaxKind.CommaToken && containsId(cursor.right)) {
+            const rhs = extractAssignRhs(cursor.left)
+            if (rhs !== null && !bindingReassignedBeforeInBranch(cursor.right, decl, ident)) return rhs
+          }
+        }
+        return null
       }
       if (ts.isCallExpression(current)) {
         if (trustedObjectStatic(current.expression, 'create') || trustedJsonParseWithoutReviver(current))
           return { seed: true, admitted: true, dependencies: [] }
+        const callee = unwrapErasedExpression(current.expression)
+        if (storedReads && !dynamicCodeCalleeExists() && !tainted.surfaceKeys.every) {
+          if (
+            ts.isIdentifier(callee) &&
+            (callee.text === 'Error' ||
+              callee.text === 'TypeError' ||
+              callee.text === 'RangeError' ||
+              callee.text === 'SyntaxError' ||
+              callee.text === 'ReferenceError' ||
+              callee.text === 'URIError' ||
+              callee.text === 'EvalError' ||
+              callee.text === 'Array') &&
+            !trustSeed.names.has(callee.text)
+          ) {
+            const sym = checker.getSymbolAtLocation(callee)
+            if (sym?.declarations?.every((d) => d.getSourceFile().isDeclarationFile)) {
+              return { seed: true, admitted: true, dependencies: [] }
+            }
+          }
+          // A detached read can have no callable source in a closed
+          // module inventory. Do not treat ambient members or members
+          // recovered by the binding census as absent.
+          if (ts.isIdentifier(callee) && statedModuleSetOf(flow)) {
+            const local = bindingOf(callee)
+            if (local && ts.isVariableDeclaration(local) && local.initializer && neverReassigned(local)) {
+              const read = unwrapErasedExpression(local.initializer)
+              if (
+                ts.isPropertyAccessExpression(read) &&
+                !ts.isPropertyAccessChain(read) &&
+                !memberSymbolOf(read) &&
+                !checker.getPropertyOfType(checker.getNonNullableType(publishedTypeAt(read.expression)), read.name.text) &&
+                isGloballyAbsentProperty(read.name.text)
+              ) {
+                retainRequirements(current, [
+                  {
+                    intrinsic: 'Object',
+                    prototypeKeys: { names: [read.name.text] },
+                    prototypeAbsentNames: [read.name.text],
+                    location: current
+                  }
+                ])
+                return through([])
+              }
+            }
+          }
+          // A method missing from local declarations can still be supplied
+          // by an external receiver. Only an authenticated absent callee
+          // proves that this call cannot return a value.
+          if (ts.isPropertyAccessExpression(callee) && !trustSeed.rejectedCallableProofs.has(current)) {
+            const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).absentNativeCallee(callee))
+            if (proof.value) {
+              retainRequirements(current, proof.requirements)
+              return through([])
+            }
+          }
+          if (ts.isPropertyAccessExpression(callee) && !ts.isPropertyAccessChain(callee) && callee.name.text === 'call') {
+            const fnExpr = unwrapErasedExpression(callee.expression)
+            let fieldRead: ts.PropertyAccessExpression | null = null
+            if (ts.isPropertyAccessExpression(fnExpr) && !ts.isPropertyAccessChain(fnExpr)) {
+              fieldRead = fnExpr
+            } else if (ts.isIdentifier(fnExpr)) {
+              const d = bindingOf(fnExpr)
+              if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d))) {
+                const reach =
+                  commaAssignedBefore(fnExpr, d) ??
+                  sequencedBindingValueOf(flow, fnExpr, d) ??
+                  dominatingBindingValueOf(flow, fnExpr, d) ??
+                  (ts.isVariableDeclaration(d) &&
+                  d.initializer &&
+                  !bindingReassignedBeforeInBranch(ts.findAncestor(fnExpr, ts.isFunctionLike) ?? fnExpr.getSourceFile(), d, fnExpr)
+                    ? d.initializer
+                    : null)
+                if (reach) {
+                  const rInner = unwrapErasedExpression(reach)
+                  if (ts.isPropertyAccessExpression(rInner) && !ts.isPropertyAccessChain(rInner)) fieldRead = rInner
+                }
+              }
+            }
+            if (fieldRead) {
+              const fieldKey = fieldRead.name.text
+              const fieldWrites = programWideNonAmbientFieldValuesOf(fieldKey, fieldRead)
+              if (fieldWrites !== null) {
+                const session = sourceValueSessionOf(checker, flow)
+                const callReturnExprs: ts.Expression[] = []
+                let allCallablesResolved = true
+                const callReadTag = switchTagRestrictionOf(fieldRead.expression, fieldRead)
+                for (const w of fieldWrites) {
+                  if (
+                    callReadTag !== null &&
+                    w.parent &&
+                    ts.isPropertyAssignment(w.parent) &&
+                    w.parent.initializer === w &&
+                    ts.isObjectLiteralExpression(w.parent.parent)
+                  ) {
+                    const objLit = w.parent.parent
+                    const hasTagProp = objLit.properties.some(
+                      (p) =>
+                        (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+                        (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
+                        p.name.text === callReadTag.tagKey
+                    )
+                    if (!hasTagProp) continue
+                  }
+                  const wOwner = ts.findAncestor(w, ts.isFunctionLike)
+                  if (wOwner && ts.isFunctionExpression(wOwner)) {
+                    const unentered = invocationLedger.capture(() => (session.privateCallablePublicationIsUnentered(wOwner) ? true : null))
+                    if (unentered.value === true) {
+                      retainRequirements(w, unentered.requirements)
+                      continue
+                    }
+                    const deadReqs = methodPropertyIsUnenteredShared(wOwner)
+                    if (deadReqs !== null) {
+                      if (deadReqs.length > 0)
+                        retainRequirements(w, [
+                          {
+                            intrinsic: 'Object',
+                            prototypeKeys: { names: [...new Set(deadReqs)] },
+                            prototypeAbsentNames: [...new Set(deadReqs)],
+                            location: w
+                          }
+                        ])
+                      continue
+                    }
+                  }
+                  let wExpr = unwrapErasedExpression(w)
+                  if (ts.isIdentifier(wExpr)) {
+                    const wd = bindingOf(wExpr)
+                    if (wd && (ts.isVariableDeclaration(wd) || ts.isParameter(wd))) {
+                      const wReach =
+                        commaAssignedBefore(wExpr, wd) ??
+                        sequencedBindingValueOf(flow, wExpr, wd) ??
+                        dominatingBindingValueOf(flow, wExpr, wd) ??
+                        (ts.isVariableDeclaration(wd) && wd.initializer && neverReassigned(wd) ? wd.initializer : null)
+                      if (wReach) wExpr = unwrapErasedExpression(wReach)
+                    }
+                  }
+                  if (
+                    ts.isObjectLiteralExpression(wExpr) ||
+                    ts.isArrayLiteralExpression(wExpr) ||
+                    ts.isNumericLiteral(wExpr) ||
+                    ts.isStringLiteralLike(wExpr) ||
+                    wExpr.kind === ts.SyntaxKind.NullKeyword ||
+                    wExpr.kind === ts.SyntaxKind.UndefinedKeyword ||
+                    wExpr.kind === ts.SyntaxKind.TrueKeyword ||
+                    wExpr.kind === ts.SyntaxKind.FalseKeyword ||
+                    (ts.isPropertyAccessExpression(wExpr) && !ts.isPropertyAccessChain(wExpr) && wExpr.name.text === fieldKey)
+                  )
+                    continue
+                  if (ts.isFunctionExpression(wExpr) || ts.isArrowFunction(wExpr) || ts.isFunctionDeclaration(wExpr)) {
+                    const rets = allOwnReturnExpressionsOf(wExpr)
+                    if (rets === null) {
+                      allCallablesResolved = false
+                      break
+                    }
+                    callReturnExprs.push(...rets)
+                    continue
+                  }
+                  if (process.env['GEA_DEBUG_ORDINARY_ORIGIN']) {
+                    process.stderr.write(`[CALL-FIELD] ${current.getText()} field=${fieldKey} rejected w=${wExpr.getText().slice(0, 80)}\n`)
+                  }
+                  allCallablesResolved = false
+                  break
+                }
+                if (allCallablesResolved) {
+                  retainRequirements(current, [
+                    { intrinsic: 'Function', prototypeKeys: { names: ['call'] }, location: current },
+                    { intrinsic: 'Object', prototypeKeys: { names: [fieldKey] }, prototypeAbsentNames: [fieldKey], location: current }
+                  ])
+                  return through(callReturnExprs)
+                }
+              }
+            }
+          }
+          if (ts.isPropertyAccessExpression(callee) && !ts.isPropertyAccessChain(callee) && callee.name.text === 'get') {
+            const resolveMapProp = (expr: ts.Expression): string | null => {
+              const inner = unwrapErasedExpression(expr)
+              if (ts.isPropertyAccessExpression(inner) && !ts.isPropertyAccessChain(inner)) return inner.name.text
+              if (ts.isIdentifier(inner)) {
+                const d = bindingOf(inner)
+                if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d))) {
+                  const reach =
+                    commaAssignedBefore(inner, d) ??
+                    sequencedBindingValueOf(flow, inner, d) ??
+                    dominatingBindingValueOf(flow, inner, d) ??
+                    (ts.isVariableDeclaration(d) &&
+                    d.initializer &&
+                    !bindingReassignedBeforeInBranch(ts.findAncestor(inner, ts.isFunctionLike) ?? inner.getSourceFile(), d, inner)
+                      ? d.initializer
+                      : null)
+                  if (reach) {
+                    const rInner = unwrapErasedExpression(reach)
+                    if (ts.isPropertyAccessExpression(rInner) && !ts.isPropertyAccessChain(rInner)) return rInner.name.text
+                  }
+                }
+              }
+              return null
+            }
+            const mapProp = resolveMapProp(callee.expression)
+            if (mapProp && !tainted.surfaceKeys.names.has(mapProp) && !isDeclaredInDeclarationFiles(mapProp)) {
+              ensureProgramFieldWriteValues()
+              const mapWrites = programFieldWriteValues.get(mapProp) ?? []
+              const allNewMap =
+                mapWrites.length > 0 &&
+                mapWrites.every((e) => {
+                  const v = unwrapErasedExpression(e.value)
+                  return (
+                    ts.isNewExpression(v) &&
+                    ts.isIdentifier(unwrapErasedExpression(v.expression)) &&
+                    (unwrapErasedExpression(v.expression) as ts.Identifier).text === 'Map'
+                  )
+                })
+              if (allNewMap) {
+                const mapValues: ts.Expression[] = []
+                let mapFieldOk = true
+                const inspectMapAlias = (aliasDecl: ts.Node): void => {
+                  for (const ref of flow.referencesToDeclaration(aliasDecl)) {
+                    if (ts.isVariableDeclaration(aliasDecl) && ref === aliasDecl.name) continue
+                    const p = ref.parent
+                    if (
+                      ts.isPropertyAccessExpression(p) &&
+                      p.expression === ref &&
+                      ts.isCallExpression(p.parent) &&
+                      p.parent.expression === p
+                    ) {
+                      const m = p.name.text
+                      if (m === 'set' && p.parent.arguments.length >= 2) {
+                        mapValues.push(p.parent.arguments[1]!)
+                        continue
+                      }
+                      if (m === 'get' || m === 'has' || m === 'delete' || m === 'clear') continue
+                    }
+                    if (
+                      ts.isBinaryExpression(p) &&
+                      p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                      unwrapErasedExpression(p.left) === ref
+                    )
+                      continue
+                    // Ignore uses after `aliasDecl` was reassigned in a different branch/statement (e.g. reused `var currentProps`).
+                    if (ts.isPropertyAccessExpression(p) && p.expression === ref) continue
+                    if (
+                      ts.isBinaryExpression(p) &&
+                      (p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                        p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                        p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+                        p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+                        p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+                        p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+                    )
+                      continue
+                  }
+                }
+                const scanMapReads = (node: ts.Node): void => {
+                  if (!mapFieldOk || reachable.memberIsPruned(node)) return
+                  if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node) && node.name.text === mapProp) {
+                    const p = node.parent
+                    if (p && ts.isVariableDeclaration(p) && p.initializer === node) {
+                      inspectMapAlias(p)
+                    } else if (
+                      p &&
+                      ts.isBinaryExpression(p) &&
+                      p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                      unwrapErasedExpression(p.right) === node &&
+                      ts.isIdentifier(unwrapErasedExpression(p.left))
+                    ) {
+                      const d = bindingOf(unwrapErasedExpression(p.left))
+                      if (d) inspectMapAlias(d)
+                      else mapFieldOk = false
+                    } else if (
+                      p &&
+                      ts.isPropertyAccessExpression(p) &&
+                      p.expression === node &&
+                      ts.isCallExpression(p.parent) &&
+                      p.parent.expression === p
+                    ) {
+                      if (p.name.text === 'set' && p.parent.arguments.length >= 2) mapValues.push(p.parent.arguments[1]!)
+                      else if (p.name.text !== 'get' && p.name.text !== 'has' && p.name.text !== 'delete') mapFieldOk = false
+                    } else {
+                      mapFieldOk = false
+                    }
+                    return
+                  }
+                  ts.forEachChild(node, scanMapReads)
+                }
+                for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scanMapReads(stmt)
+                if (mapFieldOk && mapValues.length > 0) {
+                  retainRequirements(current, [
+                    { intrinsic: 'Map', prototypeKeys: { names: ['get', 'set'] }, location: current },
+                    { intrinsic: 'Object', prototypeKeys: { names: [mapProp] }, prototypeAbsentNames: [mapProp], location: current }
+                  ])
+                  return through(mapValues)
+                }
+              }
+            }
+            // Local or factory-returned `new Map()` whose `.set(k, v)` writes are all visible.
+            const factoryMapValues = ((): readonly ts.Expression[] | null => {
+              const collected: ts.Expression[] = []
+              const visitedDecls = new Set<ts.Node>()
+              const inspectLocalMapVar = (decl: ts.VariableDeclaration, allowReturn: boolean): boolean => {
+                if (!decl.initializer || !neverReassigned(decl)) return false
+                const init = unwrapErasedExpression(decl.initializer)
+                if (
+                  !ts.isNewExpression(init) ||
+                  !ts.isIdentifier(unwrapErasedExpression(init.expression)) ||
+                  (unwrapErasedExpression(init.expression) as ts.Identifier).text !== 'Map' ||
+                  (init.arguments && init.arguments.length > 0)
+                )
+                  return false
+                for (const ref of flow.referencesToDeclaration(decl)) {
+                  if (ref === decl.name) continue
+                  const p = ref.parent
+                  if (
+                    ts.isPropertyAccessExpression(p) &&
+                    p.expression === ref &&
+                    ts.isCallExpression(p.parent) &&
+                    p.parent.expression === p
+                  ) {
+                    const m = p.name.text
+                    if (m === 'set' && p.parent.arguments.length >= 2) {
+                      collected.push(p.parent.arguments[1]!)
+                      continue
+                    }
+                    if (m === 'get' || m === 'has' || m === 'delete' || m === 'clear' || m === 'forEach') continue
+                  }
+                  if (allowReturn && ts.isReturnStatement(p) && unwrapErasedExpression(p.expression!) === ref) continue
+                  return false
+                }
+                return true
+              }
+              const traceMapExpr = (expr: ts.Expression, depth: number): boolean => {
+                if (depth > 4) return false
+                const inner = unwrapErasedExpression(expr)
+                if (ts.isCallExpression(inner) && ts.isIdentifier(unwrapErasedExpression(inner.expression))) {
+                  const factory = bindingOf(unwrapErasedExpression(inner.expression))
+                  if (!factory || !ts.isFunctionDeclaration(factory)) return false
+                  const rets = allOwnReturnExpressionsOf(factory)
+                  if (!rets || rets.length === 0) return false
+                  for (const ret of rets) {
+                    const rInner = unwrapErasedExpression(ret)
+                    if (!ts.isIdentifier(rInner)) return false
+                    const rDecl = bindingOf(rInner)
+                    if (!rDecl || !ts.isVariableDeclaration(rDecl) || !inspectLocalMapVar(rDecl, true)) return false
+                  }
+                  return true
+                }
+                if (ts.isIdentifier(inner)) {
+                  const decl = bindingOf(inner)
+                  if (!decl) return false
+                  if (visitedDecls.has(decl)) return true
+                  visitedDecls.add(decl)
+                  if (ts.isVariableDeclaration(decl) && inspectLocalMapVar(decl, false)) return true
+                  if (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) {
+                    const reach =
+                      commaAssignedBefore(inner, decl) ??
+                      sequencedBindingValueOf(flow, inner, decl) ??
+                      dominatingBindingValueOf(flow, inner, decl) ??
+                      (ts.isVariableDeclaration(decl) && decl.initializer && neverReassigned(decl) ? decl.initializer : null)
+                    if (reach) {
+                      // Ensure no `.set(...)` on `decl` after `reach` adds unseen values.
+                      for (const ref of flow.referencesToDeclaration(decl)) {
+                        if (ts.isVariableDeclaration(decl) && ref === decl.name) continue
+                        const p = ref.parent
+                        if (
+                          ts.isPropertyAccessExpression(p) &&
+                          p.expression === ref &&
+                          p.name.text === 'set' &&
+                          ts.isCallExpression(p.parent) &&
+                          p.parent.expression === p
+                        ) {
+                          if (p.parent.arguments.length >= 2) collected.push(p.parent.arguments[1]!)
+                          else return false
+                        }
+                      }
+                      return traceMapExpr(reach, depth + 1)
+                    }
+                    if (ts.isParameter(decl) && !decl.dotDotDotToken && ts.isFunctionDeclaration(decl.parent) && decl.parent.name) {
+                      const fn = decl.parent
+                      const paramIdx = fn.parameters.indexOf(decl)
+                      for (const ref of flow.referencesToDeclaration(decl)) {
+                        const p = ref.parent
+                        if (
+                          ts.isPropertyAccessExpression(p) &&
+                          p.expression === ref &&
+                          p.name.text === 'set' &&
+                          ts.isCallExpression(p.parent) &&
+                          p.parent.expression === p
+                        ) {
+                          if (p.parent.arguments.length >= 2) collected.push(p.parent.arguments[1]!)
+                          else return false
+                        }
+                      }
+                      const refs = flow.referencesToDeclaration(fn)
+                      let sawNonSelf = false
+                      for (const ref of refs) {
+                        if (ref === fn.name) continue
+                        const p = ref.parent
+                        if (!p || !ts.isCallExpression(p) || p.expression !== ref || p.arguments.some(ts.isSpreadElement)) return false
+                        const arg = p.arguments[paramIdx]
+                        if (!arg) return false
+                        const argInner = unwrapErasedExpression(arg)
+                        if (ts.isIdentifier(argInner) && bindingOf(argInner) === decl) continue
+                        sawNonSelf = true
+                        if (!traceMapExpr(arg, depth + 1)) return false
+                      }
+                      return sawNonSelf
+                    }
+                  }
+                }
+                return false
+              }
+              return traceMapExpr(callee.expression, 0) && collected.length > 0 ? collected : null
+            })()
+            if (factoryMapValues !== null) {
+              retainRequirements(current, [{ intrinsic: 'Map', prototypeKeys: { names: ['get', 'set'] }, location: current }])
+              return through(factoryMapValues)
+            }
+          }
+        }
+        const symbol = ts.isIdentifier(callee)
+          ? actualSymbol(checker.getSymbolAtLocation(callee))
+          : ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+            ? (memberSymbolOf(callee) ?? freshNativeMemberOf(callee))
+            : null
+        if (
+          symbolReturnsFreshOrdinaryObject(symbol ?? undefined) &&
+          callablePublishesRepresentation(callee, false, 'native', new Set(), checker.getResolvedSignature(current)?.declaration)
+        )
+          return { seed: true, admitted: true, dependencies: [] }
+        // A normal call through an erased receiver can use the closed
+        // method inventory only for provider-owned declarations. A spelling
+        // in an ambient interface alone supplies no host contract.
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          !ts.isPropertyAccessChain(callee) &&
+          !trustSeed.rejectedCallableProofs.has(current) &&
+          !dynamicCodeCalleeExists() &&
+          exclusiveFreshNativeMember(callee.name.text, storedReads)
+        ) {
+          retainRequirements(current, [
+            {
+              intrinsic: 'Object',
+              prototypeKeys: { names: [callee.name.text] },
+              prototypeAbsentNames: [callee.name.text],
+              location: current
+            }
+          ])
+          return { seed: true, admitted: true, dependencies: [] }
+        }
+        if (!trustSeed.rejectedCallableProofs.has(current)) {
+          const proof = invocationLedger.capture(() => {
+            const session = sourceValueSessionOf(checker, flow)
+            // Ordinary native lookups provide receiver origin for writes.
+            // The definition walk still requires a fresh target.
+            return session.nativeFactoryAllocationOf(current) || (storedReads && session.nativeOrdinaryLookupOf(current))
+          })
+          if (proof.value) {
+            retainRequirements(current, proof.requirements)
+            return { seed: true, admitted: true, dependencies: [] }
+          }
+        }
         const target = current.arguments[0]
         if (trustedObjectStatic(current.expression, 'assign') && target && !ts.isSpreadElement(target)) return through([target])
         const fact = sourceFrameOwnedCalls.has(current) ? sourceInvocationFacts.get(current) : undefined
-        if (!fact || fact.frames.length === 0) return refused
+        if (traceOrdinaryOrigin && !fact && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+          const receiver = unwrapErasedExpression(callee.expression)
+          const declaration = ts.isIdentifier(receiver) ? bindingOf(receiver) : null
+          const inputs = declaration ? writesOf(declaration).filter((write) => write.slot === 'whole' && write.value !== null) : []
+          debugSite(
+            callee,
+            `ordinary origin call receiver: ${checker.typeToString(checker.getTypeAtLocation(callee.expression))}; ` +
+              `census input type ${checker.typeToString(publishedTypeAt(callee.expression))}; ` +
+              `member ${symbol?.getName() ?? 'unresolved'}; native result contract ${symbolReturnsFreshOrdinaryObject(symbol ?? undefined)}; ` +
+              `inputs ${inputs.map((write) => write.value!.getText().replace(/\s+/g, ' ').slice(0, 140)).join(', ')}`
+          )
+          if (process.env['GEA_DEBUG_ORDINARY_INPUT_FRAMES']) {
+            for (const input of inputs) {
+              const value = unwrapErasedExpression(input.value!)
+              if (!ts.isCallExpression(value)) continue
+              const frameFact = sourceInvocationFacts.get(value)
+              const frames = frameFact?.frames ?? []
+              debugSite(value, `ordinary origin input has ${frames.length} source frame(s)`)
+              for (const argument of value.arguments) {
+                debugSite(argument, `ordinary origin census argument type ${checker.typeToString(publishedTypeAt(argument))}`)
+                if (process.env['GEA_DEBUG_ORDINARY_INPUT_FRAMES'] === 'values') {
+                  const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).valuesOf(argument))
+                  debugSite(argument, `ordinary origin argument candidates: ${proof.value?.length ?? 'open'}`)
+                }
+              }
+              for (const frame of frames) {
+                if (frame.completions.kind !== 'values') continue
+                for (const result of frame.completions.values) {
+                  debugSite(result, `ordinary origin census completion type ${checker.typeToString(publishedTypeAt(result))}`)
+                }
+              }
+            }
+          }
+        }
+        if (!fact || fact.frames.length === 0 || fact.frames.some((frame) => frame.completions.kind !== 'values')) {
+          if (!storedReads || trustSeed.rejectedCallableProofs.has(current)) return refused
+          // The effect census's invocation inventory and the value solver
+          // ask different questions. A complete normal-result inventory
+          // can prove origins when a census-owned frame has no complete
+          // result inventory of its own.
+          const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).valuesOf(current))
+          if (proof.value?.every((result) => ts.isExpression(result) && unwrapErasedExpression(result) !== current)) {
+            retainRequirements(current, proof.requirements)
+            return through(proof.value)
+          }
+          if (lexicalProgramBodyCalls.has(current) && ts.isIdentifier(callee)) {
+            const body = sourceCallableObjectOf(checker, flow, callee)
+            const values = body && (callableCompletionValuesOf(flow, body) ?? allOwnReturnExpressionsOf(body))
+            // Every lexical return is a possible origin. The effect audit
+            // already visits the authenticated body separately from this result.
+            if (values) return through(values)
+          }
+          if (!dynamicCodeCalleeExists() && ts.isIdentifier(callee)) {
+            const calleeDecl = bindingOf(callee)
+            if (calleeDecl && ts.isFunctionDeclaration(calleeDecl)) {
+              const directReturns = allOwnReturnExpressionsOf(calleeDecl)
+              if (directReturns !== null) return through(directReturns)
+            }
+            if (calleeDecl && ts.isVariableDeclaration(calleeDecl)) {
+              const wholeWrites = writesOf(calleeDecl).filter((w) => w.slot === 'whole')
+              if (wholeWrites.length > 0) {
+                const fnReturns: ts.Expression[] = []
+                let allKnownFns = true
+                let sawFn = false
+                for (const w of wholeWrites) {
+                  if (w.value === null) {
+                    allKnownFns = false
+                    break
+                  }
+                  const v = unwrapErasedExpression(w.value)
+                  if (v === current) continue
+                  if (v.kind === ts.SyntaxKind.NullKeyword || v.kind === ts.SyntaxKind.UndefinedKeyword || ts.isVoidExpression(v)) continue
+                  const fnNode = ts.isFunctionExpression(v) || ts.isArrowFunction(v) ? v : ts.isIdentifier(v) ? bindingOf(v) : null
+                  if (!fnNode || (!ts.isFunctionDeclaration(fnNode) && !ts.isFunctionExpression(fnNode) && !ts.isArrowFunction(fnNode))) {
+                    allKnownFns = false
+                    break
+                  }
+                  const rets = allOwnReturnExpressionsOf(fnNode)
+                  if (rets === null) {
+                    allKnownFns = false
+                    break
+                  }
+                  sawFn = true
+                  fnReturns.push(...rets)
+                }
+                if (allKnownFns && sawFn) return through(fnReturns)
+              }
+            }
+            if (calleeDecl && ts.isVariableDeclaration(calleeDecl) && calleeDecl.initializer && neverReassigned(calleeDecl)) {
+              const init = unwrapErasedExpression(calleeDecl.initializer)
+              if (ts.isCallExpression(init) && ts.isIdentifier(unwrapErasedExpression(init.expression))) {
+                const factoryDecl = bindingOf(unwrapErasedExpression(init.expression))
+                if (factoryDecl && ts.isFunctionDeclaration(factoryDecl)) {
+                  const factoryReturns = allOwnReturnExpressionsOf(factoryDecl)
+                  if (factoryReturns && factoryReturns.length > 0) {
+                    const returnedValues: ts.Expression[] = []
+                    let allResolved = true
+                    for (const ret of factoryReturns) {
+                      const innerRet = unwrapErasedExpression(ret)
+                      const fnNode = ts.isFunctionLike(innerRet) ? innerRet : ts.isIdentifier(innerRet) ? bindingOf(innerRet) : null
+                      if (
+                        !fnNode ||
+                        (!ts.isFunctionDeclaration(fnNode) && !ts.isFunctionExpression(fnNode) && !ts.isArrowFunction(fnNode))
+                      ) {
+                        allResolved = false
+                        break
+                      }
+                      const innerCompletions = allOwnReturnExpressionsOf(fnNode)
+                      if (innerCompletions === null) {
+                        allResolved = false
+                        break
+                      }
+                      returnedValues.push(...innerCompletions)
+                    }
+                    if (allResolved) return through(returnedValues)
+                  }
+                }
+              }
+            }
+          }
+          return refused
+        }
         const values: ts.Expression[] = []
         for (const frame of fact.frames) {
           if (frame.completions.kind !== 'values') return refused
@@ -7475,11 +9525,479 @@ export const censusGlobalHostMutations = (
         }
         return through(values)
       }
-      if (ts.isNewExpression(current) && sourceClassConstructionIsFresh(current)) return { seed: true, admitted: true, dependencies: [] }
+      if (ts.isNewExpression(current)) {
+        if (!trustSeed.rejectedCallableProofs.has(current)) {
+          const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).nativeFactoryAllocationOf(current))
+          if (proof.value) {
+            retainRequirements(current, proof.requirements)
+            return { seed: true, admitted: true, dependencies: [] }
+          }
+        }
+        const replacements = constructionResultOriginsOf(current)
+        if (replacements !== null) {
+          // An explicit return of the constructor's own receiver preserves the
+          // allocation. Any receiver supplied by a base constructor is covered by
+          // the same return census. All other return values must close separately.
+          const dependencies = replacements.filter((value) => unwrapErasedExpression(value).kind !== ts.SyntaxKind.ThisKeyword)
+          return { seed: true, admitted: true, dependencies }
+        }
+        if (storedReads && !dynamicCodeCalleeExists() && !tainted.surfaceKeys.every) {
+          const ctorCallee = unwrapErasedExpression(current.expression)
+          if (ts.isIdentifier(ctorCallee)) {
+            const standardFreshCtors = new Set(['Set', 'WeakSet', 'Map', 'WeakMap', 'Array', 'Date', 'RegExp', 'Error'])
+            const isFreshBuiltinCtor = (expr: ts.Expression): boolean => {
+              const inner = unwrapErasedExpression(expr)
+              if (ts.isConditionalExpression(inner)) return isFreshBuiltinCtor(inner.whenTrue) && isFreshBuiltinCtor(inner.whenFalse)
+              if (ts.isIdentifier(inner) && standardFreshCtors.has(inner.text) && !trustSeed.names.has(inner.text)) {
+                const sym = checker.getSymbolAtLocation(inner)
+                return Boolean(sym?.declarations?.every((d) => d.getSourceFile().isDeclarationFile))
+              }
+              return false
+            }
+            if (isFreshBuiltinCtor(ctorCallee)) {
+              return { seed: true, admitted: true, dependencies: [] }
+            }
+            const ctorBinding = bindingOf(ctorCallee)
+            if (ctorBinding && ts.isVariableDeclaration(ctorBinding) && ctorBinding.initializer && neverReassigned(ctorBinding)) {
+              if (isFreshBuiltinCtor(ctorBinding.initializer)) {
+                return { seed: true, admitted: true, dependencies: [] }
+              }
+            }
+            const ctorParam = ctorBinding
+            if (ctorParam && ts.isParameter(ctorParam) && ts.isFunctionDeclaration(ctorParam.parent) && ctorParam.parent.name) {
+              const ownerFn = ctorParam.parent
+              const paramIndex = ownerFn.parameters.indexOf(ctorParam)
+              const prototypeMarkerOfPredicate = (predFn: ts.FunctionDeclaration): string | null => {
+                if (predFn.parameters.length < 1 || !predFn.body) return null
+                const p0 = predFn.parameters[0]!
+                let protoMarker: string | null = null
+                const protoBindings = new Set<ts.Node>()
+                const scanPred = (node: ts.Node): void => {
+                  if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node)) {
+                    const base = unwrapErasedExpression(node.expression)
+                    if (ts.isIdentifier(base)) {
+                      const b = bindingOf(base)
+                      if (b === p0 && node.name.text === 'prototype') {
+                        protoBindings.add(p0)
+                        if (node.parent && ts.isVariableDeclaration(node.parent) && node.parent.initializer === node) {
+                          protoBindings.add(node.parent)
+                        } else if (
+                          node.parent &&
+                          ts.isBinaryExpression(node.parent) &&
+                          node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                          node.parent.right === node &&
+                          ts.isIdentifier(unwrapErasedExpression(node.parent.left))
+                        ) {
+                          const lhsB = bindingOf(unwrapErasedExpression(node.parent.left))
+                          if (lhsB) protoBindings.add(lhsB)
+                        }
+                      } else if (b && protoBindings.has(b) && node.name.text !== 'prototype') {
+                        protoMarker = node.name.text
+                      }
+                    }
+                  }
+                  ts.forEachChild(node, scanPred)
+                }
+                scanPred(predFn.body)
+                return protoBindings.size > 0 ? protoMarker : null
+              }
+              const enclosingPredicateMarker = (loc: ts.Node, argBinding: ts.Node): string | null => {
+                const fnOwner = ts.findAncestor(loc, ts.isFunctionLike)
+                const locStart = loc.getStart()
+                const locEnd = loc.getEnd()
+                const contains = (n: ts.Node): boolean => n.getStart() <= locStart && n.getEnd() >= locEnd
+                for (let cursor: ts.Node | undefined = loc.parent; cursor && cursor !== fnOwner; cursor = cursor.parent) {
+                  let cond: ts.Expression | null = null
+                  if (ts.isConditionalExpression(cursor) && contains(cursor.whenTrue)) cond = cursor.condition
+                  else if (ts.isIfStatement(cursor) && contains(cursor.thenStatement)) cond = cursor.expression
+                  else if (
+                    ts.isBinaryExpression(cursor) &&
+                    cursor.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+                    contains(cursor.right)
+                  )
+                    cond = cursor.left
+                  if (!cond) continue
+                  const innerCond = unwrapErasedExpression(cond)
+                  if (
+                    ts.isCallExpression(innerCond) &&
+                    innerCond.arguments.length >= 1 &&
+                    ts.isIdentifier(unwrapErasedExpression(innerCond.expression)) &&
+                    ts.isIdentifier(unwrapErasedExpression(innerCond.arguments[0]!)) &&
+                    bindingOf(unwrapErasedExpression(innerCond.arguments[0]!)) === argBinding
+                  ) {
+                    const predDecl = bindingOf(unwrapErasedExpression(innerCond.expression))
+                    if (predDecl && ts.isFunctionDeclaration(predDecl)) {
+                      const marker = prototypeMarkerOfPredicate(predDecl)
+                      if (marker) return marker
+                    }
+                  }
+                }
+                return null
+              }
+              const tagCaseGuardedByMarker = (file: ts.SourceFile, tagVal: string | number, marker: string): boolean => {
+                let found = false
+                const scan = (node: ts.Node): void => {
+                  if (found) return
+                  if (
+                    ts.isBinaryExpression(node) &&
+                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    literalTagValueOf(node.right) === tagVal
+                  ) {
+                    let anc: ts.Node = node
+                    while (anc.parent && ts.isParenthesizedExpression(anc.parent)) anc = anc.parent
+                    const parent = anc.parent
+                    if (
+                      parent &&
+                      ts.isBinaryExpression(parent) &&
+                      parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+                      parent.right === anc
+                    ) {
+                      const left = unwrapErasedExpression(parent.left)
+                      if (ts.isCallExpression(left) && ts.isIdentifier(unwrapErasedExpression(left.expression))) {
+                        const predDecl = bindingOf(unwrapErasedExpression(left.expression))
+                        if (predDecl && ts.isFunctionDeclaration(predDecl) && prototypeMarkerOfPredicate(predDecl) === marker) {
+                          found = true
+                          return
+                        }
+                      }
+                    }
+                  }
+                  ts.forEachChild(node, scan)
+                }
+                for (const stmt of reachableStatementsOf(file)) {
+                  if (found) break
+                  scan(stmt)
+                }
+                return found
+              }
+              let markerKey: string | null = null
+              const unguardedTagCases: (string | number)[] = []
+              let callsOk = true
+              let callCount = 0
+              for (const ref of flow.referencesToDeclaration(ownerFn)) {
+                if (ref === ownerFn.name) continue
+                const call = ref.parent
+                if (!ts.isCallExpression(call) || call.expression !== ref || call.arguments.length <= paramIndex) {
+                  callsOk = false
+                  break
+                }
+                callCount++
+                const arg = unwrapErasedExpression(call.arguments[paramIndex]!)
+                const argBind = ts.isIdentifier(arg) ? bindingOf(arg) : null
+                const directMarker = argBind ? enclosingPredicateMarker(call, argBind) : null
+                if (directMarker) {
+                  if (markerKey === null) markerKey = directMarker
+                  else if (markerKey !== directMarker) {
+                    callsOk = false
+                    break
+                  }
+                  continue
+                }
+                // Check if this call is inside a `switch (x.tag)` case whose tag value is set under the same predicate.
+                let foundCaseTag = false
+                for (const argExpr of call.arguments) {
+                  const innerArg = unwrapErasedExpression(argExpr)
+                  if (!ts.isIdentifier(innerArg)) continue
+                  const tagRest = directSwitchTagRestrictionOf(innerArg, call)
+                  if (tagRest && tagRest.values.size === 1) {
+                    unguardedTagCases.push([...tagRest.values][0]!)
+                    foundCaseTag = true
+                    break
+                  }
+                }
+                if (!foundCaseTag) {
+                  callsOk = false
+                  break
+                }
+              }
+              if (
+                callsOk &&
+                callCount > 0 &&
+                markerKey !== null &&
+                !tainted.surfaceKeys.names.has(markerKey) &&
+                !isDeclaredInDeclarationFiles(markerKey) &&
+                unguardedTagCases.every((t) => tagCaseGuardedByMarker(ownerFn.getSourceFile(), t, markerKey!))
+              ) {
+                // Verify every constructor with `<markerKey>` on its prototype (and every class extending anything)
+                // never explicitly returns a non-`this` expression.
+                ensureProgramFieldWriteValues()
+                let allCtorsOrdinary = true
+                const isOrdinaryCtorDecl = (decl: ts.Node | null): boolean => {
+                  if (!decl) return false
+                  if (ts.isFunctionDeclaration(decl)) {
+                    const rets = allOwnReturnExpressionsOf(decl)
+                    return rets !== null && !rets.some((r) => unwrapErasedExpression(r).kind !== ts.SyntaxKind.ThisKeyword)
+                  }
+                  if (ts.isClassDeclaration(decl) || ts.isClassExpression(decl)) {
+                    for (const member of decl.members) {
+                      if (ts.isConstructorDeclaration(member)) {
+                        const rets = allOwnReturnExpressionsOf(member)
+                        if (rets === null || rets.some((r) => unwrapErasedExpression(r).kind !== ts.SyntaxKind.ThisKeyword)) return false
+                      }
+                    }
+                    return true
+                  }
+                  return false
+                }
+                for (const entry of programFieldWriteValues.get(markerKey) ?? []) {
+                  if (!entry.receiver) {
+                    allCtorsOrdinary = false
+                    break
+                  }
+                  const recv = unwrapErasedExpression(entry.receiver)
+                  if (
+                    !ts.isPropertyAccessExpression(recv) ||
+                    recv.name.text !== 'prototype' ||
+                    !ts.isIdentifier(unwrapErasedExpression(recv.expression))
+                  ) {
+                    allCtorsOrdinary = false
+                    break
+                  }
+                  const ctorDecl = bindingOf(unwrapErasedExpression(recv.expression))
+                  if (!isOrdinaryCtorDecl(ctorDecl)) {
+                    allCtorsOrdinary = false
+                    break
+                  }
+                }
+                // Also verify no reachable ES class declaration/expression returns a non-`this` object from its constructor.
+                if (allCtorsOrdinary) {
+                  const scanClasses = (node: ts.Node): void => {
+                    if (!allCtorsOrdinary || reachable.memberIsPruned(node)) return
+                    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+                      if (!isOrdinaryCtorDecl(node)) {
+                        allCtorsOrdinary = false
+                        return
+                      }
+                    }
+                    ts.forEachChild(node, scanClasses)
+                  }
+                  for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scanClasses(stmt)
+                }
+                if (process.env['GEA_DEBUG_ORDINARY_ORIGIN']) {
+                  process.stderr.write(`[CTOR-MARKER] ${current.getText()} marker=${markerKey} allCtorsOrdinary=${allCtorsOrdinary}\n`)
+                }
+                if (allCtorsOrdinary) {
+                  retainRequirements(current, [
+                    { intrinsic: 'Object', prototypeKeys: { names: [markerKey] }, prototypeAbsentNames: [markerKey], location: current }
+                  ])
+                  return { seed: true, admitted: true, dependencies: [] }
+                }
+              } else if (process.env['GEA_DEBUG_ORDINARY_ORIGIN']) {
+                process.stderr.write(
+                  `[CTOR-MARKER] ${current.getText()} skipped callsOk=${callsOk} callCount=${callCount} marker=${markerKey} unguarded=${unguardedTagCases.join(',')}\n`
+                )
+              }
+            }
+          }
+        }
+        return refused
+      }
       if (ts.isIdentifier(current)) {
         const declaration = bindingOf(current)
+        if (
+          declaration &&
+          (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)) &&
+          !declaration.getSourceFile().isDeclarationFile
+        )
+          return { seed: true, admitted: true, dependencies: [] }
         if (!declaration || (!ts.isParameter(declaration) && !ts.isVariableDeclaration(declaration))) return refused
         if (isRuntimePrimitiveGuarded(current) && neverReassigned(declaration)) return through([])
+        // The closed-origin walk can follow factory results and other
+        // nonliteral assignments after the binding proof supplies the value
+        // actually read. The earlier quick scan only recognizes literals.
+        if (!dynamicCodeCalleeExists()) {
+          const ifConditionAssignedBefore = (read: ts.Identifier, decl: ts.Node): ts.Expression | null => {
+            const owner = ts.findAncestor(read, ts.isFunctionLike)
+            if (!owner) return null
+            const extractCondAssign = (expr: ts.Expression): ts.Expression | null => {
+              const inner = unwrapErasedExpression(expr)
+              if (
+                ts.isBinaryExpression(inner) &&
+                inner.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                ts.isIdentifier(unwrapErasedExpression(inner.left)) &&
+                bindingOf(unwrapErasedExpression(inner.left)) === decl
+              )
+                return inner.right
+              if (
+                ts.isBinaryExpression(inner) &&
+                (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+                  inner.operatorToken.kind === ts.SyntaxKind.CommaToken)
+              ) {
+                return extractCondAssign(inner.right) ?? extractCondAssign(inner.left)
+              }
+              return null
+            }
+            for (let cursor: ts.Node | undefined = read.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+              if (ts.isIfStatement(cursor) && read.getStart() >= cursor.thenStatement.getStart() && read.end <= cursor.thenStatement.end) {
+                const rhs = extractCondAssign(cursor.expression)
+                if (rhs) {
+                  const hasWriteInThen = writesOf(decl).some(
+                    (w) => w.slot === 'whole' && w.site.getStart() >= cursor.thenStatement.getStart() && w.site.getStart() < read.getStart()
+                  )
+                  if (!hasWriteInThen) return rhs
+                }
+              }
+            }
+            return null
+          }
+          const reaching =
+            commaAssignedBefore(current, declaration) ??
+            sequencedBindingValueOf(flow, current, declaration) ??
+            dominatingBindingValueOf(flow, current, declaration) ??
+            ifConditionAssignedBefore(current, declaration)
+          if (reaching !== null) return through([reaching])
+        }
+        if (ts.isParameter(declaration) && ts.findAncestor(current, ts.isDefaultClause)) {
+          const values = enumeratedParameterValuesOf(declaration, current)
+          if (values !== null) return through(values)
+        }
+        if (!dynamicCodeCalleeExists()) {
+          if (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)) {
+            const owner = ts.findAncestor(current, ts.isFunctionLike)
+            if (owner && ts.findAncestor(declaration, ts.isFunctionLike) === owner) {
+              const allWrites = writesOf(declaration).filter((w) => w.slot === 'whole')
+              const ownerFile = owner.getSourceFile()
+              const writtenInNestedFunction = allWrites.some(
+                (w) =>
+                  w.site.getSourceFile() === ownerFile &&
+                  w.site.getStart() >= owner.getStart() &&
+                  w.site.end <= owner.end &&
+                  ts.findAncestor(w.site, ts.isFunctionLike) !== owner
+              )
+              if (!writtenInNestedFunction) {
+                for (let cursor: ts.Node | undefined = current.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+                  if (!ts.isForStatement(cursor) || !cursor.initializer || current.getStart() < cursor.initializer.end) continue
+                  const extractInitRhs = (expr: ts.Expression): ts.Expression | null => {
+                    const inner = unwrapErasedExpression(expr)
+                    if (
+                      ts.isBinaryExpression(inner) &&
+                      inner.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                      ts.isIdentifier(unwrapErasedExpression(inner.left)) &&
+                      bindingOf(unwrapErasedExpression(inner.left)) === declaration
+                    )
+                      return inner.right
+                    if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+                      return extractInitRhs(inner.right) ?? extractInitRhs(inner.left)
+                    }
+                    return null
+                  }
+                  const initRhs = ts.isExpression(cursor.initializer) ? extractInitRhs(cursor.initializer) : null
+                  if (initRhs) {
+                    const loopVals: ts.Expression[] = [initRhs]
+                    let ok = true
+                    for (const w of allWrites) {
+                      if (w.site.getStart() < cursor.initializer.end || w.site.end > cursor.end) continue
+                      if (w.edge === 'compound-assignment') continue
+                      if (w.value === null) {
+                        ok = false
+                        break
+                      }
+                      loopVals.push(w.value)
+                    }
+                    if (ok) return through(loopVals)
+                  }
+                }
+                if (
+                  ts.isParameter(declaration) &&
+                  !declaration.dotDotDotToken &&
+                  !declaration.initializer &&
+                  ts.isFunctionDeclaration(owner) &&
+                  owner.name
+                ) {
+                  const localWrites = allWrites.filter((w) => w.edge !== 'call-argument' && w.site !== declaration)
+                  if (localWrites.length > 0) {
+                    const clause = ts.findAncestor(current, (n) => (n === owner ? 'quit' : ts.isCaseOrDefaultClause(n)))
+                    if (clause && ts.isCaseOrDefaultClause(clause) && clause.parent && ts.isCaseBlock(clause.parent)) {
+                      const sw = clause.parent.parent
+                      if (
+                        ts.isSwitchStatement(sw) &&
+                        !ts.findAncestor(sw, (n) => (n === owner ? 'quit' : ts.isIterationStatement(n, false)))
+                      ) {
+                        const enclosingLoopInClause = ts.findAncestor(current, (n) =>
+                          n === clause ? 'quit' : ts.isIterationStatement(n, false)
+                        )
+                        const hasWriteBeforeSwitch = localWrites.some((w) => w.site.getStart() < sw.getStart())
+                        const hasReachingWriteInClause = localWrites.some((w) => {
+                          if (w.site.getStart() < clause.getStart() || w.site.end > clause.end) return false
+                          if (w.site.getStart() < current.getStart()) return true
+                          if (
+                            !enclosingLoopInClause ||
+                            w.site.getStart() < enclosingLoopInClause.getStart() ||
+                            w.site.end > enclosingLoopInClause.end
+                          )
+                            return false
+                          // A write strictly after `current` inside an enclosing loop cannot loop back
+                          // to `current` if it lies in a block that unconditionally exits the function.
+                          const currentBlock = ts.findAncestor(current, (n) => (n === enclosingLoopInClause ? 'quit' : ts.isBlock(n)))
+                          if (
+                            currentBlock &&
+                            ts.isBlock(currentBlock) &&
+                            w.site.getStart() >= currentBlock.getStart() &&
+                            w.site.end <= currentBlock.end
+                          ) {
+                            const last = currentBlock.statements[currentBlock.statements.length - 1]
+                            if (last && (ts.isReturnStatement(last) || ts.isThrowStatement(last))) return false
+                          }
+                          return true
+                        })
+                        let hasFallthroughWrite = false
+                        const clauses = clause.parent.clauses
+                        for (let ci = clauses.indexOf(clause) - 1; ci >= 0; ci--) {
+                          const prevClause = clauses[ci]!
+                          const lastStmt = prevClause.statements[prevClause.statements.length - 1]
+                          if (
+                            lastStmt &&
+                            (ts.isReturnStatement(lastStmt) ||
+                              ts.isBreakStatement(lastStmt) ||
+                              ts.isThrowStatement(lastStmt) ||
+                              ts.isContinueStatement(lastStmt))
+                          )
+                            break
+                          if (localWrites.some((w) => w.site.getStart() >= prevClause.getStart() && w.site.end <= prevClause.end)) {
+                            hasFallthroughWrite = true
+                            break
+                          }
+                        }
+                        if (!hasWriteBeforeSwitch && !hasReachingWriteInClause && !hasFallthroughWrite) {
+                          const paramIndex = owner.parameters.indexOf(declaration)
+                          const refs = flow.referencesToDeclaration(owner)
+                          const callArgs: ts.Expression[] = []
+                          let allDirectCalls = true
+                          for (const ref of refs) {
+                            if (ref === owner.name) continue
+                            const p = ref.parent
+                            if (!p || !ts.isCallExpression(p) || p.expression !== ref || p.arguments.some(ts.isSpreadElement)) {
+                              allDirectCalls = false
+                              break
+                            }
+                            const arg = p.arguments[paramIndex]
+                            if (arg) callArgs.push(arg)
+                          }
+                          if (allDirectCalls && callArgs.length > 0) return through(callArgs)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        const stored = ts.isVariableDeclaration(declaration)
+          ? (freshLocalStoredBefore(current, declaration) ?? freshAliasCopyBefore(current, declaration))
+          : null
+        if (stored) return through([stored])
+        if (ts.isVariableDeclaration(declaration)) {
+          const values = !dynamicCodeCalleeExists() ? localBranchOverwriteBefore(flow, current, declaration)?.values : undefined
+          if (values !== undefined) return through(values)
+          if (!dynamicCodeCalleeExists() && !trustSeed.rejectedCallableProofs.has(current)) {
+            const proof = invocationLedger.capture(() => sourceBindingValuesOf(checker, flow, declaration, undefined, current))
+            if (proof.value !== null) {
+              retainRequirements(current, proof.requirements)
+              return through(proof.value)
+            }
+          }
+        }
         return through([declaration])
       }
       // A stock prototype data method is a distinct Function object, not the
@@ -7492,11 +10010,594 @@ export const censusGlobalHostMutations = (
         (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) &&
         !trustSeed.rejectedCallableProofs.has(current)
       ) {
+        const isNumericLoopIndex = (access: ts.ElementAccessExpression): boolean => {
+          const idx = unwrapErasedExpression(access.argumentExpression)
+          if (!ts.isIdentifier(idx)) return false
+          const idxBinding = bindingOf(idx)
+          if (!idxBinding) return false
+          const owner = ts.findAncestor(access, ts.isFunctionLike)
+          for (let cursor: ts.Node | undefined = access.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+            if (!ts.isForStatement(cursor) || !cursor.initializer || !cursor.incrementor) continue
+            const init = cursor.initializer
+            let initIsNum = false
+            if (ts.isVariableDeclarationList(init)) {
+              for (const d of init.declarations) {
+                if (d === idxBinding && d.initializer && ts.isNumericLiteral(unwrapErasedExpression(d.initializer))) initIsNum = true
+              }
+            } else if (
+              ts.isBinaryExpression(init) &&
+              init.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(unwrapErasedExpression(init.left)) &&
+              bindingOf(unwrapErasedExpression(init.left)) === idxBinding &&
+              ts.isNumericLiteral(unwrapErasedExpression(init.right))
+            ) {
+              initIsNum = true
+            }
+            if (!initIsNum) continue
+            const inc = unwrapErasedExpression(cursor.incrementor)
+            const incMatches =
+              (ts.isPostfixUnaryExpression(inc) || ts.isPrefixUnaryExpression(inc)) &&
+              (inc.operator === ts.SyntaxKind.PlusPlusToken || inc.operator === ts.SyntaxKind.MinusMinusToken) &&
+              ts.isIdentifier(unwrapErasedExpression(inc.operand)) &&
+              bindingOf(unwrapErasedExpression(inc.operand)) === idxBinding
+            if (incMatches) return true
+          }
+          return false
+        }
+        if (
+          storedReads &&
+          ts.isElementAccessExpression(current) &&
+          (isDefinitelyNumericElementKey(current) || isNumericLoopIndex(current)) &&
+          !dynamicCodeCalleeExists()
+        ) {
+          const baseIdent = unwrapErasedExpression(current.expression)
+          if (ts.isIdentifier(baseIdent)) {
+            const arrDecl = bindingOf(baseIdent)
+            if (
+              arrDecl &&
+              ts.isVariableDeclaration(arrDecl) &&
+              arrDecl.initializer &&
+              neverReassigned(arrDecl) &&
+              ts.isArrayLiteralExpression(unwrapErasedExpression(arrDecl.initializer))
+            ) {
+              const initArr = unwrapErasedExpression(arrDecl.initializer) as ts.ArrayLiteralExpression
+              const elems: ts.Expression[] = []
+              let privateArrOk = true
+              for (const el of initArr.elements) {
+                if (ts.isSpreadElement(el)) {
+                  privateArrOk = false
+                  break
+                }
+                elems.push(el)
+              }
+              if (privateArrOk) {
+                for (const ref of flow.referencesToDeclaration(arrDecl)) {
+                  if (ref === arrDecl.name) continue
+                  const parent = ref.parent
+                  if (ts.isElementAccessExpression(parent) && parent.expression === ref) {
+                    const assign = parent.parent
+                    if (
+                      ts.isBinaryExpression(assign) &&
+                      assign.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                      assign.left === parent
+                    ) {
+                      elems.push(assign.right)
+                    }
+                    continue
+                  }
+                  if (ts.isPropertyAccessExpression(parent) && parent.expression === ref) {
+                    if (parent.name.text === 'length') continue
+                    if (parent.name.text === 'push' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
+                      for (const arg of parent.parent.arguments) {
+                        if (ts.isSpreadElement(arg)) {
+                          privateArrOk = false
+                          break
+                        }
+                        elems.push(arg)
+                      }
+                      continue
+                    }
+                    if (parent.name.text === 'pop' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) continue
+                  }
+                  privateArrOk = false
+                  break
+                }
+              }
+              if (privateArrOk) {
+                retainRequirements(current, [{ intrinsic: 'Array', prototypeKeys: { names: ['push', 'pop'] }, location: current }])
+                return through(elems)
+              }
+            }
+          }
+          const resolveArrayFieldProp = (expr: ts.Expression): string | null => {
+            const inner = unwrapErasedExpression(expr)
+            if (ts.isPropertyAccessExpression(inner) && !ts.isPropertyAccessChain(inner)) return inner.name.text
+            if (ts.isIdentifier(inner)) {
+              const d = bindingOf(inner)
+              if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d))) {
+                const reach =
+                  commaAssignedBefore(inner, d) ??
+                  sequencedBindingValueOf(flow, inner, d) ??
+                  dominatingBindingValueOf(flow, inner, d) ??
+                  (ts.isVariableDeclaration(d) && d.initializer && neverReassigned(d) ? d.initializer : null)
+                if (reach) {
+                  const rInner = unwrapErasedExpression(reach)
+                  if (ts.isPropertyAccessExpression(rInner) && !ts.isPropertyAccessChain(rInner)) return rInner.name.text
+                }
+              }
+            }
+            return null
+          }
+          const arrFieldProp = resolveArrayFieldProp(baseIdent)
+          if (arrFieldProp && !tainted.surfaceKeys.names.has(arrFieldProp) && !isDeclaredInDeclarationFiles(arrFieldProp)) {
+            ensureProgramFieldWriteValues()
+            const arrWrites = programFieldWriteValues.get(arrFieldProp) ?? []
+            const fieldElems: ts.Expression[] = []
+            let arrFieldOk = arrWrites.length > 0
+            for (const w of arrWrites) {
+              const v = unwrapErasedExpression(w.value)
+              if (v.kind === ts.SyntaxKind.NullKeyword || v.kind === ts.SyntaxKind.UndefinedKeyword || ts.isVoidExpression(v)) continue
+              if (ts.isArrayLiteralExpression(v)) {
+                for (const el of v.elements) {
+                  if (ts.isSpreadElement(el)) {
+                    arrFieldOk = false
+                    break
+                  }
+                  fieldElems.push(el)
+                }
+                continue
+              }
+              arrFieldOk = false
+              break
+            }
+            if (arrFieldOk) {
+              const inspectArrAlias = (aliasDecl: ts.Node, assignEnd: number): void => {
+                const fnOwner = ts.findAncestor(aliasDecl, ts.isFunctionLike)
+                const allRefs = [...flow.referencesToDeclaration(aliasDecl)].sort((a, b) => a.getStart() - b.getStart())
+                const isNeverReassigned = ts.isVariableDeclaration(aliasDecl) && neverReassigned(aliasDecl)
+                for (const ref of allRefs) {
+                  if (ts.isVariableDeclaration(aliasDecl) && ref === aliasDecl.name) continue
+                  if (!isNeverReassigned && ref.getStart() < assignEnd) continue
+                  if (fnOwner && ts.findAncestor(ref, ts.isFunctionLike) !== fnOwner) {
+                    arrFieldOk = false
+                    return
+                  }
+                  const p = ref.parent
+                  if (
+                    ts.isBinaryExpression(p) &&
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    unwrapErasedExpression(p.left) === ref
+                  ) {
+                    if (!isNeverReassigned) break
+                    continue
+                  }
+                  if (ts.isPropertyAccessExpression(p) && p.expression === ref) {
+                    if (p.name.text === 'length') continue
+                    if (p.name.text === 'push' && ts.isCallExpression(p.parent) && p.parent.expression === p) {
+                      for (const arg of p.parent.arguments) {
+                        if (ts.isSpreadElement(arg)) {
+                          arrFieldOk = false
+                          return
+                        }
+                        fieldElems.push(arg)
+                      }
+                      continue
+                    }
+                    arrFieldOk = false
+                    return
+                  }
+                  if (ts.isElementAccessExpression(p) && p.expression === ref) {
+                    const assign = p.parent
+                    if (ts.isBinaryExpression(assign) && assign.operatorToken.kind === ts.SyntaxKind.EqualsToken && assign.left === p) {
+                      fieldElems.push(assign.right)
+                    }
+                    continue
+                  }
+                  if (
+                    ts.isBinaryExpression(p) &&
+                    (p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+                  )
+                    continue
+                  if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue
+                  if (ts.isIfStatement(p) && p.expression === ref) continue
+                  arrFieldOk = false
+                  return
+                }
+              }
+              const scanArrFieldReads = (node: ts.Node): void => {
+                if (!arrFieldOk || reachable.memberIsPruned(node)) return
+                if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node) && node.name.text === arrFieldProp) {
+                  const p = node.parent
+                  if (
+                    p &&
+                    ts.isBinaryExpression(p) &&
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    unwrapErasedExpression(p.left) === node
+                  )
+                    return
+                  if (p && ts.isVariableDeclaration(p) && p.initializer === node) {
+                    inspectArrAlias(p, p.end)
+                    return
+                  }
+                  if (
+                    p &&
+                    ts.isBinaryExpression(p) &&
+                    p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    unwrapErasedExpression(p.right) === node &&
+                    ts.isIdentifier(unwrapErasedExpression(p.left))
+                  ) {
+                    const d = bindingOf(unwrapErasedExpression(p.left))
+                    if (d) inspectArrAlias(d, p.end)
+                    else arrFieldOk = false
+                    return
+                  }
+                  if (p && ts.isPropertyAccessExpression(p) && p.expression === node) {
+                    if (p.name.text === 'length') return
+                    if (p.name.text === 'push' && ts.isCallExpression(p.parent) && p.parent.expression === p) {
+                      for (const arg of p.parent.arguments) {
+                        if (ts.isSpreadElement(arg)) {
+                          arrFieldOk = false
+                          return
+                        }
+                        fieldElems.push(arg)
+                      }
+                      return
+                    }
+                  }
+                  if (p && ts.isElementAccessExpression(p) && p.expression === node) {
+                    const assign = p.parent
+                    if (ts.isBinaryExpression(assign) && assign.operatorToken.kind === ts.SyntaxKind.EqualsToken && assign.left === p) {
+                      fieldElems.push(assign.right)
+                    }
+                    return
+                  }
+                  if (
+                    p &&
+                    ts.isBinaryExpression(p) &&
+                    (p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+                      p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+                  )
+                    return
+                  arrFieldOk = false
+                  return
+                }
+                ts.forEachChild(node, scanArrFieldReads)
+              }
+              for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scanArrFieldReads(stmt)
+              if (arrFieldOk && fieldElems.length > 0) {
+                retainRequirements(current, [
+                  { intrinsic: 'Array', prototypeKeys: { names: ['push'] }, location: current },
+                  { intrinsic: 'Object', prototypeKeys: { names: [arrFieldProp] }, prototypeAbsentNames: [arrFieldProp], location: current }
+                ])
+                return through(fieldElems)
+              }
+            }
+          }
+          const resolveIndexedBase = (expr: ts.Expression, depth: number): readonly ts.Expression[] | null => {
+            if (depth > 4) return null
+            const inner = unwrapErasedExpression(expr)
+            if (ts.isCallExpression(inner) || ts.isArrayLiteralExpression(inner)) return [inner]
+            if (ts.isIdentifier(inner)) {
+              const decl = bindingOf(inner)
+              if (!decl || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl))) return null
+              const reaching = sequencedBindingValueOf(flow, inner, decl) ?? dominatingBindingValueOf(flow, inner, decl)
+              if (reaching !== null) return resolveIndexedBase(reaching, depth + 1)
+              const owner = ts.findAncestor(inner, ts.isFunctionLike)
+              for (let cursor: ts.Node | undefined = inner.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+                if (ts.isIfStatement(cursor)) {
+                  const cond = unwrapErasedExpression(cursor.expression)
+                  if (
+                    ts.isBinaryExpression(cond) &&
+                    cond.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    ts.isIdentifier(unwrapErasedExpression(cond.left)) &&
+                    bindingOf(unwrapErasedExpression(cond.left)) === decl
+                  ) {
+                    return resolveIndexedBase(cond.right, depth + 1)
+                  }
+                }
+              }
+              if (ts.isVariableDeclaration(decl)) {
+                const local = freshLocalStoredBefore(inner, decl) ?? freshAliasCopyBefore(inner, decl)
+                if (local !== null) return resolveIndexedBase(local, depth + 1)
+                if (decl.initializer && neverReassigned(decl)) return resolveIndexedBase(decl.initializer, depth + 1)
+              }
+              if (ts.isParameter(decl)) {
+                const args = directParameterArgumentUpperBoundOf(checker, flow, decl)
+                if (args && args.length > 0) {
+                  const out: ts.Expression[] = []
+                  for (const arg of args) {
+                    const resolved = resolveIndexedBase(arg, depth + 1)
+                    if (!resolved) return null
+                    out.push(...resolved)
+                  }
+                  return out
+                }
+              }
+            }
+            return null
+          }
+          const privateMapArrayValuesOf = (getCall: ts.CallExpression): readonly ts.Expression[] | null => {
+            const getCallee = unwrapErasedExpression(getCall.expression)
+            if (!ts.isPropertyAccessExpression(getCallee) || ts.isPropertyAccessChain(getCallee) || getCallee.name.text !== 'get')
+              return null
+            const mapCall = unwrapErasedExpression(getCallee.expression)
+            if (!ts.isCallExpression(mapCall) || !ts.isIdentifier(unwrapErasedExpression(mapCall.expression))) return null
+            const fnDecl = bindingOf(unwrapErasedExpression(mapCall.expression))
+            if (
+              !fnDecl ||
+              !ts.isFunctionDeclaration(fnDecl) ||
+              !fnDecl.name ||
+              !fnDecl.body ||
+              fnDecl.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+            )
+              return null
+            // Verify every caller of `fnDecl` only invokes `.get(...)` or `.has(...)` on its return value.
+            for (const ref of flow.referencesToDeclaration(fnDecl)) {
+              if (ref === fnDecl.name) continue
+              const call = ref.parent
+              if (!ts.isCallExpression(call) || call.expression !== ref) return null
+              const prop = call.parent
+              if (
+                !ts.isPropertyAccessExpression(prop) ||
+                prop.expression !== call ||
+                (prop.name.text !== 'get' && prop.name.text !== 'has') ||
+                !ts.isCallExpression(prop.parent) ||
+                prop.parent.expression !== prop
+              )
+                return null
+            }
+            // Find the returned Map identifier inside `fnDecl` and verify all values stored into it are null or arrays.
+            let mapBinding: ts.Node | null = null
+            let returnsOk = true
+            const scanReturns = (node: ts.Node): void => {
+              if (!returnsOk || (ts.isFunctionLike(node) && node !== fnDecl)) return
+              if (ts.isReturnStatement(node)) {
+                if (!node.expression) {
+                  returnsOk = false
+                  return
+                }
+                const ret = unwrapErasedExpression(node.expression)
+                if (!ts.isIdentifier(ret)) {
+                  returnsOk = false
+                  return
+                }
+                const b = bindingOf(ret)
+                if (!b || (mapBinding !== null && mapBinding !== b)) {
+                  returnsOk = false
+                  return
+                }
+                mapBinding = b
+                return
+              }
+              ts.forEachChild(node, scanReturns)
+            }
+            scanReturns(fnDecl.body)
+            if (!returnsOk || mapBinding === null) return null
+            const elemOrigins: ts.Expression[] = []
+            const arrayAliases = new Set<ts.Node>()
+            let mapOk = true
+            let sawNewMap = false
+            const scanMapUses = (node: ts.Node): void => {
+              if (!mapOk || (ts.isFunctionLike(node) && node !== fnDecl)) return
+              if (
+                ts.isNewExpression(node) &&
+                ts.isIdentifier(unwrapErasedExpression(node.expression)) &&
+                (unwrapErasedExpression(node.expression) as ts.Identifier).text === 'Map'
+              ) {
+                sawNewMap = true
+              }
+              if (ts.isCallExpression(node)) {
+                const callee = unwrapErasedExpression(node.expression)
+                if (ts.isPropertyAccessExpression(callee) && !ts.isPropertyAccessChain(callee)) {
+                  const recv = unwrapErasedExpression(callee.expression)
+                  if (ts.isIdentifier(recv) && bindingOf(recv) === mapBinding) {
+                    const m = callee.name.text
+                    if (m === 'set' && node.arguments.length >= 2) {
+                      const val = unwrapErasedExpression(node.arguments[1]!)
+                      if (val.kind === ts.SyntaxKind.NullKeyword || val.kind === ts.SyntaxKind.UndefinedKeyword) {
+                        // empty slot
+                      } else if (ts.isArrayLiteralExpression(val)) {
+                        for (const el of val.elements) {
+                          if (ts.isSpreadElement(el)) {
+                            mapOk = false
+                            return
+                          }
+                          elemOrigins.push(el)
+                        }
+                      } else {
+                        mapOk = false
+                        return
+                      }
+                    } else if (m === 'get') {
+                      if (node.parent && ts.isVariableDeclaration(node.parent) && node.parent.initializer === node) {
+                        arrayAliases.add(node.parent)
+                      }
+                    } else if (m !== 'has') {
+                      mapOk = false
+                      return
+                    }
+                  } else if (ts.isIdentifier(recv) && bindingOf(recv) && arrayAliases.has(bindingOf(recv)!)) {
+                    if (callee.name.text === 'push') {
+                      for (const arg of node.arguments) {
+                        if (ts.isSpreadElement(arg)) {
+                          mapOk = false
+                          return
+                        }
+                        elemOrigins.push(arg)
+                      }
+                    } else {
+                      mapOk = false
+                      return
+                    }
+                  }
+                }
+              }
+              ts.forEachChild(node, scanMapUses)
+            }
+            scanMapUses(fnDecl.body)
+            if (!mapOk || !sawNewMap || elemOrigins.length === 0) return null
+            retainRequirements(getCall, [
+              { intrinsic: 'Map', prototypeKeys: { names: ['get', 'set'] }, location: getCall },
+              { intrinsic: 'Array', prototypeKeys: { names: ['push'] }, location: getCall }
+            ])
+            return elemOrigins
+          }
+          const bases = resolveIndexedBase(current.expression, 0)
+          if (bases !== null && bases.length > 0) {
+            const deps: ts.Expression[] = []
+            let allBasesAdmitted = true
+            for (const base of bases) {
+              if (ts.isCallExpression(base)) {
+                const baseCallee = unwrapErasedExpression(base.expression)
+                if (
+                  ts.isPropertyAccessExpression(baseCallee) &&
+                  !ts.isPropertyAccessChain(baseCallee) &&
+                  exclusiveFreshNativeMember(baseCallee.name.text, true, true)
+                ) {
+                  retainRequirements(current, [
+                    {
+                      intrinsic: 'Object',
+                      prototypeKeys: { names: [baseCallee.name.text] },
+                      prototypeAbsentNames: [baseCallee.name.text],
+                      location: base
+                    }
+                  ])
+                  continue
+                }
+                const mapElems = privateMapArrayValuesOf(base)
+                if (mapElems !== null) {
+                  deps.push(...mapElems)
+                  continue
+                }
+              }
+              allBasesAdmitted = false
+              break
+            }
+            if (allBasesAdmitted) return { seed: true, admitted: true, dependencies: deps }
+          }
+        }
+        if (storedReads && ts.isElementAccessExpression(current) && !dynamicCodeCalleeExists() && !tainted.surfaceKeys.every) {
+          const keyExpr = unwrapErasedExpression(current.argumentExpression)
+          if (ts.isIdentifier(keyExpr)) {
+            const keyDecl = bindingOf(keyExpr)
+            if (
+              keyDecl &&
+              ts.isVariableDeclaration(keyDecl) &&
+              keyDecl.initializer &&
+              neverReassigned(keyDecl) &&
+              ts.isBinaryExpression(unwrapErasedExpression(keyDecl.initializer)) &&
+              (unwrapErasedExpression(keyDecl.initializer) as ts.BinaryExpression).operatorToken.kind === ts.SyntaxKind.PlusToken &&
+              ts.isStringLiteralLike(unwrapErasedExpression((unwrapErasedExpression(keyDecl.initializer) as ts.BinaryExpression).left))
+            ) {
+              const refs = flow.referencesToDeclaration(keyDecl)
+              const writes: ts.Expression[] = []
+              let privateKeyOk = true
+              for (const ref of refs) {
+                if (ref === keyDecl.name) continue
+                const elemAccess = ref.parent
+                if (!ts.isElementAccessExpression(elemAccess) || elemAccess.argumentExpression !== ref) {
+                  privateKeyOk = false
+                  break
+                }
+                const assign = elemAccess.parent
+                if (
+                  ts.isBinaryExpression(assign) &&
+                  assign.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                  assign.left === elemAccess
+                ) {
+                  writes.push(assign.right)
+                }
+              }
+              if (privateKeyOk && writes.length > 0) {
+                const prefix = (
+                  unwrapErasedExpression((unwrapErasedExpression(keyDecl.initializer) as ts.BinaryExpression).left) as ts.StringLiteralLike
+                ).text
+                retainRequirements(current, [
+                  { intrinsic: 'Object', prototypeKeys: { prefix }, prototypeAbsentPrefix: true, location: current }
+                ])
+                return through(writes)
+              }
+            }
+          }
+        }
         try {
-          const proof = captureAnswer(invocationLedger, () => closedValueOriginAuthorityOf(checker, flow, current).fieldValuesOf(current))
-          if (proof.value === null) return refused
-          invocationRequirements.set(current, proof.requirements)
-          return through(proof.value)
+          const session = sourceValueSessionOf(checker, flow)
+          if (storedReads && ts.isPropertyAccessExpression(current)) {
+            const closedAllocations = (sources: readonly ts.Expression[] | null): boolean => {
+              if (!sources?.length) return false
+              let hasAllocation = false
+              for (const source of sources) {
+                const origin = unwrapErasedExpression(source)
+                if (isVacuousOrigin(flow, origin)) continue
+                if (
+                  !ts.isObjectLiteralExpression(origin) &&
+                  !ts.isArrayLiteralExpression(origin) &&
+                  (!(ts.isCallExpression(origin) || ts.isNewExpression(origin)) ||
+                    trustSeed.rejectedCallableProofs.has(origin) ||
+                    !session.nativeFactoryAllocationOf(origin))
+                )
+                  return false
+                hasAllocation = true
+              }
+              return hasAllocation
+            }
+            const projected = invocationLedger.capture(
+              () =>
+                invocationLedger.guard(
+                  () => closedAllocations(session.guardedConstructorWriterSourcesOf(current, 'may-origins-only')),
+                  Boolean
+                ) || closedAllocations(session.guardedConstructorWriterSourcesOf(current))
+            )
+            if (projected.value) {
+              retainRequirements(current, projected.requirements)
+              return { seed: true, admitted: true, dependencies: [] }
+            }
+          }
+          const hostRead = invocationLedger.capture(() => session.nativeOrdinaryPropertyRead(current))
+          if (hostRead.value) {
+            retainRequirements(current, hostRead.requirements)
+            return { seed: true, admitted: true, dependencies: [] }
+          }
+          if (staticKeyOf(current) === 'prototype') {
+            const prototype = invocationLedger.capture(() => session.functionPrototypeIsOrdinaryOrMissing(current.expression))
+            if (prototype.value) {
+              retainRequirements(current, prototype.requirements)
+              return { seed: true, admitted: true, dependencies: [] }
+            }
+          }
+          const proof = invocationLedger.capture(() => closedValueOriginAuthorityOf(checker, flow, current).fieldValuesOf(current))
+          if (proof.value !== null) {
+            invocationRequirements.set(current, proof.requirements)
+            const values =
+              storedReads && ts.isPropertyAccessExpression(current) && !ts.isPropertyAccessChain(current)
+                ? filterDisjointTagFieldValues(current, proof.value)
+                : proof.value
+            return through(values)
+          }
+          if (storedReads && ts.isPropertyAccessExpression(current) && !ts.isPropertyAccessChain(current)) {
+            const fieldKey = current.name.text
+            if (exclusiveOrdinaryHostProperty(fieldKey)) {
+              retainRequirements(current, [
+                { intrinsic: 'Object', prototypeKeys: { names: [fieldKey] }, prototypeAbsentNames: [fieldKey], location: current }
+              ])
+              return { seed: true, admitted: true, dependencies: [] }
+            }
+            const allValues = programWideNonAmbientFieldValuesOf(fieldKey, current)
+            if (allValues !== null && allValues.length > 0) {
+              retainRequirements(current, [
+                { intrinsic: 'Object', prototypeKeys: { names: [fieldKey] }, prototypeAbsentNames: [fieldKey], location: current }
+              ])
+              return through(allValues)
+            }
+          }
+          return refused
         } catch {
           // The same live proof `enumeratedParameterValuesOf` guards: a slot
           // this file cannot evaluate is a slot it cannot close.
@@ -7506,46 +10607,1390 @@ export const censusGlobalHostMutations = (
       return refused
     }
   const freshDefinitionTarget = seededOriginSolver(originRuleOf(false))
-  const freshProgramObjectOrigin = seededOriginSolver(originRuleOf(true))
+  const programObjectOriginRule = originRuleOf(true)
+  // A dormant case contributes neither a write nor an object origin. Keep
+  // the selector proof in the same ledger as any other origin dependency.
+  const switchExcludedBodies = new Map<ts.FunctionDeclaration, boolean>()
+  const switchExcludesEffect = (expression: ts.Expression, visiting = new Set<ts.FunctionDeclaration>()): boolean => {
+    if (trustSeed.rejectedCallableProofs.has(expression)) return false
+    const proof = invocationLedger.capture(() => sourceValueSessionOf(checker, flow).switchExcludesExpression(expression))
+    if (proof.value) {
+      retainRequirements(expression, proof.requirements)
+      return true
+    }
+    const body = ts.findAncestor(expression, ts.isFunctionLike)
+    if (!body || !ts.isFunctionDeclaration(body) || !body.name || visiting.has(body)) return false
+    if (body.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) return false
+    const cached = switchExcludedBodies.get(body)
+    if (cached !== undefined) return cached
+    const symbol = checker.getSymbolAtLocation(body.name)
+    if (!symbol || symbol.valueDeclaration !== body) return false
+    const references = flow.referencesToDeclaration(body)
+    const calls: ts.CallExpression[] = []
+    for (const reference of references) {
+      if (reference === body.name) continue
+      const call = reference.parent
+      if (!ts.isCallExpression(call) || call.expression !== reference) {
+        switchExcludedBodies.set(body, false)
+        return false
+      }
+      calls.push(call)
+    }
+    if (calls.length === 0) return false
+    visiting.add(body)
+    const excluded = calls.every((call) => switchExcludesEffect(call, visiting))
+    visiting.delete(body)
+    switchExcludedBodies.set(body, excluded)
+    return excluded
+  }
+  const declaredInDeclarationFilesCache = new Map<string, boolean>()
+  const isDeclaredInDeclarationFiles = (key: string): boolean => {
+    const cached = declaredInDeclarationFilesCache.get(key)
+    if (cached !== undefined) return cached
+    let found = false
+    const scanDecl = (node: ts.Node): void => {
+      if (found) return
+      if (
+        (ts.isPropertySignature(node) || ts.isPropertyDeclaration(node)) &&
+        (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+        node.name.text === key
+      ) {
+        const symbol = checker.getSymbolAtLocation(node.name)
+        if (!symbol || !isOrdinaryHostPropertySymbol(symbol)) {
+          found = true
+          return
+        }
+      }
+      ts.forEachChild(node, scanDecl)
+    }
+    for (const file of declarationFiles) {
+      if (found) break
+      scanDecl(file)
+    }
+    declaredInDeclarationFilesCache.set(key, found)
+    return found
+  }
+  interface ProgramFieldWriteEntry {
+    readonly receiver: ts.Expression | null
+    readonly value: ts.Expression
+    readonly site: ts.Node
+    readonly isInitializer: boolean
+  }
+  const programFieldWriteValues = new Map<string, readonly ProgramFieldWriteEntry[]>()
+  let programFieldWriteValuesBuilt = false
+  const ensureProgramFieldWriteValues = (): void => {
+    if (programFieldWriteValuesBuilt) return
+    programFieldWriteValuesBuilt = true
+    const byKey = new Map<string, ProgramFieldWriteEntry[]>()
+    const add = (name: string, entry: ProgramFieldWriteEntry): void => {
+      let list = byKey.get(name)
+      if (!list) byKey.set(name, (list = []))
+      list.push(entry)
+    }
+    const scan = (node: ts.Node): void => {
+      if (reachable.memberIsPruned(node)) return
+      if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name))) {
+        add(node.name.text, { receiver: null, value: node.initializer, site: node, isInitializer: true })
+      } else if (ts.isShorthandPropertyAssignment(node)) {
+        add(node.name.text, { receiver: null, value: node.name, site: node, isInitializer: true })
+      } else if (ts.isPropertyDeclaration(node) && node.initializer && (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name))) {
+        add(node.name.text, { receiver: null, value: node.initializer, site: node, isInitializer: true })
+      } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const left = unwrapErasedExpression(node.left)
+        if (ts.isPropertyAccessExpression(left))
+          add(left.name.text, { receiver: left.expression, value: node.right, site: node, isInitializer: false })
+        else if (ts.isElementAccessExpression(left) && ts.isStringLiteralLike(left.argumentExpression))
+          add(left.argumentExpression.text, { receiver: left.expression, value: node.right, site: node, isInitializer: false })
+      }
+      ts.forEachChild(node, scan)
+    }
+    for (const file of files) if (!file.isDeclarationFile) for (const statement of reachableStatementsOf(file)) scan(statement)
+    for (const [k, v] of byKey) programFieldWriteValues.set(k, v)
+  }
+  const literalTagValueOf = (expression: ts.Expression): string | number | null => {
+    const inner = unwrapErasedExpression(expression)
+    if (ts.isNumericLiteral(inner)) return Number(inner.text)
+    if (ts.isStringLiteralLike(inner)) return inner.text
+    return null
+  }
+  const extractTagGuard = (
+    condition: ts.Expression,
+    targetBinding: ts.Node
+  ): { readonly tagKey: string; readonly value: string | number } | null => {
+    const inner = unwrapErasedExpression(condition)
+    if (ts.isBinaryExpression(inner)) {
+      if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+        return extractTagGuard(inner.right, targetBinding) ?? extractTagGuard(inner.left, targetBinding)
+      }
+      if (inner.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+        const left = unwrapErasedExpression(inner.left)
+        const right = unwrapErasedExpression(inner.right)
+        const check = (prop: ts.Expression, lit: ts.Expression) => {
+          if (!ts.isPropertyAccessExpression(prop) || ts.isPropertyAccessChain(prop)) return null
+          const obj = unwrapErasedExpression(prop.expression)
+          if (!ts.isIdentifier(obj) || bindingOf(obj) !== targetBinding) return null
+          const val = literalTagValueOf(lit)
+          return val !== null ? { tagKey: prop.name.text, value: val } : null
+        }
+        return check(left, right) ?? check(right, left)
+      }
+    }
+    return null
+  }
+  const linkPreservesTag = (linkKey: string, tagKey: string): boolean => {
+    if (dynamicCodeCalleeExists() || tainted.surfaceKeys.every || tainted.surfaceKeys.names.has(linkKey)) return false
+    ensureProgramFieldWriteValues()
+    const entries = programFieldWriteValues.get(linkKey) ?? []
+    for (const entry of entries) {
+      if (entry.isInitializer) continue
+      const rhs = unwrapErasedExpression(entry.value)
+      if (rhs.kind === ts.SyntaxKind.NullKeyword) continue
+      if (!entry.receiver || !ts.isIdentifier(unwrapErasedExpression(entry.receiver)) || !ts.isIdentifier(rhs)) return false
+      const owner = ts.findAncestor(entry.site, ts.isFunctionLike)
+      if (!owner) return false
+      const lhsBind = bindingOf(unwrapErasedExpression(entry.receiver))
+      const rhsBind = bindingOf(rhs)
+      if (!lhsBind || !rhsBind) return false
+      // Check that `owner` passes `<other>.<tagKey>` when constructing one of the two linked bindings.
+      let copiesTag = false
+      const scanTagCopy = (node: ts.Node): void => {
+        if (copiesTag) return
+        if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessChain(node) && node.name.text === tagKey) {
+          const base = unwrapErasedExpression(node.expression)
+          if (ts.isIdentifier(base) && (bindingOf(base) === lhsBind || bindingOf(base) === rhsBind)) {
+            copiesTag = true
+            return
+          }
+        }
+        ts.forEachChild(node, scanTagCopy)
+      }
+      scanTagCopy(owner)
+      if (!copiesTag) return false
+    }
+    return true
+  }
+  const bindingReassignedBeforeInBranch = (container: ts.Node, targetBinding: ts.Node, location: ts.Node): boolean => {
+    const locStart = location.getStart()
+    const locEnd = location.getEnd()
+    let reassigned = false
+    const containsLoc = (node: ts.Node): boolean => node.getStart() <= locStart && node.getEnd() >= locEnd
+    const scan = (node: ts.Node): void => {
+      if (reassigned || node.getStart() >= locStart) return
+      if (ts.isIfStatement(node)) {
+        scan(node.expression)
+        if (containsLoc(node.thenStatement)) scan(node.thenStatement)
+        else if (node.elseStatement && containsLoc(node.elseStatement)) scan(node.elseStatement)
+        else {
+          scan(node.thenStatement)
+          if (node.elseStatement) scan(node.elseStatement)
+        }
+        return
+      }
+      if (ts.isConditionalExpression(node)) {
+        scan(node.condition)
+        if (containsLoc(node.whenTrue)) scan(node.whenTrue)
+        else if (containsLoc(node.whenFalse)) scan(node.whenFalse)
+        else {
+          scan(node.whenTrue)
+          scan(node.whenFalse)
+        }
+        return
+      }
+      if (
+        node.getEnd() <= locStart &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(unwrapErasedExpression(node.left)) &&
+        bindingOf(unwrapErasedExpression(node.left) as ts.Identifier) === targetBinding
+      ) {
+        reassigned = true
+        return
+      }
+      ts.forEachChild(node, scan)
+    }
+    scan(container)
+    return reassigned
+  }
+  const directSwitchTagRestrictionOf = (
+    targetIdent: ts.Identifier,
+    location: ts.Node
+  ): { readonly tagKey: string; readonly values: ReadonlySet<string | number> } | null => {
+    const targetBinding = bindingOf(targetIdent)
+    if (!targetBinding) return null
+    const owner = ts.findAncestor(location, ts.isFunctionLike)
+    const locStart = location.getStart()
+    const locEnd = location.getEnd()
+    const containsLoc = (node: ts.Node): boolean => node.getStart() <= locStart && node.getEnd() >= locEnd
+    for (let cursor: ts.Node | undefined = location.parent; cursor && cursor !== owner; cursor = cursor.parent) {
+      if (
+        ts.isBinaryExpression(cursor) &&
+        cursor.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+        containsLoc(cursor.right)
+      ) {
+        const guard = extractTagGuard(cursor.left, targetBinding)
+        if (guard !== null && !bindingReassignedBeforeInBranch(cursor.right, targetBinding, location))
+          return { tagKey: guard.tagKey, values: new Set([guard.value]) }
+      }
+      if (ts.isIfStatement(cursor) && containsLoc(cursor.thenStatement)) {
+        const guard = extractTagGuard(cursor.expression, targetBinding)
+        if (guard !== null && !bindingReassignedBeforeInBranch(cursor.thenStatement, targetBinding, location))
+          return { tagKey: guard.tagKey, values: new Set([guard.value]) }
+      }
+      if (ts.isConditionalExpression(cursor) && containsLoc(cursor.whenTrue)) {
+        const guard = extractTagGuard(cursor.condition, targetBinding)
+        if (guard !== null && !bindingReassignedBeforeInBranch(cursor.whenTrue, targetBinding, location))
+          return { tagKey: guard.tagKey, values: new Set([guard.value]) }
+      }
+      if (!ts.isCaseClause(cursor)) continue
+      const switchStmt = cursor.parent?.parent
+      if (!switchStmt || !ts.isSwitchStatement(switchStmt)) continue
+      const disc = unwrapErasedExpression(switchStmt.expression)
+      if (!ts.isPropertyAccessExpression(disc) || ts.isPropertyAccessChain(disc)) continue
+      const discObj = unwrapErasedExpression(disc.expression)
+      if (!ts.isIdentifier(discObj) || bindingOf(discObj) !== targetBinding) continue
+      const clauses = switchStmt.caseBlock.clauses
+      const idx = clauses.indexOf(cursor)
+      if (idx < 0) continue
+      const values = new Set<string | number>()
+      let ok = true
+      for (let i = idx; i >= 0; i--) {
+        const clause = clauses[i]!
+        if (i < idx && clause.statements.length > 0) break
+        if (!ts.isCaseClause(clause)) {
+          ok = false
+          break
+        }
+        const tag = literalTagValueOf(clause.expression)
+        if (tag === null) {
+          ok = false
+          break
+        }
+        values.add(tag)
+      }
+      if (!ok || values.size === 0) continue
+      if (!bindingReassignedBeforeInBranch(cursor, targetBinding, location)) return { tagKey: disc.name.text, values }
+    }
+    // Check if `targetIdent` is initialized to `<base>.<linkKey>` where `<linkKey>` preserves `<tagKey>`.
+    if (ts.isVariableDeclaration(targetBinding) && targetBinding.initializer && owner) {
+      const init = unwrapErasedExpression(targetBinding.initializer)
+      if (ts.isPropertyAccessExpression(init) && !ts.isPropertyAccessChain(init)) {
+        const base = unwrapErasedExpression(init.expression)
+        if (ts.isIdentifier(base) && !bindingReassignedBeforeInBranch(owner, targetBinding, location)) {
+          const baseTag = directSwitchTagRestrictionOf(base, location)
+          if (baseTag !== null && linkPreservesTag(init.name.text, baseTag.tagKey)) return baseTag
+        }
+      }
+    }
+    return null
+  }
+  const switchTagRestrictionOf = (
+    receiver: ts.Expression,
+    site: ts.Node
+  ): { readonly tagKey: string; readonly values: ReadonlySet<string | number> } | null => {
+    const ident = unwrapErasedExpression(receiver)
+    if (!ts.isIdentifier(ident)) return null
+    const direct = directSwitchTagRestrictionOf(ident, site)
+    if (direct !== null) return direct
+    const binding = bindingOf(ident)
+    if (!binding || !ts.isParameter(binding)) return null
+    const fn = binding.parent
+    if (!ts.isFunctionDeclaration(fn) || !fn.name || fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return null
+    const paramIndex = fn.parameters.indexOf(binding)
+    if (paramIndex < 0) return null
+    const symbol = checker.getSymbolAtLocation(fn.name)
+    if (!symbol || symbol.valueDeclaration !== fn) return null
+    const references = flow.referencesToDeclaration(fn)
+    const values = new Set<string | number>()
+    let tagKey: string | null = null
+    let callCount = 0
+    for (const ref of references) {
+      if (ref === fn.name) continue
+      const call = ref.parent
+      if (!ts.isCallExpression(call) || call.expression !== ref || call.arguments.length <= paramIndex) return null
+      const arg = unwrapErasedExpression(call.arguments[paramIndex]!)
+      if (!ts.isIdentifier(arg)) return null
+      const callTag = directSwitchTagRestrictionOf(arg, call)
+      if (callTag === null) return null
+      if (tagKey === null) tagKey = callTag.tagKey
+      else if (tagKey !== callTag.tagKey) return null
+      for (const v of callTag.values) values.add(v)
+      callCount++
+    }
+    return callCount > 0 && tagKey !== null ? { tagKey, values } : null
+  }
+  const tagValuesNeverWrittenAfterInit = (tagKey: string, readValues: ReadonlySet<string | number>): boolean => {
+    if (dynamicCodeCalleeExists() || tainted.surfaceKeys.every || tainted.surfaceKeys.names.has(tagKey)) return false
+    const isFreshPreEscapeTagInit = (receiver: ts.Expression): boolean => {
+      const id = unwrapErasedExpression(receiver)
+      if (!ts.isIdentifier(id)) return false
+      const decl = bindingOf(id)
+      if (!decl || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl))) return false
+      const owner = ts.findAncestor(id, ts.isFunctionLike)
+      if (!owner) return false
+      const stmt = ts.findAncestor(id, (node) => (node === owner ? 'quit' : ts.isStatement(node)))
+      if (!stmt || !ts.isStatement(stmt) || !stmt.parent || !ts.isBlock(stmt.parent)) return false
+      const block = stmt.parent
+      const idx = block.statements.indexOf(stmt)
+      if (idx <= 0) return false
+      const prev = block.statements[idx - 1]!
+      let rhs: ts.Expression | null = null
+      if (ts.isVariableStatement(prev)) {
+        for (const d of prev.declarationList.declarations) {
+          if (d === decl && d.initializer) rhs = d.initializer
+        }
+      } else if (ts.isExpressionStatement(prev)) {
+        const expr = unwrapErasedExpression(prev.expression)
+        if (
+          ts.isBinaryExpression(expr) &&
+          expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(unwrapErasedExpression(expr.left)) &&
+          bindingOf(unwrapErasedExpression(expr.left)) === decl
+        ) {
+          rhs = expr.right
+        }
+      }
+      if (!rhs) return false
+      const inner = unwrapErasedExpression(rhs)
+      if (ts.isObjectLiteralExpression(inner)) return true
+      if (ts.isCallExpression(inner) && ts.isIdentifier(unwrapErasedExpression(inner.expression))) {
+        const factory = bindingOf(unwrapErasedExpression(inner.expression))
+        if (factory && ts.isFunctionDeclaration(factory) && factory.body) {
+          let sawReturn = false
+          let allFreshObj = true
+          const scanRet = (n: ts.Node): void => {
+            if (!allFreshObj) return
+            if (n !== factory.body && ts.isFunctionLike(n)) return
+            if (ts.isReturnStatement(n)) {
+              sawReturn = true
+              if (!n.expression || !ts.isObjectLiteralExpression(unwrapErasedExpression(n.expression))) allFreshObj = false
+              return
+            }
+            ts.forEachChild(n, scanRet)
+          }
+          scanRet(factory.body)
+          if (sawReturn && allFreshObj) return true
+        }
+      }
+      return false
+    }
+    ensureProgramFieldWriteValues()
+    for (const entry of programFieldWriteValues.get(tagKey) ?? []) {
+      if (entry.isInitializer) continue
+      if (entry.receiver && unwrapErasedExpression(entry.receiver).kind === ts.SyntaxKind.ThisKeyword) continue
+      if (entry.receiver && isFreshPreEscapeTagInit(entry.receiver)) continue
+      const literal = literalTagValueOf(entry.value)
+      if (literal === null || readValues.has(literal)) return false
+    }
+    return true
+  }
+  const methodPropertyIsUnenteredCache = new Map<ts.FunctionExpression, readonly string[] | null>()
+  const methodPropertyIsUnenteredShared = (fnExpr: ts.FunctionExpression): readonly string[] | null => {
+    const cached = methodPropertyIsUnenteredCache.get(fnExpr)
+    if (cached !== undefined) return cached
+    const pa = fnExpr.parent
+    if (!pa || !ts.isPropertyAssignment(pa) || pa.initializer !== fnExpr) {
+      methodPropertyIsUnenteredCache.set(fnExpr, null)
+      return null
+    }
+    if (!ts.isIdentifier(pa.name) && !ts.isStringLiteralLike(pa.name)) {
+      methodPropertyIsUnenteredCache.set(fnExpr, null)
+      return null
+    }
+    const methodName = pa.name.text
+    const isDeclaredInRuntimeHost = (key: string): boolean => {
+      let found = false
+      const scanDecl = (node: ts.Node): void => {
+        if (found) return
+        if (
+          (ts.isMethodSignature(node) || ts.isPropertySignature(node) || ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+          (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+          node.name.text === key
+        ) {
+          found = true
+          return
+        }
+        ts.forEachChild(node, scanDecl)
+      }
+      for (const file of declarationFiles) {
+        if (found) break
+        if (file.fileName.includes('/node_modules/@types/')) continue
+        scanDecl(file)
+      }
+      return found
+    }
+    if (tainted.surfaceKeys.names.has(methodName) || isDeclaredInRuntimeHost(methodName)) {
+      methodPropertyIsUnenteredCache.set(fnExpr, null)
+      return null
+    }
+    const isAbsentInSourceAndHost = (key: string): boolean => {
+      if (
+        dynamicCodeCalleeExists() ||
+        unresolvedMemberWrites.has(key) ||
+        keySetTouches(tainted.surfaceKeys, { names: [key] }) ||
+        keySetTouches(visitWrittenKeys.surfaceKeys, { names: [key] })
+      )
+        return false
+      if (sourceDefinedOrWrittenPropertyNames === null) exclusiveFreshNativeMember(key)
+      if (sourceDefinedOrWrittenPropertyNames?.has(key)) return false
+      return !isDeclaredInRuntimeHost(key)
+    }
+    const isAlwaysTruthyAbsentGuard = (expr: ts.Expression, reqs: string[]): boolean => {
+      const inner = unwrapErasedExpression(expr)
+      if (ts.isBinaryExpression(inner)) {
+        if (inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+          return isAlwaysTruthyAbsentGuard(inner.left, reqs) || isAlwaysTruthyAbsentGuard(inner.right, reqs)
+        }
+        if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+          const r1: string[] = []
+          const r2: string[] = []
+          if (isAlwaysTruthyAbsentGuard(inner.left, r1) && isAlwaysTruthyAbsentGuard(inner.right, r2)) {
+            reqs.push(...r1, ...r2)
+            return true
+          }
+          return false
+        }
+        if (
+          inner.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          inner.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken
+        ) {
+          const check = (lit: ts.Expression, op: ts.Expression): boolean => {
+            const l = unwrapErasedExpression(lit)
+            const o = unwrapErasedExpression(op)
+            if (ts.isStringLiteralLike(l) && l.text === 'function' && ts.isTypeOfExpression(o)) {
+              const prop = unwrapErasedExpression(o.expression)
+              if (ts.isPropertyAccessExpression(prop) && !ts.isPropertyAccessChain(prop) && isAbsentInSourceAndHost(prop.name.text)) {
+                reqs.push(prop.name.text)
+                return true
+              }
+            }
+            return false
+          }
+          return check(inner.left, inner.right) || check(inner.right, inner.left)
+        }
+      }
+      return false
+    }
+    const isAlwaysFalsyAbsentGuard = (expr: ts.Expression, reqs: string[]): boolean => {
+      const inner = unwrapErasedExpression(expr)
+      if (ts.isBinaryExpression(inner)) {
+        if (inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+          const r1: string[] = []
+          const r2: string[] = []
+          if (isAlwaysFalsyAbsentGuard(inner.left, r1) && isAlwaysFalsyAbsentGuard(inner.right, r2)) {
+            reqs.push(...r1, ...r2)
+            return true
+          }
+          return false
+        }
+        if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+          return isAlwaysFalsyAbsentGuard(inner.left, reqs) || isAlwaysFalsyAbsentGuard(inner.right, reqs)
+        }
+        if (
+          inner.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          inner.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken
+        ) {
+          const check = (lit: ts.Expression, op: ts.Expression): boolean => {
+            const l = unwrapErasedExpression(lit)
+            const o = unwrapErasedExpression(op)
+            if (ts.isStringLiteralLike(l) && l.text === 'function' && ts.isTypeOfExpression(o)) {
+              const prop = unwrapErasedExpression(o.expression)
+              if (ts.isPropertyAccessExpression(prop) && !ts.isPropertyAccessChain(prop) && isAbsentInSourceAndHost(prop.name.text)) {
+                reqs.push(prop.name.text)
+                return true
+              }
+            }
+            return false
+          }
+          return check(inner.left, inner.right) || check(inner.right, inner.left)
+        }
+      }
+      return false
+    }
+    const hasAnyMemberCallNamed = (mName: string): boolean => {
+      let found = false
+      const scan = (node: ts.Node): void => {
+        if (found || reachable.memberIsPruned(node)) return
+        if (ts.isCallExpression(node)) {
+          const c = unwrapErasedExpression(node.expression)
+          if (ts.isPropertyAccessExpression(c) && !ts.isPropertyAccessChain(c) && c.name.text === mName) {
+            found = true
+            return
+          }
+        }
+        ts.forEachChild(node, scan)
+      }
+      for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scan(stmt)
+      return found
+    }
+    const callSiteIsProvablyDead = (callSite: ts.Node, reqs: string[], depth: number): boolean => {
+      if (depth > 2) return false
+      const ownerFn = ts.findAncestor(callSite, ts.isFunctionLike)
+      const cStart = callSite.getStart()
+      const cEnd = callSite.getEnd()
+      const containsCall = (n: ts.Node): boolean => n.getStart() <= cStart && n.getEnd() >= cEnd
+      for (let cursor: ts.Node | undefined = callSite.parent; cursor && cursor !== ownerFn; cursor = cursor.parent) {
+        if (
+          ts.isBinaryExpression(cursor) &&
+          cursor.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
+          containsCall(cursor.right) &&
+          isAlwaysTruthyAbsentGuard(cursor.left, reqs)
+        )
+          return true
+        if (
+          ts.isBinaryExpression(cursor) &&
+          cursor.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+          containsCall(cursor.right) &&
+          isAlwaysFalsyAbsentGuard(cursor.left, reqs)
+        )
+          return true
+        if (ts.isIfStatement(cursor) && containsCall(cursor.thenStatement) && isAlwaysFalsyAbsentGuard(cursor.expression, reqs)) return true
+        if (ts.isConditionalExpression(cursor) && containsCall(cursor.whenTrue) && isAlwaysFalsyAbsentGuard(cursor.condition, reqs))
+          return true
+      }
+      if (ownerFn && ts.isMethodDeclaration(ownerFn) && (ts.isIdentifier(ownerFn.name) || ts.isStringLiteralLike(ownerFn.name))) {
+        const mName = ownerFn.name.text
+        if (!tainted.surfaceKeys.names.has(mName) && !isDeclaredInRuntimeHost(mName) && !hasAnyMemberCallNamed(mName)) {
+          reqs.push(mName)
+          return true
+        }
+      }
+      if (ownerFn && ts.isFunctionExpression(ownerFn)) {
+        const p = ownerFn.parent
+        if (p && ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.right === ownerFn) {
+          const lhs = unwrapErasedExpression(p.left)
+          if (
+            ts.isPropertyAccessExpression(lhs) &&
+            !ts.isPropertyAccessChain(lhs) &&
+            !tainted.surfaceKeys.names.has(lhs.name.text) &&
+            !isDeclaredInRuntimeHost(lhs.name.text) &&
+            !hasAnyMemberCallNamed(lhs.name.text)
+          ) {
+            reqs.push(lhs.name.text)
+            return true
+          }
+        }
+      }
+      if (
+        ownerFn &&
+        ts.isFunctionDeclaration(ownerFn) &&
+        ownerFn.name &&
+        !ownerFn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      ) {
+        const refs = flow.referencesToDeclaration(ownerFn)
+        let sawCall = false
+        for (const ref of refs) {
+          if (ref === ownerFn.name) continue
+          const c = ref.parent
+          if (!ts.isCallExpression(c) || c.expression !== ref) return false
+          sawCall = true
+          if (!callSiteIsProvablyDead(c, reqs, depth + 1)) return false
+        }
+        if (sawCall) return true
+      }
+      return false
+    }
+    const reqs: string[] = []
+    let allDead = true
+    const scanCalls = (node: ts.Node): void => {
+      if (!allDead || reachable.memberIsPruned(node)) return
+      if (ts.isCallExpression(node)) {
+        const c = unwrapErasedExpression(node.expression)
+        if (ts.isPropertyAccessExpression(c) && !ts.isPropertyAccessChain(c) && c.name.text === methodName) {
+          if (!callSiteIsProvablyDead(node, reqs, 0)) {
+            allDead = false
+            return
+          }
+        }
+      }
+      ts.forEachChild(node, scanCalls)
+    }
+    for (const file of files) if (!file.isDeclarationFile) for (const stmt of reachableStatementsOf(file)) scanCalls(stmt)
+    const result = allDead ? reqs : null
+    methodPropertyIsUnenteredCache.set(fnExpr, result)
+    return result
+  }
+  const privateFieldParamAllowedCache = new Map<string, ReadonlySet<ts.Node> | null>()
+  const privateNonEscapingFieldContainerParam = (param: ts.ParameterDeclaration, fieldKey: string): ReadonlySet<ts.Node> | null => {
+    const cacheKey = `${param.pos}:${fieldKey}`
+    if (privateFieldParamAllowedCache.has(cacheKey)) return privateFieldParamAllowedCache.get(cacheKey)!
+    const fail = (): null => {
+      privateFieldParamAllowedCache.set(cacheKey, null)
+      return null
+    }
+    const fn = param.parent
+    if (!ts.isFunctionDeclaration(fn) || !fn.name || param.dotDotDotToken) return fail()
+    const paramOnlyUsesField = (pDecl: ts.ParameterDeclaration): boolean => {
+      for (const ref of flow.referencesToDeclaration(pDecl)) {
+        if (ref === pDecl.name) continue
+        const p = ref.parent
+        if (ts.isPropertyAccessExpression(p) && !ts.isPropertyAccessChain(p) && p.expression === ref && p.name.text === fieldKey) continue
+        return false
+      }
+      return true
+    }
+    if (!paramOnlyUsesField(param)) return fail()
+    const isFreshObjOrFactory = (expr: ts.Expression): boolean => {
+      const inner = unwrapErasedExpression(expr)
+      if (ts.isObjectLiteralExpression(inner)) return true
+      if (ts.isCallExpression(inner) && ts.isIdentifier(unwrapErasedExpression(inner.expression))) {
+        const factory = bindingOf(unwrapErasedExpression(inner.expression))
+        if (factory && ts.isFunctionDeclaration(factory) && factory.body) {
+          let sawRet = false
+          let allFresh = true
+          const scan = (n: ts.Node): void => {
+            if (!allFresh) return
+            if (n !== factory.body && ts.isFunctionLike(n)) return
+            if (ts.isReturnStatement(n)) {
+              sawRet = true
+              if (!n.expression || !ts.isObjectLiteralExpression(unwrapErasedExpression(n.expression))) allFresh = false
+              return
+            }
+            ts.forEachChild(n, scan)
+          }
+          scan(factory.body)
+          return sawRet && allFresh
+        }
+      }
+      return false
+    }
+    const paramIdx = fn.parameters.indexOf(param)
+    const allowed = new Set<ts.Node>([param])
+    const checkedVars = new Set<ts.VariableDeclaration>()
+    let sawCall = false
+    for (const ref of flow.referencesToDeclaration(fn)) {
+      if (ref === fn.name) continue
+      const call = ref.parent
+      if (!call || !ts.isCallExpression(call) || call.expression !== ref || call.arguments.some(ts.isSpreadElement)) return fail()
+      sawCall = true
+      const arg = call.arguments[paramIdx]
+      if (!arg) return fail()
+      const argId = unwrapErasedExpression(arg)
+      if (!ts.isIdentifier(argId)) return fail()
+      const vDecl = bindingOf(argId)
+      if (!vDecl || !ts.isVariableDeclaration(vDecl) || !vDecl.initializer || !neverReassigned(vDecl)) return fail()
+      if (!isFreshObjOrFactory(vDecl.initializer)) return fail()
+      allowed.add(vDecl)
+      if (checkedVars.has(vDecl)) continue
+      checkedVars.add(vDecl)
+      for (const vRef of flow.referencesToDeclaration(vDecl)) {
+        if (vRef === vDecl.name) continue
+        const vp = vRef.parent
+        if (ts.isPropertyAccessExpression(vp) && !ts.isPropertyAccessChain(vp) && vp.expression === vRef && vp.name.text === fieldKey)
+          continue
+        if (vp && ts.isCallExpression(vp) && vp.arguments.includes(vRef) && !vp.arguments.some(ts.isSpreadElement)) {
+          const calleeId = unwrapErasedExpression(vp.expression)
+          if (ts.isIdentifier(calleeId)) {
+            const calleeFn = bindingOf(calleeId)
+            const ai = vp.arguments.indexOf(vRef)
+            if (calleeFn && ts.isFunctionDeclaration(calleeFn) && ai >= 0 && ai < calleeFn.parameters.length) {
+              const calleeParam = calleeFn.parameters[ai]!
+              if (!calleeParam.dotDotDotToken && paramOnlyUsesField(calleeParam)) {
+                allowed.add(calleeParam)
+                continue
+              }
+            }
+          }
+        }
+        return fail()
+      }
+    }
+    if (!sawCall) return fail()
+    privateFieldParamAllowedCache.set(cacheKey, allowed)
+    return allowed
+  }
+  const filterDisjointTagFieldValues = (
+    readAccess: ts.PropertyAccessExpression,
+    values: readonly ts.Expression[]
+  ): readonly ts.Expression[] => {
+    const readTag = switchTagRestrictionOf(readAccess.expression, readAccess)
+    const neverWritten = readTag !== null && tagValuesNeverWrittenAfterInit(readTag.tagKey, readTag.values)
+    if (process.env['GEA_DEBUG_ORDINARY_ORIGIN'] && readAccess.name.text === 'stateNode') {
+      process.stderr.write(
+        `[TAG-FILTER] ${readAccess.getText()} readTag=${readTag ? `${readTag.tagKey}:{${[...readTag.values].join(',')}}` : 'null'} neverWritten=${neverWritten} in=${values.length}\n`
+      )
+    }
+    if (readTag !== null && neverWritten) {
+      retainRequirements(readAccess, [
+        { intrinsic: 'Object', prototypeKeys: { names: [readTag.tagKey] }, prototypeAbsentNames: [readTag.tagKey], location: readAccess }
+      ])
+    }
+    const key = readAccess.name.text
+    const readReceiverInner = unwrapErasedExpression(readAccess.expression)
+    const readReceiverDecl = ts.isIdentifier(readReceiverInner) ? bindingOf(readReceiverInner) : null
+    const filtered: ts.Expression[] = []
+    for (const value of values) {
+      const parent = value.parent
+      if (parent && ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === value) {
+        const left = unwrapErasedExpression(parent.left)
+        if (ts.isPropertyAccessExpression(left) && !ts.isPropertyAccessChain(left) && left.name.text === key) {
+          const wRecv = unwrapErasedExpression(left.expression)
+          if (ts.isIdentifier(wRecv)) {
+            const wDecl = bindingOf(wRecv)
+            if (wDecl && ts.isParameter(wDecl)) {
+              const allowed = privateNonEscapingFieldContainerParam(wDecl, key)
+              if (allowed !== null && (!readReceiverDecl || !allowed.has(readReceiverDecl))) continue
+            }
+          }
+        }
+      }
+      if (readTag !== null && neverWritten) {
+        if (parent && ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === value) {
+          const left = unwrapErasedExpression(parent.left)
+          if (ts.isPropertyAccessExpression(left)) {
+            const writeTag = switchTagRestrictionOf(left.expression, parent)
+            if (writeTag !== null && writeTag.tagKey === readTag.tagKey && [...writeTag.values].every((v) => !readTag.values.has(v)))
+              continue
+          }
+        }
+        const rhs = unwrapErasedExpression(value)
+        if (ts.isPropertyAccessExpression(rhs) && !ts.isPropertyAccessChain(rhs) && rhs.name.text === key) {
+          const rhsTag = switchTagRestrictionOf(rhs.expression, rhs)
+          if (rhsTag === null) continue
+        }
+      }
+      if (
+        readTag !== null &&
+        parent &&
+        ts.isPropertyAssignment(parent) &&
+        parent.initializer === value &&
+        ts.isObjectLiteralExpression(parent.parent)
+      ) {
+        const objLit = parent.parent
+        const hasTagProp = objLit.properties.some(
+          (p) =>
+            (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+            (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
+            p.name.text === readTag.tagKey
+        )
+        if (!hasTagProp) continue
+      }
+      const wOwner = ts.findAncestor(value, ts.isFunctionLike)
+      if (wOwner && ts.isFunctionExpression(wOwner)) {
+        const deadReqs = methodPropertyIsUnenteredShared(wOwner)
+        if (deadReqs !== null) {
+          if (deadReqs.length > 0)
+            retainRequirements(value, [
+              {
+                intrinsic: 'Object',
+                prototypeKeys: { names: [...new Set(deadReqs)] },
+                prototypeAbsentNames: [...new Set(deadReqs)],
+                location: value
+              }
+            ])
+          continue
+        }
+      }
+      filtered.push(value)
+    }
+    if (process.env['GEA_DEBUG_ORDINARY_ORIGIN'] && readAccess.name.text === 'stateNode') {
+      process.stderr.write(`[TAG-FILTER] ${readAccess.getText()} out=${filtered.length}\n`)
+    }
+    return filtered
+  }
+  const programWideNonAmbientFieldValuesOf = (key: string, readAccess?: ts.PropertyAccessExpression): readonly ts.Expression[] | null => {
+    if (dynamicCodeCalleeExists() || tainted.surfaceKeys.every || tainted.surfaceKeys.names.has(key) || isDeclaredInDeclarationFiles(key))
+      return null
+    ensureProgramFieldWriteValues()
+    const entries = programFieldWriteValues.get(key) ?? []
+    const values = entries.map((entry) => entry.value)
+    return readAccess ? filterDisjointTagFieldValues(readAccess, values) : values
+  }
+  const globallyAbsentProperties = new Map<string, boolean>()
+  const isGloballyAbsentProperty = (key: string): boolean => {
+    if (
+      dynamicCodeCalleeExists() ||
+      unresolvedMemberWrites.has(key) ||
+      keySetTouches(tainted.surfaceKeys, { names: [key] }) ||
+      keySetTouches(visitWrittenKeys.surfaceKeys, { names: [key] })
+    )
+      return false
+    const cached = globallyAbsentProperties.get(key)
+    if (cached !== undefined) return cached
+    if (sourceDefinedOrWrittenPropertyNames === null) {
+      exclusiveFreshNativeMember(key)
+    }
+    if (sourceDefinedOrWrittenPropertyNames?.has(key)) {
+      globallyAbsentProperties.set(key, false)
+      return false
+    }
+    let foundInDecl = false
+    const scanDecl = (node: ts.Node): void => {
+      if (foundInDecl) return
+      if (
+        (ts.isMethodSignature(node) || ts.isPropertySignature(node) || ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+        (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+        node.name.text === key
+      ) {
+        foundInDecl = true
+        return
+      }
+      ts.forEachChild(node, scanDecl)
+    }
+    for (const file of declarationFiles) {
+      if (foundInDecl) break
+      scanDecl(file)
+    }
+    globallyAbsentProperties.set(key, !foundInDecl)
+    return !foundInDecl
+  }
+  const absentPropertyPredecessorExcludes = (expression: ts.Expression): boolean => {
+    if (trustSeed.rejectedCallableProofs.has(expression)) return false
+    let current: ts.Node | undefined = expression
+    while (current && !ts.isFunctionLike(current) && !ts.isSourceFile(current)) {
+      const parent: ts.Node | undefined = current.parent
+      if (parent && ts.isBlock(parent)) {
+        const index = parent.statements.indexOf(current as ts.Statement)
+        for (let i = 0; i < index; i++) {
+          const stmt = parent.statements[i]!
+          if (!ts.isForStatement(stmt) || !stmt.initializer || !ts.isVariableDeclarationList(stmt.initializer) || !stmt.condition) continue
+          const cond = unwrapErasedExpression(stmt.condition)
+          if (!ts.isPropertyAccessExpression(cond) || !ts.isIdentifier(cond.expression)) continue
+          const targetName = cond.expression.text
+          for (const decl of stmt.initializer.declarations) {
+            if (!ts.isIdentifier(decl.name) || decl.name.text !== targetName || !decl.initializer) continue
+            const init = unwrapErasedExpression(decl.initializer)
+            if (!ts.isPropertyAccessExpression(init) || ts.isPropertyAccessChain(init)) continue
+            const prop = init.name.text
+            if (isGloballyAbsentProperty(prop)) {
+              retainRequirements(expression, [
+                { intrinsic: 'Object', prototypeKeys: { names: [prop] }, prototypeAbsentNames: [prop], location: init }
+              ])
+              return true
+            }
+          }
+        }
+      }
+      current = parent
+    }
+    return false
+  }
+  let traceOrdinaryOrigin = false
+  const traceOrdinaryParent = new Map<ts.Node, ts.Node>()
+  const freshProgramObjectOrigin = seededOriginSolver((key: ts.Node) => {
+    if (ts.isExpression(key) && (switchExcludesEffect(key) || absentPropertyPredecessorExcludes(key)))
+      return { seed: false, admitted: true, dependencies: [] }
+    const answer = programObjectOriginRule(key)
+    if (traceOrdinaryOrigin) {
+      for (const dep of answer.dependencies) {
+        if (!traceOrdinaryParent.has(dep)) traceOrdinaryParent.set(dep, key)
+      }
+      if (!answer.admitted) {
+        debugSite(key, 'ordinary origin reached an unproved value')
+        const chain: string[] = []
+        let cur: ts.Node | undefined = key
+        for (let step = 0; step < 15 && cur; step++) {
+          const sf = cur.getSourceFile()
+          const pos = sf.getLineAndCharacterOfPosition(cur.getStart(sf))
+          chain.push(`  #${step} ${pos.line + 1}:${pos.character + 1} ${cur.getText(sf).replace(/\s+/g, ' ').slice(0, 90)}`)
+          cur = traceOrdinaryParent.get(cur)
+        }
+        process.stderr.write(`[ORIGIN-CHAIN]\n${chain.join('\n')}\n`)
+      }
+    }
+    return answer
+  }, true)
+  // Reading an own descriptor cannot enter a proxy trap on a stock
+  // intrinsic. This does not make the intrinsic fresh or safe to mutate.
+  const descriptorReceiverOrigin = seededOriginSolver((key: ts.Node) => {
+    if (ts.isExpression(key) && !allIntrinsicTrustInvalidated && !dynamicCodeCalleeExists()) {
+      const value = unwrapErasedExpression(key)
+      const prototype = ts.isPropertyAccessExpression(value) && value.name.text === 'prototype'
+      const owner = prototype ? value.expression : value
+      const symbol = ts.isIdentifier(owner) && intrinsicConstructorSeedOf(owner)
+      if (
+        symbol &&
+        !intrinsicSymbolIsOverwritten(symbol) &&
+        !keySetTouches(tainted.surfaceKeys, { names: [symbol.name] }) &&
+        (!prototype || intrinsicPrototypeDeclarationOf(value) !== null)
+      )
+        return { seed: true, admitted: true, dependencies: [] }
+    }
+    return programObjectOriginRule(key)
+  }, true)
+  const reflectiveReceiverIsFreshConstruction = (receiver: ts.Expression): boolean => {
+    const reference = unwrapErasedExpression(receiver)
+    if (!ts.isIdentifier(reference) || trustSeed.rejectedCallableProofs.has(receiver) || dynamicCodeCalleeExists()) return false
+    const binding = bindingOf(reference)
+    if (!binding || !ts.isVariableDeclaration(binding) || !binding.initializer) return false
+    const initial = binding.initializer
+    const initializer = unwrapErasedExpression(initial)
+    const origin =
+      ts.isBinaryExpression(initializer) && initializer.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        ? unwrapErasedExpression(initializer.right)
+        : initializer
+    if (!ts.isNewExpression(origin) || !ts.isIdentifier(origin.expression) || trustSeed.rejectedCallableProofs.has(origin)) return false
+    const proof = invocationLedger.capture(() => {
+      const inputs = sourceBindingValuesOf(checker, flow, binding, undefined, reference)
+      if (!inputs?.includes(initial)) return false
+      if (inputs.length !== 1) {
+        const operand = outermostErasureOf(reference)
+        const call = operand.parent
+        const statement = call.parent
+        const file = reference.getSourceFile()
+        if (
+          !ts.isCallExpression(call) ||
+          !ts.isExpressionStatement(statement) ||
+          statement.expression !== call ||
+          statement.parent !== file ||
+          !ts.isVariableDeclarationList(binding.parent) ||
+          !ts.isVariableStatement(binding.parent.parent) ||
+          binding.parent.parent.parent !== file ||
+          binding.parent.parent.end > statement.pos ||
+          !flow.writesToDeclaration(binding).every((write) => {
+            if (write.slot !== 'whole' || write.site === binding) return true
+            const store = write.site.parent
+            return ts.isExpressionStatement(store) && store.parent === file && statement.end <= store.pos
+          })
+        )
+          return false
+      }
+      return sourceValueSessionOf(checker, flow).sourceFunctionConstructionReturnsOf(origin)?.length === 0
+    })
+    if (proof.value) retainRequirements(receiver, proof.requirements)
+    return proof.value
+  }
 
+  progress('host-mutations closing alias census for opaque arguments')
   finishCensus()
+  progress('host-mutations alias census finished; inspecting reachable statements')
   for (const file of files) {
     if (file.isDeclarationFile) continue
     for (const statement of reachableStatementsOf(file)) visit(statement)
   }
-  flushNarrowedArgumentStamps()
-  flushAmbientGlobalFunctionCalls()
+  progress(`host-mutations statement scan finished; checking ${deferredSurfaceWrites.size} deferred surface receivers`)
+  let unprovenSurfaceWrite: ts.Expression | undefined
+  const unenteredWriteBodies = new Map<ts.FunctionDeclaration, readonly IntrinsicProtocolRequirement[] | null>()
   // With '*' every consumer refuses already. Otherwise: no name this run
   // trusted may have been written by its own visit; a `for-in` key set holds
   // every key Object.prototype may carry; and a key set's intrinsic
   // assumptions hold against this very result. See `CensusSeed`.
-  if (!tainted.hasEntry('*')) {
+  if (!tainted.has('*') && !allIntrinsicTrustInvalidated) {
     // Evaluated before the ledger checks below: the parameter proofs it asks
     // file their intrinsic requirements with `invocationRequirements`.
-    const unprovenSurfaceWrite = allIntrinsicTrustInvalidated
-      ? undefined
-      : [...deferredSurfaceWrites, ...deferredDescriptorTargets].find((receiver) => freshProgramObjectOrigin(receiver) === 'refused')
-    if (unprovenSurfaceWrite && process.env['GEA_DEBUG_GLOBAL_MUTATION'])
-      debugSite(unprovenSurfaceWrite, 'intrinsic effect receiver has no complete ordinary origin; invalidates all intrinsic trust')
-    const written = visitWrittenKeys.surfaceKeys
-    const distrusted = [...trustedIntrinsicNames].filter((name) => !trustSeed.names.has(name) && keySetTouches(written, { names: [name] }))
-    const objectPrototypeKeys = inheritedObjectPrototypeKeys ? objectPrototypeKeysOf(tainted) : trustSeed.objectPrototypeKeys
-    const inheritedGrew =
-      (objectPrototypeKeys.every && !trustSeed.objectPrototypeKeys.every) ||
-      (objectPrototypeKeys.numeric && !trustSeed.objectPrototypeKeys.numeric) ||
-      (objectPrototypeKeys.programSymbols === true && trustSeed.objectPrototypeKeys.programSymbols !== true) ||
-      [...objectPrototypeKeys.names].some((name) => !trustSeed.objectPrototypeKeys.names.has(name))
-    const assumptionFailed =
-      computedKeyRequirements.length > 0 &&
-      failedIntrinsicProtocolRequirements(
-        {
-          checker,
-          identities,
-          globalHostMutationTaint: tainted,
-          isStandardLibraryDeclaration: (declaration) => isStandardLibraryDeclaration(declaration)
-        },
-        computedKeyRequirements
-      ).length > 0
+    const traceAllSurfaceWrites = process.env['GEA_DEBUG_GLOBAL_MUTATION'] === 'surface-writes'
+    for (const receiver of new Set([...deferredSurfaceWrites.keys(), ...deferredDescriptorTargets, ...deferredReflectiveWrites.keys()])) {
+      const reportSite = process.env['GEA_PROGRESS'] === '1' ? receiver.getSourceFile() : null
+      const sourceLabel =
+        reportSite === null
+          ? ''
+          : `${displayPath(reportSite.fileName)}:${reportSite.getLineAndCharacterOfPosition(receiver.getStart(reportSite)).line + 1}`
+      const reflective = deferredReflectiveWrites.get(receiver)
+      deferredReflectiveWrites.delete(receiver)
+      if ((reflective || deferredDescriptorTargets.has(receiver)) && !trustSeed.rejectedCallableProofs.has(receiver)) {
+        const guard = stockReflectFallbackGuardOf(checker, receiver)
+        const symbol = guard && checker.getSymbolAtLocation(guard.expression)
+        const binding = symbol && identities.symbolValueDeclarationId(symbol, guard.expression)
+        const requirement: IntrinsicProtocolRequirement | null = guard && { intrinsic: 'Reflect', member: 'construct', location: guard }
+        // The stock Reflect object has a truthy construct method. An
+        // effect confined to the fallback cannot be its first replacement.
+        if (
+          requirement &&
+          binding &&
+          !tainted.reboundBindings.has(binding) &&
+          !keySetTouches(tainted.surfaceKeys, { names: ['Reflect'] }) &&
+          failedIntrinsicProtocolRequirements({ checker, identities, globalHostMutationTaint: tainted, isStandardLibraryDeclaration }, [
+            requirement
+          ]).length === 0
+        ) {
+          retainRequirements(receiver, [requirement])
+          continue
+        }
+      }
+      if (
+        deferredDescriptorTargets.has(receiver) &&
+        !reflective &&
+        !deferredSurfaceWrites.has(receiver) &&
+        descriptorReceiverOrigin(receiver) !== 'refused'
+      )
+        continue
+      // For a read of an ordinary instance's constructor prototype,
+      // check the instance origin rather than treating an opaque external
+      // constructor as a safe descriptor target.
+      if (
+        deferredDescriptorTargets.has(receiver) &&
+        !reflective &&
+        !deferredSurfaceWrites.has(receiver) &&
+        ts.isPropertyAccessExpression(receiver) &&
+        receiver.name.text === 'prototype' &&
+        ts.isPropertyAccessExpression(receiver.expression) &&
+        receiver.expression.name.text === 'constructor' &&
+        statedModuleSetOf(flow) &&
+        !nodes.some((node) => ts.isIdentifier(node) && node.text === 'Proxy') &&
+        !dynamicCodeCalleeExists() &&
+        !flow.accessorNames.has('constructor') &&
+        !unresolvedMemberWrites.has('constructor') &&
+        !unresolvedMemberWrites.has('prototype') &&
+        !keySetTouches(tainted.surfaceKeys, { names: ['constructor', 'prototype'] }) &&
+        freshProgramObjectOrigin(receiver.expression.expression) !== 'refused'
+      )
+        continue
+      // An opaque target can arrive from outside the program, including
+      // a Proxy whose descriptor trap mutates the intrinsic surface.
+      traceOrdinaryOrigin = !!watchedOrdinaryOrigin && (watchedOrdinaryOrigin === '*' || receiver.getText() === watchedOrdinaryOrigin)
+      try {
+        if (switchExcludesEffect(receiver)) {
+          debugSite(receiver, 'switch excludes surface write')
+          continue
+        }
+        // The receiver origin directly answers the mutation question.
+        // A reachability proof can depend on unrelated arguments of every
+        // caller, so ask it only when the receiver can still be a surface.
+        if (progressed(`host-mutations ordinary receiver at ${sourceLabel}`, () => freshProgramObjectOrigin(receiver)) !== 'refused') {
+          if (traceAllSurfaceWrites || traceOrdinaryOrigin) debugSite(receiver, 'ordinary receiver excludes surface write')
+          continue
+        }
+        if (abruptHostExcludesEffect(receiver)) continue
+        const body = ts.findAncestor(receiver, ts.isFunctionLike)
+        if (body && ts.isFunctionDeclaration(body) && !trustSeed.rejectedUnenteredBodyProofs.has(body)) {
+          let unentered = unenteredWriteBodies.get(body)
+          if (unentered === undefined) {
+            const proof = progressed(`host-mutations enclosing predicate at ${sourceLabel}`, () =>
+              invocationLedger.capture(() => sourceValueSessionOf(checker, flow).predicateExcludesAllCalls(body))
+            )
+            unentered = proof.value ? proof.requirements : null
+            unenteredWriteBodies.set(body, unentered)
+          }
+          if (unentered !== null) {
+            debugSite(receiver, 'predicate excludes surface write')
+            continue
+          }
+        }
+        const access = deferredSurfaceWrites.get(receiver)
+        if (reflective && !access && !deferredDescriptorTargets.has(receiver)) {
+          recordReflectiveWrite(receiver, reflective)
+          continue
+        }
+        if (
+          access &&
+          ts.isElementAccessExpression(access) &&
+          !deferredDescriptorTargets.has(receiver) &&
+          !trustSeed.rejectedComputedKeyProofs.has(access.argumentExpression) &&
+          !dynamicCodeCalleeExists()
+        ) {
+          const key = access.argumentExpression
+          const sources = sourceValueSessionOf(checker, flow)
+          const proof = invocationLedger.capture(() => {
+            const exact = invocationLedger.guard(
+              () => {
+                const values = progressed(`host-mutations exact write keys at ${sourceLabel}`, () => sources.valuesOf(key))
+                return values !== null && values.every(ts.isStringLiteralLike)
+                  ? { names: [...new Set(values.map((value) => value.text))], numeric: false }
+                  : null
+              },
+              (domain) => domain !== null
+            )
+            return (
+              exact ??
+              (flow.hasComputedAccessorName
+                ? null
+                : progressed(`host-mutations guarded write keys at ${sourceLabel}`, () => sources.guardedEnumerationWriteKeysOf(key)))
+            )
+          })
+          if (proof.value !== null) {
+            const { names, numeric } = proof.value
+            // Finite keys can limit a write to an unknown surface only
+            // when assigning them cannot invoke a setter with wider effects.
+            if (
+              (!numeric || (![...hostAccessorNames].some(isCanonicalNumericKey) && ![...flow.accessorNames].some(isCanonicalNumericKey))) &&
+              names.every(
+                (name) =>
+                  name !== '__proto__' &&
+                  name !== 'prototype' &&
+                  name !== 'globalThis' &&
+                  !hostAccessorNames.has(name) &&
+                  !flow.accessorNames.has(name)
+              )
+            ) {
+              retainComputedKeyRequirements(key, proof.requirements)
+              for (const name of names) taintSurfaceKey(keyOfName(name), access, 'deferred assignment receiver', 'dynamic assignment key')
+              if (numeric) taintSurfaceKey(numericKeys, access, 'deferred assignment receiver', 'dynamic assignment key')
+              continue
+            }
+          }
+        }
+        unprovenSurfaceWrite ??= receiver
+        if (!traceAllSurfaceWrites) break
+        debugSite(receiver.parent, `unproved surface write receiver ${receiver.getText().replace(/\s+/g, ' ')}`)
+      } finally {
+        traceOrdinaryOrigin = false
+      }
+    }
+  }
+  for (const [receiver, write] of deferredReflectiveWrites) {
+    // Only the possible surface identity of this receiver was deferred.
+    // Exact fresh construction can exclude it even when unrelated effects
+    // stopped the ordinary origin pass. Any independent stamps remain.
+    if (reflectiveReceiverIsFreshConstruction(receiver)) {
+      if (watchedOrdinaryOrigin === receiver.getText()) debugSite(receiver, 'fresh construction excludes deferred reflective receiver')
+      continue
+    }
+    recordReflectiveWrite(receiver, write)
+  }
+  flushNarrowedArgumentStamps()
+  flushAmbientGlobalFunctionCalls()
+  progress('host-mutations deferred effects resolved; validating dependencies')
+  const replay = (reason: string, seed: CensusSeed): HostMutationTaint => {
+    progress(`host-mutations replay: ${reason} (all=${seed.all}, distrusted names=${seed.names.size})`)
+    return censusGlobalHostMutations(
+      checker,
+      identities,
+      files,
+      names,
+      hostBindings,
+      flow,
+      reachable,
+      nativeReceiverDeclarations,
+      nativeReceiverSymbols,
+      nativeConstructorSymbols,
+      publishedTypeAt,
+      declarationFiles,
+      computedKeysOf,
+      staticCommonJsRequireOutcomeOf,
+      hostSidecarMembers,
+      seed
+    )
+  }
+  const protocolContext = { checker, identities, globalHostMutationTaint: tainted, isStandardLibraryDeclaration }
+  const failuresOf = intrinsicProtocolValidator(protocolContext, true)
+  // The host schedules the callback and writes no argument properties. The
+  // statement scan still visits the operands and the authored callback body.
+  // Validate this separately even when another effect taints the whole realm.
+  if (deferredRegistrationRequirements.size > 0) {
+    const rejectedCallableProofs = new Set(trustSeed.rejectedCallableProofs)
+    for (const [call, requirements] of deferredRegistrationRequirements) {
+      if (failuresOf(requirements).length > 0) rejectedCallableProofs.add(call)
+    }
+    if (rejectedCallableProofs.size > trustSeed.rejectedCallableProofs.size)
+      return replay('restore revoked deferred native registration effects', { ...trustSeed, rejectedCallableProofs })
+  }
+  const unenteredBodies = new Map(trustSeed.unenteredBodies)
+  const rejectedUnenteredBodyProofs = new Set(trustSeed.rejectedUnenteredBodyProofs)
+  // Before any of these private bodies can cause its first effect, one of
+  // their entries must run. Validate the complete entry proofs against all
+  // effects that can precede that first entry. If a body is restored, the
+  // next census rechecks the survivors with its effects present again.
+  for (const [body, requirements] of unenteredBodies) {
+    if (failuresOf(requirements).length === 0) continue
+    unenteredBodies.delete(body)
+    rejectedUnenteredBodyProofs.add(body)
+  }
+  if (unenteredBodies.size !== (trustSeed.unenteredBodies?.size ?? 0))
+    return replay('restore private body effects', { ...trustSeed, unenteredBodies, rejectedUnenteredBodyProofs })
+
+  const hasLocatedBodyEffect = (body: ts.FunctionDeclaration): boolean => {
+    const inside = (site: ts.Node): boolean => ts.findAncestor(site, (node) => node === body.body) !== undefined
+    const touches = (sites: ReadonlySet<ts.Node> | null | undefined): boolean => !!sites && [...sites].some(inside)
+    if (touches(tainted.surfaceWildcardSites)) return true
+    for (const name of tainted.surfaceKeys.names) if (touches(tainted.surfaceNamedSitesOf(name))) return true
+    for (const sites of tainted.unresolvedMemberWriteSites.values()) if (touches(sites)) return true
+    for (const id of tainted.taintedObjects()) {
+      if (touches(tainted.objectWildcardSitesOf(id))) return true
+      for (const name of tainted.keysOf(id)?.names ?? []) if (touches(tainted.objectNamedSitesOf(id, name))) return true
+    }
+    return false
+  }
+  for (const [body, requirements] of unenteredWriteBodies) {
+    if (requirements !== null && hasLocatedBodyEffect(body)) unenteredBodies.set(body, requirements)
+  }
+  if (unenteredBodies.size !== (trustSeed.unenteredBodies?.size ?? 0)) {
+    if (process.env['GEA_DEBUG_GLOBAL_MUTATION'])
+      process.stderr.write(`[UNENTERED-EFFECT] replaying with ${unenteredBodies.size} private bodies provisionally omitted\n`)
+    return replay('omit unentered private body effects', { ...trustSeed, unenteredBodies })
+  }
+  let passiveArgumentCandidates: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]> | undefined
+  const nominatePassiveArgumentEffects = (): ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]> => {
+    if (passiveArgumentCandidates) return passiveArgumentCandidates
+    const surviving = new Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>()
+    const candidates = new Map<ts.FunctionExpression, readonly IntrinsicProtocolRequirement[] | null>()
+    const unreadWrappers = new Map<ts.BinaryExpression, readonly IntrinsicProtocolRequirement[] | null>()
+    const unreadStoreProofs = new WeakMap<IntrinsicProtocolRequirement, readonly IntrinsicProtocolRequirement[]>()
+    for (const call of new Set([...opaqueArgumentEffectSites, ...opaqueArgumentSurfaceSites])) {
+      // Creating the inline export does not execute its body. If the exact
+      // store has no readers, any callbacks created inside that body also
+      // have no entry through it. Keep the store itself in the census and
+      // validate its inherited-setter receipt with the other effect proofs.
+      const topLevelStatement = ts.findAncestor(
+        call,
+        (node): node is ts.ExpressionStatement => ts.isExpressionStatement(node) && ts.isSourceFile(node.parent)
+      )
+      const store = topLevelStatement?.expression
+      if (topLevelStatement && store && ts.isBinaryExpression(store) && store.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const outer = unwrapErasedExpression(store.right)
+        if ((ts.isFunctionExpression(outer) || ts.isArrowFunction(outer)) && ts.findAncestor(call, (node) => node === outer.body)) {
+          const requirement = sourceCommonJsUnreadCallableStoreOf(flow, topLevelStatement)
+          if (requirement) {
+            let proof = unreadStoreProofs.get(requirement)
+            if (!proof) unreadStoreProofs.set(requirement, (proof = [requirement]))
+            surviving.set(call, proof)
+            tracePassiveEffect?.(call, 'unread inline CommonJS callable nominated')
+            continue
+          }
+          let requirements = unreadWrappers.get(store)
+          if (requirements === undefined) {
+            const installation = sourceCommonJsCallableInstallationOf(flow, store)
+            requirements = null
+            if (installation?.callable === outer && installation.reads.length === 0) {
+              const proof = invocationLedger.capture(
+                () =>
+                  commonJsExportPublicationReads(flow, installation, (statement, read) =>
+                    statementCompletionPrecedesRead(checker, flow, statement, read)
+                  )?.length === 0
+              )
+              if (proof.value && proof.requirements.length) requirements = proof.requirements
+            }
+            unreadWrappers.set(store, requirements)
+            reportCommonJsActivation(store, requirements ? 'closed unread inline callable' : 'no closed unread inline callable')
+          }
+          if (requirements) {
+            surviving.set(call, requirements)
+            tracePassiveEffect?.(call, 'structurally unread inline CommonJS callable nominated')
+            continue
+          }
+        }
+      }
+      const owner = ts.findAncestor(call, ts.isFunctionLike)
+      if (!owner || !ts.isFunctionExpression(owner) || !ts.findAncestor(call, (node) => node === owner.body)) continue
+      let requirements = candidates.get(owner)
+      if (requirements === undefined) {
+        const statement = ts.findAncestor(owner, ts.isExpressionStatement)
+        requirements = null
+        if (
+          ts.isConditionalExpression(outermostErasureOf(owner).parent) &&
+          sourceValueSessionOf(checker, flow).unreadPrivateCallableInitializerIsUnentered(owner)
+        )
+          requirements = []
+        else if (statement && prototypeFunctionInstallOf(statement)?.value === owner) {
+          const proof = invocationLedger.capture(
+            () => sourceValueSessionOf(checker, flow).privateCallableExecutionOf(owner) === 'unentered'
+          )
+          if (proof.value && proof.requirements.some((requirement) => requirement.passivePrototypeFirstEntry?.includes(owner)))
+            requirements = proof.requirements
+        }
+        candidates.set(owner, requirements)
+      }
+      if (requirements === null) tracePassiveEffect?.(call, 'dormant entry proof unavailable')
+      else {
+        surviving.set(call, requirements)
+        tracePassiveEffect?.(call, `dormant entry nominated with ${requirements.length} requirements`)
+      }
+    }
+    passiveArgumentCandidates = surviving
+    return surviving
+  }
+  const earlyArrayEffects = trustSeed.earlyArrayArgumentEffects
+  if ([...(earlyArrayEffects?.values() ?? [])].some((requirements) => failuresOf(requirements).length > 0)) {
+    const restored = new Map(earlyArrayEffects)
+    for (const [call, requirements] of restored) if (failuresOf(requirements).length > 0) restored.delete(call)
+    return replay('restore revoked early array argument effects', { ...trustSeed, earlyArrayArgumentEffects: restored })
+  }
+  let earlyArrayCohort:
+    | {
+        readonly receipts: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>
+        readonly passive: ReadonlyMap<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>
+        readonly scalar: ReadonlySet<ts.CallExpression>
+        readonly validate: ReturnType<typeof intrinsicProtocolValidator>
+      }
+    | null
+    | undefined
+  const earlyArrayArgumentCohort = () => {
+    if (earlyArrayCohort !== undefined) return earlyArrayCohort
+    earlyArrayCohort = null
+    // Admit only the same lexical candidates used by the normal array
+    // cohort. The cheap bound merely nominates; it never waives a lookup.
+    const candidates = new Set([...opaqueArgumentEffectSites, ...opaqueArgumentSurfaceSites])
+    const pending = new Set([...candidates].filter(lexicalArrayAppendCandidate))
+    const selector = process.env.GEA_DEBUG_EARLY_ARRAY_COHORT
+    const watched = selector && [...containsGlobalAsked.keys()].find((call) => call.getText() === selector)
+    const report = (stage: string) => {
+      if (watched) debugSite(watched, `[EARLY-ARRAY-COHORT] ${stage}`)
+    }
+    if (watched) {
+      if (!candidates.has(watched)) {
+        report(
+          `no direct provisional argument stamp: asks=${containsGlobalAsked.get(watched)} narrowedWildcard=${narrowedArgumentWildcardSites.has(watched)}`
+        )
+      } else if (!pending.has(watched)) report('lexical Array candidate declined')
+      else report(`lexical candidate selected: cohort=${pending.size}`)
+    } else if (selector) process.stderr.write(`[EARLY-ARRAY-COHORT] ${selector}: call was not visited by the argument census\n`)
+    if (pending.size > 32) report(`candidate cap exceeded: ${pending.size} > 32`)
+    if (pending.size === 0 || pending.size > 32) return null
+    const passive = new Map(nominatePassiveArgumentEffects())
+    const scalar = new Set([...candidates].filter((call) => literalScalarStaticMemberOf(call) !== null))
+    if (watched) report(`related candidates: passive=${passive.size} literal static=${scalar.size}`)
+    const source = sourceValueSessionOf(checker, flow)
+    const receipts = new Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>()
+    while (pending.size > 0) {
+      const observed = new HostMutationTaint()
+      // Only provisional argument publications are removed. A hook body or
+      // a replacement at this very call site still contributes its effects.
+      const cohort = new Set([...pending, ...passive.keys(), ...scalar])
+      observed.absorb(tainted, cohort, cohort)
+      const observedContext = { ...protocolContext, globalHostMutationTaint: observed }
+      const validate = intrinsicProtocolValidator(observedContext, true)
+      const reportFailures = (stage: string, failures: readonly IntrinsicProtocolRequirement[]) => {
+        for (const failure of failures.slice(0, 4)) {
+          const query = failure.prototypeKeys ?? 'all'
+          const why = explainIntrinsicProtocolFailure(observedContext, failure.intrinsic, failure.location, query)
+          report(`${stage}: ${failure.intrinsic} ${intrinsicProtocolRequirementKind(failure) ?? 'whole'} (${why})`)
+          const symbol = checker.resolveName(failure.intrinsic, failure.location, ts.SymbolFlags.Value, false)
+          const prototype = symbol && checker.getTypeOfSymbolAtLocation(symbol, failure.location).getProperty('prototype')
+          const prototypeId = prototype && identities.symbolDeclarationId(prototype)
+          const sites =
+            why === '*' || why.startsWith('surface:')
+              ? observed.surfaceWildcardSites
+              : prototypeId && why.startsWith('object:prototype:')
+                ? observed.objectWildcardSitesOf(prototypeId)
+                : undefined
+          if (sites) for (const site of [...sites].slice(0, 3)) debugSite(site, '[EARLY-ARRAY-COHORT] retained wildcard witness')
+        }
+      }
+      let changed = false
+      for (const [call, requirements] of passive) {
+        if (validate(requirements).length === 0) continue
+        passive.delete(call)
+        changed = true
+      }
+      for (const call of scalar) {
+        if (startupIntrinsicCallHasNoUserEffects(observedContext, flow, call)) continue
+        scalar.delete(call)
+        changed = true
+      }
+      for (const call of pending) {
+        const realm = stockArrayEffectRealmRequirements(checker, flow, call, 'push')
+        const realmFailures = validate(realm)
+        if (realmFailures.length !== 0) {
+          if (watched === call) reportFailures('filtered inherited realm refused', realmFailures)
+        } else {
+          let known = receipts.get(call)
+          if (!known) {
+            const proof = invocationLedger.capture(
+              () => source.stockArrayOperationEffectOf(call),
+              (requirement) => validate([requirement]).length === 0
+            )
+            if (proof.value && proof.requirements.length) known = [...realm, ...proof.requirements]
+            else if (watched === call)
+              report(`closed receiver source proof declined: result=${proof.value} receipts=${proof.requirements.length}`)
+          }
+          if (known) {
+            const effectFailures = validate(known)
+            if (effectFailures.length === 0) {
+              receipts.set(call, known)
+              if (watched === call) report('full Array effect authenticated in filtered cohort')
+              continue
+            }
+            if (watched === call) reportFailures('filtered receiver receipts refused', effectFailures)
+          }
+        }
+        receipts.delete(call)
+        pending.delete(call)
+        changed = true
+      }
+      if (!changed) return (earlyArrayCohort = { receipts, passive, scalar, validate })
+    }
+    return null
+  }
+  let preserveEarlyArrays = false
+  const rejectedInvocationProofs = (): Set<ts.Node> => {
     const rejectedCallableProofs = new Set(trustSeed.rejectedCallableProofs)
     for (const [call, requirements] of invocationRequirements) {
       const fact = ts.isCallExpression(call) ? sourceInvocationFacts.get(call) : undefined
@@ -7562,52 +12007,450 @@ export const censusGlobalHostMutations = (
         fact !== undefined &&
         requirements.some((requirement) => requirement.sourceGlobalBinding !== undefined) &&
         fact.operands.args.some((operand) => aliasFacts(unwrapErasedExpression(operand)).global)
+      const failures = publishesGlobalCallable ? [] : failuresOf(requirements)
       if (
-        publishesGlobalCallable ||
-        failedIntrinsicProtocolRequirements(
-          { checker, identities, globalHostMutationTaint: tainted, isStandardLibraryDeclaration },
-          requirements
-        ).length > 0
-      )
+        failures.length > 0 &&
+        earlyArrayEffects === undefined &&
+        process.env.GEA_EARLY_ARRAY_INVOCATION_COHORT === '1' &&
+        ts.isCallExpression(call) &&
+        sourceJointInvocationIsClosed(call)
+      ) {
+        const cohort = earlyArrayArgumentCohort()
+        const preserved = cohort !== null && cohort.validate(requirements).length === 0
+        if (watchesInvocationFact(call))
+          debugSite(call, `[HOST-INVOCATION-RECEIPT] early array cohort=${cohort?.receipts.size ?? 0} preserved=${preserved}`)
+        if (preserved) {
+          preserveEarlyArrays = true
+          continue
+        }
+      }
+      if (publishesGlobalCallable || failures.length > 0) {
         rejectedCallableProofs.add(call)
+        if (watchesInvocationFact(call)) {
+          debugSite(call, `[HOST-INVOCATION-FACT] rejected global-publication=${publishesGlobalCallable} failures=${failures.length}`)
+          for (const failure of failures.slice(0, 4)) {
+            const reason = explainIntrinsicProtocolFailure(
+              protocolContext,
+              failure.intrinsic,
+              failure.location,
+              failure.prototypeKeys ?? 'all'
+            )
+            debugSite(
+              failure.location,
+              `[HOST-INVOCATION-RECEIPT] rejected ${failure.intrinsic} ${intrinsicProtocolRequirementKind(failure) ?? 'whole'} (${reason})`
+            )
+          }
+        }
+      }
+    }
+    return rejectedCallableProofs
+  }
+  if (!tainted.has('*')) {
+    if (unprovenSurfaceWrite && process.env['GEA_DEBUG_GLOBAL_MUTATION']) {
+      const access = unprovenSurfaceWrite.parent
+      const site =
+        (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) &&
+        access.expression === unprovenSurfaceWrite &&
+        isDirectAssignmentTarget(access)
+          ? access.parent
+          : unprovenSurfaceWrite
+      debugSite(site, 'intrinsic effect receiver has no complete ordinary origin; invalidates all intrinsic trust')
+    }
+    const written = visitWrittenKeys.surfaceKeys
+    const distrusted = [...trustedIntrinsicNames].filter((name) => !trustSeed.names.has(name) && keySetTouches(written, { names: [name] }))
+    const objectPrototypeKeys = inheritedObjectPrototypeKeys ? objectPrototypeKeysOf(tainted) : trustSeed.objectPrototypeKeys
+    const inheritedGrew =
+      inheritedObjectPrototypeKeys &&
+      (objectPrototypeKeys.every ||
+        (objectPrototypeKeys.numeric && !trustSeed.objectPrototypeKeys.numeric) ||
+        (objectPrototypeKeys.programSymbols === true && trustSeed.objectPrototypeKeys.programSymbols !== true) ||
+        [...objectPrototypeKeys.names].some((name) => !trustSeed.objectPrototypeKeys.names.has(name)))
+    const rejectedComputedKeyProofs = new Set(trustSeed.rejectedComputedKeyProofs)
+    for (const [key, requirements] of computedKeyRequirements) {
+      if (failuresOf([...requirements]).length > 0) rejectedComputedKeyProofs.add(key)
+    }
+    const assumptionFailed = rejectedComputedKeyProofs.size > trustSeed.rejectedComputedKeyProofs.size
+    const rejectedCallableProofs = rejectedInvocationProofs()
+    if (preserveEarlyArrays) {
+      const cohort = earlyArrayArgumentCohort()
+      if (cohort)
+        return replay('joint array argument effects and exact source invocations', {
+          ...trustSeed,
+          earlyArrayArgumentEffects: cohort.receipts,
+          ...(cohort.passive.size
+            ? { passivePrototypeArgumentEffects: new Map([...(trustSeed.passivePrototypeArgumentEffects ?? []), ...cohort.passive]) }
+            : {}),
+          ...(cohort.scalar.size ? { startupIntrinsicCalls: new Set([...(trustSeed.startupIntrinsicCalls ?? []), ...cohort.scalar]) } : {})
+        })
     }
     const invocationFailed = rejectedCallableProofs.size > trustSeed.rejectedCallableProofs.size
+    // Producing a parameter value and ruling out entry to an entire body
+    // are independent claims. Either may succeed when the other is revoked.
+    for (const [body, requirements] of unenteredWriteBodies) {
+      if (requirements === null) continue
+      const failures = failuresOf(requirements)
+      if (failures.length === 0) continue
+      if (process.env['GEA_DEBUG_PREDICATE_BODY'] === body.name?.text) {
+        for (const failure of failures.slice(0, 8)) {
+          const reason =
+            failure.member === undefined && failure.hostGlobalBinding === undefined
+              ? explainIntrinsicProtocolFailure(protocolContext, failure.intrinsic, failure.location, failure.prototypeKeys ?? 'all')
+              : 'member'
+          debugSite(
+            failure.location,
+            `[PREDICATE-PROOF] ${body.name?.text} lost reachability proof: ${failure.intrinsic} ${intrinsicProtocolRequirementKind(failure) ?? 'whole'} (${reason})`
+          )
+        }
+      }
+      rejectedUnenteredBodyProofs.add(body)
+    }
+    const reachabilityFailed = rejectedUnenteredBodyProofs.size > trustSeed.rejectedUnenteredBodyProofs.size
     const distrustAll = written.every || unprovenSurfaceWrite !== undefined
-    if (distrusted.length > 0 || (distrustAll && !trustSeed.all) || inheritedGrew || assumptionFailed || invocationFailed) {
+    if (
+      distrusted.length > 0 ||
+      (distrustAll && !trustSeed.all) ||
+      inheritedGrew ||
+      assumptionFailed ||
+      invocationFailed ||
+      reachabilityFailed
+    ) {
       if (process.env['GEA_DEBUG_GLOBAL_MUTATION'])
         process.stderr.write(
           `global host census re-run: distrusting ${distrustAll ? '<all>' : distrusted.join(', ') || '-'}` +
             `${inheritedGrew ? '; Object.prototype keys grew' : ''}${assumptionFailed ? '; computed-key assumption failed' : ''}\n`
         )
-      return censusGlobalHostMutations(
-        checker,
-        identities,
-        files,
-        names,
-        hostBindings,
-        flow,
-        reachable,
-        nativeReceiverDeclarations,
-        nativeReceiverSymbols,
-        nativeConstructorSymbols,
-        publishedTypeAt,
-        declarationFiles,
-        computedKeysOf,
-        staticCommonJsRequireOutcomeOf,
-        {
-          names: new Set([...trustSeed.names, ...distrusted]),
-          all: trustSeed.all || distrustAll,
-          objectPrototypeKeys: {
-            names: new Set([...trustSeed.objectPrototypeKeys.names, ...objectPrototypeKeys.names]),
-            numeric: trustSeed.objectPrototypeKeys.numeric || objectPrototypeKeys.numeric,
-            programSymbols: trustSeed.objectPrototypeKeys.programSymbols === true || objectPrototypeKeys.programSymbols === true,
-            every: trustSeed.objectPrototypeKeys.every || objectPrototypeKeys.every
-          },
-          noComputedKeys: trustSeed.noComputedKeys || assumptionFailed,
-          rejectedCallableProofs
+      const changed = [
+        (distrusted.length > 0 || (distrustAll && !trustSeed.all)) && 'global bindings',
+        inheritedGrew && 'inherited keys',
+        assumptionFailed && 'computed keys',
+        invocationFailed && 'call effects',
+        reachabilityFailed && 'private body reachability'
+      ].filter(Boolean)
+      return replay(changed.join(', '), {
+        ...trustSeed,
+        names: new Set([...trustSeed.names, ...distrusted]),
+        all: trustSeed.all || distrustAll,
+        objectPrototypeKeys: {
+          names: new Set([...trustSeed.objectPrototypeKeys.names, ...objectPrototypeKeys.names]),
+          numeric: trustSeed.objectPrototypeKeys.numeric || objectPrototypeKeys.numeric,
+          programSymbols: trustSeed.objectPrototypeKeys.programSymbols === true || objectPrototypeKeys.programSymbols === true,
+          every: trustSeed.objectPrototypeKeys.every || objectPrototypeKeys.every
         },
-        inheritedPrototypeNames
+        rejectedComputedKeyProofs,
+        rejectedCallableProofs,
+        rejectedUnenteredBodyProofs
+      })
+    }
+  }
+  const startup = trustSeed.startupIntrinsicCalls
+  const registryCandidates = new Set<ts.CallExpression>()
+  const traceRegistry = process.env.GEA_DEBUG_SYMBOL_STARTUP
+  const registryExperiment = process.env.GEA_EXPERIMENT_JOINT_SYMBOL_STARTUP === '1'
+  if (startup === undefined && (registryExperiment || traceRegistry))
+    for (const sites of [opaqueArgumentEffectSites, opaqueArgumentSurfaceSites])
+      for (const call of sites) if (literalSymbolRegistryMemberOf(call)) registryCandidates.add(call)
+  if (traceRegistry) {
+    const call = [...containsGlobalAsked.keys()].find((site) => site.getText() === traceRegistry)
+    if (call)
+      debugSite(
+        call,
+        `[SYMBOL-STARTUP] opaque=${containsGlobalAsked.get(call)} argument=${opaqueArgumentEffectSites.has(call)} surface=${opaqueArgumentSurfaceSites.has(call)} all=${allIntrinsicTrustInvalidated} nominated=${registryCandidates.has(call)} prior=${startup?.has(call) ?? 'none'}`
       )
+  }
+  if ((startup === undefined && (allIntrinsicTrustInvalidated || (registryExperiment && registryCandidates.size > 0))) || startup?.size) {
+    const protocolContext = { checker, identities, globalHostMutationTaint: tainted, isStandardLibraryDeclaration }
+    const surviving = new Set<ts.CallExpression>()
+    if (startup) {
+      for (const call of startup) if (startupIntrinsicCallHasNoUserEffects(protocolContext, flow, call)) surviving.add(call)
+    } else {
+      if (allIntrinsicTrustInvalidated)
+        for (const [call, opaque] of containsGlobalAsked)
+          if (opaque && startupIntrinsicCallHasNoUserEffects(protocolContext, flow, call)) surviving.add(call)
+      if (registryExperiment && registryCandidates.size > 0) {
+        // The first execution of a candidate cannot be preceded by any
+        // candidate's own opaque argument effect. Check the entire cohort
+        // with only those provisional argument stamps removed. An authored
+        // replacement, argument evaluation, or unrelated effect remains.
+        const independent = new HostMutationTaint()
+        independent.absorb(tainted, registryCandidates, registryCandidates)
+        const context = { ...protocolContext, globalHostMutationTaint: independent }
+        if ([...registryCandidates].every((call) => startupIntrinsicCallHasNoUserEffects(context, flow, call)))
+          for (const call of registryCandidates) surviving.add(call)
+      }
+    }
+    // Admission starts with the complete opaque census. Run the existing
+    // transfers again with those exact effects discharged, and only retract
+    // admissions if the rebuilt census discovers a competing earlier effect.
+    if (surviving.size !== (startup?.size ?? 0)) {
+      if (process.env['GEA_DEBUG_GLOBAL_MUTATION'])
+        process.stderr.write(`[STARTUP-EFFECT] replaying with ${surviving.size} authenticated calls\n`)
+      return replay('startup intrinsic calls', { ...trustSeed, startupIntrinsicCalls: surviving })
+    }
+  }
+  const intrinsicEffects = trustSeed.ordinaryIntrinsicArgumentEffects
+  const passiveEffects = trustSeed.passivePrototypeArgumentEffects
+  const validatePassiveEffectCohort = (
+    candidates: Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>,
+    validate: ReturnType<typeof intrinsicProtocolValidator>,
+    report: (call: ts.CallExpression, first?: IntrinsicProtocolRequirement) => void
+  ): boolean => {
+    // Calls nominated from the same dormant body share one entry proof. Its
+    // verdict belongs to that proof and this immutable census, not to the
+    // individual argument effects the proof lets us omit.
+    const verdicts = new Map<
+      readonly IntrinsicProtocolRequirement[],
+      { readonly failure: IntrinsicProtocolRequirement | null; readonly verifiedCount: number }
+    >()
+    const trace = process.env.GEA_DEBUG_JOINT_STARTUP_TIMING === '1'
+    const count = candidates.size
+    let validations = 0
+    let changed = false
+    for (const [call, requirements] of candidates) {
+      const verifiedCount = validate.verifiedCount()
+      let verdict = verdicts.get(requirements)
+      if (!verdict || (verdict.failure !== null && verdict.verifiedCount !== verifiedCount)) {
+        // A newly verified receipt can make an earlier failure provable.
+        if (trace) validations++
+        verdict = { failure: validate(requirements)[0] ?? null, verifiedCount }
+        verdicts.set(requirements, verdict)
+      }
+      report(call, verdict.failure ?? undefined)
+      if (verdict.failure === null) continue
+      candidates.delete(call)
+      changed = true
+    }
+    if (trace && count > 0)
+      process.stderr.write(`[JOINT-STARTUP-BATCH] effects=${count} proofs=${verdicts.size} validations=${validations}\n`)
+    return changed
+  }
+  const intrinsicArgumentEffectSites = new Set([...opaqueArgumentEffectSites, ...opaqueArgumentSurfaceSites])
+  if ((!intrinsicEffects && (intrinsicArgumentEffectSites.size > 0 || narrowedArgumentWildcardSites.size > 0)) || intrinsicEffects?.size) {
+    const protocolContext = { checker, identities, globalHostMutationTaint: tainted, isStandardLibraryDeclaration }
+    const surviving = new Map(intrinsicEffects)
+    let jointlySurvivingPassive: Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]> | undefined
+    const watch = process.env['GEA_DEBUG_ARRAY_APPEND']
+    const watched =
+      watch === undefined
+        ? undefined
+        : [...intrinsicArgumentEffectSites, ...narrowedArgumentWildcardSites, ...(intrinsicEffects?.keys() ?? [])].find(
+            (call) => call.getText() === watch
+          )
+    if (watched)
+      debugSite(
+        watched,
+        `[ARRAY-EFFECT] candidate census: direct=${intrinsicArgumentEffectSites.has(watched)} narrowed=${narrowedArgumentWildcardSites.has(watched)} admitted=${intrinsicEffects?.has(watched) === true} replay=${intrinsicEffects !== undefined}`
+      )
+    const reportArrayFailures = (
+      phase: string,
+      call: ts.CallExpression,
+      failures: readonly IntrinsicProtocolRequirement[],
+      context: typeof protocolContext
+    ): void => {
+      if (watched !== call) return
+      for (const failure of failures.slice(0, 4)) {
+        const reason = explainIntrinsicProtocolFailure(context, failure.intrinsic, failure.location, failure.prototypeKeys ?? 'all')
+        debugSite(
+          failure.location,
+          `[ARRAY-EFFECT] ${phase}: ${failure.intrinsic} ${intrinsicProtocolRequirementKind(failure) ?? 'whole'} (${reason})`
+        )
+        const realmTaint = context.globalHostMutationTaint
+        let sites = reason === '*' || reason.startsWith('surface:') ? realmTaint.surfaceWildcardSites : undefined
+        if (reason.startsWith('object:prototype:')) {
+          const binding = checker.resolveName(failure.intrinsic, failure.location, ts.SymbolFlags.Value, false)
+          const prototype = binding && checker.getTypeOfSymbolAtLocation(binding, failure.location).getProperty('prototype')
+          const id = prototype && identities.symbolDeclarationId(prototype)
+          if (id) sites = realmTaint.objectWildcardSitesOf(id)
+        }
+        let count = 0
+        for (const site of sites ?? []) {
+          debugSite(site, '[ARRAY-EFFECT] competing wildcard site')
+          if (++count === 3) break
+        }
+      }
+    }
+    if (!intrinsicEffects) {
+      const candidates = new Set<ts.CallExpression>()
+      const literalSplits = new Map<ts.CallExpression, readonly IntrinsicProtocolRequirement[]>()
+      const ownMembershipCalls = new Set<ts.CallExpression>()
+      for (const call of new Set([...intrinsicArgumentEffectSites, ...narrowedArgumentWildcardSites])) {
+        const split = intrinsicArgumentEffectSites.has(call) ? stockLiteralStringSplitOf(checker, call, flow) : null
+        if (split) {
+          candidates.add(call)
+          literalSplits.set(call, split.requirements)
+          continue
+        }
+        const method = unwrapErasedExpression(call.expression)
+        if (
+          ts.isPropertyAccessExpression(method) &&
+          method.name.text === 'hasOwnProperty' &&
+          ts.isIdentifier(method.expression) &&
+          call.arguments.length === 1 &&
+          ts.isIdentifier(call.arguments[0]!)
+        ) {
+          const receiver = flow.targetOf(method.expression)?.declaration
+          const owner = ts.findAncestor(call, ts.isFunctionLike)
+          const loop = ts.findAncestor(call, (node) => (node === owner ? 'quit' : ts.isForInStatement(node)))
+          const capturedReceiver = receiver && ts.isParameter(receiver) && owner !== receiver.parent
+          const localReceiver =
+            receiver &&
+            owner &&
+            ts.isVariableDeclaration(receiver) &&
+            receiver.initializer &&
+            ts.findAncestor(receiver, ts.isFunctionLike) === owner
+          if (
+            receiver &&
+            (capturedReceiver || localReceiver) &&
+            loop &&
+            ts.isForInStatement(loop) &&
+            flow.targetOf(unwrapErasedExpression(loop.expression))?.declaration === receiver
+          ) {
+            const key = flow.targetOf(call.arguments[0]!)?.declaration
+            const head = loop.initializer
+            const ownsKey =
+              key &&
+              (ts.isVariableDeclarationList(head)
+                ? head.declarations.some((declaration) => declaration === key)
+                : flow.targetOf(unwrapErasedExpression(head))?.declaration === key)
+            if (capturedReceiver || ownsKey) {
+              candidates.add(call)
+              ownMembershipCalls.add(call)
+              continue
+            }
+          }
+          if (watched === call) debugSite(call, '[ARRAY-EFFECT] for-in receiver nomination declined')
+        }
+        if (!intrinsicArgumentEffectSites.has(call)) continue
+        if (stockArrayEffectMemberOf(call)?.name.text !== 'push') continue
+        if (lexicalArrayAppendCandidate(call)) candidates.add(call)
+        else if (watched === call) debugSite(call, '[ARRAY-EFFECT] private lexical array origins declined')
+      }
+      // Check the cheap inherited lookup first. Apart from ordinary native
+      // effects, a dormant body can also be the only competition for that
+      // lookup, while the lookup's effect keeps the dormant body observable.
+      // Nominate both groups before validating either side of that cycle.
+      if (candidates.size > 0 && !passiveEffects) jointlySurvivingPassive = new Map(nominatePassiveArgumentEffects())
+      // An unrelated competing
+      // effect that can replace it would make a joint receiver proof moot.
+      const optimistic = new HostMutationTaint()
+      const optimisticCalls = jointlySurvivingPassive?.size ? new Set([...candidates, ...jointlySurvivingPassive.keys()]) : candidates
+      optimistic.absorb(tainted, optimisticCalls, optimisticCalls)
+      const inheritedContext = { ...protocolContext, globalHostMutationTaint: optimistic }
+      const inheritedFailuresOf = intrinsicProtocolValidator(inheritedContext)
+      for (const call of candidates) {
+        const literalSplit = literalSplits.get(call)
+        const ownMembership = ownMembershipCalls.has(call)
+        const requirements: readonly IntrinsicProtocolRequirement[] =
+          literalSplit ??
+          (ownMembership
+            ? [{ intrinsic: 'Object', implicitObjectPrototype: true, prototypeKeys: { names: ['hasOwnProperty'] }, location: call }]
+            : stockArrayEffectRealmRequirements(checker, flow, call, 'push'))
+        const inheritedFailures = inheritedFailuresOf(requirements)
+        if (inheritedFailures.length) {
+          reportArrayFailures('inherited lookup', call, inheritedFailures, inheritedContext)
+          continue
+        }
+        if (literalSplit) {
+          surviving.set(call, literalSplit)
+          continue
+        }
+        const source = sourceValueSessionOf(checker, flow)
+        const proof = invocationLedger.capture(() =>
+          ownMembership ? source.stockOwnPropertyOperationEffectOf(call) : source.stockArrayOperationEffectOf(call)
+        )
+        if (proof.value && proof.requirements.length) surviving.set(call, proof.requirements)
+        else if (watched === call) debugSite(call, '[ARRAY-EFFECT] closed receiver effect declined')
+      }
+    }
+    // At the first execution of a member of this group, no member has
+    // changed the realm. Removing only its opaque argument stamps, including
+    // publication of a global capability, must prove every selected operation
+    // uses ordinary data and realm members. Argument evaluation and any
+    // receiver effects stay in the census.
+    // Each admitted operation then leaves that evidence true for the next.
+    for (let changed = true; changed && (surviving.size > 0 || jointlySurvivingPassive?.size);) {
+      changed = false
+      const observed = new HostMutationTaint()
+      if (!intrinsicEffects) {
+        const calls = new Set([...surviving.keys(), ...(jointlySurvivingPassive?.keys() ?? [])])
+        observed.absorb(tainted, calls, calls)
+      }
+      const evidence = intrinsicEffects ? protocolContext : { ...protocolContext, globalHostMutationTaint: observed }
+      const effectFailuresOf = intrinsicEffects ? failuresOf : intrinsicProtocolValidator(evidence, true)
+      for (const [call, requirements] of surviving) {
+        const failures = effectFailuresOf(requirements)
+        if (failures.length === 0) continue
+        reportArrayFailures('effect replay', call, failures, evidence)
+        surviving.delete(call)
+        changed = true
+      }
+      if (jointlySurvivingPassive) {
+        const passiveChanged = validatePassiveEffectCohort(jointlySurvivingPassive, effectFailuresOf, (call, first) => {
+          if (first)
+            tracePassiveEffect?.(
+              call,
+              `joint dormant entry refused by ${first.intrinsic} ${intrinsicProtocolRequirementKind(first) ?? 'whole'}`,
+              evidence.globalHostMutationTaint
+            )
+        })
+        changed = changed || passiveChanged
+      }
+    }
+    if (jointlySurvivingPassive?.size) {
+      return replay('joint ordinary intrinsic and dormant prototype argument effects', {
+        ...trustSeed,
+        ...(surviving.size ? { ordinaryIntrinsicArgumentEffects: surviving } : {}),
+        passivePrototypeArgumentEffects: jointlySurvivingPassive
+      })
+    }
+    if (surviving.size !== (intrinsicEffects?.size ?? 0)) {
+      if (process.env['GEA_DEBUG_GLOBAL_MUTATION'])
+        process.stderr.write(`[ARRAY-EFFECT] replaying with ${surviving.size} authenticated calls\n`)
+      return replay('ordinary intrinsic argument effects', { ...trustSeed, ordinaryIntrinsicArgumentEffects: surviving })
+    }
+  }
+  if ((!passiveEffects && (opaqueArgumentEffectSites.size > 0 || opaqueArgumentSurfaceSites.size > 0)) || passiveEffects?.size) {
+    const surviving = new Map(passiveEffects)
+    if (!passiveEffects) {
+      for (const [call, requirements] of nominatePassiveArgumentEffects()) surviving.set(call, requirements)
+    }
+    // At the first call in this set, none of its exact argument stamps can
+    // have changed the realm. Each call is inside a body whose independent
+    // publication proof must exclude even that first entry. Keep every
+    // other stamp, including effects from the argument evaluations.
+    for (let changed = true; changed && surviving.size > 0;) {
+      changed = false
+      const evidence = passiveEffects ? tainted : new HostMutationTaint()
+      if (!passiveEffects) {
+        const calls = new Set(surviving.keys())
+        evidence.absorb(tainted, calls, calls)
+      }
+      const failuresOf = intrinsicProtocolValidator({ ...protocolContext, globalHostMutationTaint: evidence }, true)
+      changed = validatePassiveEffectCohort(surviving, failuresOf, (call, first) => {
+        if (!first) {
+          tracePassiveEffect?.(call, 'dormant entry validated')
+          return
+        }
+        tracePassiveEffect?.(
+          call,
+          `dormant entry refused by ${first.intrinsic} ${intrinsicProtocolRequirementKind(first) ?? 'whole'} at ` +
+            ((first.location.flags & ts.NodeFlags.Synthesized) === 0
+              ? first.location.getText().replace(/\s+/g, ' ').slice(0, 100)
+              : '<synthetic>'),
+          evidence
+        )
+      })
+    }
+    if (surviving.size !== (passiveEffects?.size ?? 0)) {
+      if (process.env['GEA_DEBUG_GLOBAL_MUTATION']) {
+        process.stderr.write(`[PROTOTYPE-ENTRY-EFFECT] replaying with ${surviving.size} dormant argument effects\n`)
+      }
+      // A newly excluded effect may have blocked the argument-effect group's first admission.
+      // Later revocations are checked by that group's normal validation.
+      const { ordinaryIntrinsicArgumentEffects: _previousIntrinsicEffects, ...withoutIntrinsicEffects } = trustSeed
+      return replay('dormant prototype argument effects', {
+        ...(passiveEffects === undefined ? withoutIntrinsicEffects : trustSeed),
+        passivePrototypeArgumentEffects: surviving
+      })
     }
   }
   if (process.env['GEA_PROGRAM_BODY_DEBUG'])
@@ -7635,6 +12478,29 @@ export const censusGlobalHostMutations = (
       process.stderr.write(`[SURFACE-KEY] ${origin.count} ${name} :: ${origin.site}\n`)
     for (const site of wildcardSites) process.stderr.write(`[WILDCARD-SITE] ${site}\n`)
     for (const rejection of programBodyRejections) process.stderr.write(`[PB-REJECT] ${rejection}\n`)
+  }
+  const watchedObjectEffects = process.env['GEA_DEBUG_OBJECT_EFFECT_SITES']
+  if (watchedObjectEffects) {
+    const watched = new Set(watchedObjectEffects.split(','))
+    for (const object of tainted.taintedObjects()) {
+      if (!watched.has(object) || tainted.keysOf(object)?.every !== true) continue
+      const sites = tainted.objectWildcardSitesOf(object)
+      if (!sites?.size) {
+        process.stderr.write(`[OBJECT-EFFECT] ${object}: at least one effect has no source site\n`)
+        continue
+      }
+      const perFile = new Map<ts.SourceFile, ts.Node[]>()
+      for (const site of sites) {
+        const file = site.getSourceFile()
+        const entries = perFile.get(file)
+        if (entries) entries.push(site)
+        else perFile.set(file, [site])
+      }
+      for (const [file, entries] of perFile) {
+        const first = entries.reduce((earlier, site) => (site.pos < earlier.pos ? site : earlier))
+        debugSite(first, `[OBJECT-EFFECT] ${object}: earliest of ${entries.length} sites in ${displayPath(file.fileName)}`)
+      }
+    }
   }
   return tainted
 }

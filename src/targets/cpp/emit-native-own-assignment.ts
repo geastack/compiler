@@ -3,6 +3,7 @@ import type { NativeOwnAssignmentRecipe } from '../../ir/native-own-assignment.j
 import { representationKey, type Representation } from '../../representation/model.js'
 import { createCppEmitBlockedError, operandText, type EmitContext } from './emit-context.js'
 import { recipeText } from './emit-narrowing.js'
+import { nativeFieldReadRoutesText } from './emit-native-field-view.js'
 import { nativeFieldPolicyType } from './records.js'
 import { armAt, armIs } from './emit-union-properties.js'
 import { cppStringLiteral, cppTypeOf } from './types.js'
@@ -62,16 +63,19 @@ export const nativeOwnAssignmentText = (ctx: EmitContext, operation: CallOperati
       if (field.documentRead !== undefined && documentText === null)
         throw createCppEmitBlockedError(`conversion:${field.documentRead}`, 'a native Object.assign read lost its certified Document entry')
       const tag = (type: string): string => `gea::detail::payloadTypeTagFor<${type}>()`
+      const donorRoutes = field.donorReads === undefined ? null : nativeFieldReadRoutesText(ctx, field.donorReads, storage)
       const reader =
-        documentText === null
-          ? `gea::NativeFieldRead gea_assign_read(gea_assign_value, ${policy}{}); `
-          : `gea::NativeFieldRead gea_assign_read(gea_assign_value, ` +
-            `+[](void* gea_out, const void* gea_type, const void* gea_policy, const void* gea_native) -> bool { ` +
-            `if (gea_type == ${tag(storage)} && gea_policy == ${tag(policy)}) { static_cast<std::optional<${storage}>*>(gea_out)->emplace(*static_cast<const ${storage}*>(gea_native)); return true; } ` +
-            `if (gea_type == ${tag('gea::Value')} && gea_policy == ${tag('gea::NativeFieldLeafPolicy')}) { static_cast<std::optional<${storage}>*>(gea_out)->emplace(${documentText}); return true; } ` +
-            'return false; }, ' +
-            `+[](const void* gea_type, const void* gea_policy) -> bool { return (gea_type == ${tag(storage)} && gea_policy == ${tag(policy)}) || ` +
-            `(gea_type == ${tag('gea::Value')} && gea_policy == ${tag('gea::NativeFieldLeafPolicy')}); }); `
+        donorRoutes !== null
+          ? `gea::NativeFieldRead gea_assign_read(gea_assign_value, ${donorRoutes.adapter}, ${donorRoutes.accepted}); `
+          : documentText === null
+            ? `gea::NativeFieldRead gea_assign_read(gea_assign_value, ${policy}{}); `
+            : `gea::NativeFieldRead gea_assign_read(gea_assign_value, ` +
+              `+[](void* gea_out, const void* gea_type, const void* gea_policy, const void* gea_native) -> bool { ` +
+              `if (gea_type == ${tag(storage)} && gea_policy == ${tag(policy)}) { static_cast<std::optional<${storage}>*>(gea_out)->emplace(*static_cast<const ${storage}*>(gea_native)); return true; } ` +
+              `if (gea_type == ${tag('gea::Value')} && gea_policy == ${tag('gea::NativeFieldLeafPolicy')}) { static_cast<std::optional<${storage}>*>(gea_out)->emplace(${documentText}); return true; } ` +
+              'return false; }, ' +
+              `+[](const void* gea_type, const void* gea_policy) -> bool { return (gea_type == ${tag(storage)} && gea_policy == ${tag(policy)}) || ` +
+              `(gea_type == ${tag('gea::Value')} && gea_policy == ${tag('gea::NativeFieldLeafPolicy')}); }); `
       const read =
         source.protocol === 'dictionary-entry'
           ? `std::optional<${storage}> gea_assign_value(gea_assign_source->read(gea_assign_key.text())); `
@@ -115,8 +119,11 @@ export const nativeOwnAssignmentText = (ctx: EmitContext, operation: CallOperati
         .filter((root) => root.readers.some((reader) => representationKey(reader.surface) === representationKey(representation)))
         .map((root) => [representationKey(root.carrier), root] as const)
     )
-    if (roots.size === 0)
+    if (roots.size === 0) {
+      if (source.retiredReaders?.some(({ surface }) => representationKey(surface) === representationKey(representation)))
+        return `{ if (${text}) gea::host::throwRuntimeError("TypeError", "a retired native copy source became observable"); }`
       throw createCppEmitBlockedError('call-abi:native-own-assignment', 'a native copy arm lost its certified original storage reader')
+    }
     const originals = [...roots.values()].map((root, index) => {
       const pointee = `typename ${cppTypeOf(root.carrier)}::element_type`
       return (

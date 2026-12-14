@@ -31,6 +31,11 @@ function fillAny(view, params) {
 }
 
 /** @param {Size} view */
+function setLiteral(view) {
+  view.added = 11
+}
+
+/** @param {Size} view */
 function readAll(view) {
   const parts = []
   for (const key in view) parts.push(key + '=' + view[key])
@@ -52,6 +57,9 @@ console.log('dynamic ' + JSON.stringify(original) + ' ' + readAll(original))
 
 const plain = fill({ width: 2 }, { more: 4, width: 3 })
 console.log('plain ' + JSON.stringify(plain) + ' ' + readAll(plain))
+setLiteral(original)
+setLiteral(plain)
+console.log('literal ' + Object.keys(original).join(',') + ' ' + Object.keys(plain).join(','))
 
 //! expect: identity true
 //! expect: json {"width":5,"depth":9,"extra":7}
@@ -62,6 +70,7 @@ console.log('plain ' + JSON.stringify(plain) + ' ' + readAll(plain))
 //! expect: named 6:6:9
 //! expect: dynamic {"width":4,"depth":9,"extra":null,"later":2,"late":"x"} width=4,depth=9,extra=null,later=2,late=x
 //! expect: plain {"width":3,"more":4} width=3,more=4
+//! expect: literal width,depth,extra,later,late,added width,more,added
 //! emitted-has: gea::record::writeLiveOpenField<gea::NativeFieldOptionalPolicy<false, gea::NativeFieldLeafPolicy>>(
 //! emitted-has: gea::record::writeLiveOpenField<gea::NativeFieldLeafPolicy>(
 //! emitted-has: gea::nativeObjectDataExtend(gea_field_receiver, gea_field_key, gea_open_write)

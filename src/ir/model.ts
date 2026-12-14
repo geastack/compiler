@@ -112,6 +112,11 @@ export interface IrOperationBase {
 // ---------------------------------------------------------------------------
 
 export interface GetOperation extends IrOperationBase {
+  readonly nativeCallbackComputedKeys?: import('../semantics/model/operations.js').PropertyOperation['nativeCallbackComputedKeys']
+  readonly nativeHostNumericIndexRead?: true
+  readonly nativeReflectedStringRead?: import('../semantics/model/operations.js').PropertyOperation['nativeReflectedStringRead']
+  /** Source-proven inherited hasOwnProperty on a view of native storage. */
+  readonly nativeInheritedOwnMembership?: true
   /** Exact deferred native method lookup, including its authenticated invocation frame. */
   readonly nativeHostMethodRead?: import('./intrinsic-call-facts.js').NativeHostMethodRead
   /** Exact original plain-object allocation, native extension storage and read recipes. */
@@ -184,6 +189,9 @@ export interface GetOperation extends IrOperationBase {
   readonly nativeCallablePrototype?: import('./native-callable-prototype.js').NativeCallablePrototype
   /** A sealed finite-key fixed-field read, when lowering published one. */
   readonly typedComputedRead?: TypedComputedReadRecipe
+  readonly nativeDomExtensionRead?: import('../semantics/model/operations.js').PropertyOperation['nativeDomExtensionRead']
+  readonly exactAbsentMemberArms?: import('../semantics/model/operations.js').PropertyOperation['exactAbsentMemberArms']
+  readonly exactComputedPrototypeMethods?: import('../semantics/model/operations.js').PropertyOperation['exactComputedPrototypeMethods']
   /**
    * Class arms of this read's union receiver that provably answer `undefined`
    * for its key (`reflection-demand.ts`'s `finalizeAbsentClassArms`): no class
@@ -238,6 +246,7 @@ export interface SetOperation extends IrOperationBase {
   readonly nativeCallableReadonlySet?: import('./native-callable-readonly-set.js').NativeCallableReadonlySet
   /** Conditional exact-key standard Object prototype absence, independently authenticated against the source operation. */
   readonly ordinaryObjectDataWriteAbsent?: true
+  readonly nativeDomExtensionWrite?: true | string
   /** Ordinary native descriptor write; it does not prove a later typed read. */
   readonly nativeCallableDataWrite?: import('./native-callable-data-write.js').NativeCallableDataWrite
   /** Complete source-owned native extension storage; retains ordinary [[Set]] effects. */
@@ -275,6 +284,7 @@ export interface SetOperation extends IrOperationBase {
 
 export interface DeleteOperation extends IrOperationBase {
   readonly kind: 'delete'
+  readonly nativeDomExtensionDelete?: string
   /** Preserved from the source Reference Record; false [[Delete]] throws only in strict code. */
   readonly strict: boolean
   readonly receiver: IrOperand
@@ -357,6 +367,11 @@ export interface SpreadCopyOperation extends IrOperationBase {
  * mint an SSA id for.
  */
 export interface CallOperation extends IrOperationBase {
+  /** An authenticated borrowed own-key query uses ToPropertyKey before ToObject. */
+  readonly borrowedOwnKeyCall?: true
+  readonly stockArrayPushApply?: true
+  /** Raw slots entering a provider's checked native overload. */
+  readonly checkedNativeArguments?: import('../semantics/model/operations.js').CheckedNativeArguments
   /** Getter-blind original Array descriptor capture with lazy native snapshot fields. */
   readonly nativeArrayDescriptorSnapshot?: import('./native-array-descriptor-snapshot.js').NativeArrayDescriptorSnapshot
   readonly nativeArrayDescriptorReinstallation?: import('./native-array-descriptor-snapshot.js').NativeArrayDescriptorReinstallation
@@ -674,10 +689,18 @@ export interface ConstructOperation extends IrOperationBase {
   readonly kind: 'construct'
   readonly callee: IrOperand
   readonly newTarget: IrOperand
+  /** Exact ordinary Function prototype identity for a distinct reflected newTarget. */
+  readonly reflectedNewTargetPrototype?: import('./construct-entry.js').ReflectedNewTargetPrototype
   /** Normalization's proof of which runtime function/class the callee denotes; retained so emission never guesses constructability from a carrier shared with arrows. */
   readonly target: SemanticTargetProof
   /** Published by the call-entry census; both reflection and emission consume this convention. */
-  readonly entry?: { readonly kind: 'explicit-object-return'; readonly functionId: FunctionId; readonly abi: CallableAbi }
+  readonly entry?:
+    | { readonly kind: 'explicit-object-return'; readonly functionId: FunctionId; readonly abi: CallableAbi }
+    | {
+        readonly kind: 'discarded-ordinary-reflect'
+        readonly functionId: FunctionId
+        readonly abi: CallableAbi
+      }
   /**
    * The frame this site fills of the host-constructor overload the checker
    * selected (`representation/derive.ts`'s `selectedHostConstructFrameOf`).
@@ -991,6 +1014,12 @@ export interface ThrowOperation extends IrOperationBase {
   readonly value: IrOperand
 }
 
+/** A source-proven unentered callable body retains its thunk but has no execution. */
+export interface UnreachableOperation extends Omit<IrOperationBase, 'lineage'> {
+  readonly lineage: null
+  readonly kind: 'unreachable'
+}
+
 export interface IrSwitchCase {
   readonly test: IrOperand
   readonly target: IrBlockId
@@ -1100,6 +1129,8 @@ export interface BindCallableOperation extends IrOperationBase {
   /** The source frame's receiver, when its convention declares one. */
   readonly receiver: IrOperand | null
   readonly bound: readonly IrOperand[]
+  /** Already evaluated surplus arguments, used only by a replacement bind method. */
+  readonly shadowArguments?: readonly IrOperand[]
   /**
    * The builtin `bind` was chosen on the ASSUMPTION that this method's
    * Function object is never boxed (`projection/method-value-escapes.ts`),
@@ -1589,7 +1620,8 @@ export interface TestOperation extends IrOperationBase {
   readonly result: IrResult
 }
 
-export type IrTerminatorOperation = BranchOperation | JumpOperation | ReturnOperation | ThrowOperation | SwitchOperation
+export type IrTerminatorOperation =
+  BranchOperation | JumpOperation | ReturnOperation | ThrowOperation | SwitchOperation | UnreachableOperation
 
 export type IrOperation =
   | GetOperation
@@ -1646,7 +1678,7 @@ export type IrOperation =
   | TestOperation
 
 /** Every operation kind that may terminate a block. Used to keep the "terminator is last" invariant checkable. */
-export const terminatorKinds = ['branch', 'jump', 'return', 'throw', 'switch'] as const
+export const terminatorKinds = ['branch', 'jump', 'return', 'throw', 'switch', 'unreachable'] as const
 
 export const isTerminatorOperation = (operation: IrOperation): operation is IrTerminatorOperation =>
   (terminatorKinds as readonly string[]).includes(operation.kind)
@@ -1986,9 +2018,9 @@ export interface IrTryRegion {
    */
   readonly join: IrBlockId | null
   /**
-   * The header, latch and exit blocks of every loop enclosing this try
-   * statement: where a `break`/`continue` written inside it lands, and so
-   * blocks the statement does not contain however control reaches them.
+   * The enclosing loops' header, latch and exit blocks, and the exits of
+   * enclosing switch and labeled statements targeted by a break. A jump to
+   * any of these blocks leaves the try statement.
    *
    * Reachability cannot tell them apart from the statement's own blocks. A
    * block that does work and then `continue`s reaches the enclosing loop's
@@ -1997,5 +2029,5 @@ export interface IrTryRegion {
    * statement. The lowering knows which loop each of these belongs to, so it
    * states them, and a part's walk stops at them exactly as it stops at `join`.
    */
-  readonly enclosingLoopBlocks?: readonly IrBlockId[]
+  readonly externalTransferTargets?: readonly IrBlockId[]
 }

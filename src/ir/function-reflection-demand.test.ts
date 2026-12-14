@@ -4,6 +4,35 @@ import { resolve } from 'node:path'
 import { compile } from '../compiler.js'
 import { functionReflectionDemandOf } from './function-reflection-demand.js'
 
+test('a replaced overloaded intrinsic does not turn its captured identity into an invocation ABI', () => {
+  const entry = resolve('test/fixtures/captured-overloaded-intrinsic.js')
+  const compileAlias = (before: string) =>
+    compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      sourceOverlay: new Map([
+        [
+          entry,
+          `export {};
+        ${before}
+        var assign = Object.assign;
+        const result = assign({ value: 1 }, { value: 42 });
+        console.log(result.value);
+      `
+        ]
+      ])
+    })
+  const intact = compileAlias('')
+  assert.ok(intact.source, JSON.stringify(intact.refusals))
+  const replaced = compileAlias('Object.assign = Object.assign.bind(Object);')
+  assert.equal(replaced.source, null)
+  assert.ok(replaced.refusals.some(({ key }) => key === 'call-abi:native-own-assignment'))
+  assert.equal(
+    replaced.refusals.some(({ key }) => key.startsWith('conversion:callable-identity->function-value-dispatch')),
+    false
+  )
+})
+
 test('a Function used as an unknown logical receiver retains its observable metadata', () => {
   const result = compile({
     rootFileNames: [resolve('test/runtime/native-function-logical-receiver.runtime.ts')],

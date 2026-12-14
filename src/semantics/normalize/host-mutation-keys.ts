@@ -1,4 +1,5 @@
 import type { DeclarationId } from '../../identity/ids.js'
+import type ts from '#typescript'
 
 /**
  * The property keys a whole-program write may have created, replaced or
@@ -35,6 +36,7 @@ import type { DeclarationId } from '../../identity/ids.js'
 /** @semanticCategory generic-primitive */
 export type MutationKey =
   | { readonly kind: 'name'; readonly name: string }
+  | { readonly kind: 'prefix'; readonly prefix: string }
   | { readonly kind: 'numeric' }
   | { readonly kind: 'program-symbol' }
   | { readonly kind: 'every' }
@@ -47,6 +49,7 @@ export const namedKey = (name: string): MutationKey => ({ kind: 'name', name })
 /** @semanticCategory generic-primitive */
 export interface MutationKeySet {
   readonly names: ReadonlySet<string>
+  readonly prefixes?: ReadonlySet<string>
   /** Some `ToString(Number)` key: canonical numeric strings, "NaN" and "Infinity" included. */
   readonly numeric: boolean
   /** A symbol created by the stock Symbol factory or registry, never a well-known symbol. */
@@ -79,6 +82,7 @@ export const numericLiteralKey = (text: string): string | null => {
  */
 export interface PrototypeKeyQuery {
   readonly names?: readonly string[]
+  readonly prefix?: string
   readonly arrayIndices?: boolean
   /** Every ToString(Number) key, including fractions, infinities and NaN. */
   readonly numeric?: boolean
@@ -88,18 +92,33 @@ export interface PrototypeKeyQuery {
 
 /** A stable spelling of a query, for ledgers that deduplicate obligations. */
 export const prototypeKeyQuerySignature = (query: PrototypeKeyQuery): string =>
-  `${[...new Set(query.names ?? [])].sort().join(',')}${query.arrayIndices ? '|indices' : ''}${query.numeric ? '|numeric' : ''}${query.programSymbols ? '|program-symbols' : ''}`
+  `${[...new Set(query.names ?? [])].sort().join(',')}${query.arrayIndices ? '|indices' : ''}${query.numeric ? '|numeric' : ''}${query.programSymbols ? '|program-symbols' : ''}${query.prefix === undefined ? '' : `|prefix:${JSON.stringify(query.prefix)}`}`
 
 /** Does a write set reach any key the query depends on? `'all'` is the whole-object query. */
 export const keySetTouches = (keys: MutationKeySet | undefined, query: PrototypeKeyQuery | 'all'): boolean => {
   if (!keys) return false
   if (keys.every) return true
-  if (query === 'all') return keys.numeric || keys.programSymbols === true || keys.names.size > 0
+  const prefixes = keys.prefixes?.size ? [...keys.prefixes] : null
+  if (query === 'all') return keys.numeric || keys.programSymbols === true || keys.names.size > 0 || !!keys.prefixes?.size
   for (const name of query.names ?? []) {
-    if (keys.names.has(name) || (keys.numeric && isCanonicalNumericKey(name))) return true
+    if (keys.names.has(name) || (keys.numeric && isCanonicalNumericKey(name)) || prefixes?.some((prefix) => name.startsWith(prefix)))
+      return true
   }
-  if (query.arrayIndices && (keys.numeric || [...keys.names].some(isArrayIndexKey))) return true
-  if (query.numeric && (keys.numeric || [...keys.names].some(isCanonicalNumericKey))) return true
+  const prefix = query.prefix
+  if (
+    prefix !== undefined &&
+    ([...keys.names].some((name) => name.startsWith(prefix)) ||
+      prefixes?.some((written) => written.startsWith(prefix) || prefix.startsWith(written)) ||
+      (keys.numeric && /^[-+.\deINafinty]*$/.test(prefix)))
+  )
+    return true
+  if (query.arrayIndices && (keys.numeric || [...keys.names].some(isArrayIndexKey) || prefixes?.some((prefix) => /^\d*$/.test(prefix))))
+    return true
+  if (
+    query.numeric &&
+    (keys.numeric || [...keys.names].some(isCanonicalNumericKey) || prefixes?.some((prefix) => /^[-+.\deINafinty]*$/.test(prefix)))
+  )
+    return true
   if (query.programSymbols && keys.programSymbols) return true
   return false
 }
@@ -129,6 +148,21 @@ export interface GlobalHostMutationTaint extends ReadonlySet<DeclarationId | '*'
   hasEntry(entry: DeclarationId | '*'): boolean
   /** Keys written on some receiver that may be the global object or any intrinsic object. */
   readonly surfaceKeys: MutationKeySet
+  /** Source locations of the realm wildcard, or null when any origin escaped the census. */
+  readonly surfaceWildcardSites?: ReadonlySet<ts.Node> | null
+  readonly surfaceNamedSitesOf?: (key: string) => ReadonlySet<ts.Node> | null | undefined
+  readonly objectWildcardSitesOf?: (object: DeclarationId) => ReadonlySet<ts.Node> | null | undefined
+  readonly objectWildcardIsArgumentOnlyAt?: (object: DeclarationId, site: ts.Node) => boolean
+  readonly objectNamedSitesOf?: (object: DeclarationId, key: string) => ReadonlySet<ts.Node> | null | undefined
+  /** Global slots the program might replace, independently of writes to the values they hold. */
+  readonly reboundBindings: ReadonlySet<DeclarationId>
+  readonly writtenGlobalNames: ReadonlySet<string>
+  /** Named writes for which the checker could not identify a member. */
+  readonly unresolvedMemberWrites?: ReadonlySet<string>
+  /** Source sites behind each unresolved name. Null means an untracked source. */
+  readonly unresolvedMemberWriteSites?: ReadonlyMap<string, ReadonlySet<ts.Node> | null>
+  /** Located plain assignments whose receiver independently has no normal value. */
+  readonly absentReceiverWriteSites?: ReadonlySet<ts.Node>
   /** Keys written on this specific object identity; `undefined` when nothing was. */
   readonly keysOf: (object: DeclarationId) => MutationKeySet | undefined
   /** Every object identity some key was written on: the set's entries other than `'*'`. */
@@ -156,15 +190,56 @@ const matchedKeys = (keys: MutationKeySet | undefined, query: PrototypeKeyQuery 
           ...(keys.programSymbols && (query === 'all' || query.programSymbols) ? ['|program-symbols'] : [])
         ].join(',')
 
+const omitLaterNamedWrites = (
+  keys: MutationKeySet,
+  query: PrototypeKeyQuery | 'all',
+  sitesOf: (name: string) => ReadonlySet<ts.Node> | null | undefined,
+  siteIsLater: (site: ts.Node) => boolean
+): MutationKeySet => {
+  let names: Set<string> | undefined
+  for (const name of keys.names) {
+    if (
+      query !== 'all' &&
+      !query.names?.includes(name) &&
+      !(query.prefix !== undefined && name.startsWith(query.prefix)) &&
+      !(query.numeric && isCanonicalNumericKey(name)) &&
+      !(query.arrayIndices && isArrayIndexKey(name))
+    )
+      continue
+    const sites = sitesOf(name)
+    if (sites?.size && [...sites].every(siteIsLater)) (names ??= new Set(keys.names)).delete(name)
+  }
+  return names ? { ...keys, names } : keys
+}
+
 /** May a proof that depends on `query` of this intrinsic object still stand? */
 export const intrinsicObjectKeysIntact = (
   taint: GlobalHostMutationTaint,
   object: DeclarationId,
-  query: PrototypeKeyQuery | 'all'
+  query: PrototypeKeyQuery | 'all',
+  wildcardProvenLater = false,
+  objectSiteIsLater?: (site: ts.Node, argumentOnly?: true) => boolean,
+  orderNamedWrites = false
 ): boolean => {
-  const star = taint.hasEntry('*')
-  const surface = keySetTouches(taint.surfaceKeys, query)
-  const own = keySetTouches(taint.keysOf(object), query)
+  const star = !wildcardProvenLater && taint.hasEntry('*')
+  let surfaceKeys = wildcardProvenLater ? { ...taint.surfaceKeys, every: false } : taint.surfaceKeys
+  if (orderNamedWrites && objectSiteIsLater && taint.surfaceNamedSitesOf)
+    surfaceKeys = omitLaterNamedWrites(surfaceKeys, query, taint.surfaceNamedSitesOf, objectSiteIsLater)
+  const surface = keySetTouches(surfaceKeys, query)
+  let ownKeys = taint.keysOf(object)
+  if (ownKeys?.every && objectSiteIsLater) {
+    const sites = taint.objectWildcardSitesOf?.(object)
+    if (
+      sites?.size &&
+      [...sites].every((site) => objectSiteIsLater(site, taint.objectWildcardIsArgumentOnlyAt?.(object, site) === true ? true : undefined))
+    )
+      ownKeys = { ...ownKeys, every: false }
+  }
+  if (orderNamedWrites && ownKeys?.names.size && objectSiteIsLater && taint.objectNamedSitesOf) {
+    const sitesOf = taint.objectNamedSitesOf
+    ownKeys = omitLaterNamedWrites(ownKeys, query, (name) => sitesOf(object, name), objectSiteIsLater)
+  }
+  const own = keySetTouches(ownKeys, query)
   if (keyBlockDebug && (star || surface || own)) {
     const asked = query === 'all' ? 'all' : prototypeKeyQuerySignature(query)
     // The OBJECT belongs in the line. Without it every blocked query on every
@@ -182,8 +257,8 @@ export const intrinsicObjectKeysIntact = (
   return !star && !surface && !own
 }
 
-type MutableKeySet = { names: Set<string>; numeric: boolean; programSymbols: boolean; every: boolean }
-const emptyKeys = (): MutableKeySet => ({ names: new Set(), numeric: false, programSymbols: false, every: false })
+type MutableKeySet = { names: Set<string>; prefixes: Set<string>; numeric: boolean; programSymbols: boolean; every: boolean }
+const emptyKeys = (): MutableKeySet => ({ names: new Set(), prefixes: new Set(), numeric: false, programSymbols: false, every: false })
 
 /**
  * TEMPORARY EXPERIMENT -- not for landing. `GEA_NO_WILDCARD=1` drops every
@@ -200,14 +275,50 @@ const reportedWildcardStacks = new Set<string>()
 
 /** The census's builder and its sealed result. Every record goes through `taintObject`/`taintSurface`. */
 export class HostMutationTaint extends Set<DeclarationId | '*'> implements GlobalHostMutationTaint {
+  readonly writtenGlobalNames = new Set<string>()
+  readonly unresolvedMemberWrites = new Set<string>()
+  readonly unresolvedMemberWriteSites = new Map<string, Set<ts.Node> | null>()
+  readonly absentReceiverWriteSites = new Set<ts.Node>()
+  readonly #reboundBindings = new Set<DeclarationId>()
   readonly #surface: MutableKeySet = emptyKeys()
+  #surfaceWildcardSites: Set<ts.Node> | null = new Set()
+  #ordinarySurfaceWildcardSites: Set<ts.Node> | null = new Set()
+  readonly #argumentSurfaceWildcardSites = new Set<ts.CallExpression>()
+  readonly #surfaceNamedSites = new Map<string, Set<ts.Node> | null>()
   readonly #objects = new Map<DeclarationId, MutableKeySet>()
+  readonly #objectWildcardSites = new Map<DeclarationId, Set<ts.Node> | null>()
+  readonly #ordinaryObjectWildcardSites = new Map<DeclarationId, Set<ts.Node> | null>()
+  readonly #argumentObjectWildcardSites = new Map<DeclarationId, Set<ts.CallExpression>>()
+  readonly #objectNamedSites = new Map<DeclarationId, Map<string, Set<ts.Node> | null>>()
 
   get surfaceKeys(): MutationKeySet {
     return this.#surface
   }
 
+  get surfaceWildcardSites(): ReadonlySet<ts.Node> | null {
+    return this.#surfaceWildcardSites
+  }
+  readonly surfaceNamedSitesOf = (key: string): ReadonlySet<ts.Node> | null | undefined => this.#surfaceNamedSites.get(key)
+
+  get reboundBindings(): ReadonlySet<DeclarationId> {
+    return this.#reboundBindings
+  }
+
+  taintBinding(binding: DeclarationId): void {
+    this.#reboundBindings.add(binding)
+    this.taintObject(binding, everyKey)
+  }
+
   readonly keysOf = (object: DeclarationId): MutationKeySet | undefined => this.#objects.get(object)
+  readonly objectWildcardSitesOf = (object: DeclarationId): ReadonlySet<ts.Node> | null | undefined => this.#objectWildcardSites.get(object)
+  readonly objectWildcardIsArgumentOnlyAt = (object: DeclarationId, site: ts.Node): boolean => {
+    const argumentsAt: ReadonlySet<ts.Node> | undefined = this.#argumentObjectWildcardSites.get(object)
+    if (!argumentsAt?.has(site)) return false
+    const ordinary = this.#ordinaryObjectWildcardSites.get(object)
+    return ordinary !== null && ordinary?.has(site) !== true
+  }
+  readonly objectNamedSitesOf = (object: DeclarationId, key: string): ReadonlySet<ts.Node> | null | undefined =>
+    this.#objectNamedSites.get(object)?.get(key)
 
   hasEntry(entry: DeclarationId | '*'): boolean {
     return this.has(entry)
@@ -226,8 +337,30 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
     return this
   }
 
-  taintObject(object: DeclarationId, key: MutationKey): void {
+  taintArgumentWildcard(object: DeclarationId, call: ts.CallExpression): void {
+    this.#recordObject(object, everyKey, call, call)
+  }
+
+  taintObject(object: DeclarationId, key: MutationKey, site?: ts.Node): void {
+    this.#recordObject(object, key, site)
+  }
+
+  #recordObject(object: DeclarationId, key: MutationKey, site?: ts.Node, argumentCall?: ts.CallExpression): void {
     if (key.kind === 'every' && dropsWildcardKeys) return
+    if (key.kind === 'every') {
+      recordNamedSite(this.#objectWildcardSites, object, site)
+      if (argumentCall === undefined) recordNamedSite(this.#ordinaryObjectWildcardSites, object, site)
+      else {
+        let calls = this.#argumentObjectWildcardSites.get(object)
+        if (!calls) this.#argumentObjectWildcardSites.set(object, (calls = new Set()))
+        calls.add(argumentCall)
+      }
+    }
+    if (key.kind === 'name') {
+      let names = this.#objectNamedSites.get(object)
+      if (!names) this.#objectNamedSites.set(object, (names = new Map()))
+      recordNamedSite(names, key.name, site)
+    }
     // TEMPORARY INSTRUMENT -- not for landing. `GEA_WILDCARD_STACK=1` names the
     // RULE that stamps `every` on an object, by capturing the compiler-side call
     // path once per distinct path. Reading the census for it does not work: the
@@ -263,19 +396,73 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
     super.add(object)
   }
 
-  taintSurface(key: MutationKey): void {
+  taintSurface(key: MutationKey, site?: ts.Node): void {
+    this.#recordSurface(key, site)
+  }
+
+  taintArgumentSurfaceWildcard(call: ts.CallExpression): void {
+    this.#recordSurface(everyKey, call, call)
+  }
+
+  #recordSurface(key: MutationKey, site?: ts.Node, argumentCall?: ts.CallExpression): void {
     if (key.kind === 'every' && dropsWildcardKeys) return
+    if (key.kind === 'every') {
+      if (site === undefined) this.#surfaceWildcardSites = null
+      else this.#surfaceWildcardSites?.add(site)
+      if (argumentCall !== undefined) this.#argumentSurfaceWildcardSites.add(argumentCall)
+      else if (site === undefined) this.#ordinarySurfaceWildcardSites = null
+      else this.#ordinarySurfaceWildcardSites?.add(site)
+    }
+    if (key.kind === 'name') recordNamedSite(this.#surfaceNamedSites, key.name, site)
     record(this.#surface, key)
     if (this.#surface.every) super.add('*')
   }
 
+  noteUnresolvedMemberWrite(name: string, site: ts.Node): void {
+    const sites = this.unresolvedMemberWriteSites.get(name)
+    if (sites) sites.add(site)
+    else if (sites === undefined) this.unresolvedMemberWriteSites.set(name, this.unresolvedMemberWrites.has(name) ? null : new Set([site]))
+    this.unresolvedMemberWrites.add(name)
+  }
+
   /** Copy a sealed census into this (shared, pre-allocated) one without losing a key. */
-  absorb(other: GlobalHostMutationTaint): void {
+  absorb(
+    other: GlobalHostMutationTaint,
+    excludedArgumentWildcards?: ReadonlySet<ts.CallExpression>,
+    excludedArgumentSurfaceWildcards?: ReadonlySet<ts.CallExpression>
+  ): void {
+    for (const name of other.writtenGlobalNames) this.writtenGlobalNames.add(name)
+    for (const name of other.unresolvedMemberWrites ?? []) {
+      const sites = other.unresolvedMemberWriteSites?.get(name)
+      if (sites?.size) for (const site of sites) this.noteUnresolvedMemberWrite(name, site)
+      else {
+        this.unresolvedMemberWrites.add(name)
+        this.unresolvedMemberWriteSites.set(name, null)
+      }
+    }
+    for (const binding of other.reboundBindings) this.#reboundBindings.add(binding)
     const surface = other.surfaceKeys
-    for (const name of surface.names) this.taintSurface(namedKey(name))
+    for (const name of surface.names) {
+      const sites = other.surfaceNamedSitesOf?.(name)
+      if (!sites?.size) this.taintSurface(namedKey(name))
+      else for (const site of sites) this.taintSurface(namedKey(name), site)
+    }
+    for (const prefix of surface.prefixes ?? []) this.taintSurface({ kind: 'prefix', prefix })
     if (surface.numeric) this.taintSurface(numericKeys)
     if (surface.programSymbols) this.taintSurface(programSymbolKeys)
-    if (surface.every) this.taintSurface(everyKey)
+    if (surface.every) {
+      if (other instanceof HostMutationTaint) {
+        const sites = other.#ordinarySurfaceWildcardSites
+        if (sites === null) this.taintSurface(everyKey)
+        else for (const site of sites) this.taintSurface(everyKey, site)
+        for (const call of other.#argumentSurfaceWildcardSites)
+          if (!excludedArgumentSurfaceWildcards?.has(call)) this.taintArgumentSurfaceWildcard(call)
+      } else {
+        const sites = other.surfaceWildcardSites
+        if (!sites?.size) this.taintSurface(everyKey)
+        else for (const site of sites) this.taintSurface(everyKey, site)
+      }
+    }
     // The census's entries, read off its object table rather than iterated as
     // a Set: a `'*'` entry is `surface.every`, already absorbed above, and the
     // native build has no conversion from a Set subclass to a Set to iterate.
@@ -285,17 +472,42 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
         this.taintObject(entry, everyKey)
         continue
       }
-      for (const name of keys.names) this.taintObject(entry, namedKey(name))
+      for (const name of keys.names) {
+        const sites = other.objectNamedSitesOf?.(entry, name)
+        if (!sites?.size) this.taintObject(entry, namedKey(name))
+        else for (const site of sites) this.taintObject(entry, namedKey(name), site)
+      }
+      for (const prefix of keys.prefixes ?? []) this.taintObject(entry, { kind: 'prefix', prefix })
       if (keys.numeric) this.taintObject(entry, numericKeys)
       if (keys.programSymbols) this.taintObject(entry, programSymbolKeys)
-      if (keys.every || (keys.names.size === 0 && !keys.numeric && !keys.programSymbols)) this.taintObject(entry, everyKey)
+      if (keys.every || (keys.names.size === 0 && !keys.prefixes?.size && !keys.numeric && !keys.programSymbols)) {
+        if (other instanceof HostMutationTaint) {
+          const sites = other.#ordinaryObjectWildcardSites.get(entry)
+          if (sites === null) this.taintObject(entry, everyKey)
+          else if (sites) for (const site of sites) this.taintObject(entry, everyKey, site)
+          for (const call of other.#argumentObjectWildcardSites.get(entry) ?? [])
+            if (!excludedArgumentWildcards?.has(call)) this.taintArgumentWildcard(entry, call)
+        } else {
+          const sites = other.objectWildcardSitesOf?.(entry)
+          if (!sites?.size) this.taintObject(entry, everyKey)
+          else for (const site of sites) this.taintObject(entry, everyKey, site)
+        }
+      }
     }
   }
+}
+
+const recordNamedSite = <Key>(names: Map<Key, Set<ts.Node> | null>, key: Key, site?: ts.Node): void => {
+  const sites = names.get(key)
+  if (site === undefined) names.set(key, null)
+  else if (sites) sites.add(site)
+  else if (sites === undefined) names.set(key, new Set([site]))
 }
 
 const record = (keys: MutableKeySet, key: MutationKey): void => {
   if (key.kind === 'every') keys.every = true
   else if (key.kind === 'numeric') keys.numeric = true
   else if (key.kind === 'program-symbol') keys.programSymbols = true
+  else if (key.kind === 'prefix') keys.prefixes.add(key.prefix)
   else keys.names.add(key.name)
 }

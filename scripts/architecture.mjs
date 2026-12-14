@@ -694,7 +694,7 @@ for (const file of collectTypeScriptFiles(targetsRoot).sort()) {
  * Detected by CONTENT, not by name, because the practice reappears under a new
  * name every time: any directory holding a `compiler.js` next to a
  * `representation/` is a build of this compiler, and the only one allowed is
- * `dist/` itself.
+ * `dist/` itself. A separate Git checkout owns its own canonical build.
  *
  * If two agents editing at once make a measurement incomparable -- and they do
  * -- the answer is to serialize with them, not to fork the compiler.
@@ -712,6 +712,7 @@ const scanForBuilds = (directory, depth = 0) => {
     if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name === '.git') continue
     if (entry.name === 'compiler-legacy') continue
     const candidate = path.join(directory, entry.name)
+    if (path.resolve(candidate) !== projectRoot && existsSync(path.join(candidate, '.git'))) continue
     if (existsSync(path.join(candidate, 'compiler.js')) && existsSync(path.join(candidate, 'representation'))) {
       // Another checkout's own `dist/` (the main tree, seen from a worktree
       // beside it) is that checkout's one compiler, not a copy of this one.

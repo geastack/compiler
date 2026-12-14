@@ -1,5 +1,6 @@
 import ts from '#typescript'
 import type { DeclarationId } from '../../identity/ids.js'
+import { isCanonicalNumberPropertyKeyText } from '../../representation/model.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
 import type { ProducerContext } from './producer-context.js'
 import { intrinsicObjectKeysIntact, keySetTouches, prototypeKeyQuerySignature, type PrototypeKeyQuery } from './host-mutation-keys.js'
@@ -14,19 +15,78 @@ export type { PrototypeKeyQuery } from './host-mutation-keys.js'
  * state. An indexed declaration cannot prove a named property absent.
  * @semanticCategory generic-primitive
  */
-export const intrinsicPrototypeKeyIsAbsent = (checker: ts.TypeChecker, intrinsic: string, prototype: ts.Type, name: string): boolean =>
-  !(intrinsic === 'Object' && objectPrototypeMemberNames.has(name)) &&
-  checker.getIndexInfosOfType(prototype).length === 0 &&
-  checker.getPropertyOfType(prototype, name) === undefined
+export const intrinsicPrototypeKeyIsAbsent = (checker: ts.TypeChecker, intrinsic: string, prototype: ts.Type, name: string): boolean => {
+  if (intrinsic === 'Object' && objectPrototypeMemberNames.has(name)) return false
+  const indexed = !checker
+    .getIndexInfosOfType(prototype)
+    .every(
+      (index) =>
+        (intrinsic === 'Array' || intrinsic === 'String') &&
+        (index.keyType.flags & ts.TypeFlags.Number) !== 0 &&
+        !isCanonicalNumberPropertyKeyText(name)
+    )
+  if (indexed) return false
+  const property = checker.getPropertyOfType(prototype, name)
+  if (property === undefined) return true
+  // lib.es5 uses Function for both the primordial and constructible
+  // functions. Only the latter have an own "prototype" property.
+  return (
+    intrinsic === 'Function' &&
+    name === 'prototype' &&
+    !!property.declarations?.length &&
+    property.declarations.every(
+      (declaration) =>
+        declaration.getSourceFile().hasNoDefaultLib &&
+        ts.isPropertySignature(declaration) &&
+        ts.isInterfaceDeclaration(declaration.parent) &&
+        declaration.parent.name.text === 'Function'
+    )
+  )
+}
+
+const prefixFamilies = new Set([
+  'Object',
+  'Array',
+  'Function',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'String',
+  'Number',
+  'Boolean',
+  'BigInt',
+  'Symbol'
+])
+export const supportsIntrinsicPrototypePrefix = (intrinsic: string): boolean => prefixFamilies.has(intrinsic)
+
+export const intrinsicPrototypePrefixIsAbsent = (checker: ts.TypeChecker, intrinsic: string, prototype: ts.Type, prefix: string): boolean =>
+  supportsIntrinsicPrototypePrefix(intrinsic) &&
+  checker
+    .getIndexInfosOfType(prototype)
+    .every(
+      (index) =>
+        (intrinsic === 'Array' || intrinsic === 'String') &&
+        (index.keyType.flags & ts.TypeFlags.Number) !== 0 &&
+        !/^[0-9-]/.test(prefix) &&
+        !'NaN'.startsWith(prefix) &&
+        !'Infinity'.startsWith(prefix)
+    ) &&
+  !(intrinsic === 'Object' && [...objectPrototypeMemberNames].some((name) => name.startsWith(prefix))) &&
+  !checker.getPropertiesOfType(prototype).some((property) => property.name.startsWith(prefix))
+
+export const objectPrototypePrefixIsAbsent = (checker: ts.TypeChecker, prototype: ts.Type, prefix: string): boolean =>
+  intrinsicPrototypePrefixIsAbsent(checker, 'Object', prototype, prefix)
 
 const prototypeTypeOf = (
   context: IntrinsicContext,
   intrinsic: string,
   location: ts.Node,
-  intact: (constructor: DeclarationId, prototype: DeclarationId) => boolean
+  intact: (constructor: DeclarationId, prototype: DeclarationId) => boolean,
+  wildcardProvenLater = false
 ): ts.Type | null => {
   const { checker, identities, globalHostMutationTaint: mutations, isStandardLibraryDeclaration } = context
-  if (mutations.hasEntry('*') || !isStandardLibraryDeclaration) return null
+  if ((!wildcardProvenLater && mutations.hasEntry('*')) || !isStandardLibraryDeclaration) return null
   const symbol = checker.resolveName(intrinsic, location, ts.SymbolFlags.Value, false)
   if (!symbol?.valueDeclaration || !isStandardLibraryDeclaration(symbol.valueDeclaration)) return null
   const declaration = identities.symbolValueDeclarationId(symbol, location)
@@ -73,15 +133,44 @@ export const intactIntrinsicPrototypeKeysType = (
   context: IntrinsicContext,
   intrinsic: string,
   keys: PrototypeKeyQuery,
-  location: ts.Node
+  location: ts.Node,
+  wildcardProvenLater = false,
+  objectSiteIsLater?: (site: ts.Node, argumentOnly?: true) => boolean,
+  orderNamedWrites = false
 ): ts.Type | null =>
   prototypeTypeOf(
     context,
     intrinsic,
     location,
     (constructor, prototype) =>
-      intrinsicObjectKeysIntact(context.globalHostMutationTaint, constructor, { names: ['prototype'] }) &&
-      intrinsicObjectKeysIntact(context.globalHostMutationTaint, prototype, keys)
+      intrinsicObjectKeysIntact(
+        context.globalHostMutationTaint,
+        constructor,
+        { names: ['prototype'] },
+        wildcardProvenLater,
+        objectSiteIsLater,
+        orderNamedWrites
+      ) &&
+      intrinsicObjectKeysIntact(context.globalHostMutationTaint, prototype, keys, wildcardProvenLater, objectSiteIsLater, orderNamedWrites),
+    wildcardProvenLater
+  )
+
+/** Ordinary object creation selects %Object.prototype% without evaluating
+ * the current Object binding or reading its public prototype property. */
+export const intactImplicitObjectPrototypeKeysType = (
+  context: IntrinsicContext,
+  keys: PrototypeKeyQuery,
+  location: ts.Node,
+  wildcardProvenLater = false,
+  objectSiteIsLater?: (site: ts.Node, argumentOnly?: true) => boolean
+): ts.Type | null =>
+  prototypeTypeOf(
+    context,
+    'Object',
+    location,
+    (_constructor, prototype) =>
+      intrinsicObjectKeysIntact(context.globalHostMutationTaint, prototype, keys, wildcardProvenLater, objectSiteIsLater, true),
+    wildcardProvenLater
   )
 
 /**

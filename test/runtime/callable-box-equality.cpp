@@ -38,6 +38,19 @@ int main() {
   assert(!gea::Value::strictEqualsCallable(gea::Value::box(gea::Value::Tag::Number, 1.0), a));
   assert(!gea::Value::strictEqualsCallable(gea::Value(), a));
 
+  using gea::PropertyKey;
+  // A genuinely dynamic observer can read MakeConstructor's ordinary
+  // prototype even if no conversion planned a constructor backpointer.
+  Fn observed = gea::withNativeCallablePrototype(b);
+  gea::Value dynamicFunction = gea::Value::box(gea::Value::Tag::Function, observed);
+  const auto prototype = gea::literalPropertyGet<"prototype">(dynamicFunction);
+  assert(prototype.asDynamicObject());
+  assert(gea::Value::strictEquals(prototype, gea::literalPropertyGet<"prototype">(dynamicFunction)));
+  assert(gea::literalPropertyGet<"isReactComponent">(prototype).tag() == gea::Value::Tag::Undefined);
+  const auto replacement = gea::Value::fromDynamicObject(gea::makeRef<gea::DynamicObject>());
+  assert(dynamicFunction.reflectSet(PropertyKey::string("prototype"), replacement, dynamicFunction));
+  assert(gea::Value::strictEquals(replacement, gea::literalPropertyGet<"prototype">(dynamicFunction)));
+
   // Heap-environment closures: the identity lives in the environment block,
   // lazily. Comparing an UNMINTED closure against a box mints nothing and
   // answers false; a copy of the boxed closure answers true.

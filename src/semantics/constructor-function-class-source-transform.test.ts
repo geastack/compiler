@@ -1,7 +1,107 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import ts from 'typescript'
-import { constructorFunctionClassSourceTransform as transform } from './constructor-function-class-source-transform.js'
+import {
+  constructorFunctionClassSourceTransform as transform,
+  prototypeFunctionInstallOf
+} from './constructor-function-class-source-transform.js'
+
+test('a prototype assignment chain describes one function allocation and right-to-left stores', () => {
+  const parse = (text: string) => ts.createSourceFile('legacy.js', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const file = parse('HydrationRoot.prototype.render = (Root.prototype.render = function () { return this.value });')
+  const install = prototypeFunctionInstallOf(file.statements[0]!)
+  assert.ok(install)
+  assert.deepEqual(install.targets, [
+    { className: 'Root', name: 'render' },
+    { className: 'HydrationRoot', name: 'render' }
+  ])
+  assert.equal(install.value.getText(file), 'function () { return this.value }')
+  assert.equal(prototypeFunctionInstallOf(parse('Root.prototype.render = other.render = function () {};').statements[0]!), null)
+})
+
+test('a strict wrapper retains prototype stores at their original execution point', () => {
+  const input = `export {};
+    (() => {
+      function Local(value) { this.value = value }
+      function make() { return new Local(42).read() }
+      const dispatch = { make: () => { function invoke() { return make() } return invoke() } };
+      Local.prototype.read = function () { return this.value };
+      return dispatch.make();
+    })()`
+  const output = transform({ fileName: 'wrapper.js', text: input })
+  assert.ok(output)
+  assert.equal(syntaxErrors(output), 0)
+  assert.match(output, /class Local/)
+  assert.match(output, /@geaDeferredPrototypeInstall/)
+  assert.match(output, /Local\.prototype\.read = function/)
+  assert.equal(transform({ fileName: 'wrapper.js', text: input.replace('export {};', '') }), null)
+  assert.equal(
+    transform({ fileName: 'wrapper.js', text: input.replace('Local.prototype.read =', 'dispatch.make(); Local.prototype.read =') }),
+    null
+  )
+})
+
+test('shared prototype methods keep their original stores and get deferred class slots', () => {
+  const install = 'HydrationRoot.prototype.render = Root.prototype.render = function () { return this.value };'
+  const constructors = 'function Root(value) { this.value = value }\nfunction HydrationRoot(value) { this.value = value }'
+  const input = `"use strict";\n${constructors}\n${install}\nconst root = new Root(1);`
+  const output = transform({ fileName: 'legacy.js', text: input })
+  assert.ok(output)
+  assert.equal(syntaxErrors(output), 0)
+  assert.equal(output.match(/@geaDeferredPrototypeInstall/g)?.length, 2)
+  assert.match(output, /HydrationRoot\.prototype\.render = Root\.prototype\.render = \/\*\* @this \{Root \| HydrationRoot\} \*\/ function/)
+  assert.equal(transform({ fileName: 'legacy.js', text: `"use strict";\n${constructors}\nconst root = new Root(1);\n${install}` }), null)
+})
+
+test('a strict CommonJS factory rewrites both owners of its shared prototype methods', () => {
+  const input = `export {};
+    const factory = exports => {
+      function Root(value) { this.value = value }
+      function HydrationRoot(value) { this.value = value }
+      HydrationRoot.prototype.render = Root.prototype.render = function () { this.value++ };
+      HydrationRoot.prototype.read = function () { return this.value };
+      exports.createRoot = value => new Root(value);
+      exports.hydrateRoot = value => new HydrationRoot(value);
+    };`
+  const output = transform({ fileName: 'wrapper.js', text: input })
+  assert.ok(output)
+  assert.equal(syntaxErrors(output), 0)
+  assert.match(output, /class Root/)
+  assert.match(output, /class HydrationRoot/)
+  assert.equal(output.match(/@geaDeferredPrototypeInstall/g)?.length, 3)
+  assert.equal(output.match(/this\.value\+\+/g)?.length, 1)
+  assert.match(output, /HydrationRoot\.prototype\.render = Root\.prototype\.render = \/\*\* @this \{Root \| HydrationRoot\} \*\/ function/)
+  assert.match(output, /HydrationRoot\.prototype\.read = function/)
+  const prematureExport = input
+    .replace('exports.createRoot = value => new Root(value);', '')
+    .replace('HydrationRoot.prototype.render', 'exports.createRoot = value => new Root(value);\nHydrationRoot.prototype.render')
+  assert.equal(transform({ fileName: 'wrapper.js', text: prematureExport }), null)
+})
+
+test('void shared prototypes leave the implementation at the original store', () => {
+  const output = transform({
+    fileName: 'legacy.js',
+    text: `
+      'use strict';
+      function Root(value) { this.value = value }
+      function HydrationRoot(value) { this.value = value }
+      HydrationRoot.prototype.render = Root.prototype.render = /** @param {number} next */ function (next) { this.value = next };
+      new Root(1).render(2);
+    `
+  })
+  assert.ok(output)
+  assert.equal(output.match(/render\(next\) \{\}/g)?.length, 2)
+  assert.equal(output.match(/this\.value = next/g)?.length, 1)
+  const file = ts.createSourceFile('legacy.js', output, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const install = file.statements.map(prototypeFunctionInstallOf).find((candidate) => candidate?.targets.length === 2)
+  assert.ok(install)
+  assert.ok(ts.getJSDocThisTag(install.value))
+  assert.equal(ts.getJSDocTags(install.value).filter(ts.isJSDocParameterTag).length, 1)
+  for (const owner of file.statements.filter(ts.isClassDeclaration)) {
+    const method = owner.members.find(ts.isMethodDeclaration)!
+    assert.equal(ts.getJSDocTags(method).filter(ts.isJSDocParameterTag).length, 1)
+  }
+})
 
 const syntaxErrors = (text: string): number => {
   const file = ts.createSourceFile('out.js', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)

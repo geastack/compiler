@@ -95,6 +95,7 @@ export const successorsOfTerminator = (terminator: IrTerminatorOperation): reado
       return [terminator.target]
     case 'return':
     case 'throw':
+    case 'unreachable':
       return []
     case 'switch':
       return [...terminator.cases.map((c) => c.target), terminator.defaultTarget]
@@ -113,6 +114,7 @@ export const resultOfIrOperation = (operation: IrOperation): IrResult | null => 
     case 'jump':
     case 'return':
     case 'throw':
+    case 'unreachable':
     case 'switch':
     // `CopyDataProperties` is not a value a JS consumer ever reads. See
     // `SpreadCopyOperation`.
@@ -225,6 +227,7 @@ export const operandsOfIrOperation = (operation: IrOperation): readonly IrOperan
     case 'branch':
       return [operation.condition]
     case 'jump':
+    case 'unreachable':
       return []
     case 'return':
       return operation.value ? [operation.value] : []
@@ -252,7 +255,8 @@ export const operandsOfIrOperation = (operation: IrOperation): readonly IrOperan
         operation.source,
         ...(operation.thisArgument ? [operation.thisArgument] : []),
         ...(operation.receiver ? [operation.receiver] : []),
-        ...operation.bound
+        ...operation.bound,
+        ...(operation.shadowArguments ?? [])
       ]
     case 'allocate-constructor':
       return [...operation.captures, ...(operation.heritage ? [operation.heritage] : [])]

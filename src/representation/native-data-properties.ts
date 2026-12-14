@@ -2,6 +2,33 @@ import type { DeclarationId } from '../identity/ids.js'
 import { standardBufferCarrier, type Representation } from './model.js'
 import { wellKnownSymbolMemberOfKey } from './well-known-symbols.js'
 
+export const isDomSidecarNativeCarrier = (native: string | null | undefined): boolean =>
+  native === 'gea::embedded::ui::NodeHandle' || native === 'gea::host::DocumentFacade'
+
+/** Every present arm must have an identity-owned DOM property table. */
+export const domSidecarReceiverCarriersOf = (receiver: Representation): ReadonlySet<string> | null => {
+  const carriers = new Set<string>()
+  const visit = (arm: Representation): boolean => {
+    switch (arm.kind) {
+      case 'null':
+      case 'undefined':
+        return true
+      case 'optional':
+        return visit(arm.payload)
+      case 'tagged-union':
+        return arm.arms.every(({ value }) => visit(value))
+      case 'native-handle':
+      case 'native-record-ref':
+        if (arm.native === null || !isDomSidecarNativeCarrier(arm.native)) return false
+        carriers.add(arm.native)
+        return true
+      default:
+        return false
+    }
+  }
+  return visit(receiver) && carriers.size > 0 ? carriers : null
+}
+
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const string: Representation = { kind: 'string' }
 

@@ -63,14 +63,20 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
   // renders it.
   hasDynamicCallPath: true,
   propertyRecipes: new Set<string>([
-    // GetV throws for either nullish receiver after the computed key has
-    // evaluated. emitGet installs that path without object materialization.
+    // GetV and PutValue reject either nullish receiver after evaluating the
+    // computed key and, for a store, the RHS. Neither reaches object storage.
     'undefined:get:false',
     'undefined:get:true',
     'null:get:false',
     'null:get:true',
     'void:get:false',
     'void:get:true',
+    'undefined:set:false',
+    'undefined:set:true',
+    'null:set:false',
+    'null:set:true',
+    'void:set:false',
+    'void:set:true',
     // A receiver carried as an optional, accessed on a branch that proved it
     // present -- see `unwrapPresentValue` (emit-context.ts) for why the
     // language admits no other kind of access through one, on either the read
@@ -366,8 +372,8 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // `keyedCollectionMemberText` (emit-carrier-members.ts) and
     // `keyedCollectionPrototypeMethods` (emit-prototype-invoke.ts), which is
     // the one authority for which members exist per family. Everything else on
-    // these four interfaces -- `forEach`, `keys`/`values`/`entries`, the
-    // ES2025 set-algebra family, `getOrInsert` -- is still refused by name at
+    // these four interfaces, including the ES2025 set-algebra family and
+    // `getOrInsert`, is still refused by name at
     // the access, and `size`/`clear` are refused on the two WEAK families
     // specifically, because ECMA-262 gives them neither.
     //
@@ -403,6 +409,11 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // A property-descriptor conformance check reaches all three on every
     // host-intrinsic member it verifies.
     'native-handle:get:true',
+    'native-handle(dom-sidecar):get:true',
+    'native-handle(dom-sidecar):get:false',
+    'native-handle(dom-sidecar):set:true',
+    'native-handle(dom-sidecar):set:false',
+    'native-handle(dom-sidecar):delete:true',
     'native-handle:set:true',
     'native-handle:delete:true',
     // The `dynamic` carrier's own property table -- `gea::Value`'s
@@ -1249,6 +1260,7 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // test at all.
     'conversion:to-boolean:scalar',
     'conversion:to-boolean:string',
+    'conversion:to-boolean:symbol',
     'conversion:to-boolean:null',
     'conversion:to-boolean:undefined',
     'conversion:to-boolean:optional',

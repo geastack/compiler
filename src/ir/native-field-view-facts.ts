@@ -1,17 +1,35 @@
 import type { ConversionCensus } from '../conversion/nodes.js'
-import { recipeClosureOf, recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
+import {
+  recipeClosureOf,
+  recipeIsMaterializableWithoutPriorSourceGuard,
+  recipePreservesNativePayload
+} from '../conversion/recipe-closure.js'
 import { isMaterializable, type ConversionNodeId, type ConversionNode } from '../conversion/algebra.js'
-import type { IrValueId, StructuralTypeId } from '../identity/ids.js'
+import {
+  operationOfResult,
+  type DeclarationId,
+  type IrValueId,
+  type OperationId,
+  type SemanticResultId,
+  type StructuralTypeId
+} from '../identity/ids.js'
 import { abiOfCallee } from '../projection/callee.js'
+import type { ClassLayout } from '../projection/classes.js'
+import { nativePrototypeShapeMethodOf } from '../projection/native-prototype-methods.js'
 import { representationKey, type Representation } from '../representation/model.js'
 import type { NativeCallableFlow } from './callable-class-flow.js'
-import { allOperationsOf, type GetOperation, type SetOperation, type IrBody, type IrOperand } from './model.js'
+import { allOperationsOf, type GetOperation, type SetOperation, type IrBody, type IrOperand, type IrOperation } from './model.js'
 import { nativeFieldViewDynamicValueIsNative, nativeFieldViewPlansOf, type NativeFieldViewPlan } from '../conversion/native-field-view.js'
 import { nativeFieldViewForwardedWriteKey, type NativeFieldStorageDomain } from './native-field-view-domains.js'
 import type { ProgramConversionRecipe } from './program-conversions.js'
 import type { HostNamespaceCensus } from './host-namespace-reads.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { nativeCallableDataCarrierHasStorageIdentity } from '../representation/native-callable-data-storage.js'
+import type { pairedPropertyStoreRoutesOf } from './paired-property-store.js'
+import type { SemanticGraph } from '../semantics/model/graph.js'
+import { nativeOwnAssignmentLayoutOf } from './native-own-assignment.js'
+import { nativePropertyPrototypeAbsenceMatches } from './native-property-presence.js'
+import type { RetiredRecordAllocations } from './shake.js'
 
 export interface NativeFieldViewRead {
   readonly receiver: IrValueId
@@ -20,6 +38,8 @@ export interface NativeFieldViewRead {
   /** A computed read selects one of these complete, authenticated fixed-key routes. */
   readonly keyDomain?: readonly string[]
   readonly result: string
+  /** Reconstruct this receipt from the sealed source allocation and slot inventory. */
+  readonly originalAllocationRead?: true
   /** A source-proven absent descriptor can return undefined without reading a view's placeholder field. */
   readonly originalAbsent?: true
   /**
@@ -29,7 +49,18 @@ export interface NativeFieldViewRead {
    */
   readonly openKeys?: true
   readonly sources: readonly { readonly source: Representation; readonly conversion: ConversionNodeId }[]
+  /** A dictionary entry checked in the selected native receiver's layout, then lifted to the result. */
+  readonly receiverReads?: readonly {
+    readonly receiver: string
+    readonly checked: ConversionNodeId
+    readonly lift: ConversionNodeId
+  }[]
 }
+
+export const nativeFieldViewReadConversionIds = (read: NativeFieldViewRead): readonly ConversionNodeId[] => [
+  ...read.sources.map((entry) => entry.conversion),
+  ...(read.receiverReads ?? []).flatMap((entry) => [entry.checked, entry.lift])
+]
 
 export interface NativeFieldViewWrite {
   readonly receiver: IrValueId
@@ -39,6 +70,7 @@ export interface NativeFieldViewWrite {
   readonly keyDomain?: readonly string[]
   readonly value: IrValueId
   readonly source: string
+  readonly originalAllocations?: readonly SemanticResultId[]
   readonly targets: readonly { readonly target: Representation | null; readonly conversion: ConversionNodeId | null }[]
   /**
    * A runtime key a descriptor may not name: `keyDomain` is every key a live
@@ -91,6 +123,9 @@ export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOpe
   ...((operation.kind === 'get' || operation.kind === 'set') && operation.nativeObjectDataSlot
     ? [
         ...operation.nativeObjectDataSlot.read.map((entry) => entry.conversion),
+        ...(operation.nativeObjectDataSlot.writesByKey ?? []).flatMap((entry) =>
+          entry.materialization === undefined ? [entry.conversion] : [entry.conversion, entry.materialization]
+        ),
         ...(operation.nativeObjectDataSlot.write ? [operation.nativeObjectDataSlot.write.conversion] : []),
         ...(operation.nativeObjectDataSlot.materialization === undefined ? [] : [operation.nativeObjectDataSlot.materialization])
       ]
@@ -105,7 +140,7 @@ export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOpe
         ...(operation.nativeDataDefinition.materialization === undefined ? [] : [operation.nativeDataDefinition.materialization])
       ]
     : []),
-  ...(operation.kind === 'get' ? (operation.nativeFieldViewRead?.sources ?? []).map((recipe) => recipe.conversion) : []),
+  ...(operation.kind === 'get' && operation.nativeFieldViewRead ? nativeFieldViewReadConversionIds(operation.nativeFieldViewRead) : []),
   ...(operation.kind === 'get-iterator' ? (operation.nativeNextMethodRead?.read.sources ?? []).map((recipe) => recipe.conversion) : []),
   ...(operation.kind === 'construct' && operation.nativeEntryFieldReads
     ? [...operation.nativeEntryFieldReads.key.sources, ...operation.nativeEntryFieldReads.value.sources].map((recipe) => recipe.conversion)
@@ -286,6 +321,23 @@ export const nativeFieldViewCarrierNeedsReceipt = (value: Representation, target
   return 'shapeId' in value && 'ownership' in value && value.ownership === 'shared-refcount' && targets.has(value.shapeId)
 }
 
+export const isNativeOwnMembershipViewRead = (
+  operation: GetOperation,
+  key: string | null | undefined,
+  targets: ReadonlySet<string>,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  deriver: RepresentationDeriver | undefined
+): boolean => {
+  const receiver = operation.receiver.representation
+  return (
+    key === 'hasOwnProperty' &&
+    (receiver.kind === 'record' || (receiver.kind === 'native-record-ref' && receiver.native === null)) &&
+    nativeFieldViewCarrierNeedsReceipt(receiver, targets) &&
+    deriver !== undefined &&
+    nativePrototypeShapeMethodOf(receiver, key, classes, deriver)
+  )
+}
+
 /** The actual allocation slots, rather than a structural alias's covariant declaration.
  * Whole domains rather than a `Pick` view: the flow's domain arrays are returned
  * as they are, and a narrower element type would need a per-element copy.
@@ -328,25 +380,55 @@ const fieldSourcesOf = (
   return [...routes, ...domains.filter((entry) => !held.has(representationKey(entry.read)))]
 }
 
+const watchedFieldReads = process.env['GEA_NATIVE_FIELD_READ_DEBUG']?.split(',').filter(Boolean)
+const reportedFieldReadFailures = new Set<string>()
+
 export const nativeFieldViewReadFor = (
   receiver: IrOperand,
   key: string,
   target: Representation,
   flow: FieldFlow,
   conversions: ConversionCensus,
-  at?: GetOperation
+  at?: GetOperation,
+  receiverCheckedReads = false,
+  originalSources?: readonly NativeFieldStorageDomain[]
 ): NativeFieldViewRead | null => {
-  const values = fieldSourcesOf(flow, receiver.value, key, at)
-  if (!values?.length) return null
+  const reportFailure = (reason: string, extra?: unknown): null => {
+    if (!at || !watchedFieldReads?.some((pattern) => at.lineage.includes(pattern))) return null
+    const fingerprint = `${at.lineage}:${reason}`
+    if (reportedFieldReadFailures.has(fingerprint)) return null
+    reportedFieldReadFailures.add(fingerprint)
+    const operation = flow.nativeFieldOperationStorageValues?.get(at)
+    console.error(
+      '[NATIVE-FIELD-READ]',
+      JSON.stringify({
+        at: at.lineage,
+        key,
+        reason,
+        receiver: representationKey(receiver.representation),
+        target: representationKey(target),
+        operation: operation === undefined ? null : [...operation.keys()],
+        data: flow.nativeFieldStorageValues.get(receiver.value)?.has(key) ?? false,
+        carried: flow.nativeFieldViewStorageValues?.get(receiver.value)?.has(key) ?? false,
+        origins: [...(flow.nativeFieldViewOrigins?.get(receiver.value) ?? [])],
+        extra
+      })
+    )
+    return null
+  }
+  const values = originalSources ?? fieldSourcesOf(flow, receiver.value, key, at)
+  if (!values?.length) return reportFailure('no-storage-routes')
   // An absent arm answers past its own allocation only to `Object.prototype`;
   // the operation's own source fact is what proves that lookup misses too.
-  if (values.some((value) => value.originalAbsent === true) && at?.ordinaryObjectPrototypeKeyAbsent !== true) return null
+  if (values.some((value) => value.originalAbsent === true) && at?.ordinaryObjectPrototypeKeyAbsent !== true)
+    return reportFailure('unproved-prototype-absence')
   const sources = new Map<string, NativeFieldViewRead['sources'][number]>()
+  const receiverReads = new Map<string, NonNullable<NativeFieldViewRead['receiverReads']>[number]>()
   // Whether some route already merged under a source carried a checked read:
   // the canonical-entry merge below must not depend on which of two routes
   // over one Document entry happens to come first.
   const checkedSources = new Set<string>()
-  for (const { read: source, checkedRead, dynamicGet } of values) {
+  for (const { read: source, checkedRead, checkedReceiver, dynamicGet } of values) {
     // A `dynamic` arm's Value reads through whichever exact leaf already
     // converts that carrier (a Document entry's checked read): one source, one
     // conversion, so the arm and the entry route cannot disagree.
@@ -376,25 +458,443 @@ export const nativeFieldViewReadFor = (
       : (conversions.assertedUnionFor(source, target, false) ??
         conversions.checkedClassFieldReadFor(source, target) ??
         conversions.presentPayloadFor(source, target))
-    if (selected === null || !recipeIsMaterializableWithoutPriorSourceGuard(selected, conversions.nodeById)) return null
+    if (selected === null || !recipeIsMaterializableWithoutPriorSourceGuard(selected, conversions.nodeById)) {
+      if (
+        !receiverCheckedReads ||
+        source.kind !== 'dynamic' ||
+        target.kind !== 'tagged-union' ||
+        checkedRead === undefined ||
+        checkedReceiver === undefined ||
+        representationKey(checkedRead.source) !== representationKey(source) ||
+        !recipeIsMaterializableWithoutPriorSourceGuard(checkedRead, conversions.nodeById)
+      )
+        return reportFailure('missing-source-conversion', representationKey(source))
+      // The receiver layout selects its own dictionary check. The checked
+      // field carrier then has an exact native route into the result sum.
+      const lift = conversions.nodeFor(checkedRead.target, target)
+      if (!recipeIsMaterializableWithoutPriorSourceGuard(lift, conversions.nodeById))
+        return reportFailure('missing-checked-receiver-lift', { receiver: checkedReceiver, checked: checkedRead.id, lift: lift?.id })
+      const previous = receiverReads.get(checkedReceiver)
+      if (previous !== undefined && (previous.checked !== checkedRead.id || previous.lift !== lift.id))
+        return reportFailure('conflicting-checked-receiver-read', { previous, checked: checkedRead.id, lift: lift.id })
+      receiverReads.set(checkedReceiver, { receiver: checkedReceiver, checked: checkedRead.id, lift: lift.id })
+      continue
+    }
     const previous = sources.get(representationKey(source))
     const checked = checkedRead !== undefined || checkedSources.has(representationKey(source))
     if (checkedRead !== undefined) checkedSources.add(representationKey(source))
     if (previous !== undefined && previous.conversion !== selected.id) {
       const canonical = documentEntryReadOf(source, target, previous.conversion, selected, checked, conversions)
-      if (canonical === null) return null
+      if (canonical === null)
+        return reportFailure('conflicting-source-read', {
+          source: representationKey(source),
+          previous: previous.conversion,
+          selected: selected.id,
+          checkedReceiver
+        })
       sources.set(representationKey(source), { source, conversion: canonical })
       continue
     }
     sources.set(representationKey(source), { source, conversion: selected.id })
   }
+  if (receiverReads.size !== 0 && [...sources.values()].some((entry) => entry.source.kind === 'dynamic'))
+    return reportFailure('mixed-scoped-and-shared-dynamic-reads', {
+      receiverReads: [...receiverReads.values()],
+      dynamicReads: [...sources.values()].filter((entry) => entry.source.kind === 'dynamic').map((entry) => entry.conversion)
+    })
   return {
     receiver: receiver.value,
     carrier: representationKey(receiver.representation),
     key,
     result: representationKey(target),
+    ...(originalSources === undefined ? {} : { originalAllocationRead: true as const }),
     ...(values.some((value) => value.originalAbsent === true) ? { originalAbsent: true as const } : {}),
+    ...(receiverReads.size !== 0 ? { receiverReads: [...receiverReads.values()] } : {}),
     sources: [...sources.values()]
+  }
+}
+
+interface NativeOriginalFieldReadInput {
+  readonly bodies: Iterable<IrBody>
+  readonly graph: SemanticGraph
+  readonly deriver: RepresentationDeriver
+  readonly conversions: ConversionCensus
+  readonly plans: readonly NativeFieldViewPlan[]
+  readonly flow: FieldFlow
+  readonly retiredRecordAllocations?: RetiredRecordAllocations
+}
+
+/** Replay a closed source store against the original native slot, independently
+ * of other live views that happen to publish the same receiver layout. */
+export const nativeOriginalFieldWriteAuthorityOf = (
+  input: Pick<NativeOriginalFieldReadInput, 'bodies' | 'graph' | 'deriver' | 'conversions' | 'retiredRecordAllocations'>
+) => {
+  const index = () => {
+    const allocations = new Map<SemanticResultId, Extract<IrOperation, { kind: 'allocate-record' }>[]>()
+    const ordinary = new Set<SemanticResultId>()
+    for (const body of input.bodies)
+      for (const block of body.blocks.values())
+        for (const operation of allOperationsOf(block)) {
+          if (operation.kind === 'allocate-ordinary-object') ordinary.add(operation.lineage)
+          if (operation.kind !== 'allocate-record') continue
+          const held = allocations.get(operation.lineage) ?? []
+          held.push(operation)
+          allocations.set(operation.lineage, held)
+        }
+    return { allocations, ordinary }
+  }
+  let published: ReturnType<typeof index> | undefined
+  return (operation: SetOperation, key: string, definitionOf: (value: IrValueId) => IrOperation | null): NativeFieldViewWrite | null => {
+    const report = watchedFieldWrite?.some((pattern) => operation.lineage.includes(pattern))
+      ? (reason: string, evidence?: unknown): null => {
+          const fingerprint = `${operation.lineage}:original:${reason}`
+          if (!reportedFieldWriteFailures.has(fingerprint)) {
+            reportedFieldWriteFailures.add(fingerprint)
+            console.error('[NATIVE-ORIGINAL-FIELD-WRITE]', JSON.stringify({ at: operation.lineage, key, reason, evidence }))
+          }
+          return null
+        }
+      : (): null => null
+    const semantic = input.graph.operations.get(operationOfResult(operation.lineage))
+    if (semantic?.family !== 'property' || semantic.internalMethod !== 'set') return null
+    const slot = semantic.nativeOwnSlot
+    if (!slot?.sealedOrdinaryWrite || slot.key !== key || slot.roots.length === 0)
+      return report('no-source-slot', { semantic: semantic.id, slot })
+    const receiver = semantic.operands.find(({ role }) => role === 'receiver')?.source
+    if (receiver?.kind !== 'result') return report('no-source-receiver', receiver)
+    let operand = operation.receiver
+    const seen = new Set<IrValueId>()
+    for (;;) {
+      if (seen.has(operand.value)) return null
+      seen.add(operand.value)
+      const definition = definitionOf(operand.value)
+      if (definition?.kind !== 'convert') {
+        if (definition?.lineage !== receiver.result)
+          return report('receiver-source-mismatch', { actual: definition?.lineage, expected: receiver.result })
+        break
+      }
+      const conversion = input.conversions.nodeById(definition.conversionUse)
+      if (
+        !conversion ||
+        representationKey(conversion.source) !== representationKey(definition.source.representation) ||
+        representationKey(conversion.target) !== representationKey(operand.representation) ||
+        !recipePreservesNativePayload(conversion, input.conversions.nodeById)
+      )
+        return report('receiver-conversion-does-not-preserve-payload', definition.conversionUse)
+      operand = definition.source
+    }
+    const carrier = operation.receiver.representation
+    const remaining = new Set<string>()
+    const recordLayouts = (value: Representation): boolean => {
+      if (value.kind === 'optional') return recordLayouts(value.payload)
+      if (value.kind === 'tagged-union') return value.arms.every(({ value: arm }) => recordLayouts(arm))
+      if (value.kind === 'null' || value.kind === 'undefined') return true
+      const layout = nativeOwnAssignmentLayoutOf(value, input.deriver)
+      if (!layout || layout.ownership !== 'shared-refcount') return false
+      remaining.add(representationKey(layout))
+      return true
+    }
+    if (!recordLayouts(carrier) || remaining.size === 0) return report('receiver-layout-unavailable', fieldWriteCarrier(carrier))
+    // Both the plain receiver path and an installed record view ultimately
+    // consult this original own slot. Keep runtime live-view dispatch and
+    // writability checks; the receipt only limits the adapter payload domain.
+    const compatible = new Set(remaining)
+    const targets = new Map<string, NativeFieldViewWrite['targets'][number]>()
+    const { allocations, ordinary } = (published ??= index())
+    for (const root of slot.roots) {
+      if (!root.writers.includes(semantic.id)) return report('writer-not-admitted', root)
+      const source = input.graph.operations.get(operationOfResult(root.allocation))
+      if (source?.family !== 'allocation' || !source.results.some(({ id }) => id === root.allocation)) return null
+      const original = allocations.get(root.allocation)
+      const retired =
+        original === undefined && !ordinary.has(root.allocation) ? input.retiredRecordAllocations?.get(root.allocation) : undefined
+      if (retired?.length) {
+        // A final shake can retire an original while leaving its static arm
+        // in a union. It cannot reach the runtime adapter and contributes no
+        // write conversion. A surviving ordinary allocation blocks retirement.
+        for (const allocation of retired) {
+          const layout = nativeOwnAssignmentLayoutOf(allocation.result.representation, input.deriver)
+          if (!layout || layout.ownership !== 'shared-refcount') return null
+          remaining.delete(representationKey(layout))
+        }
+        continue
+      }
+      if (original?.length !== 1) return report('allocation-unavailable', { root: root.allocation, count: original?.length })
+      const layout = nativeOwnAssignmentLayoutOf(original[0]!.result.representation, input.deriver)
+      if (!layout || !compatible.has(representationKey(layout)))
+        return report('allocation-layout-mismatch', {
+          root: root.allocation,
+          physical: fieldWriteCarrier(original[0]!.result.representation),
+          layout: layout && representationKey(layout),
+          compatible: [...compatible]
+        })
+      remaining.delete(representationKey(layout))
+      const field = layout.fields.find((entry) => entry.key === key)
+      if (!field?.required || field.value.kind === 'dynamic')
+        return report('original-field-layout-unavailable', { root: root.allocation, field })
+      const conversion = storeConversionOf(operation, key, field.value, input.conversions)
+      if (conversion === null)
+        return report('original-field-conversion-unavailable', {
+          root: root.allocation,
+          source: fieldWriteCarrier(operation.value.representation),
+          target: fieldWriteCarrier(field.value)
+        })
+      targets.set(representationKey(field.value), { target: field.value, conversion })
+    }
+    return remaining.size > 0 || targets.size === 0
+      ? report('receiver-layout-uncovered', [...remaining])
+      : {
+          receiver: operation.receiver.value,
+          carrier: representationKey(carrier),
+          key,
+          value: operation.value.value,
+          source: representationKey(operation.value.representation),
+          originalAllocations: slot.roots.map(({ allocation }) => allocation),
+          targets: [...targets.values()]
+        }
+  }
+}
+
+/** Rebuild the read domain from exact source allocations when physical flow
+ * cannot recover a shared record's original storage. A structural view's
+ * public field type alone supplies no original reader. */
+export const nativeOriginalFieldReadAuthorityOf = (input: NativeOriginalFieldReadInput) => {
+  const semanticOf = (lineage: SemanticResultId) => input.graph.operations.get(operationOfResult(lineage)) ?? null
+  const sharedRecord = (value: Representation): boolean =>
+    (value.kind === 'record' || (value.kind === 'native-record-ref' && value.native === null)) && value.ownership === 'shared-refcount'
+  const surfacesOf = (value: Representation): readonly Representation[] => {
+    if (value.kind === 'optional') return surfacesOf(value.payload)
+    if (value.kind === 'tagged-union') return value.arms.flatMap((arm) => surfacesOf(arm.value))
+    return value.kind === 'null' || value.kind === 'undefined' ? [] : [value]
+  }
+  const index = () => {
+    const allocations = new Map<SemanticResultId, Extract<IrOperation, { kind: 'allocate-record' }>[]>()
+    const ordinaryAllocations = new Set<SemanticResultId>()
+    const copies = new Map<OperationId, Map<string, Representation[]>>()
+    const openCopies = new Set<OperationId>()
+    const readers = new Map<string, Set<string>>()
+    for (const plan of input.plans) {
+      if (!sharedRecord(plan.source) || !sharedRecord(plan.target)) continue
+      const source = representationKey(plan.source)
+      const destinations = readers.get(source) ?? new Set<string>()
+      destinations.add(representationKey(plan.target))
+      readers.set(source, destinations)
+    }
+    for (const body of input.bodies)
+      for (const block of body.blocks.values())
+        for (const operation of allOperationsOf(block)) {
+          if (operation.kind === 'allocate-record') {
+            const held = allocations.get(operation.lineage) ?? []
+            held.push(operation)
+            allocations.set(operation.lineage, held)
+          } else if (operation.kind === 'allocate-ordinary-object') ordinaryAllocations.add(operation.lineage)
+          if (operation.kind !== 'call' || !operation.nativeOwnAssignment) continue
+          const copy = operation.nativeOwnAssignment
+          const semantic = semanticOf(operation.lineage)
+          if (semantic?.family !== 'invocation' || semantic.id !== copy.operation || !semantic.nativeOwnAssignment) continue
+          if (copy.sources.some((source) => source.described === true)) openCopies.add(copy.allocation)
+          const keys = copies.get(copy.allocation) ?? new Map<string, Representation[]>()
+          copies.set(copy.allocation, keys)
+          for (const source of copy.sources)
+            for (const field of source.fields) {
+              if (field.destination !== 'extension') continue
+              const values = keys.get(field.key) ?? []
+              values.push(field.held)
+              keys.set(field.key, values)
+            }
+        }
+    return { allocations, ordinaryAllocations, copies, openCopies, readers }
+  }
+  let published: ReturnType<typeof index> | undefined
+  const readAtKey = (
+    operation: GetOperation,
+    key: string,
+    definitionOf: (value: IrValueId) => IrOperation | null,
+    onlyCopiedExtension = false
+  ): NativeFieldViewRead | null => {
+    const report = watchedFieldReads?.some((pattern) => operation.lineage.includes(pattern))
+      ? (reason: string, extra?: unknown): null => {
+          const fingerprint = `${operation.lineage}:original:${reason}`
+          if (!reportedFieldReadFailures.has(fingerprint)) {
+            reportedFieldReadFailures.add(fingerprint)
+            console.error('[NATIVE-ORIGINAL-FIELD-READ]', JSON.stringify({ at: operation.lineage, key, reason, extra }))
+          }
+          return null
+        }
+      : undefined
+    const semantic = semanticOf(operation.lineage)
+    const slot =
+      semantic?.family === 'property'
+        ? (semantic.nativeOwnSlot ?? semantic.nativeOwnSlots?.find((candidate) => candidate.key === key))
+        : undefined
+    if (!slot?.sealedOrdinaryRead || !slot.roots.length || slot.key !== key)
+      return onlyCopiedExtension ? null : (report?.('no-source-slot') ?? null)
+    const { allocations, ordinaryAllocations, copies, openCopies, readers } = (published ??= index())
+    if (onlyCopiedExtension && !slot.roots.some((root) => copies.get(operationOfResult(root.allocation))?.has(key))) return null
+    if (!nativePropertyPrototypeAbsenceMatches(operation, semantic, definitionOf, input.conversions, semanticOf))
+      return (
+        report?.('prototype-source-mismatch', {
+          get: operation.ordinaryObjectPrototypeKeyAbsent,
+          semantic: semantic?.family === 'property' ? semantic.ordinaryObjectPrototypeKeyAbsent : undefined
+        }) ?? null
+      )
+    const surfaces = surfacesOf(operation.receiver.representation)
+    const exactAbsence =
+      semantic?.family === 'property' &&
+      operation.exactAbsentMemberArms !== undefined &&
+      operation.exactAbsentMemberArms === semantic.exactAbsentMemberArms
+        ? new Set(operation.exactAbsentMemberArms.map((arm) => representationKey(input.deriver.derive(arm))))
+        : new Set<string>()
+    // The per-arm Get handles these independently authenticated missing
+    // Array descriptors. They have no record allocation or field adapter.
+    const recordSurfaces = surfaces.filter(
+      (surface) => surface.kind !== 'array-object' || surface.extension !== null || !exactAbsence.has(representationKey(surface))
+    )
+    if (recordSurfaces.length === 0 || !recordSurfaces.every(sharedRecord))
+      return report?.('non-record-surface', recordSurfaces.map(representationKey)) ?? null
+    // A concrete installed non-record reader at this SSA use cannot be
+    // replaced by hypothetical record-to-record coverage.
+    for (const id of input.flow.nativeFieldViewOrigins?.get(operation.receiver.value) ?? []) {
+      const node = input.conversions.nodeById(id)
+      if (!node || nativeFieldViewPlansOf([node]).some((plan) => !sharedRecord(plan.source)))
+        return report?.('installed-non-record-view', { id, source: node && representationKey(node.source) }) ?? null
+    }
+    const allSurfaces = new Set(recordSurfaces.map(representationKey))
+    const covered = new Set<string>()
+    const sources: NativeFieldStorageDomain[] = []
+    let hasCopiedExtension = false
+    for (const root of slot.roots) {
+      const originals = allocations.get(root.allocation)
+      const retired =
+        originals === undefined && !ordinaryAllocations.has(root.allocation)
+          ? input.retiredRecordAllocations?.get(root.allocation)
+          : undefined
+      const variants = originals?.length === 1 ? originals : retired
+      if (!variants?.length || variants.some((one) => one.lineage !== root.allocation || !sharedRecord(one.result.representation)))
+        return (
+          report?.('allocation-unavailable', {
+            root: root.allocation,
+            actual: originals?.map((row) => representationKey(row.result.representation))
+          }) ?? null
+        )
+      for (const allocation of variants) {
+        const original = allocation.result.representation
+        const compatible = new Set([representationKey(original)])
+        for (const source of compatible) for (const target of readers.get(source) ?? []) compatible.add(target)
+        const held = [...allSurfaces].filter((surface) => compatible.has(surface))
+        // The completed shake proved this original cannot reach the read.
+        // If its native carrier still appears in the static sum, typecheck
+        // that arm using the original slot, just as for a surviving allocation.
+        if (!held.length && retired !== undefined) continue
+        if (!held.length)
+          return report?.('no-original-reader', { root: root.allocation, compatible: [...compatible], surfaces: [...allSurfaces] }) ?? null
+        const layout = nativeOwnAssignmentLayoutOf(original, input.deriver)
+        if (!layout)
+          return report?.('allocation-layout-unavailable', { root: root.allocation, original: representationKey(original) }) ?? null
+        held.forEach((surface) => covered.add(surface))
+        const field = layout.fields.find((one) => one.key === key)
+        const stored = copies.get(operationOfResult(root.allocation))?.get(key) ?? []
+        if (root.values.length === 0) {
+          // Optional layout fields start with a clear presence bit unless
+          // initialized. The late source receipt also excludes subsequent
+          // selection of an actual own descriptor on this root.
+          if (field?.required || allocation.fields.some((entry) => entry.key === key) || stored.length > 0)
+            return report?.('source-absence-conflicts-with-storage', root.allocation) ?? null
+          sources.push({ read: { kind: 'undefined' }, write: null, originalAbsent: true })
+        } else if (field) {
+          // A sealed original descriptor can forward an already dynamic
+          // slot unchanged. It cannot use that slot as evidence for a new
+          // concrete carrier or bypass the exact original allocation.
+          const readsDifferentDynamicCarrier =
+            field.value.kind === 'dynamic' && representationKey(field.value) !== representationKey(operation.result.representation)
+          if (readsDifferentDynamicCarrier || stored.length > 0)
+            return (
+              report?.('fixed-slot-storage-open', {
+                root: root.allocation,
+                field: representationKey(field.value),
+                copies: stored.length
+              }) ?? null
+            )
+          sources.push({ read: field.value, write: null })
+        } else {
+          if (
+            root.writers.length > 0 ||
+            stored.length === 0 ||
+            stored.some((value) => value.kind === 'dynamic') ||
+            (onlyCopiedExtension && openCopies.has(operationOfResult(root.allocation)))
+          )
+            return (
+              report?.('missing-closed-extension-slot', {
+                root: root.allocation,
+                writers: root.writers.length,
+                copies: stored.map(representationKey)
+              }) ?? null
+            )
+          hasCopiedExtension = true
+          for (const value of stored) sources.push({ read: value, write: null })
+          sources.push({ read: { kind: 'undefined' }, write: null, originalAbsent: true })
+        }
+      }
+    }
+    if (onlyCopiedExtension && !hasCopiedExtension) return null
+    if (covered.size !== allSurfaces.size)
+      return report?.('incomplete-surface-coverage', { covered: [...covered], surfaces: [...allSurfaces] }) ?? null
+    const read = nativeFieldViewReadFor(
+      operation.receiver,
+      key,
+      operation.result.representation,
+      input.flow,
+      input.conversions,
+      operation,
+      false,
+      sources
+    )
+    if (!read)
+      return (
+        report?.(
+          'original-slot-conversion-unavailable',
+          sources.map(({ read }) => representationKey(read))
+        ) ?? null
+      )
+    report?.(
+      'original-slot-accepted',
+      read.sources.map(({ source }) => representationKey(source))
+    )
+    return read
+  }
+  return (
+    operation: GetOperation,
+    key: string | undefined,
+    definitionOf: (value: IrValueId) => IrOperation | null,
+    onlyCopiedExtension = false
+  ): NativeFieldViewRead | null => {
+    if (key !== undefined) return readAtKey(operation, key, definitionOf, onlyCopiedExtension)
+    if (onlyCopiedExtension || operation.key.representation.kind !== 'string') return null
+    const semantic = semanticOf(operation.lineage)
+    const keys = semantic?.family === 'property' ? semantic.provenKeyTexts : undefined
+    if (
+      !keys?.length ||
+      keys.length !== operation.provenKeyTexts?.length ||
+      keys.some((key, index) => key !== operation.provenKeyTexts?.[index])
+    )
+      return null
+    const reads = keys.map((key) => readAtKey(operation, key, definitionOf))
+    const first = reads[0]
+    if (!first || reads.some((read) => !read || read.receiverReads !== undefined)) return null
+    const sources = new Map<string, NativeFieldViewRead['sources'][number]>()
+    for (const read of reads)
+      for (const entry of read!.sources) {
+        const key = representationKey(entry.source)
+        const other = sources.get(key)
+        if (other !== undefined && other.conversion !== entry.conversion) return null
+        sources.set(key, entry)
+      }
+    return {
+      ...first,
+      keyDomain: keys,
+      ...(reads.some((read) => read?.originalAbsent === true) ? { originalAbsent: true as const } : {}),
+      sources: [...sources.values()]
+    }
   }
 }
 
@@ -433,7 +933,7 @@ export const nativeFieldViewReadOf = (
   flow: FieldFlow,
   conversions: ConversionCensus
 ): NativeFieldViewRead | null =>
-  nativeFieldViewReadFor(operation.receiver, key, operation.result.representation, flow, conversions, operation)
+  nativeFieldViewReadFor(operation.receiver, key, operation.result.representation, flow, conversions, operation, true)
 
 /** Every key must have its own complete slot proof before their native leaf carriers are combined. */
 export const nativeFieldViewReadSelectionOf = (
@@ -443,7 +943,9 @@ export const nativeFieldViewReadSelectionOf = (
   conversions: ConversionCensus
 ): NativeFieldViewRead | null => {
   const keyDomain = [...new Set(keys)].sort()
-  const reads = keyDomain.map((key) => nativeFieldViewReadOf(operation, key, flow, conversions))
+  const reads = keyDomain.map((key) =>
+    nativeFieldViewReadFor(operation.receiver, key, operation.result.representation, flow, conversions, operation)
+  )
   if (reads.length === 0 || reads.some((read) => read === null || read.originalAbsent === true)) return null
   const sources = new Map<string, NativeFieldViewRead['sources'][number]>()
   for (const read of reads) for (const source of read!.sources) sources.set(representationKey(source.source), source)
@@ -490,17 +992,49 @@ export const nativeFieldViewOpenReadOf = (
   }
 }
 
+const watchedFieldWrite = process.env['GEA_NATIVE_FIELD_WRITE_DEBUG']?.split(',').filter(Boolean)
+const reportedFieldWriteFailures = new Set<string>()
+const fieldWriteCarrier = (carrier: Representation | null): unknown => {
+  if (carrier === null) return null
+  if (carrier.kind === 'optional') return [carrier.absence, fieldWriteCarrier(carrier.payload)]
+  if (carrier.kind === 'tagged-union') return carrier.arms.map((arm) => fieldWriteCarrier(arm.value))
+  return representationKey(carrier)
+}
+
 export const nativeFieldViewWriteOf = (
   operation: SetOperation,
   key: string,
   flow: FieldFlow,
-  conversions: ConversionCensus
+  conversions: ConversionCensus,
+  paired?: ReturnType<typeof pairedPropertyStoreRoutesOf>
 ): NativeFieldViewWrite | null => {
   const actual = flow.nativeFieldOperationStorageValues?.get(operation)
   const data = actual === undefined ? flow.nativeFieldStorageValues.get(operation.receiver.value)?.get(key) : undefined
   const accessor = actual === undefined ? flow.nativeAccessorStorageValues.get(operation.receiver.value)?.get(key) : undefined
   const descriptors = actual === undefined ? flow.nativeFieldViewStorageValues?.get(operation.receiver.value)?.get(key) : actual.get(key)
-  if ((data && accessor) || (!data?.length && !accessor?.length && !descriptors?.length)) return null
+  const mayExtend = flow.nativeFieldViewForwardedWrites?.has(nativeFieldViewForwardedWriteKey(operation.receiver.value, key)) === true
+  const trace = watchedFieldWrite?.some((pattern) => operation.lineage.includes(pattern))
+  if (trace) {
+    console.error(
+      '[NATIVE-FIELD-WRITE]',
+      JSON.stringify({
+        lineage: operation.lineage,
+        key,
+        receiver: fieldWriteCarrier(operation.receiver.representation),
+        source: fieldWriteCarrier(operation.value.representation),
+        selected: actual !== undefined,
+        data: data?.map(fieldWriteCarrier),
+        accessor: accessor?.map((entry) => fieldWriteCarrier(entry.write)),
+        descriptors: descriptors?.map(({ read: _read, write, ...route }) => ({ ...route, write: fieldWriteCarrier(write) })),
+        paired: paired && [...paired.values()].map(({ target, sources }) => [fieldWriteCarrier(target), [...sources]]),
+        mayExtend
+      })
+    )
+  }
+  if (data && accessor) return null
+  const plainPaired = paired && flow.nativeFieldViewOrigins?.has(operation.receiver.value) !== true ? paired : null
+  if (!data?.length && !accessor?.length && !descriptors?.length && !plainPaired)
+    return mayExtend ? nativeFieldViewWriteWithExtension(operation, [], null, conversions) : null
   // A certified absence is a read route: storing the key on that arm creates
   // an expando property, which no setter-less descriptor route performs.
   if (
@@ -517,7 +1051,7 @@ export const nativeFieldViewWriteOf = (
   const forwarded = !data && !accessor && descriptors?.some((entry) => entry.sourceAbsent === true) === true
   let open: NativeFieldViewWrite['open']
   if (forwarded) {
-    if (flow.nativeFieldViewForwardedWrites?.has(nativeFieldViewForwardedWriteKey(operation.receiver.value, key)) !== true) return null
+    if (!mayExtend) return null
     const extension = nativeFieldViewExtensionOf(operation, conversions)
     if (extension === null) return null
     open = extension.open
@@ -530,7 +1064,12 @@ export const nativeFieldViewWriteOf = (
       targets.set(representationKey(own), { target: own, conversion })
     }
   }
-  for (const target of data ?? accessor?.map((entry) => entry.write) ?? descriptors!.map((entry) => entry.write)) {
+  const slots =
+    data ??
+    accessor?.map((entry) => entry.write) ??
+    descriptors?.map((entry) => entry.write) ??
+    [...(plainPaired?.values() ?? [])].map((route) => route.target)
+  for (const target of slots) {
     if (target === null) {
       targets.set('no-setter', { target, conversion: null })
       continue
@@ -539,7 +1078,10 @@ export const nativeFieldViewWriteOf = (
       const entries = descriptors?.filter((entry) => entry.write !== null && representationKey(entry.write) === representationKey(target))
       if (!entries?.length || entries.some((entry) => entry.declaredAnyEntry !== true)) return null
     }
-    const conversion = storeConversionOf(operation, key, target, conversions)
+    const conversion =
+      storeConversionOf(operation, key, target, conversions) ??
+      pairedStoreConversionOf(operation.value.representation, target, conversions, paired?.get(representationKey(target))?.sources)
+    if (trace) console.error('[NATIVE-FIELD-WRITE-CONVERSION]', JSON.stringify({ target: fieldWriteCarrier(target), conversion }))
     if (conversion === null) return null
     const previous = targets.get(representationKey(target))
     if (previous !== undefined && previous.conversion !== conversion) return null
@@ -554,6 +1096,27 @@ export const nativeFieldViewWriteOf = (
     targets: [...targets.values()],
     ...(open === undefined ? {} : { open, forwardedKeys: [key] })
   }
+}
+
+const pairedStoreConversionOf = (
+  source: Representation,
+  target: Representation,
+  conversions: ConversionCensus,
+  reachable: ReadonlySet<string> | undefined
+): ConversionNodeId | null => {
+  if (!reachable?.size) return null
+  const union = source.kind === 'optional' ? source.payload : source
+  if (union.kind !== 'tagged-union') return null
+  const values: Representation[] = union.arms.map((arm) => arm.value)
+  if (source.kind === 'optional') values.push({ kind: source.absence })
+  const viable = new Set(
+    values
+      .filter((value) => recipeIsMaterializableWithoutPriorSourceGuard(conversions.nodeFor(value, target), conversions.nodeById))
+      .map(representationKey)
+  )
+  if ([...reachable].some((value) => !viable.has(value))) return null
+  const node = conversions.assertedUnionFor(source, target, false)
+  return node && isMaterializable(node.capability) ? node.id : null
 }
 
 /**
@@ -611,6 +1174,13 @@ export const nativeFieldViewWriteSelectionOf = (
 
 const dynamicValue: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
 
+const nativeFieldViewExtensionCarrierHasStorageIdentity = (value: Representation): boolean => {
+  if (value.kind === 'dynamic') return true
+  if (value.kind === 'optional') return nativeFieldViewExtensionCarrierHasStorageIdentity(value.payload)
+  if (value.kind === 'tagged-union') return value.arms.every(({ value: arm }) => nativeFieldViewExtensionCarrierHasStorageIdentity(arm))
+  return nativeCallableDataCarrierHasStorageIdentity(value)
+}
+
 /**
  * The carrier a store keeps on an allocation's own extension (its expando or
  * a Document entry): the value's own, with its certified Value materializer.
@@ -625,7 +1195,7 @@ const nativeFieldViewExtensionOf = (
   readonly targets: readonly { readonly target: Representation; readonly conversion: ConversionNodeId }[]
 } | null => {
   const carrier = operation.value.representation
-  if (carrier.kind !== 'dynamic' && !nativeCallableDataCarrierHasStorageIdentity(carrier)) return null
+  if (!nativeFieldViewExtensionCarrierHasStorageIdentity(carrier)) return null
   const materializer = conversions.nodeFor(carrier, dynamicValue)
   if (!recipeIsMaterializableWithoutPriorSourceGuard(materializer, conversions.nodeById)) return null
   const stored = conversions.nodeFor(carrier, carrier)
@@ -664,6 +1234,15 @@ export const nativeFieldViewOpenWriteOf = (
   const keyDomain = (proven === undefined ? [...named.keys()] : [...new Set(proven)].filter((key) => named.has(key))).sort()
   const fixed = keyDomain.length === 0 ? null : nativeFieldViewWriteSelectionOf(operation, keyDomain, flow, conversions)
   if (keyDomain.length > 0 && fixed === null) return null
+  return nativeFieldViewWriteWithExtension(operation, keyDomain, fixed, conversions)
+}
+
+const nativeFieldViewWriteWithExtension = (
+  operation: SetOperation,
+  keyDomain: readonly string[],
+  fixed: NativeFieldViewWrite | null,
+  conversions: ConversionCensus
+): NativeFieldViewWrite | null => {
   const extension = nativeFieldViewExtensionOf(operation, conversions)
   if (extension === null) return null
   const targets = new Map<string, NativeFieldViewWrite['targets'][number]>()
@@ -707,18 +1286,27 @@ export const nativeFieldViewReceiptMatches = (
     // (source, conversion) pairs in another order is the same proof; a
     // differing pair still refuses.
     const held = new Map(actual.sources.map((entry) => [representationKey(entry.source), entry.conversion]))
+    const checked = new Map(actual.receiverReads?.map((entry) => [entry.receiver, entry]))
     return (
+      expected.originalAllocationRead === actual.originalAllocationRead &&
       expected.originalAbsent === actual.originalAbsent &&
       expected.openKeys === actual.openKeys &&
       expected.result === actual.result &&
       expected.sources.length === actual.sources.length &&
       held.size === actual.sources.length &&
-      expected.sources.every((entry) => held.get(representationKey(entry.source)) === entry.conversion)
+      expected.sources.every((entry) => held.get(representationKey(entry.source)) === entry.conversion) &&
+      checked.size === (actual.receiverReads?.length ?? 0) &&
+      checked.size === (expected.receiverReads?.length ?? 0) &&
+      (expected.receiverReads ?? []).every((entry) => {
+        const found = checked.get(entry.receiver)
+        return found?.checked === entry.checked && found.lift === entry.lift
+      })
     )
   }
   if ('targets' in expected && 'targets' in actual)
     return (
       expected.value === actual.value &&
+      JSON.stringify(expected.originalAllocations ?? []) === JSON.stringify(actual.originalAllocations ?? []) &&
       expected.source === actual.source &&
       expected.openKeys === actual.openKeys &&
       JSON.stringify(expected.forwardedKeys ?? []) === JSON.stringify(actual.forwardedKeys ?? []) &&

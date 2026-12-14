@@ -602,7 +602,8 @@ export const cppRecordFieldAttributesName = (key: string): string => `gea_attrib
  * whose default state is "refers to nothing".
  */
 const carriesAbsence = (representation: Representation): boolean => {
-  if (representation.kind === 'native-handle' || representation.kind === 'array-object' || representation.kind === 'optional') return true
+  if (representation.kind === 'native-handle') return !representation.nonNullableCarrier
+  if (representation.kind === 'array-object' || representation.kind === 'optional') return true
   if (
     representation.kind === 'record' ||
     representation.kind === 'record-with-index' ||

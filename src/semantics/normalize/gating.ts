@@ -17,9 +17,9 @@ import type { ArgumentsObjectCensus } from './arguments-objects.js'
 import type { UnresolvableNameCensus } from './unresolvable-names.js'
 import { rootSpecialization, type IdentityTable, type SpecializationPath } from './identities.js'
 import { parameterValueResultOf } from './producers/bindings.js'
-import { citeSwitchCaseTest, citeSwitchGroupTest, clauseTerminates } from './producers/control.js'
+import { citeBranchCondition, citeSwitchCaseTest, citeSwitchGroupTest, clauseTerminates } from './producers/control.js'
 import { citeExpressionResult, type CitationFacts } from './producers/references.js'
-import { constantConditionalGuardResult } from './producers/conditional-guard.js'
+import { constantConditionalGuardResult, provenConditionalGuardId } from './producers/conditional-guard.js'
 import { optionalChainGuardOf, optionalCallGuardOf } from './producers/optional-chain.js'
 import type { ProgramReachability } from './reachability.js'
 import { citeExtractedElementValue } from './producers/destructuring.js'
@@ -508,7 +508,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
 
       if (ts.isIfStatement(node)) {
         visit(node.expression, gates)
-        const guard = guardOf(node.expression, facts)
+        const guard = citeBranchCondition(identities.nodeIdOf(node), operations) ?? guardOf(node.expression, facts)
         // A condition with no citable result cannot gate anything. The control
         // producer refuses such a branch outright, so the arms below are already
         // in a blocked body; descending with the chain unchanged keeps this pass
@@ -538,10 +538,12 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       if (ts.isConditionalExpression(node)) {
         visit(node.condition, gates)
         const cited = citeExpressionResult(node.condition, facts)
+        const proven = provenConditionalGuardId(node, facts)
         const guard =
-          cited.kind === 'source' && cited.source.kind === 'constant'
+          operations.get(proven)?.results[0]?.id ??
+          (cited.kind === 'source' && cited.source.kind === 'constant'
             ? constantConditionalGuardResult(node.condition, facts)
-            : guardOf(node.condition, facts)
+            : guardOf(node.condition, facts))
         visit(node.whenTrue, guard === null ? gates : [...gates, { kind: 'guard', guard, takenWhen: 'truthy' }])
         visit(node.whenFalse, guard === null ? gates : [...gates, { kind: 'guard', guard, takenWhen: 'falsy' }])
         return
@@ -566,7 +568,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
 
       if (ts.isBinaryExpression(node) && shortCircuitTakenWhen(node.operatorToken.kind) !== null) {
         visit(node.left, gates)
-        const guard = guardOf(node.left, facts)
+        const guard = operations.get(provenConditionalGuardId(node, facts))?.results[0]?.id ?? guardOf(node.left, facts)
         const takenWhen = shortCircuitTakenWhen(node.operatorToken.kind)
         visit(node.right, guard === null || takenWhen === null ? gates : [...gates, { kind: 'guard', guard, takenWhen }])
         return

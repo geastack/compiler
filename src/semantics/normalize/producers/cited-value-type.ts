@@ -2,10 +2,12 @@ import ts from '#typescript'
 import type { StructuralTypeId } from '../../../identity/ids.js'
 import type { ProducerContext } from '../producer-context.js'
 import { assertsPresence, assertsType, unwrapErased } from './erasure.js'
-import { objectCreateResultOverride } from './invocations.js'
+import { objectAssignResultOverride, objectCreateResultOverride } from './invocations.js'
 import { logicalMergeTypeOf } from './logical-merge-type.js'
-import { propertyExpressionValueTypeAt } from './properties.js'
+import { nativeSidecarLogicalLocalTypeAt, propertyExpressionValueTypeAt } from './properties.js'
 import { declaredAbsenceTypeAt } from './references.js'
+import { conditionalMergeTypeOf } from '../conditional-merge-type.js'
+import { sourceForValue } from './shared.js'
 
 /**
  * The type an operand citing `node`'s published value carries: the checker's
@@ -39,13 +41,36 @@ import { declaredAbsenceTypeAt } from './references.js'
 export const citedValueTypeAt = (context: ProducerContext, node: ts.Expression): StructuralTypeId => {
   const unwrapped = unwrapErased(node)
   if (ts.isCallExpression(unwrapped)) {
+    if (context.voidCallReturnsUndefinedAt?.(unwrapped)) return context.table.intern({ kind: 'primitive', primitive: 'undefined' })
     const created = objectCreateResultOverride(context, unwrapped, unwrapErased(unwrapped.expression))
     if (created !== null) return created
   }
   if (!assertsPresence(node) && !assertsType(node, context.checker)) {
+    if (ts.isCallExpression(unwrapped)) {
+      const assigned = objectAssignResultOverride(context, unwrapped)
+      if (assigned !== null) return assigned
+      const backing = context.untypedNativeFactoryBackingTypeOf?.(unwrapped)
+      if (backing) return context.types.typeOf(backing)
+    }
+    if (ts.isConditionalExpression(unwrapped)) {
+      const truth =
+        sourceForValue(context, unwrapped.condition).kind === 'result' ? (context.conditionTruthAt?.(unwrapped.condition) ?? null) : null
+      if (truth !== null) return citedValueTypeAt(context, truth ? unwrapped.whenTrue : unwrapped.whenFalse)
+      return conditionalMergeTypeOf(
+        context.table,
+        citedValueTypeAt(context, unwrapped.whenTrue),
+        citedValueTypeAt(context, unwrapped.whenFalse)
+      )
+    }
+    if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+      return plainAssignmentValueTypeAt(context, unwrapped.right)
     if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped))
       return propertyExpressionValueTypeAt(context, unwrapped)
     if (ts.isIdentifier(unwrapped)) {
+      const exact = context.exactBindingReadAt?.(unwrapped)
+      if (exact) return context.table.intern({ kind: 'primitive', primitive: exact })
+      const local = nativeSidecarLogicalLocalTypeAt(context, unwrapped)
+      if (local !== null) return local
       const declared = declaredAbsenceTypeAt(context, unwrapped)
       if (declared !== null) return declared
     }
@@ -68,4 +93,12 @@ export const citedValueTypeAt = (context: ProducerContext, node: ts.Expression):
     }
   }
   return context.types.typeAt(node)
+}
+
+/** The normal value computed by a plain assignment and supplied to its PutValue. */
+export const plainAssignmentValueTypeAt = (context: ProducerContext, right: ts.Expression): StructuralTypeId => {
+  // Use the invocation's exact target layout, including extension storage
+  // on a fresh literal. The checker's bare {} would drop those fields.
+  const call = unwrapErased(right)
+  return (ts.isCallExpression(call) ? objectAssignResultOverride(context, call) : null) ?? citedValueTypeAt(context, right)
 }

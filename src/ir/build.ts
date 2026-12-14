@@ -1,6 +1,7 @@
 import type { NativeIterableReceipt } from '../semantics/model/native-iterable.js'
 import type { DeclarationId, FunctionId, IrValueId, PhysicalBodyId, RegionId, SemanticResultId } from '../identity/ids.js'
 import { irValueId } from '../identity/ids.js'
+import { domSidecarReceiverCarriersOf } from '../representation/native-data-properties.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import type { ConstantLiteral } from '../semantics/model/operands.js'
 import type { SemanticTargetProof } from '../semantics/model/operations.js'
@@ -12,9 +13,11 @@ import { successorsOfTerminator } from './queries.js'
 import type {
   CallOperation,
   ComputeOperation,
+  ConstructOperation,
   ConversionUseId,
   ElementOperation,
   GetIteratorOperation,
+  GetOperation,
   IrArrayElement,
   IrBlock,
   IrBlockId,
@@ -101,7 +104,13 @@ export interface IrBodyBuilder {
     /** See `GetOperation.provenKeyTexts`. */
     provenKeyTexts?: readonly string[],
     /** See GetOperation.ordinaryObjectPrototypeKeyAbsent. */
-    ordinaryObjectPrototypeKeyAbsent?: true
+    ordinaryObjectPrototypeKeyAbsent?: true,
+    nativeDomExtensionRead?: GetOperation['nativeDomExtensionRead'],
+    nativeReflectedStringRead?: GetOperation['nativeReflectedStringRead'],
+    exactAbsentMemberArms?: GetOperation['exactAbsentMemberArms'],
+    nativeCallbackComputedKeys?: GetOperation['nativeCallbackComputedKeys'],
+    nativeHostNumericIndexRead?: true,
+    exactComputedPrototypeMethods?: GetOperation['exactComputedPrototypeMethods']
   ) => IrValueId
   readonly set: (
     block: IrBlockId,
@@ -119,7 +128,8 @@ export interface IrBodyBuilder {
     ordinaryFunctionDataWrite?: true,
     ordinaryObjectDataWriteAbsent?: true,
     /** See `SetOperation.correlatedSourceFields`. */
-    correlatedSourceFields?: readonly CorrelatedSourceField[]
+    correlatedSourceFields?: readonly CorrelatedSourceField[],
+    nativeDomExtensionWrite?: true | string
   ) => IrValueId | null
   readonly delete: (
     block: IrBlockId,
@@ -127,7 +137,8 @@ export interface IrBodyBuilder {
     receiver: IrOperand,
     key: IrOperand,
     strict: boolean,
-    representation: Representation | null
+    representation: Representation | null,
+    nativeDomExtensionDelete?: string
   ) => IrValueId | null
   readonly hasProperty: (
     block: IrBlockId,
@@ -186,7 +197,10 @@ export interface IrBodyBuilder {
     intrinsicReturnIdentity?: CallOperation['intrinsicReturnIdentity'],
     intrinsicIntegrity?: CallOperation['intrinsicIntegrity'],
     intrinsicDataDefinition?: true,
-    namedDataDefinitionKey?: string
+    namedDataDefinitionKey?: string,
+    checkedNativeArguments?: CallOperation['checkedNativeArguments'],
+    borrowedOwnKeyCall?: true,
+    stockArrayPushApply?: true
   ) => IrValueId | null
   readonly commonJsRequire: (
     block: IrBlockId,
@@ -229,7 +243,9 @@ export interface IrBodyBuilder {
     args: readonly IrOperand[],
     representation: Representation,
     /** `ConstructOperation.hostFrame`: the site's selected host-constructor frame, where one was derived. */
-    hostFrame?: CallableAbi
+    hostFrame?: CallableAbi,
+    reflectedNewTargetPrototype?: import('./construct-entry.js').ReflectedNewTargetPrototype,
+    entry?: ConstructOperation['entry']
   ) => IrValueId
 
   readonly constant: (
@@ -319,6 +335,7 @@ export interface IrBodyBuilder {
    */
   readonly return: (block: IrBlockId, lineage: SemanticResultId | null, value: IrOperand | null) => void
   readonly throw: (block: IrBlockId, lineage: SemanticResultId, value: IrOperand) => void
+  readonly unreachable: (block: IrBlockId) => void
   readonly switch: (
     block: IrBlockId,
     lineage: SemanticResultId,
@@ -358,7 +375,8 @@ export interface IrBodyBuilder {
     bound: readonly IrOperand[],
     representation: Representation,
     unboxedMethod?: UnboxedMethodAssumption,
-    shadowGuarded?: true
+    shadowGuarded?: true,
+    shadowArguments?: readonly IrOperand[]
   ) => IrValueId
   readonly allocateConstructor: (
     block: IrBlockId,
@@ -617,7 +635,13 @@ export const createIrBodyBuilder = (
     normalResult,
     typedComputedRead,
     provenKeyTexts,
-    ordinaryObjectPrototypeKeyAbsent
+    ordinaryObjectPrototypeKeyAbsent,
+    nativeDomExtensionRead,
+    nativeReflectedStringRead,
+    exactAbsentMemberArms,
+    nativeCallbackComputedKeys,
+    nativeHostNumericIndexRead,
+    exactComputedPrototypeMethods
   ) => {
     const result = mintResult(representation)
     append(block, {
@@ -632,6 +656,12 @@ export const createIrBodyBuilder = (
       ...(normalResult === undefined ? {} : { normalResult }),
       ...(typedComputedRead === undefined ? {} : { typedComputedRead }),
       ...(provenKeyTexts === undefined ? {} : { provenKeyTexts }),
+      ...(nativeDomExtensionRead === undefined ? {} : { nativeDomExtensionRead }),
+      ...(nativeReflectedStringRead === undefined ? {} : { nativeReflectedStringRead }),
+      ...(exactAbsentMemberArms === undefined ? {} : { exactAbsentMemberArms }),
+      ...(nativeCallbackComputedKeys === undefined ? {} : { nativeCallbackComputedKeys }),
+      ...(nativeHostNumericIndexRead === undefined ? {} : { nativeHostNumericIndexRead }),
+      ...(exactComputedPrototypeMethods === undefined ? {} : { exactComputedPrototypeMethods }),
       ...(ordinaryObjectPrototypeKeyAbsent === undefined || !mayCarryOrdinaryObject(receiver.representation)
         ? {}
         : { ordinaryObjectPrototypeKeyAbsent })
@@ -651,7 +681,8 @@ export const createIrBodyBuilder = (
     provenKeyTexts,
     ordinaryFunctionDataWrite,
     ordinaryObjectDataWriteAbsent,
-    correlatedSourceFields
+    correlatedSourceFields,
+    nativeDomExtensionWrite
   ) => {
     const result = mintOptionalResult(representation)
     append(block, {
@@ -665,17 +696,26 @@ export const createIrBodyBuilder = (
       ...(typedComputedWrite === undefined ? {} : { typedComputedWrite }),
       ...(provenKeyTexts === undefined ? {} : { provenKeyTexts }),
       ...(ordinaryFunctionDataWrite === undefined ? {} : { ordinaryFunctionDataWrite }),
-      ...(ordinaryObjectDataWriteAbsent === undefined || !mayCarryOrdinaryObject(receiver.representation)
+      ...(ordinaryObjectDataWriteAbsent === undefined || (!mayCarryOrdinaryObject(receiver.representation) && !nativeDomExtensionWrite)
         ? {}
         : { ordinaryObjectDataWriteAbsent }),
+      ...(nativeDomExtensionWrite === undefined ? {} : { nativeDomExtensionWrite }),
       ...(correlatedSourceFields === undefined ? {} : { correlatedSourceFields })
     })
     return result?.id ?? null
   }
 
-  const deleteProperty: IrBodyBuilder['delete'] = (block, lineage, receiver, key, strict, representation) => {
+  const deleteProperty: IrBodyBuilder['delete'] = (block, lineage, receiver, key, strict, representation, nativeDomExtensionDelete) => {
     const result = mintOptionalResult(representation)
-    append(block, { kind: 'delete', lineage, receiver, key, strict, result })
+    append(block, {
+      kind: 'delete',
+      lineage,
+      receiver,
+      key,
+      strict,
+      result,
+      ...(nativeDomExtensionDelete === undefined ? {} : { nativeDomExtensionDelete })
+    })
     return result?.id ?? null
   }
 
@@ -687,7 +727,8 @@ export const createIrBodyBuilder = (
       receiver,
       key,
       result,
-      ...(ordinaryObjectPrototypeKeyAbsent === true && mayCarryOrdinaryObject(receiver.representation)
+      ...(ordinaryObjectPrototypeKeyAbsent === true &&
+      (mayCarryOrdinaryObject(receiver.representation) || domSidecarReceiverCarriersOf(receiver.representation) !== null)
         ? { ordinaryObjectPrototypeKeyAbsent }
         : {})
     })
@@ -758,7 +799,10 @@ export const createIrBodyBuilder = (
     intrinsicReturnIdentity,
     intrinsicIntegrity,
     intrinsicDataDefinition,
-    namedDataDefinitionKey
+    namedDataDefinitionKey,
+    checkedNativeArguments,
+    borrowedOwnKeyCall,
+    stockArrayPushApply
   ) => {
     const result = mintOptionalResult(representation)
     append(block, {
@@ -769,6 +813,9 @@ export const createIrBodyBuilder = (
       ...(thisArgument ? { thisArgument } : {}),
       arguments: args,
       result,
+      ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
+      ...(borrowedOwnKeyCall ? { borrowedOwnKeyCall } : {}),
+      ...(stockArrayPushApply ? { stockArrayPushApply } : {}),
       ...(family ? { family } : {}),
       ...(builtinModuleLookup ? { builtinModuleLookup } : {}),
       ...(argumentsAreSpread ? { argumentsAreSpread } : {}),
@@ -824,9 +871,31 @@ export const createIrBodyBuilder = (
     append(block, { kind: 'reparent-constructor', lineage, derived, base, classValue, heritage })
   }
 
-  const construct: IrBodyBuilder['construct'] = (block, lineage, callee, newTarget, target, args, representation, hostFrame) => {
+  const construct: IrBodyBuilder['construct'] = (
+    block,
+    lineage,
+    callee,
+    newTarget,
+    target,
+    args,
+    representation,
+    hostFrame,
+    reflectedNewTargetPrototype,
+    entry
+  ) => {
     const result = mintResult(representation)
-    append(block, { kind: 'construct', lineage, callee, newTarget, target, ...(hostFrame ? { hostFrame } : {}), arguments: args, result })
+    append(block, {
+      kind: 'construct',
+      lineage,
+      callee,
+      newTarget,
+      target,
+      ...(hostFrame ? { hostFrame } : {}),
+      ...(reflectedNewTargetPrototype ? { reflectedNewTargetPrototype } : {}),
+      ...(entry ? { entry } : {}),
+      arguments: args,
+      result
+    })
     return result.id
   }
 
@@ -973,7 +1042,8 @@ export const createIrBodyBuilder = (
     bound,
     representation,
     unboxedMethod,
-    shadowGuarded
+    shadowGuarded,
+    shadowArguments
   ) => {
     const result = mintResult(representation)
     append(block, {
@@ -985,6 +1055,7 @@ export const createIrBodyBuilder = (
       thisArgument,
       receiver,
       bound,
+      ...(shadowArguments?.length ? { shadowArguments } : {}),
       ...(unboxedMethod === undefined ? {} : { unboxedMethod }),
       ...(shadowGuarded === undefined ? {} : { builtinShadowGuard: 'bind' as const }),
       result
@@ -1245,6 +1316,7 @@ export const createIrBodyBuilder = (
     jump,
     return: returnOp,
     throw: throwOp,
+    unreachable: (block) => terminate(block, { kind: 'unreachable', lineage: null }),
     switch: switchOp,
     allocateOrdinaryObject,
     allocateArrayObject,

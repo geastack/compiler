@@ -17,6 +17,10 @@ export type CallbackParameterContract =
       readonly location: ts.CallExpression | ts.NewExpression
     }
   | {
+      readonly stockSetKey: ts.Type
+      readonly requirements: readonly IntrinsicProtocolRequirement[]
+    }
+  | {
       readonly intrinsic: IntrinsicArrayCallbackFrame
       /**
        * What the frame's arguments depend on: the method itself and the array
@@ -46,6 +50,7 @@ export const callbackContractParameterType = (
   receiverTypeAt: (expression: ts.Expression) => ts.Type | null = (expression) => checker.getTypeAtLocation(expression)
 ): ts.Type | null => {
   if ('intrinsic' in contract) return intrinsicFrameArgumentType(checker, contract.intrinsic, position, receiverTypeAt)
+  if ('stockSetKey' in contract) return position < 2 ? contract.stockSetKey : null
   const parameter = contract.signature.parameters[position]
   const declaration = parameter?.valueDeclaration ?? parameter?.declarations?.[0]
   if (!parameter || !declaration || !ts.isParameter(declaration) || declaration.dotDotDotToken) return null

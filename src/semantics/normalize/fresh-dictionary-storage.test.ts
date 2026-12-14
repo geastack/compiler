@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import ts from 'typescript'
+import { compile } from '../../compiler.js'
+import { nodeOfOperation } from '../../identity/ids.js'
 import { createRepresentationDeriver } from '../../representation/derive.js'
 import { createStructuralTypeTable } from '../model/structural-type-table.js'
 import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from './deferred-intrinsic-protocols.js'
@@ -12,6 +14,59 @@ import { createIdentityTable } from './identities.js'
 import { emptyParameterBindingCensus } from './parameter-bindings.js'
 import { wholeProgram } from './reachability.js'
 import { createStructuralMapper } from './structural.js'
+
+test('a computed named Set places the original literal and its retained entries as a typed dictionary', () => {
+  const entry = resolve('test/runtime/computed-key-store-into-typed-table-of-union-slots.runtime.js')
+  const original = "{ alpha: { value: 1 }, beta: { value: 'ready' } }"
+  const project = (mutation: string) =>
+    compile({
+      rootFileNames: [entry],
+      projectFileName: resolve('test/runtime/tsconfig.json'),
+      closedScriptScope: true,
+      sourceOverlay: new Map([
+        [
+          entry,
+          `// @ts-nocheck
+          /** @typedef {{ value: number|string }} Entry */
+          /** @typedef {Record<string, Entry>} Table */
+          class Holder {
+            constructor(options) {
+              /** @type {Table} */
+              this.data = {};
+              this.install(options);
+            }
+            install(options) {
+              for (const key in options) {
+                const next = options[key];
+                if (next === undefined || this[key] === undefined) continue;
+                this[key] = next;
+              }
+            }
+          }
+          const retained = ${original};
+          const holder = new Holder({ data: retained });
+          ${mutation}
+          console.log(holder.data.alpha.value);
+          export {};`
+        ]
+      ])
+    })
+  const isPlaced = (result: ReturnType<typeof project>): boolean => {
+    const root = [...result.graph.operations.values()].find(
+      (operation) => operation.family === 'allocation' && result.textOfNode(nodeOfOperation(operation.id)) === original
+    )
+    assert.ok(root, 'the original allocation remains in the graph')
+    const table = result.graph.structuralTypes
+    let shape = table.get(root.results[0]!.type)?.shape
+    if (shape?.kind === 'declared' && shape.body !== null) shape = table.get(shape.body)?.shape
+    return shape?.kind === 'object' && shape.members.length === 0 && shape.index.length === 1
+  }
+  const accepted = project('retained.alpha.value = 2;')
+  assert.ok(accepted.source, JSON.stringify(accepted.refusals))
+  assert.ok(isPlaced(accepted))
+  assert.equal(isPlaced(project('retained.alpha.value = false;')), false)
+  assert.equal(isPlaced(project("Object.defineProperty(retained, 'alpha', { get() { return { value: 2 }; } });")), false)
+})
 
 const audit = (source: string, script = false) => {
   const entry = resolve('test/runtime/mixed-dictionary-union.ts')

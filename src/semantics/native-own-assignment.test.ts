@@ -72,3 +72,17 @@ test('an opaque bulk source remains an unknown-key mutation rather than a partia
   assert.equal(writers[0]!.key, null)
   assert.equal(writers[0]!.copiedSlot, undefined)
 })
+
+test('native slot reads and bulk copies publish detached constant witnesses without a checker site', () => {
+  const result = compileSource(`
+    const target = Object.assign({}, { slot: [1, 2].length });
+    console.log(target.slot);
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  const operations = [...result.graph.operations.values()]
+  const copy = operations.find((operation) => operation.family === 'invocation' && operation.nativeOwnAssignment)
+  const read = operations.find((operation) => operation.family === 'property' && operation.nativeOwnSlot?.key === 'slot')
+  const expected = { kind: 'constant', text: '2', literal: 'number' }
+  assert.deepEqual(copy?.family === 'invocation' && copy.nativeOwnAssignment?.sources[0]?.roots[0]?.slots[0]?.values[0]?.source, expected)
+  assert.deepEqual(read?.family === 'property' && read.nativeOwnSlot?.roots[0]?.values[0]?.source, expected)
+})

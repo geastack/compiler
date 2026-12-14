@@ -1,13 +1,38 @@
 import ts from '#typescript'
+import { inferredReturnWasInvalidated } from '../stable-checker.js'
+import { checkerUnionOf } from '../checker-union.js'
+import {
+  sourceNativeGlobalOf,
+  sourceNativeGlobalSymbol,
+  sourceNativeOrdinaryResultPropertyKnown,
+  sourceNativeOwningSingletonResultPropertyKnown,
+  sourceNativeSingletonAliasKnown
+} from '../host-declaration-provenance.js'
 import { definitelyReturns } from './return-paths.js'
 import { carriesUnsubstitutedGeneric, emptyParameterBindingCensus, type ParameterBindingCensus } from './parameter-bindings.js'
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from './deferred-intrinsic-protocols.js'
 import type { ValueFlowIndex } from './flow/model.js'
+import { readsStatedDynamicValue } from './stated-dynamic-value.js'
+import {
+  computedPrimitiveReadTypeOf,
+  computedCallableReadTypeOf,
+  computedSidecarRecordReadTypeOf,
+  exactSourceRecordValueTypeOf,
+  recurrentRecordFactoryResultsOf,
+  sourceValueSessionOf
+} from './flow/source-value-session.js'
+import { isArrayIndexKey } from './host-mutation-keys.js'
 import { classFamilyMemberReadTypeOf } from './flow/class-family-member-read.js'
-import { thisConstructorFamilyOf } from './flow/member-call-forwarding.js'
+import { callableCompletionValuesOf } from './flow/callable-completions.js'
+import { sourceCallableObjectOf } from './flow/source-callable-own-data.js'
+import { returnedRecordBindingOf } from './flow/source-record-data.js'
+import { valueLeavesOf } from './flow/value-provenance.js'
+import { exactSourceNominalValueTypeOf, thisConstructorFamilyOf } from './flow/member-call-forwarding.js'
+import { privateDirectCallSitesOf } from './property-key-domain.js'
 import { unwrapErasedExpression } from './producers/erasure.js'
+import { mixedNumberLiteralAdditionTypeOf } from './number-literal-addition.js'
 import {
   annotationStatesNothing,
   containsUnstatedPosition,
@@ -140,6 +165,8 @@ export interface ReturnBindingCensus {
    * the same way `parameter-bindings.ts`'s own internal resolver does.
    */
   readonly typeAt: (node: ts.Node) => ts.Type | null
+  /** A direct source call whose function returns a proven native field projection. */
+  readonly projectedNativeCallTypeAt?: (node: ts.Node) => ts.Type | null
   /** The member list for a SYNTHESIZED disjoint-union carrier at this node -- see `ParameterBindingCensus.unionArmsAt`, the same rule asked of a function's `return`s instead of a parameter's argument set. */
   readonly unionArmsAt: (node: ts.Node) => readonly ts.Type[] | null
   /**
@@ -569,9 +596,11 @@ export const censusReturnBindings = (
    * `function load() { return require('./cache') }` returns that record
    * rather than boxing it.
    */
-  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus
+  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus,
+  deferUnresolvedEntryProofs = false
 ): ReturnBindingCensus => {
-  const objectAssignedValueType = (node: ts.Node): ts.Type | null => objectAssignedValueTypeOf(checker, node)
+  const objectAssignedValueType = (node: ts.Node): ts.Type | null =>
+    objectAssignedValueTypeOf(checker, node, (expression) => sourceValueSessionOf(checker, flow).capturedStaticMemberAt(expression))
 
   const candidates: ReturnCandidateDeclaration[] = []
   /** Stated functions whose explicit unknown assertion changes only the type-system view, never runtime storage. */
@@ -708,6 +737,9 @@ export const censusReturnBindings = (
   const bound = new Map<ReturnCandidateDeclaration, ts.Type>()
   /** The synthesized union arms for a function whose `return`s disagree but disjointly -- see `computeReturnType`. */
   const unionArms = new Map<ReturnCandidateDeclaration, readonly ts.Type[]>()
+  const guardedNativeFields = new WeakMap<ts.PropertyAccessExpression, ts.Type>()
+  const guardedNativeReturns = new WeakSet<ReturnCandidateDeclaration>()
+  const nativeReturnExpressions = new WeakMap<ts.ConditionalExpression, ts.Type>()
   const refusalOf = new Map<ReturnCandidateDeclaration, CensusRefusal>()
   const resolving = new Set<ReturnCandidateDeclaration>()
   /** Cycle guards for the two evidence lookups above -- a variable or a container that (transitively) reads its own write refuses rather than loops. */
@@ -746,6 +778,32 @@ export const censusReturnBindings = (
    */
   // The closed-family fallback is the parameter census's own rule, asked the
   // same way -- see `flow/class-family-member-read.ts`.
+  // The declared union may include unrelated owners of a field.
+  // A sealed ordinary read can still have one primitive result across
+  // all its normal paths. A throwing null receiver contributes no value.
+  const inferredDataReturn = (node: ts.PropertyAccessExpression): ts.Type | null => {
+    if (
+      deferUnresolvedEntryProofs ||
+      !ts.isReturnStatement(node.parent) ||
+      ts.isPropertyAccessChain(node) ||
+      !(node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile)
+    )
+      return null
+    const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+    return (
+      ledger?.guard(() => {
+        const session = sourceValueSessionOf(checker, flow)
+        const values = session.valuesOf(node)
+        if (!values?.length) return null
+        if (values.every(ts.isNumericLiteral)) return checker.getNumberType()
+        if (values.every(ts.isStringLiteralLike)) return checker.getStringType()
+        if (values.every((value) => value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword))
+          return checker.getBooleanType()
+        return null
+      }, Boolean) ?? null
+    )
+  }
+
   const propertyTypeOf = (receiver: ts.Type, name: string, at: ts.Node): ts.Type | null =>
     memberTypeOf(checker, receiver, name, at, flow, parameters) ?? classFamilyMemberReadTypeOf(checker, flow, receiver, name, parameters)
 
@@ -1030,10 +1088,32 @@ export const censusReturnBindings = (
     return checker.getNullableType(value, ts.TypeFlags.Undefined)
   }
 
+  const namesNativeConditionalResult = (node: ts.Expression): boolean => {
+    const read = unwrapParens(node)
+    if (!ts.isPropertyAccessExpression(read) || ts.isPropertyAccessChain(read)) return false
+    const name = read.name.text
+    return (
+      sourceNativeOrdinaryResultPropertyKnown(flow, name) ||
+      sourceNativeOwningSingletonResultPropertyKnown(flow, name) ||
+      sourceNativeSingletonAliasKnown(flow, name)
+    )
+  }
+
   const resolveExpr = (node: ts.Expression, owner: ReturnCandidateDeclaration): ts.Type | null => {
     if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return knownOrResolve(node.expression, owner)
     if (ts.isIdentifier(node)) {
-      const bound = parameters.typeAt(node)
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration
+      const computedSnapshot =
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer &&
+        ts.isElementAccessExpression(declaration.initializer) &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      // The prior local census can authenticate the selected occurrence.
+      // Reading the declaration's storage here would put back guarded-away
+      // absence when this occurrence contributes a later local write.
+      const observed = computedSnapshot ? upstream.preferredTypeAt?.(node) : null
+      const bound = observed ?? parameters.typeAt(node)
       if (bound) return bound
       // Not a bound parameter, and `parameters.typeAt`'s own general
       // resolver (which DOES answer plain variables too, when they have an
@@ -1048,6 +1128,16 @@ export const censusReturnBindings = (
       return attribute(owner, 'return-depends-on-unresolved-binding')
     }
     if (ts.isPropertyAccessExpression(node)) {
+      const reflected = sourceValueSessionOf(checker, flow).nativeReflectedStringReadOf(node)
+      if (reflected) {
+        const string = checker.getStringType()
+        return reflected.optional ? checker.getNullableType(string, ts.TypeFlags.Undefined) : string
+      }
+      const selectedNative = parameters.guardedNativeFieldTypeAt?.(node)
+      if (selectedNative) {
+        guardedNativeFields.set(node, selectedNative)
+        return selectedNative
+      }
       const receiver = knownOrResolve(node.expression, owner)
       if (!receiver) return bags.slotTypeAt(node) ?? attribute(owner, 'return-depends-on-unresolved-receiver')
       // A member the receiver's type declares with no usable type -- a JS
@@ -1058,10 +1148,31 @@ export const censusReturnBindings = (
         propertyTypeOf(receiver, node.name.text, node) ??
         bags.slotTypeAt(node) ??
         upstream.typeAt(node) ??
+        inferredDataReturn(node) ??
         attribute(owner, 'return-member-not-found')
       )
     }
     if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      const exact = collections.arrayReadTypeAt(node)
+      if (exact) return exact
+      const array = unwrapErasedExpression(node.expression)
+      const name = literalMemberNameOf(node)
+      if (ts.isIdentifier(array) && name !== null && isArrayIndexKey(name)) {
+        const element = collections.arrayParameterElementAt(array)
+        if (element) return checker.getNullableType(element, ts.TypeFlags.Undefined)
+      }
+      const closedRead = () =>
+        readsStatedDynamicValue(parameters.statedTypeAt, node)
+          ? null
+          : (computedPrimitiveReadTypeOf(checker, flow, node) ??
+            computedCallableReadTypeOf(checker, flow, node) ??
+            computedSidecarRecordReadTypeOf(checker, flow, node))
+      const withSourceRead = (ordinary: ts.Type | null): ts.Type | null => {
+        if (!ordinary) return closedRead()
+        if (checker.getNonNullableType(ordinary) === ordinary || !ts.isReturnStatement(node.parent)) return ordinary
+        const exact = closedRead()
+        return exact && checker.isTypeAssignableTo(exact, ordinary) ? exact : ordinary
+      }
       const receiver = knownOrResolve(node.expression, owner)
       if (!receiver) {
         // The receiver itself has no usable evidence -- try the array census
@@ -1072,40 +1183,28 @@ export const censusReturnBindings = (
         const element = collections.arrayElementForRead(node.expression)
         if (element) return element
         const slot = bags.slotTypeAt(node)
-        if (slot) return slot
-        return attribute(owner, 'return-depends-on-unresolved-receiver')
+        return withSourceRead(slot) ?? attribute(owner, 'return-depends-on-unresolved-receiver')
       }
-      // ⛔ ASK THE SHARED HELPERS -- the identical arm `parameter-bindings.ts`
-      // already runs for the same expression. This module's copy accepted only
-      // a STRING literal key and refused every other key outright, so the two
-      // mirror censuses answered one question ("what does an element read
-      // produce") two ways: `x[ 0 ]` is a named member spelled with brackets
-      // over there and `return-expression-kind-not-modelled` here, and a
-      // runtime key was resolved from the receiver's own index signature over
-      // there and refused here.
-      //
-      // Neither half widens anything. `literalMemberNameOf` covers exactly the
-      // literal keys that ARE names; `indexedTypeOf` reads the receiver's own
-      // index signature and nothing else, answering `null` -- refusal
-      // preserved -- for a receiver that declares none. An empty `{}` property
-      // bag therefore still refuses here, which is correct: that value's
-      // carrier is the dynamic-property sidecar's question, not this census's.
-      const name = literalMemberNameOf(node)
+      // A literal key is a named member. A computed key uses the receiver's
+      // index signature, collection slot, or a closed source-value read.
       if (name !== null) return propertyTypeOf(receiver, name, node) ?? attribute(owner, 'return-member-not-found')
       const key = knownOrResolve(node.argumentExpression, owner)
-      if (!key) return attribute(owner, 'return-depends-on-unresolved-index-key')
+      if (!key) return closedRead() ?? attribute(owner, 'return-depends-on-unresolved-index-key')
       // A RESOLVED receiver with no index signature of its own -- `never[]`,
       // most often -- is the other half of the same gap: the array census
       // knows the real element type from the program's `.push`/indexed-write
       // evidence, which the receiver's own (too-narrow) type does not state.
       return (
-        indexedTypeOf(checker, receiver, key, node, flow, parameters) ??
-        collections.arrayElementForRead(node.expression) ??
-        bags.slotTypeAt(node) ??
-        attribute(owner, 'return-index-signature-absent')
+        withSourceRead(
+          indexedTypeOf(checker, receiver, key, node, flow, parameters) ??
+            collections.arrayElementForRead(node.expression) ??
+            bags.slotTypeAt(node)
+        ) ?? attribute(owner, 'return-index-signature-absent')
       )
     }
     if (ts.isCallExpression(node)) {
+      const backing = sourceValueSessionOf(checker, flow).untypedNativeFactoryBackingTypeOf(node)
+      if (backing) return backing
       const containerGet = containerGetResultType(node, owner)
       if (containerGet) return containerGet
     }
@@ -1157,6 +1256,52 @@ export const censusReturnBindings = (
     // evidence, not a second, independent walk.
     const derived = derivedExpressionType(checker, node, (operand) => knownOrResolve(operand, owner))
     if (derived) return derived
+    // Both branches still evaluate with their original control and effects.
+    // For a native projection, the complete source inventory can state the
+    // values that reach the join where the checker cannot join the arms.
+    if (
+      ts.isConditionalExpression(node) &&
+      node.parent &&
+      ts.isReturnStatement(node.parent) &&
+      [node.whenTrue, node.whenFalse].some((arm) => {
+        if (namesNativeConditionalResult(arm)) return true
+        const nested = unwrapParens(arm)
+        return ts.isConditionalExpression(nested) && [nested.whenTrue, nested.whenFalse].some(namesNativeConditionalResult)
+      })
+    ) {
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      const result = ledger?.guard(() => {
+        const session = sourceValueSessionOf(checker, flow)
+        const values = session.valuesOf(node)
+        if (!values?.length) return null
+        let native = false
+        const types: ts.Type[] = []
+        for (const value of values) {
+          if (value.kind === ts.SyntaxKind.NullKeyword) {
+            types.push(checker.getNullType())
+          } else if (ts.isVoidExpression(value)) {
+            types.push(checker.getUndefinedType())
+          } else {
+            if (!ts.isExpression(value)) return null
+            let type = session.authenticatedNativeStorageSourceTypeOf(value)
+            if (ts.isIdentifier(value)) {
+              const host = sourceNativeGlobalOf(flow, value)
+              const symbol = host?.nativePropertyCarrier ? sourceNativeGlobalSymbol(checker, value, host) : null
+              if (host && symbol && ledger.include([{ intrinsic: 'HostGlobal', hostGlobalBinding: host, location: value }]))
+                type = checker.getTypeOfSymbolAtLocation(symbol, value)
+            }
+            if (!type || isUnusableEvidence(type)) return null
+            native = true
+            types.push(type)
+          }
+        }
+        return native ? checkerUnionOf(checker, types) : null
+      }, Boolean)
+      if (result) {
+        nativeReturnExpressions.set(node, result)
+        return result
+      }
+    }
     // An object/array literal's own type is virtually always usable directly
     // from the checker (a literal's TOP type is never itself flagged `any`,
     // only its members can be) -- `known(node)`, tried before this function
@@ -1211,6 +1356,108 @@ export const censusReturnBindings = (
       : null
   }
 
+  const lexicalNominalCompletionTypeOf = (owner: ts.FunctionDeclaration): ts.Type | null => {
+    if (!privateDirectCallSitesOf(checker, flow, owner)?.length) return null
+    const roots = new Set<ts.Node>()
+    const seen = new Map<ts.SignatureDeclaration, boolean>()
+    let remaining = 128
+    const collect = (target: ts.SignatureDeclaration): boolean => {
+      const cached = seen.get(target)
+      if (cached !== undefined) return cached
+      seen.set(target, false)
+      const completions = callableCompletionValuesOf(flow, target)
+      const closed =
+        completions?.every((completion) => {
+          const leaves = valueLeavesOf(
+            flow,
+            completion,
+            { parameterValuesOf: () => null, bindingValuesOf: () => null },
+            () => --remaining < 0
+          )
+          return (
+            remaining >= 0 &&
+            !!leaves?.length &&
+            leaves.every((leaf) => {
+              if (ts.isCallExpression(leaf) && !ts.isCallChain(leaf)) {
+                const callee = sourceCallableObjectOf(checker, flow, leaf.expression)
+                return callee !== null && collect(callee)
+              }
+              if (!ts.isNewExpression(leaf) && leaf.kind !== ts.SyntaxKind.NullKeyword && !ts.isVoidExpression(leaf)) return false
+              roots.add(leaf)
+              return true
+            })
+          )
+        }) === true
+      seen.set(target, closed)
+      return closed
+    }
+    return collect(owner) ? exactSourceNominalValueTypeOf(checker, flow, [...roots]) : null
+  }
+
+  const privateFactoryReturnTypeOf = (owner: ReturnCandidateDeclaration, body: ts.Block): ts.Type | null => {
+    if (!ts.isFunctionDeclaration(owner) || (owner.flags & ts.NodeFlags.JavaScriptFile) === 0 || owner.type || ts.getJSDocReturnType(owner))
+      return null
+    const tail = body.statements.at(-1)
+    if (!tail || !ts.isReturnStatement(tail) || !tail.expression) return null
+    const tailValue = unwrapErasedExpression(tail.expression)
+    const computedReadFeeds = (expression: ts.Expression): boolean => {
+      const value = unwrapErasedExpression(expression)
+      if (ts.isElementAccessExpression(value)) return !ts.isElementAccessChain(value) && literalMemberNameOf(value) === null
+      return (
+        ts.isBinaryExpression(value) &&
+        (value.operatorToken.kind === ts.SyntaxKind.BarBarToken || value.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) &&
+        (computedReadFeeds(value.left) || computedReadFeeds(value.right))
+      )
+    }
+    const returnedFactoryBinding = (reference: ts.Expression): boolean => {
+      if (!ts.isIdentifier(reference) || readsStatedDynamicValue(parameters.statedTypeAt, reference)) return false
+      const declaration = flow.targetOf(reference)?.declaration
+      if (
+        !declaration ||
+        (!ts.isParameter(declaration) && !ts.isVariableDeclaration(declaration)) ||
+        ts.findAncestor(declaration, ts.isFunctionLike) !== owner ||
+        declaration.type ||
+        ts.getJSDocType(declaration)
+      )
+        return false
+      return flow.writesToDeclaration(declaration).some((write) => {
+        if (write.slot !== 'whole' || !write.value || ts.findAncestor(write.site, ts.isFunctionLike) !== owner) return false
+        const value = unwrapErasedExpression(write.value)
+        return reference === tailValue ? ts.isCallExpression(value) || ts.isNewExpression(value) : computedReadFeeds(value)
+      })
+    }
+    const recurrentRecord = returnedRecordBindingOf(flow, owner)
+    const computedReturn =
+      tailValue.kind === ts.SyntaxKind.NullKeyword && callableCompletionValuesOf(flow, owner)?.some(returnedFactoryBinding)
+    if (!recurrentRecord && !computedReturn && !returnedFactoryBinding(tailValue)) return null
+    const signature = checker.getSignatureFromDeclaration(owner)
+    if (!signature || (checker.getReturnTypeOfSignature(signature).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+    return (
+      deferredIntrinsicProtocolLedgerOf(flow)?.guard(() => {
+        const source = sourceValueSessionOf(checker, flow)
+        if (!recurrentRecord) {
+          const nominal = lexicalNominalCompletionTypeOf(owner)
+          if (nominal) return nominal
+        }
+        // These exact factory proofs open all incoming operands. The next
+        // composed census can ask them with the first round's field and
+        // storage evidence already available.
+        if (deferUnresolvedEntryProofs) {
+          const roots = recurrentRecord && source.lexicalRecurrentRecordResultsOf(owner, recurrentRecord)
+          return roots ? exactSourceRecordValueTypeOf(checker, roots) : null
+        }
+        const roots = recurrentRecord
+          ? recurrentRecordFactoryResultsOf(source, owner, recurrentRecord)
+          : source.privateDirectCallResultValuesOf(owner)
+        if (!roots?.length) return null
+        return (
+          exactSourceNominalValueTypeOf(checker, flow, roots) ??
+          (recurrentRecord || computedReturn ? exactSourceRecordValueTypeOf(checker, roots) : null)
+        )
+      }, Boolean) ?? null
+    )
+  }
+
   const knownOrResolve = (node: ts.Expression, owner: ReturnCandidateDeclaration): ts.Type | null => {
     const unwrapped = unwrapParens(node)
     if (ts.isAsExpression(unwrapped) || ts.isTypeAssertionExpression(unwrapped)) {
@@ -1226,7 +1473,12 @@ export const censusReturnBindings = (
     // was just read out of. `get [MATCH](): Result<[unknown, Route]> { return
     // this.#match }` is the measured case -- the
     // field census had already narrowed that field, and the checker had not.
-    return parameters.statedTypeAt(node) ?? known(node) ?? resolveExpr(node, owner)
+    return (
+      parameters.statedTypeAt(node) ??
+      mixedNumberLiteralAdditionTypeOf(checker, unwrapped, (operand) => parameters.typeAt(operand)) ??
+      known(node) ??
+      resolveExpr(node, owner)
+    )
   }
 
   const computeReturnType = (declaration: ReturnCandidateDeclaration): ts.Type | null => {
@@ -1245,13 +1497,26 @@ export const censusReturnBindings = (
     }
     if (!ts.isBlock(body)) return knownOrResolve(body, declaration)
 
+    const nativeFactory = privateFactoryReturnTypeOf(declaration, body)
+    if (nativeFactory) return nativeFactory
+
     const collected: ts.Type[] = []
+    let guardedNative = false
+    let onlyGuardedNativeAndAbsence = true
     let refused = false
     let sawReturn = false
     let sawBareReturn = false
     const walk = (node: ts.Node): void => {
       if (refused) return
       if (node !== body && isScopeBoundary(node)) return
+      if (ts.isIfStatement(node)) {
+        const truth = sourceValueSessionOf(checker, flow).absentNativeTypeofTruthAt(node.expression)
+        if (truth !== null) {
+          const selected = truth ? node.thenStatement : node.elseStatement
+          if (selected) walk(selected)
+          return
+        }
+      }
       if (ts.isReturnStatement(node)) {
         sawReturn = true
         if (!node.expression) {
@@ -1264,6 +1529,10 @@ export const censusReturnBindings = (
           refused = true
           return
         }
+        const result = unwrapParens(node.expression)
+        const selected = ts.isPropertyAccessExpression(result) && guardedNativeFields.get(result) === type
+        guardedNative ||= selected
+        onlyGuardedNativeAndAbsence &&= selected || result.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(result)
         collected.push(type)
         return
       }
@@ -1288,13 +1557,34 @@ export const censusReturnBindings = (
       }
       return null
     }
-    if (!definitelyReturns(body.statements)) {
+    const last = body.statements.at(-1)
+    const loop = last && ts.isLabeledStatement(last) ? last.statement : last
+    const canBreak = (node: ts.Node): boolean =>
+      ts.isBreakStatement(node) || (!ts.isFunctionLike(node) && ts.forEachChild(node, (child) => canBreak(child) || undefined) === true)
+    const closedNativeLoop =
+      guardedNative &&
+      onlyGuardedNativeAndAbsence &&
+      loop !== undefined &&
+      ts.isForStatement(loop) &&
+      !loop.condition &&
+      !canBreak(loop.statement)
+    if (!definitelyReturns(body.statements) && !closedNativeLoop) {
       refusalOf.set(
         declaration,
         censusRefusal('return', 'implicit-undefined-return-path', 'implicit-undefined-return-path', ownerOf(declaration))
       )
       return null
     }
+    if (closedNativeLoop) {
+      // Real nullish returns must survive even where the checker permits
+      // assigning them to a present type in this JavaScript project.
+      const joined = checkerUnionOf(checker, collected)
+      if (joined) {
+        guardedNativeReturns.add(declaration)
+        return joined
+      }
+    }
+    if (guardedNative && collected.length === 1) guardedNativeReturns.add(declaration)
     const widest = widestOf(checker, collected)
     if (widest) return widest
     // No single covering type. Before refusing, ask whether the disagreement
@@ -1396,7 +1686,7 @@ export const censusReturnBindings = (
       // `returnsOnlyAssignedObjects` gives, through the same stated channel a
       // narrowed statement publishes on: the checker's answer at every call
       // is a usable type, so only `statedTypeAt` reaches the call's layout.
-      if (assignedObjectReturns.has(declaration)) {
+      if (assignedObjectReturns.has(declaration) || inferredReturnWasInvalidated(checker, declaration)) {
         if (computed) statedReturns.set(declaration, computed)
         return computed
       }
@@ -1451,7 +1741,35 @@ export const censusReturnBindings = (
   }
 
   return {
+    projectedNativeCallTypeAt: (node) => {
+      if (!ts.isCallExpression(node) || ts.isCallChain(node) || node.arguments.some(ts.isSpreadElement)) return null
+      const callee = unwrapParens(node.expression)
+      if (!ts.isIdentifier(callee)) return null
+      const declaration = flow.targetOf(callee)?.declaration
+      if (
+        !declaration ||
+        !ts.isFunctionDeclaration(declaration) ||
+        declaration.type ||
+        ts.getJSDocReturnType(declaration) ||
+        declaration.typeParameters?.length ||
+        !guardedNativeReturns.has(declaration) ||
+        parameters.callDeclarationAt?.(node) !== declaration ||
+        checker.getResolvedSignature(node)?.declaration !== declaration
+      )
+        return null
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      return (
+        ledger?.guard(() => {
+          const targets = sourceValueSessionOf(checker, flow).invocationTargetsOf(node)
+          if (targets?.length !== 1 || targets[0] !== declaration) return null
+          const requirements = returnRequirements.get(declaration)
+          if (requirements && !ledger.include(requirements)) return null
+          return bound.get(declaration) ?? null
+        }, Boolean) ?? null
+      )
+    },
     typeAt: (node) => {
+      if (ts.isConditionalExpression(node)) return nativeReturnExpressions.get(node) ?? null
       if (isReturnCandidateKind(node)) return bound.get(node) ?? null
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const declaration = checker.getResolvedSignature(node)?.declaration
@@ -1537,9 +1855,21 @@ export const composeReturnBindings = (
   /** The prior round's composed view -- see `censusReturnBindings`'s own parameter. */
   upstream: ParameterBindingCensus = emptyParameterBindingCensus,
   /** Proven CommonJS module records -- see `censusReturnBindings`'s own parameter. */
-  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus
+  moduleRecords: CommonJsModuleRecordCensus = emptyCommonJsModuleRecordCensus,
+  deferUnresolvedEntryProofs = false
 ): { readonly view: ParameterBindingCensus; readonly returns: ReturnBindingCensus } => {
-  const returns = censusReturnBindings(checker, files, reachable, parameters, collections, flow, bags, upstream, moduleRecords)
+  const returns = censusReturnBindings(
+    checker,
+    files,
+    reachable,
+    parameters,
+    collections,
+    flow,
+    bags,
+    upstream,
+    moduleRecords,
+    deferUnresolvedEntryProofs
+  )
   // Both sides already publish `CensusRefusal[]` -- a plain concat forwards
   // every one of the upstream census's refusals undiminished, rather than
   // collapsing them into counts the way this composition used to (`return:

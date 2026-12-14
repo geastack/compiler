@@ -5,7 +5,9 @@ import type { StructuralShape } from '../model/structural-types.js'
 import { censusRefusal, type CensusRefusal } from './census-refusal.js'
 import {
   disjointUnionTypeOf,
+  indexedStorageUnionOf,
   isGlobalObjectAssign,
+  joinOfWrites,
   jsDocTypeStatesNothing,
   literalMemberNameOf,
   widestOf
@@ -18,6 +20,8 @@ import { forEachReachableStatement, type ProgramReachability } from './reachabil
 import { isObjectLiteralPrototypeSetter } from './assignment-patterns.js'
 import { createListTableSharing, createTableSharing } from './round-tables.js'
 import { mapKeys } from '../../collection-lists.js'
+import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement } from './deferred-intrinsic-protocols.js'
+import { sourceValueSessionOf } from './flow/source-value-session.js'
 
 /**
  * The members an OPEN PROPERTY BAG carries, inferred from the properties the
@@ -49,8 +53,8 @@ import { mapKeys } from '../../collection-lists.js'
  * ## What licenses inferring at all
  *
  * - An empty literal supplies no initial fields. A populated data literal is
- *   augmented only when later writes add a missing member; every allocation
- *   field and its initial value participate in the same storage join.
+ *   augmented when writes add a member or fill an initially nullish cell;
+ *   every initial value participates in the same storage join.
  * - Nothing already states the shape. Three spellings of "already stated" are
  *   tested, because they are three different mechanisms: a contextual type on
  *   the literal (an annotation, a JSDoc `@type`, a typed parameter or return
@@ -674,9 +678,7 @@ export const censusObjectBagBindings = (
     return statesNothing(checker.getTypeAtLocation(node))
   }
 
-  // Seed an inferred record with its actual allocation writes. A populated
-  // literal is only published below when later writes add a missing member;
-  // otherwise its existing checker shape remains the authority.
+  // Seed an inferred record with its actual allocation writes.
   const initialMembersOf = (node: ts.Node, vacuousContext = false): ReadonlyMap<string, ts.Expression> | null => {
     if (!ts.isObjectLiteralExpression(node) || node.properties.length === 0) return null
     if (ts.isAsExpression(node.parent) || ts.isSatisfiesExpression(node.parent) || ts.isTypeAssertionExpression(node.parent)) return null
@@ -1379,8 +1381,37 @@ export const censusObjectBagBindings = (
     // (`collection-bindings.ts`), answered by the same rule, so a set that
     // census would refuse (a member subsuming another, too many arms) is
     // refused here too.
-    const widest = widestOf(checker, types) ?? disjointUnionTypeOf(checker, types)
+    const widest = joinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)
     return widest ?? 'disagree'
+  }
+
+  const nativeCallableRecordStorage = (expressions: readonly ts.Expression[], bound: ts.Type): ts.Type | null => {
+    const arms = bound.isUnion() ? bound.types : [bound]
+    if (!arms.some((type) => (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0)) return null
+    const stored = new Set(arms)
+    const originalRecord = (type: ts.Type): boolean => type.getSymbol()?.declarations?.some(ts.isObjectLiteralExpression) === true
+    const addRecord = (type: ts.Type | null): void => {
+      if (type !== null) for (const arm of type.isUnion() ? type.types : [type]) if (originalRecord(arm)) stored.add(arm)
+    }
+    for (const expression of expressions) {
+      addRecord(storedType(expression))
+      if (ts.isConditionalExpression(expression)) {
+        // A structural best common type can absorb one arm before storage
+        // sees the conditional. The branch types retain their own layouts.
+        addRecord(storedType(expression.whenTrue))
+        addRecord(storedType(expression.whenFalse))
+      }
+    }
+    if (stored.size === arms.length) return null
+    const records = [...stored].filter((type) => (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0)
+    if (records.length < 2 || !records.every(originalRecord)) return null
+    const commonCallable = checker.getPropertiesOfType(records[0]!).some((member) =>
+      records.every((record) => {
+        const property = checker.getPropertyOfType(record, member.name)
+        return property !== undefined && checker.getTypeOfSymbol(property).getCallSignatures().length > 0
+      })
+    )
+    return commonCallable ? indexedStorageUnionOf(checker, [...stored]) : null
   }
 
   /** See `ObjectBagCensus.slotTypeOf` -- the ONE widening, shared by both spellings of a slot. */
@@ -1413,6 +1444,17 @@ export const censusObjectBagBindings = (
     censusRefusals.push(censusRefusal('bag', censusRoot, reason, identityOf(root)))
   }
 
+  const sourceLedger = deferredIntrinsicProtocolLedgerOf(flow)
+  const sourceSlotRequirements: IntrinsicProtocolRequirement[] = []
+  const watchedSlot = process.env['GEA_BAG_SLOT_DEBUG']
+  const namedSourceWrites = new Set<string>()
+  if (sourceLedger) {
+    for (const { propertyAccess, value } of flow.allWrites) {
+      if (!propertyAccess || value === null) continue
+      const key = ts.isPropertyAccessExpression(propertyAccess) ? propertyAccess.name.text : literalMemberNameOf(propertyAccess)
+      if (key !== null) namedSourceWrites.add(key)
+    }
+  }
   for (const root of literalsByOwner.keys()) {
     if (conflicted.has(root)) {
       refuseRoot(root, 'two-bags-one-cell', 'bag:two-bags-one-cell')
@@ -1425,8 +1467,23 @@ export const censusObjectBagBindings = (
     const evidence = evidenceOf.get(root)
     const literals = literalsByOwner.get(root) ?? []
     const populated = literals.some((literal) => initialMembers.has(literal))
-    const initialKeys = new Set(literals.flatMap((literal) => [...mapKeys(initialMembers.get(literal))]))
-    if (populated && (!evidence || ![...evidence.namedWrites.keys()].some((key) => !initialKeys.has(key)))) continue
+    const initialKeys = new Set(literals.flatMap((literal) => [...(initialMembers.get(literal)?.keys() ?? [])]))
+    if (
+      populated &&
+      ![...(evidence?.namedWrites ?? [])].some(([key, values]) => {
+        if (!initialKeys.has(key)) return true
+        // The checker preserves an initial null field even when a later
+        // write through an allocation alias fills it. An array or a joined
+        // alias still has to carry the allocation's full storage layout.
+        const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+        const initials = literals.flatMap((literal) => initialMembers.get(literal)?.get(key) ?? [])
+        if (!initials.length || !initials.every((value) => (checker.getTypeAtLocation(value).flags & absence) !== 0)) return false
+        const joinedType = joined([...initials, ...values])
+        const unresolved = ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never
+        return typeof joinedType !== 'string' && (checker.getNonNullableType(joinedType).flags & unresolved) === 0
+      })
+    )
+      continue
     if (!evidence) {
       refuseRoot(root, 'no-uses', 'bag:no-uses')
       continue
@@ -1442,6 +1499,7 @@ export const censusObjectBagBindings = (
     // insertion order from the literal and include every initial value in
     // the join, so augmentation cannot erase a field or narrow its writes.
     const writes = new Map<string, ts.Expression[]>()
+    const closedRecordSlots = new Map<string, ts.Type>()
     for (const literal of literals) {
       const members = initialMembers.get(literal)
       if (!members) continue
@@ -1452,6 +1510,122 @@ export const censusObjectBagBindings = (
       }
     }
     for (const [key, values] of evidence.namedWrites) writes.set(key, [...(writes.get(key) ?? []), ...values])
+    if (sourceLedger && populated) {
+      for (const key of initialKeys) {
+        // The bag's allocation owns the slot even when all later writes
+        // reach it through aliases outside the bag's syntactic inventory.
+        if (!namedSourceWrites.has(key) && !evidence.namedWrites.has(key)) continue
+        if (
+          !literals.every((literal) => {
+            const initial = initialMembers.get(literal)?.get(key)
+            return initial && (checker.getTypeAtLocation(initial).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
+          })
+        )
+          continue
+        const proof = sourceLedger.capture(() => {
+          const sources = sourceValueSessionOf(checker, flow)
+          const payloads: ts.Expression[] = []
+          for (const literal of literals) {
+            const actual = sources.literalMemberWritesOf(literal, key)
+            if (actual === null) return null
+            payloads.push(...actual)
+          }
+          return payloads
+        })
+        if (key === watchedSlot)
+          console.error('[BAG-SLOT]', identityOf(root), key, 'writers', proof.value?.length ?? 'open', proof.requirements.length)
+        if (!proof.value?.length) continue
+        const existing = writes.get(key) ?? []
+        const values = [...new Set([...existing, ...proof.value])]
+        const joinedType = joined(values)
+        if (values.length > new Set(existing).size && typeof joinedType !== 'string') {
+          writes.set(key, values)
+          sourceSlotRequirements.push(...proof.requirements)
+        }
+        // A named writer can read through an inferred cursor whose checker
+        // type is still open, or whose supertype subsumes a different native
+        // record. The closed slot can retain the original allocations before
+        // those writer expressions have usable checker types.
+        if (
+          !literals.every(
+            (literal) =>
+              (literal.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+              checker.getContextualType(literal) === undefined &&
+              literal.properties.every((property) => ts.getJSDocType(property) === undefined)
+          )
+        )
+          continue
+        if (typeof joinedType !== 'string') {
+          const namedRecords = new Set<ts.Type>()
+          const nominateRecords = (type: ts.Type | null): void => {
+            if (type === null) return
+            for (const arm of type.isUnion() ? type.types : [type]) {
+              if (arm.getSymbol()?.declarations?.some(ts.isObjectLiteralExpression)) namedRecords.add(arm)
+            }
+          }
+          for (const value of values) {
+            nominateRecords(storedType(value))
+            const binding = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : undefined
+            const conditional =
+              binding &&
+              ts.isVariableDeclaration(binding) &&
+              ts.isVariableDeclarationList(binding.parent) &&
+              (binding.parent.flags & ts.NodeFlags.Const) !== 0
+                ? binding.initializer
+                : value
+            if (!conditional || !ts.isConditionalExpression(conditional)) continue
+            // The checker can absorb a conditional arm into the other arm
+            // before a local's value is stored. Read each spelling here only
+            // to nominate the exact slot proof below.
+            nominateRecords(checker.getTypeAtLocation(conditional.whenTrue))
+            nominateRecords(checker.getTypeAtLocation(conditional.whenFalse))
+          }
+          const kept = joinedType.isUnion() ? joinedType.types : [joinedType]
+          if (key === watchedSlot) console.error('[BAG-SLOT]', identityOf(root), key, 'nomination', namedRecords.size, kept.length)
+          if (namedRecords.size < 2 || [...namedRecords].every((arm) => kept.includes(arm))) continue
+        }
+        const exact = sourceLedger.capture(() => {
+          const sources = sourceValueSessionOf(checker, flow)
+          const alternatives = new Set<ts.Type>()
+          let hasRecord = false
+          const scalar = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+          for (const literal of literals) {
+            const values = sources.memberValuesOf(literal, key)
+            if (values === null) return null
+            for (const value of values) {
+              if (value.kind === ts.SyntaxKind.NullKeyword) alternatives.add(checker.getNullType())
+              else if (ts.isVoidExpression(value)) alternatives.add(checker.getUndefinedType())
+              else if (value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword)
+                alternatives.add(checker.getBooleanType())
+              else {
+                if (!ts.isExpression(value) || (value.flags & ts.NodeFlags.Synthesized) !== 0) return null
+                const type = checker.getTypeAtLocation(value)
+                const record = ts.isObjectLiteralExpression(value)
+                const allowed = record ? ts.TypeFlags.Object : scalar
+                if (!(type.isUnion() ? type.types : [type]).every((arm) => (arm.flags & allowed) !== 0)) return null
+                hasRecord ||= record
+                alternatives.add(type)
+              }
+            }
+          }
+          if (!hasRecord) return null
+          const types = [...alternatives]
+          return indexedStorageUnionOf(checker, types) ?? joinOfWrites(checker, types) ?? disjointUnionTypeOf(checker, types)
+        })
+        if (key === watchedSlot)
+          console.error(
+            '[BAG-SLOT]',
+            identityOf(root),
+            key,
+            'exact',
+            exact.value === null ? 'open' : exact.value.isUnion() ? exact.value.types.length : 1,
+            exact.requirements.length
+          )
+        if (exact.value === null) continue
+        closedRecordSlots.set(key, exact.value)
+        sourceSlotRequirements.push(...exact.requirements)
+      }
+    }
     const required = new Set(
       [...initialKeys].filter(
         (key) =>
@@ -1480,7 +1654,22 @@ export const censusObjectBagBindings = (
     // given either side's type, only the absence of a statement.
     const members = new Map<string, ts.Type>()
     for (const [key, values] of writes) {
-      const type = joined(values)
+      const exact = closedRecordSlots.get(key)
+      let type = exact ?? joined(values)
+      if (
+        exact === undefined &&
+        typeof type !== 'string' &&
+        literals.every((literal) => {
+          const initializer = initialMembers.get(literal)?.get(key)
+          return (
+            initializer !== undefined &&
+            (literal.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+            checker.getContextualType(literal) === undefined &&
+            (checker.getTypeAtLocation(initializer).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0
+          )
+        })
+      )
+        type = nativeCallableRecordStorage(values, type) ?? type
       if (typeof type === 'string') memberReason.set(`${identityOf(root)}.${key}`, type)
       members.set(key, typeof type === 'string' ? checker.getAnyType() : type)
     }
@@ -1562,6 +1751,7 @@ export const censusObjectBagBindings = (
   // assignment list for as long as any answer was asked (one per round).
   assignments.length = 0
   memberAssignments.length = 0
+  sourceLedger?.replace('bag-source-slot-writes', sourceSlotRequirements)
 
   return {
     identity: { roots: new Set(literalsByOwner.keys()), bagOf, returnsBag, conflicted, ungrounded },

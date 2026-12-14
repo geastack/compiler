@@ -448,12 +448,22 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
       continue
     }
     if (operation.family === 'property') {
-      if (operation.internalMethod === 'get' || operation.internalMethod === 'has-property') continue
       if (operation.internalMethod === 'own-property-keys') continue
       const receiver = operation.operands.find((operand) => operand.role === 'receiver')
       if (!receiver) continue
       const value = operation.operands.find((operand) => operand.role === 'value')
       const key = operation.operands.find((operand) => operand.role === 'key')?.source
+      if (operation.internalMethod === 'get' || operation.internalMethod === 'has-property') {
+        // A runtime key can name an own extension or follow the receiver's
+        // prototype. Unlike a fixed data-field read this lookup needs the
+        // object's identity table. Tuples keep their own index representation.
+        if (operation.keyIsComputed && key?.kind !== 'constant' && operation.normalResult !== 'undefined') {
+          for (const core of objectHoldersOf(graph, receiver.type)) {
+            if (graph.structuralTypes.get(core)?.shape.kind === 'object') disqualified.add(core)
+          }
+        }
+        continue
+      }
       if (value)
         for (const slot of slotTypesOf(graph, receiver.type, key?.kind === 'constant' ? key.text : null)) entersView(value.type, slot)
       // `define-own-property` is how an object LITERAL installs its own fields,

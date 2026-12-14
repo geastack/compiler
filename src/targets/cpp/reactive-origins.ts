@@ -4,7 +4,7 @@ import type { DeclarationId, IrValueId } from '../../identity/ids.js'
 import { representationKey } from '../../representation/model.js'
 import type { EmitContext, ReactiveRevisionOrigin } from './emit-context.js'
 import { reactiveClassFieldClaim } from './class-properties/emit-class-properties.js'
-import { reactiveRecordFieldClaim } from './emit-properties.js'
+import { reactiveRecordFieldClaim, reactiveRecordRevisionClaim } from './emit-properties.js'
 
 export interface ReactiveOrigins {
   readonly origins: ReadonlyMap<IrValueId, ReactiveRevisionOrigin>
@@ -69,6 +69,8 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
         }
         const recordField = reactiveRecordFieldClaim(ctx, operation)
         if (recordField !== null) fieldReads.set(operation.result.id, recordField)
+        const recordRevision = reactiveRecordRevisionClaim(ctx, operation)
+        if (recordRevision !== null) origins.set(operation.result.id, recordRevision)
         continue
       }
       // Presence narrowing unwraps the same object, rather than allocating a

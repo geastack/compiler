@@ -1,21 +1,94 @@
 import type { DeclarationId, FunctionId, SemanticResultId } from '../identity/ids.js'
 import { narrowedOperandView } from '../conversion/operand-view.js'
-import { hostTemplateOfRead, type HostTemplate } from '../representation/host-templates.js'
+import { hostReceiverProtocolOf, hostTemplateOfRead, type HostTemplate } from '../representation/host-templates.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import type { SealedRepresentationPlan } from '../representation/plan.js'
-import { hostMemberOf, type HostMember, type HostMemberTable } from '../targets/cpp/host/host-members.js'
+import { fixedHostMethodAcceptsArity, hostMemberOf, type HostMember, type HostMemberTable } from '../targets/cpp/host/host-members.js'
 import { mixedPrototypeCallArmsOf, nativeHostReflectionMemberOf, nativePrototypeTemplateOf } from './native-prototype-methods.js'
 import { functionSourceReadProtocolOf } from './function-source.js'
 export { objectShapePrototypeMethods } from './native-prototype-methods.js'
 import type { BindingPlacement } from './bindings.js'
 import type { ClassLayout } from './classes.js'
 import { classMemberOf, classMethodOverrideOf, classStaticMemberOf } from './fields.js'
-import { callableBindResolution, callableInvokeResolution, callableMutationFactsOf } from '../semantics/callable-origins.js'
+import {
+  callableBindResolution,
+  callableInvokeResolution,
+  callableMutationFactsOf,
+  ordinaryDirectBindMatches
+} from '../semantics/callable-origins.js'
 import { unboxedMethodAssumptionOf, type UnboxedMethodAssumption } from './method-value-escapes.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import { identityOperandOf, immutableBindingInitializerOf, operandOf, resultOf, type SemanticOperand } from '../semantics/model/operands.js'
 import type { InvocationOperation, SemanticOperation } from '../semantics/model/operations.js'
+import type { HostMethodBinding } from '../semantics/host-methods.js'
+
+/** Project only for this direct method call. The original sum remains the receiver's value elsewhere. */
+export const sharedNativeHostMethodOf = (
+  held: Representation,
+  member: string,
+  hosts: HostMemberTable,
+  receiverPresence = false
+): HostMethodBinding | null => {
+  let sum = false
+  let hasRecordReceiver = false
+  const protocols = new Set<string>()
+  const admits = (value: Representation): boolean => {
+    switch (value.kind) {
+      case 'optional':
+        sum = true
+        return admits(value.payload)
+      case 'tagged-union':
+        sum = true
+        return value.arms.every((arm) => admits(arm.value))
+      case 'null':
+      case 'undefined':
+        return true
+      case 'native-handle':
+      case 'native-record-ref':
+        if (value.native === undefined || value.native === null) return false
+        if (value.kind === 'native-record-ref') hasRecordReceiver = true
+        protocols.add(value.native)
+        return true
+      default:
+        return false
+    }
+  }
+  const nullableHandle = held.kind === 'native-handle' && !held.nonNullableCarrier
+  if (!admits(held) || (!sum && !nullableHandle && !receiverPresence)) return null
+  const [protocol] = protocols
+  const row = protocol === undefined ? undefined : hostMemberOf(hosts, protocol, member)
+  if (protocol === undefined || row?.kind !== 'method') return null
+  if (receiverPresence)
+    return protocols.size === 1 && !hasRecordReceiver && typeof row.arity === 'number' && row.receiverPresenceTest !== undefined
+      ? { protocol, member, sharedNativeReceiver: true, receiverPresence: true }
+      : null
+  if (protocols.size === 1 && !hasRecordReceiver) return { protocol, member, sharedNativeReceiver: true }
+  const fixedResult = typeof row.arity === 'number' ? row.perNativeReceiverResult : undefined
+  for (const alternate of protocols) {
+    const candidate = hostMemberOf(hosts, alternate, member)
+    if (candidate?.kind !== 'method') return null
+    if (fixedResult !== undefined && typeof row.arity === 'number' && typeof candidate.arity === 'number') {
+      const stringArguments = row.stringArguments ?? []
+      const alternateStrings = candidate.stringArguments ?? []
+      if (
+        candidate.perNativeReceiverResult !== fixedResult ||
+        candidate.arity !== row.arity ||
+        candidate.ignoredTrailingArguments !== undefined ||
+        candidate.checkedNativeArguments !== undefined ||
+        candidate.nullableNativeArguments !== undefined ||
+        candidate.nativeArgumentBrandChecks !== undefined ||
+        candidate.receiverPresenceTest !== undefined ||
+        candidate.receiver !== undefined ||
+        candidate.result !== undefined ||
+        alternateStrings.length !== stringArguments.length ||
+        !alternateStrings.every((position, index) => position === stringArguments[index])
+      )
+        return null
+    } else if (fixedResult !== undefined || candidate.arity !== 'pass-through' || candidate.perNativeReceiver !== true) return null
+  }
+  return { protocol, member, sharedNativeReceiver: true, perNativeReceiver: true }
+}
 
 /**
  * What a callee carrier says about the frame a call fills.
@@ -139,6 +212,7 @@ export interface DeferredCallee {
    * object's own `bind` at run time, as `shadowGuard` does for `call`.
    */
   readonly bindShadowGuard?: true
+  readonly appliedBindReceiver?: Representation
   /**
    * The RECEIVER's own carrier -- the boxed frame's argument carrier, and the
    * carrier the this-argument must keep its identity in. Carried here because
@@ -146,6 +220,7 @@ export interface DeferredCallee {
    * invocation, so a consumer holding only the invocation cannot ask for it.
    */
   readonly receiverCarrier: Representation
+  readonly stockArrayPushApply?: true
 }
 
 export interface DeferredCalleeInput {
@@ -155,6 +230,7 @@ export interface DeferredCalleeInput {
   readonly constructs: ReadonlyMap<FunctionId, CallableAbi>
   readonly callableOrigins: ReadonlyMap<SemanticResultId, FunctionId>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
+  readonly deriver?: RepresentationDeriver
 }
 
 /**
@@ -243,12 +319,51 @@ export const deferredCalleeOf = (input: DeferredCalleeInput, operation: Invocati
   if (!receiver || receiver.source.kind !== 'result') return null
   const representation = input.plan.selected.get(receiver.source.result)
   if (!representation) return null
+  if (member === 'bind' && operation.finiteAppliedBindReceiver !== undefined) {
+    const applied = input.deriver?.derive(operation.finiteAppliedBindReceiver)
+    if (
+      applied?.kind !== 'function-value-dispatch' ||
+      (representation.kind !== 'tagged-union' && representation.kind !== 'function-value-dispatch')
+    )
+      return null
+    return {
+      member,
+      receiver,
+      abi: applied.abi,
+      functionId: null,
+      frame: 'native',
+      receiverCarrier: representation,
+      appliedBindReceiver: applied
+    }
+  }
   const receiverProducerId = input.graph.results.get(receiver.source.result)
   const receiverProducer = receiverProducerId === undefined ? undefined : input.graph.operations.get(receiverProducerId)
+  if (member === 'apply' && operation.stockArrayPushApply && receiverProducer?.family === 'property') {
+    const pushed = operandOf(receiverProducer, 'receiver')
+    const pushedKey = operandOf(receiverProducer, 'key')
+    const held = pushed?.source.kind === 'result' ? input.plan.selected.get(pushed.source.result) : undefined
+    const array = held?.kind === 'optional' ? held.payload : held
+    const abi = callAbiOfCallableReceiver(representation)
+    if (
+      receiverProducer.internalMethod === 'get' &&
+      !receiverProducer.keyIsComputed &&
+      pushedKey?.source.kind === 'constant' &&
+      pushedKey.source.text === 'push' &&
+      array?.kind === 'array-object' &&
+      abi?.restFrom === 0 &&
+      abi.parameters[0]?.value.kind === 'array-object'
+    )
+      return { member, receiver, abi, functionId: null, frame: 'native', receiverCarrier: representation, stockArrayPushApply: true }
+  }
   const functionId =
     input.callableOrigins.get(receiver.source.result) ?? (receiverProducer ? methodValueOriginOfRead(input, receiverProducer) : null)
   const facts = callableMutationFactsOf(input.graph, input.plan, input.callableOrigins)
-  const resolution = member === 'bind' ? callableBindResolution(facts, functionId) : callableInvokeResolution(facts, functionId, member)
+  const resolution =
+    member === 'bind'
+      ? ordinaryDirectBindMatches(producer, functionId)
+        ? 'builtin'
+        : callableBindResolution(facts, functionId)
+      : callableInvokeResolution(facts, functionId, member)
   // A boxed receiver IS a boxed Function object, so the assumption is already
   // false for it; only a native carrier can have an object nothing boxed.
   const unboxedMethod =
@@ -310,7 +425,8 @@ export const deferredCalleeOf = (input: DeferredCalleeInput, operation: Invocati
         }
       : null
   }
-  if (functionId === null && representation.kind !== 'function-value-dispatch') return null
+  if (functionId === null && representation.kind !== 'function-value-dispatch' && representation.kind !== 'function-and-constructor')
+    return null
   const abi =
     representation.kind === 'dynamic' && functionId !== null
       ? (input.abis.get(functionId) ?? null)
@@ -389,7 +505,11 @@ export const plannedHostTemplateOf = (
     const producer = id === undefined ? undefined : input.graph.operations.get(id)
     if (producer === undefined) return null
     if (producer.family === 'property' && producer.internalMethod === 'get') {
-      if (producer.hostMethod !== undefined || producer.resolvedBinding !== undefined) return null
+      if (
+        producer.resolvedBinding !== undefined ||
+        (producer.hostMethod !== undefined && operation.resultDivergence?.kind !== 'native-factory-backing-result')
+      )
+        return null
       const receiver = operandOf(producer, 'receiver')
       const key = operandOf(producer, 'key')
       if (receiver === undefined || key?.source.kind !== 'constant' || key.source.literal !== 'string') return null
@@ -399,11 +519,31 @@ export const plannedHostTemplateOf = (
           : receiver.source.kind === 'constant'
             ? input.deriver.derive(receiver.type)
             : undefined
-      return held === undefined ? null : hostTemplateOfRead(narrowedOperandView(held, receiver, input.deriver), key.source.text, published)
+      if (held === undefined) return null
+      const view = narrowedOperandView(held, receiver, input.deriver)
+      if (operation.resultDivergence.kind === 'native-factory-backing-result') {
+        // The Get owns the coercibility check. The deferred host read uses
+        // its established present receiver before the call evaluates args.
+        const protocol = hostReceiverProtocolOf(view.kind === 'optional' ? view.payload : view)
+        const row = protocol && hostMemberOf(input.hostMembers, protocol.protocol, key.source.text)
+        return row && fixedHostMethodAcceptsArity(row, operation.operands.filter((operand) => operand.role === 'argument').length)
+          ? 'native-factory-backing'
+          : null
+      }
+      return producer.hostMethod === undefined ? hostTemplateOfRead(view, key.source.text, published) : null
     }
-    if (producer.family === 'binding' && producer.action === 'read' && !input.hostMethodAliasDeclarations.has(producer.declaration))
+    // The captured intrinsic proof cites this invocation after its alias's
+    // initializer. Replay the same initializer edge while resolving its frame.
+    const capturedAssignment =
+      source === callee.source.result && operation.intrinsicMutation === 'object-assign' && !operation.optionalChain
+    if (
+      producer.family === 'binding' &&
+      producer.action === 'read' &&
+      !capturedAssignment &&
+      !input.hostMethodAliasDeclarations.has(producer.declaration)
+    )
       return null
-    const identity = identityOperandOf(producer) ?? immutableBindingInitializerOf(input.graph, producer)
+    const identity = identityOperandOf(producer) ?? immutableBindingInitializerOf(input.graph, producer, capturedAssignment)
     if (identity?.source.kind !== 'result') return null
     source = identity.source.result
   }
@@ -414,7 +554,8 @@ export const plannedHostTemplateOf = (
  * source-integrity proof. Ambient placement and a matching frame are not a
  * second permission to execute the original member after that proof is lost. */
 export const hostTemplateSourceAdmitted = (operation: InvocationOperation, template: HostTemplate | null | undefined): boolean =>
-  template !== 'object-assign' || operation.intrinsicMutation === 'object-assign'
+  (template !== 'object-assign' || operation.intrinsicMutation === 'object-assign') &&
+  (template !== 'native-factory-backing' || operation.resultDivergence.kind === 'native-factory-backing-result')
 
 /** A direct read of a host callable whose numeric rest frame need not escape to an array. */
 export const numericRestHostCallOf = (
@@ -662,6 +803,11 @@ export const calleeRenderingOf = (input: CalleeRenderingInput, operation: Invoca
   const key = operandOf(producer, 'key')
   if (key?.source.kind !== 'constant' || key.source.literal !== 'string') return 'callable'
   const staticKey = key.source.text
+  if (
+    (producer.nativeUnchangedHostMethod || producer.nativeConditionalHostMethod) &&
+    sharedNativeHostMethodOf(carrier, staticKey, input.hostMembers, producer.nativeConditionalHostMethod === true)
+  )
+    return 'template'
   const produced = resultOf(producer, 'value')
   const published = produced === undefined ? undefined : input.plan.selected.get(produced.id)
   if (staticKey === 'toString' && published !== undefined && functionSourceReadProtocolOf(carrier, published) !== null) return 'template'

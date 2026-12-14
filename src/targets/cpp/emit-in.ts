@@ -1,6 +1,6 @@
 import type { HasPropertyOperation, IrOperand } from '../../ir/model.js'
 import type { Ownership, RecordField, Representation } from '../../representation/model.js'
-import { dictionaryKeyDomainOf } from '../../representation/model.js'
+import { definitelyPrimitive, dictionaryKeyDomainOf } from '../../representation/model.js'
 import {
   createCppEmitBlockedError,
   defineValue,
@@ -20,6 +20,7 @@ import { regexpRoleOf } from './prototype/emit-prototype-regexp.js'
 import { runtimeClassLayoutsOf } from '../../projection/classes.js'
 import { isNativeError } from './error-types.js'
 import { nativeRecordIndexHasPropertyOf } from '../../ir/native-record-index-transport.js'
+import { fillHostTemplate } from './host/host-members.js'
 
 /** A shape-named or inline record carrier's ownership, which decides whether its fields are reached through `.` or `->`. */
 const ownershipOf = (carrier: Representation): Ownership =>
@@ -120,7 +121,8 @@ const taggedUnionInPropertyText = (
   ctx: EmitContext,
   union: Extract<Representation, { kind: 'tagged-union' }>,
   receiverText: () => string,
-  key: IrOperand
+  key: IrOperand,
+  ordinaryPrototypeAbsent: boolean
 ): string | null => {
   // `in` dispatches per arm on whether the key IS a static name (2.3 invariant
   // 1's slot question is moot here; this is the property-key claim), so it
@@ -128,14 +130,26 @@ const taggedUnionInPropertyText = (
   // render-time `typeof` result) must never be treated as a name the program
   // wrote, or a computed key would silently dispatch as a static one.
   const staticKey = ctx.staticKeyTexts.get(key.value)
-  if (staticKey === undefined) return null
+  const usesHostLookup =
+    key.representation.kind === 'string' &&
+    union.arms.some(
+      ({ value }) =>
+        (value.kind === 'native-handle' || value.kind === 'native-record-ref') &&
+        value.native !== null &&
+        (ctx.hosts.stringPropertyPresence?.has(value.native) === true ||
+          (ordinaryPrototypeAbsent && staticKey !== undefined && ctx.hosts.namedPropertyPresence?.get(value.native)?.has(staticKey)))
+    )
+  if (staticKey === undefined && !usesHostLookup) return null
   const receiver = receiverText()
   const keyText = operandText(ctx, key)
   const armTexts = union.arms.map((arm, index) => {
+    if (usesHostLookup || definitelyPrimitive(arm.value))
+      return layoutAnswerFor(ctx, arm.value, () => armAt(receiver, index), key, ordinaryPrototypeAbsent)
     // A base class without this physical slot can still hold a descendant
     // that owns it, or an instance with an expando. Use the same native
     // presence route as a non-union receiver, rather than claiming absence.
-    if (generatedSharedObjectCarrier(arm.value)) return layoutAnswerFor(ctx, arm.value, () => armAt(receiver, index), key)
+    if (generatedSharedObjectCarrier(arm.value))
+      return layoutAnswerFor(ctx, arm.value, () => armAt(receiver, index), key, ordinaryPrototypeAbsent)
     const fields = fieldsOf(ctx, arm.value)
     if (fields !== null) {
       const field = fields.find((candidate) => candidate.key === staticKey)
@@ -173,10 +187,21 @@ const taggedUnionInPropertyText = (
  * ever produce. Every other branch still bottoms out at `operandText` for the
  * receiver `IrOperand` it was handed.
  */
-const layoutAnswerFor = (ctx: EmitContext, carrier: Representation, receiverText: () => string, key: IrOperand): string | null => {
+const layoutAnswerFor = (
+  ctx: EmitContext,
+  carrier: Representation,
+  receiverText: () => string,
+  key: IrOperand,
+  ordinaryPrototypeAbsent = false
+): string | null => {
+  if (definitelyPrimitive(carrier)) {
+    // Both operands are evaluated before the object check. The failed check
+    // precedes ToPropertyKey, so an object key must not be coerced here.
+    return `((void)(${operandText(ctx, key)}), (void)(${receiverText()}), gea::host::throwInPropertyNonObject(), false)`
+  }
   if (carrier.kind === 'optional') {
     const payloadText = (): string => `(*${receiverText()})`
-    const inner = layoutAnswerFor(ctx, carrier.payload, payloadText, key)
+    const inner = layoutAnswerFor(ctx, carrier.payload, payloadText, key, ordinaryPrototypeAbsent)
     if (inner === null) return null
     // `k in maybeNull` throws when the receiver is absent -- ECMA-262
     // 13.10.1's own non-Object check, reached before `[[HasProperty]]` is
@@ -185,7 +210,7 @@ const layoutAnswerFor = (ctx: EmitContext, carrier: Representation, receiverText
     // ITS spec-mandated throw instead of a fabricated answer.
     return `(${receiverText()}.has_value() ? (${inner}) : (gea::host::throwInPropertyNonObject(), false))`
   }
-  if (carrier.kind === 'tagged-union') return taggedUnionInPropertyText(ctx, carrier, receiverText, key)
+  if (carrier.kind === 'tagged-union') return taggedUnionInPropertyText(ctx, carrier, receiverText, key, ordinaryPrototypeAbsent)
   // A live wrapper's struct contains inert public slots. Its presence bits
   // cannot answer whether the retained allocation owns this key. The same
   // native internal method covers ordinary allocations and delegated views.
@@ -202,6 +227,20 @@ const layoutAnswerFor = (ctx: EmitContext, carrier: Representation, receiverText
   // must come from what the program wrote, not from anything render-time
   // folding has since added to `constantTexts`.
   const staticKey = ctx.staticKeyTexts.get(key.value) ?? null
+  if (staticKey !== null && (carrier.kind === 'native-handle' || carrier.kind === 'native-record-ref') && carrier.native !== null) {
+    const presence = ctx.hosts.propertyPresence?.get(carrier.native)?.get(staticKey)
+    if (presence !== undefined) return `((void)(${operandText(ctx, key)}), (void)(${receiverText()}), ${presence})`
+    const named = ordinaryPrototypeAbsent ? ctx.hosts.namedPropertyPresence?.get(carrier.native)?.get(staticKey) : undefined
+    if (named !== undefined) return fillHostTemplate(named, receiverText(), [propertyKeyText(ctx, key, 'a named host own key')])
+  }
+  if (
+    key.representation.kind === 'string' &&
+    (carrier.kind === 'native-handle' || carrier.kind === 'native-record-ref') &&
+    carrier.native !== null
+  ) {
+    const template = ctx.hosts.stringPropertyPresence?.get(carrier.native)
+    if (template !== undefined) return fillHostTemplate(template, receiverText(), [operandText(ctx, key)])
+  }
   const wellKnownSymbol = wellKnownSymbolMemberOf(ctx, key)
   if (wellKnownSymbol === 'toStringTag' && binaryToStringTagText(carrier) !== null) {
     return `((void)(${operandText(ctx, key)}), (void)(${receiverText()}), true)`
@@ -372,8 +411,8 @@ const nativeErrorHasText = (ctx: EmitContext, receiverText: () => string, key: I
   )
 }
 
-const layoutAnswerText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand): string | null =>
-  layoutAnswerFor(ctx, receiver.representation, () => operandText(ctx, receiver), key)
+const layoutAnswerText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, ordinaryPrototypeAbsent: boolean): string | null =>
+  layoutAnswerFor(ctx, receiver.representation, () => operandText(ctx, receiver), key, ordinaryPrototypeAbsent)
 
 /**
  * The single `[[HasProperty]]` dispatcher.
@@ -385,7 +424,7 @@ const layoutAnswerText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand)
  */
 export const emitHasProperty = (ctx: EmitContext, lines: string[], operation: HasPropertyOperation): void => {
   if (emitDynamicHasProperty(ctx, lines, operation)) return
-  const answer = layoutAnswerText(ctx, operation.receiver, operation.key)
+  const answer = layoutAnswerText(ctx, operation.receiver, operation.key, operation.ordinaryObjectPrototypeKeyAbsent === true)
   if (answer !== null) {
     lines.push(`${defineValue(ctx, operation.result)} = ${answer};`)
     return
@@ -429,6 +468,7 @@ export const emitHasProperty = (ctx: EmitContext, lines: string[], operation: Ha
  * by name at the site rather than certified here and crashed on there.
  */
 export const hasPropertyHelperClaims: readonly string[] = [
+  'computation:in:primitive-receiver',
   'computation:in:static-string:class(prototype-member)',
   'computation:in:static-number:class(prototype-member)',
   'computation:in:static-string:optional(class(prototype-member))',
@@ -521,6 +561,10 @@ export const hasPropertyHelperClaims: readonly string[] = [
   // `'kModuleError' in mod` over a lazily-assigned `let mod: Module` is
   // exactly this row.
   'computation:in:static-string:optional(tagged-union)',
+  'computation:in:string:tagged-union(host)',
+  'computation:in:string:optional(tagged-union(host))',
+  'computation:in:static-string:tagged-union(host)',
+  'computation:in:static-string:optional(tagged-union(host))',
   // A static numeric key against an Array's own indexed elements --
   // `layoutAnswerFor`'s `array-object` branch above, which reduces `in` to
   // the same bounds-and-hole test `ArrayObject::hasElement`/

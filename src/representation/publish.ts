@@ -692,11 +692,7 @@ const commonJsBoundaryOf = (graph: SemanticGraph, operation: SemanticOperation |
     !('nativeRecord' in operation.commonJsRequire && operation.commonJsRequire.nativeRecord === true)
   )
     return { kind: 'dynamic', reason: 'commonjs-module-boundary' }
-  if (
-    operation?.family === 'binding' &&
-    operation.commonJs !== undefined &&
-    (operation.commonJs.global !== 'module' || operation.commonJs.nativeRecord !== true)
-  )
+  if (operation?.family === 'binding' && operation.commonJs !== undefined && operation.commonJs.nativeRecord !== true)
     return { kind: 'dynamic', reason: 'commonjs-module-boundary' }
   // `module.exports` is a wrapper-cell read, not an ordinary read from the
   // declared shape of `module`.  Follow its normalized receiver edge instead
@@ -714,11 +710,7 @@ const commonJsBoundaryOf = (graph: SemanticGraph, operation: SemanticOperation |
     if (receiver?.source.kind === 'result') {
       const producerId = graph.results.get(receiver.source.result)
       const producer = producerId === undefined ? undefined : graph.operations.get(producerId)
-      if (
-        producer?.family === 'binding' &&
-        producer.commonJs !== undefined &&
-        (producer.commonJs.global !== 'module' || producer.commonJs.nativeRecord !== true)
-      )
+      if (producer?.family === 'binding' && producer.commonJs !== undefined && producer.commonJs.nativeRecord !== true)
         return { kind: 'dynamic', reason: 'commonjs-module-boundary' }
     }
   }

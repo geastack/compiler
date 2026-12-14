@@ -148,6 +148,7 @@ export interface HostProtocolInput {
   /** See `FrontendInput.hostNamespaceRoots`. A name in here is a path, never a value. */
   readonly hostNamespaceRoots: ReadonlySet<string>
   /** Exact declaration-owned namespace roots; configured names mask the name-only table. */
+  readonly ambientPathSymbols?: ReadonlySet<ts.Symbol>
   readonly hostNamespaceRootDeclarations: readonly HostOwnedDeclaration[]
   /** See `FrontendInput.hostNamespacePaths`. A dotted path with one of these as a prefix is a path segment, never a value. */
   readonly hostNamespacePaths: ReadonlySet<string>
@@ -231,6 +232,7 @@ export interface HostCensus {
  * spelling in `hostNamespaces.roots`.
  */
 const isHostNamespaceRoot = (input: HostProtocolInput, symbol: ts.Symbol): boolean => {
+  if (input.ambientPathSymbols?.has(symbol)) return true
   const configured = input.hostNamespaceRootDeclarations.filter((row) => row.declarationName === symbol.name)
   if (configured.length > 0) {
     if (configured.some((row) => hasExactHostDeclaration(symbol, row))) return true
@@ -251,10 +253,33 @@ const isHostNamespaceRoot = (input: HostProtocolInput, symbol: ts.Symbol): boole
  * once a host says the spelling belongs to one declaration, a same-named or
  * merged declaration is not an alternate ABI.
  */
-const nativeTypeOf = (input: HostProtocolInput, symbol: ts.Symbol, name = symbol.name): string | null => {
+const nativeTypeOf = (
+  input: Pick<HostProtocolInput, 'nativeTypes' | 'nativeTypesByDeclaration'>,
+  symbol: ts.Symbol,
+  name = symbol.name
+): string | null => {
   const configured = input.nativeTypesByDeclaration.get(name)
   if (configured !== undefined) return hasExactHostDeclaration(symbol, configured) ? configured.native : null
   return input.nativeTypes.get(name) ?? null
+}
+
+/** The closed callback property contract can expose an array element even if source never spells its declaration. */
+export const bindNativeCallbackArrayElement = (
+  input: Pick<HostProtocolInput, 'checker' | 'table' | 'types' | 'nativeTypes' | 'nativeTypesByDeclaration'>,
+  census: HostCensus,
+  array: ts.Type
+): boolean => {
+  const element = input.checker.getIndexTypeOfType(array, ts.IndexKind.Number)
+  const symbol = element?.getSymbol() ?? element?.aliasSymbol
+  if (!element || !symbol || !isAmbientSymbol(symbol)) return false
+  const native = nativeTypeOf(input, symbol)
+  if (native === null) return false
+  const shape = input.table.get(input.types.typeOf(element)).shape
+  if (shape.kind !== 'declared') return false
+  const existing = census.protocols.get(shape.declaration)
+  if (existing) return existing.native === native
+  census.protocols.set(shape.declaration, { protocol: symbol.name, version: 1, native, opaque: false })
+  return true
 }
 
 /**

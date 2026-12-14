@@ -25,7 +25,7 @@ import type { CommonJsRequireCensus } from './commonjs-require.js'
 import type { CommonJsModuleRecordCensus } from './commonjs-module-record.js'
 import type { DeadEventCall } from './dead-event-emissions.js'
 import type { SourceDescriptorOwnProtocol } from './flow/source-descriptor-protocol.js'
-import type { SourceOwnAssignment, SourceOwnSlot } from './flow/source-value-session.js'
+import type { SourceOwnAssignment, SourceOwnSlot, SourceValueSession } from './flow/source-value-session.js'
 import type { SourceCallableReadonlySet } from './flow/source-callable-readonly-set.js'
 
 /**
@@ -53,7 +53,32 @@ import type { SourceCallableReadonlySet } from './flow/source-callable-readonly-
  * them into one.
  */
 export interface ProducerContext {
+  readonly checkedNativeHostArgumentsAt?: (callee: ts.Identifier) => {
+    readonly declaration: DeclarationId
+    readonly carriers: ReadonlyMap<number, string>
+    readonly validators?: ReadonlyMap<number, string>
+  } | null
   readonly nativeIterableAt?: (source: ts.Expression, consumer: ts.CallExpression | null) => SourceNativeIterable | null
+  readonly absentNativeCalleeAt?: (access: ts.PropertyAccessExpression) => boolean
+  readonly absentNativeMemberAt?: (access: ts.PropertyAccessExpression) => boolean
+  readonly absentNativeChoiceMemberArmsAt?: (access: ts.PropertyAccessExpression) => readonly ts.Type[] | null
+  readonly mixedScalarPropertyReadAt?: (
+    access: ts.PropertyAccessExpression
+  ) => ReturnType<import('./flow/source-value-session.js').SourceValueSession['mixedScalarPropertyReadOf']>
+  /** Runtime-declared scalar Get results keyed by the authenticated host protocol or carrier. */
+  readonly hostScalarGetterResults?: ReadonlyMap<string, 'boolean' | 'number' | 'string'>
+  readonly hostOptionalStringGetterAbsences?: ReadonlyMap<string, 'null' | 'undefined'>
+  readonly nativeFixedScalarGetterTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly hostHandleGetterResults?: ReadonlyMap<string, string>
+  readonly hostNullableHandleGetterBackings?: ReadonlyMap<string, string>
+  readonly nativeCallbackObjectReadTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly nativeStringReadAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly nativeSingletonSelfComparisonAt?: (comparison: ts.BinaryExpression) => ts.PropertyAccessExpression | null
+  readonly nativeSingletonAliasReadTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly guardedNativeFieldTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly nativePayloadInitializerTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly nativePayloadIdentityReadTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly guardedNativeHostArgumentTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
   readonly readonlyCallableSetAt?: (access: ts.PropertyAccessExpression | ts.ElementAccessExpression) => SourceCallableReadonlySet | null
   /** Exact source slots after shared Object.assign and prototype obligations are discharged. `describedKeysOf` is the
    * caller's representation key authority for a source no closed family describes (see `SourceValueSession.ownAssignmentOf`). */
@@ -62,17 +87,41 @@ export interface ProducerContext {
     path: SpecializationPath,
     describedKeysOf: (expression: ts.Expression) => readonly string[] | null
   ) => SourceOwnAssignment | null
-  readonly ownSlotAt?: (expression: ts.Expression, key: string) => SourceOwnSlot | null
+  readonly ownSlotAt?: (
+    expression: ts.Expression,
+    key: string,
+    read?: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+    requireOrdinaryRead?: boolean
+  ) => SourceOwnSlot | null
+  readonly hasSiblingNullStoreSnapshotAt?: (write: ts.PropertyAccessExpression) => boolean
+  readonly hasNonNullObjectReceiverGuardAt?: (read: ts.PropertyAccessExpression) => boolean
+  readonly hasArrayGuardAt?: (expression: ts.Expression) => boolean
+  readonly guardedTextPrimitiveKindsAt?: (expression: ts.Expression) => ReadonlySet<string> | null
+  readonly nativeStringSnapshotExcludesArrayAt?: (call: ts.CallExpression) => boolean
+  /** Checked normal completions of an inferred member read whose checker type is bottom. */
+  readonly nullishMemberCompletionTypeAt?: (access: ts.PropertyAccessExpression | ts.ElementAccessExpression) => StructuralTypeId | null
+  readonly inheritedOwnMembershipAt?: (lookup: ts.PropertyAccessExpression) => boolean
+  readonly ordinaryDirectBindTargetOf?: SourceValueSession['ordinaryDirectBindTargetOf']
+  readonly ordinaryLiteralCallableMemberOf?: SourceValueSession['ordinaryLiteralCallableMemberOf']
+  readonly freshLiteralCallableWriteOwnerOf?: SourceValueSession['freshLiteralCallableWriteOwnerOf']
+  readonly pairedStoreAt?: SourceValueSession['correlatedPropertyStoreValuesOf']
   /** Actual descriptor own-field/prototype receipt after final shared intrinsic discharge. */
   readonly descriptorOwnProtocolAt?: (definition: ts.CallExpression) => SourceDescriptorOwnProtocol | null
   /** Complete actual source-object roots for this exact logical left or negation operand, after final intrinsic discharge. */
   readonly logicalLeftObjectTruthyAt?: (left: ts.Expression) => boolean
+  readonly voidCallReturnsUndefinedAt?: (call: ts.CallExpression) => boolean
+  readonly ordinaryConstructorInstanceAt?: (test: ts.BinaryExpression) => boolean
   /** A closed installation proof places this global property in its declaration's native cell. */
   readonly installedGlobalPropertyBindingAt?: (node: ts.PropertyAccessExpression | ts.ElementAccessExpression) => DeclarationId | null
   readonly ownsInstalledGlobalProperty?: (declaration: DeclarationId) => boolean
   /** Declaration provenance from the one ts.Program; callers must not infer library ownership from names or paths. */
   readonly isStandardLibraryDeclaration?: (declaration: ts.Declaration) => boolean
   readonly hostMethodOf?: (node: ts.PropertyAccessExpression | ts.ElementAccessExpression) => HostMethodBinding | null
+  readonly nativeStringArgumentAt?: (call: ts.CallExpression) => boolean
+  readonly nativeStringPrototypeResultAt?: (call: ts.CallExpression) => ts.Type | null
+  readonly stockArrayPushApplyAt?: (call: ts.CallExpression) => boolean
+  readonly stockArrayPushAt?: (call: ts.CallExpression) => boolean
+  readonly discardedOrdinaryReflectConstructAt?: SourceValueSession['discardedOrdinaryReflectConstructOf']
   /**
    * The finite set of property-name texts a computed key can evaluate to,
    * proven closed forward from every closed caller
@@ -86,12 +135,42 @@ export interface ProducerContext {
    * to avoid. See `producers/properties.ts`'s one call site.
    */
   readonly computedKeyTextsOf?: (key: ts.Expression) => readonly string[] | null
+  readonly nativeSidecarReadOwnerTypeOf?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  readonly nativeSidecarReadWritersOf?: SourceValueSession['nativeSidecarReadWritersOf']
+  readonly nativeSidecarWriterOwnerTypesOf?: SourceValueSession['nativeSidecarWriterOwnerTypesOf']
+  readonly nativeSidecarWriterNeverCompletes?: (expression: ts.Expression) => boolean
+  readonly singleAssignmentLocalOf?: (node: ts.Identifier | ts.VariableDeclaration) => ts.VariableDeclaration | null
+  readonly nativeReflectedStringReadOf?: SourceValueSession['nativeReflectedStringReadOf']
+  readonly nativeHostNumericIndexReadAt?: (access: ts.ElementAccessExpression) => true | null
+  readonly nativeUnchangedMethodReadOf?: SourceValueSession['nativeUnchangedMethodReadOf']
+  readonly exactComputedPrototypeMethodsOf?: SourceValueSession['exactComputedPrototypeMethodsOf']
+  readonly nativeConditionalMethodReadOf?: SourceValueSession['nativeConditionalMethodReadOf']
+  readonly nativeCallbackScalarReceiverTypesOf?: SourceValueSession['nativeCallbackScalarReceiverTypesOf']
+  readonly nativeCallbackComputedReadKindOf?: SourceValueSession['nativeCallbackComputedReadKindOf']
+  readonly untypedNativeFactoryBackingTypeOf?: SourceValueSession['untypedNativeFactoryBackingTypeOf']
+  readonly matchingSwitchCasesOf?: (statement: ts.SwitchStatement) => ReadonlySet<ts.CaseClause> | null
+  readonly conditionTruthAt?: (expression: ts.Expression) => boolean | null
+  /** Settled truth of the evaluated left operand of an ordinary && or ||. */
+  readonly logicalGuardTruthAt?: (expression: ts.Expression) => boolean | null
+  readonly closedArrayLengthComparisonIsFalse?: (expression: ts.BinaryExpression) => boolean
+  readonly capturedStaticMemberAt?: (expression: ts.Expression) => ts.PropertyAccessExpression | null
+  readonly capturedReadAliasOf?: (read: ts.Identifier) => ts.VariableDeclaration | null
+  readonly stableForInKeyRead?: (read: ts.Identifier, declaration: ts.VariableDeclaration) => boolean
+  readonly exactBindingReadAt?: (read: ts.Identifier) => 'null' | 'undefined' | 'number' | null
+  readonly truthyCallableSnapshotTypeAt?: (read: ts.Node) => ts.Type | null
   /** An emit no listener can observe, or a registration nothing can observe (`dead-event-emissions.ts`). */
   readonly deadEventCallAt?: (call: ts.CallExpression) => DeadEventCall | undefined
   /** A settled proof that a numeric element read misses every reachable class-family slot. */
+  readonly sourceArrayAllocationIsUnshared?: (call: ts.CallExpression) => boolean
+  readonly sourcePrefixedPropertyKeyAt?: (key: ts.Expression) => { readonly prefix: string; readonly possiblyUndefined: boolean } | null
   readonly numericIndexAbsenceProvenAt?: (receiver: ts.Expression, key: ts.Expression) => boolean
   /** A settled proof that a NAMED property read misses every instance of a closed object-literal record -- see `closedLiteralMemberAbsenceProven`. */
+  readonly exactLiteralMemberAbsenceAt?: (access: ts.PropertyAccessExpression) => boolean
+  readonly callableOrPrimitiveMemberAbsenceAt?: (access: ts.PropertyAccessExpression) => boolean
   readonly closedLiteralMemberAbsenceProvenAt?: (receiver: ts.Expression, name: string) => boolean
+  readonly abruptGetReceiverAt?: (access: ts.PropertyAccessExpression) => 'null' | 'undefined' | 'nullish' | null
+  /** A settled proof that a read misses a closed CommonJS exports object. */
+  readonly commonJsMemberAbsenceProvenAt?: (receiver: ts.Expression, name: string) => boolean
   readonly checker: ts.TypeChecker
   readonly identities: IdentityTable
   readonly types: StructuralMapper

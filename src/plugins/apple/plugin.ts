@@ -1,6 +1,7 @@
 import { noHostNamespaces } from '../../targets/cpp/host/host-members.js'
 import type { CompilerPlugin, PluginInstance, PluginOptions } from '../model.js'
-import { appleNativeTypes, writeAppleBridgeArtifacts } from './host.js'
+import { appleNativeTypes, appleUsesDefaultHostPackages, writeAppleBridgeArtifacts } from './host.js'
+import { geaSourceEventRegistryDomain } from '../gea/dom-event-catalog.js'
 import {
   appleBridgePreambles,
   appleHostConstructors,
@@ -75,6 +76,11 @@ export const applePlugin: CompilerPlugin = {
     // type an element as its tag. See `jsx.ts` for what was measured.
     transformSource: appleJsxTransform,
     capabilities: {
+      // The default AppKit/UIKit bridge owns native view callbacks, never
+      // Gea's Document/Window/NodeHandle listener registry.
+      ...(appleMetadataPath(options) === null && appleUsesDefaultHostPackages()
+        ? { sourceEventRegistry: { domain: geaSourceEventRegistryDomain, role: 'isolated' } as const }
+        : {}),
       runtimeHelpers: new Set<string>(),
       propertyRecipes: new Set<string>(),
       // Every protocol this plugin claims is derived from the carriers in

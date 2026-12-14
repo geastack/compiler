@@ -6,7 +6,7 @@ import { operationOfResult, physicalBodyId } from '../identity/ids.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { representationKey, type CallableAbi, type Representation } from '../representation/model.js'
 import type { SealedRepresentationPlan } from '../representation/plan.js'
-import type { SemanticGraph } from '../semantics/model/graph.js'
+import { sealedBooleanGuardOf, type SemanticGraph } from '../semantics/model/graph.js'
 import { operandOf, resultOf, type SemanticCaller } from '../semantics/model/operands.js'
 import type {
   BindingOperation,
@@ -101,6 +101,9 @@ export interface IrLoweringInput {
   readonly deriver: RepresentationDeriver
   /** Each function's calling convention, projected once before any body lowers. */
   readonly abis: ReadonlyMap<FunctionId, CallableAbi>
+  /** Fully closed source invocation inventories with no entries. */
+  readonly unallocatedCallableBodies?: ReadonlySet<FunctionId>
+  readonly unenteredCallableBodies?: ReadonlySet<FunctionId>
   /** The second convention into a body that is both called and `new`ed (`projection/abi.ts`'s `constructs`). */
   readonly constructs: ReadonlyMap<FunctionId, CallableAbi>
   /** Exact callable provenance projected from the semantic graph. */
@@ -151,12 +154,21 @@ export interface IrLoweringResult {
  * its own missing primitive, named as such rather than folded into this one.
  */
 const lowerComputation = (ctx: LoweringContext, flow: FlowController, block: IrBlockId, operation: ComputationOperation): void => {
+  if (operation.form === 'instanceof' && operation.ordinaryConstructorInstance === true) {
+    // The operand operations have already evaluated both sides. The closed
+    // ordinary protocol has no further effects and always finds this prototype.
+    const lineage = requireLineage(operation)
+    const representation = requireResultRepresentation(ctx, operation, 'value', 'an ordinary constructor instance test')
+    registerResult(ctx, operation, ctx.builder.constant(block, lineage, 'true', 'boolean', representation))
+    return
+  }
   // An assignment expression's own value is the value it assigned, and a comma
   // expression's is its last operand's. Neither computes anything: the write
   // and the operands are already operations of their own, so minting an IR
   // instruction here would be a second copy of a value already in hand.
   if (operation.form === 'assignment' || operation.form === 'comma') {
     const lineage = requireLineage(operation)
+    if (operation.form === 'comma' && !ctx.program.demandedResults.has(lineage)) return
     const runtime = operation.operands.filter((operand) => operand.evaluation.kind !== 'provenance')
     const last = runtime[runtime.length - 1]
     if (!last) throw new IrLoweringBlockedError(`a ${operation.form} computation has no operand to take its value from`)
@@ -278,14 +290,30 @@ const lowerComputation = (ctx: LoweringContext, flow: FlowController, block: IrB
   if (operation.form === 'logical' && (operation.operator === '&&' || operation.operator === '||' || operation.operator === '??')) {
     const lineage = requireLineage(operation)
     const left = namedOperand(operation, 'left')
-    if (left.source.kind !== 'result') throw new IrLoweringBlockedError('a logical computation has no guard result to merge over')
-    const sources = flow.requireMergeSources(left.source.result)
-    const shortCircuit = operation.operator === '&&' ? sources.falsy : sources.truthy
-    const evaluated = operation.operator === '&&' ? sources.truthy : sources.falsy
+    const guard = operandOf(operation, 'condition')?.source ?? left.source
+    if (guard.kind !== 'result') throw new IrLoweringBlockedError('a logical computation has no guard result to merge over')
+    const sources = flow.provenMergeSource(guard.result) ?? flow.requireMergeSources(guard.result)
+    if (!ctx.program.demandedResults.has(lineage)) return
     const representation = requireResultRepresentation(ctx, operation, 'value', 'a logical computation')
     // Same as the conditional below: a merge whose carrier is `void` has no
     // value to merge.
     if (representation.kind === 'void') return
+    if ('predecessor' in sources) {
+      const evaluated = (sources.takenWhen === 'truthy') === (operation.operator === '&&')
+      const value = mergeIncoming(
+        ctx,
+        sources.predecessor,
+        lineage,
+        operation,
+        evaluated ? 'taken' : 'kept',
+        evaluated ? namedOperand(operation, 'right') : left,
+        representation
+      )
+      registerResult(ctx, operation, ctx.builder.phi(sources.join, lineage, [{ block: sources.predecessor, value }], representation))
+      return
+    }
+    const shortCircuit = operation.operator === '&&' ? sources.falsy : sources.truthy
+    const evaluated = operation.operator === '&&' ? sources.truthy : sources.falsy
     const incoming = [
       { block: shortCircuit, value: mergeIncoming(ctx, shortCircuit, lineage, operation, 'kept', left, representation) },
       {
@@ -300,10 +328,41 @@ const lowerComputation = (ctx: LoweringContext, flow: FlowController, block: IrB
     const lineage = requireLineage(operation)
     const guard = namedOperand(operation, 'condition').source
     if (guard.kind !== 'result') throw new IrLoweringBlockedError('a conditional computation has no guard result to merge over')
-    const sources = flow.requireMergeSources(guard.result)
+    const sources = flow.provenMergeSource(guard.result) ?? flow.requireMergeSources(guard.result)
+    if (!ctx.program.demandedResults.has(lineage)) return
     // Each arm's value is materialized in that arm's own block: a constant
     // placed in the join would be an incoming value the predecessor never had.
     const representation = requireResultRepresentation(ctx, operation, 'value', 'a conditional computation')
+    const watch = process.env.GEA_DEBUG_CONDITIONAL_MERGE
+    if (watch && watch.split(',').some((site) => site.length > 0 && operation.id.includes(site))) {
+      const describe = (role: 'consequent' | 'alternate') => {
+        const operand = namedOperand(operation, role)
+        const source = operand.source
+        const publisher = source.kind === 'result' ? ctx.graph.operations.get(operationOfResult(source.result)) : undefined
+        const published = source.kind === 'result' ? publisher?.results.find((result) => result.id === source.result) : undefined
+        const carrier = source.kind === 'result' ? ctx.plan.selected.get(source.result) : undefined
+        return {
+          source,
+          cited: ctx.graph.structuralTypes.get(operand.type)?.shape,
+          published: published && ctx.graph.structuralTypes.get(published.type)?.shape,
+          carrier: carrier && representationKey(carrier)
+        }
+      }
+      const result = resultOf(operation, 'value')
+      console.error(
+        '[CONDITIONAL-MERGE]',
+        JSON.stringify({
+          operation: operation.id,
+          guard: guard.result,
+          sealedTruth: sealedBooleanGuardOf(ctx.graph, guard.result) ?? null,
+          takenWhen: 'predecessor' in sources ? sources.takenWhen : null,
+          result: result && ctx.graph.structuralTypes.get(result.type)?.shape,
+          carrier: representationKey(representation),
+          consequent: describe('consequent'),
+          alternate: describe('alternate')
+        })
+      )
+    }
     // `cond ? f() : g()` where both calls return `void` merges nothing: `void`
     // is the carrier for "there is no value", so neither arm minted an SSA name
     // and a phi here would merge two names nobody wrote. The branch itself is
@@ -311,6 +370,12 @@ const lowerComputation = (ctx: LoweringContext, flow: FlowController, block: IrB
     // conditional edges the producer published -- and the arms' own operations
     // ran inside them. What is left is only the value, and there is none.
     if (representation.kind === 'void') return
+    if ('predecessor' in sources) {
+      const role = sources.takenWhen === 'truthy' ? 'consequent' : 'alternate'
+      const value = mergeIncoming(ctx, sources.predecessor, lineage, operation, role, namedOperand(operation, role), representation)
+      registerResult(ctx, operation, ctx.builder.phi(sources.join, lineage, [{ block: sources.predecessor, value }], representation))
+      return
+    }
     const consequent = mergeIncoming(
       ctx,
       sources.truthy,
@@ -455,6 +520,14 @@ const lowerBinding = (ctx: LoweringContext, block: IrBlockId, operation: Binding
     case 'read': {
       const lineage = requireLineage(operation)
       const representation = requireResultRepresentation(ctx, operation, 'value', 'a binding read')
+      if (operation.exactNullishRead && representation.kind === operation.exactNullishRead) {
+        registerResult(
+          ctx,
+          operation,
+          ctx.builder.constant(block, lineage, operation.exactNullishRead, operation.exactNullishRead, representation)
+        )
+        return
+      }
       if (operation.commonJs) {
         registerResult(
           ctx,
@@ -475,7 +548,23 @@ const lowerBinding = (ctx: LoweringContext, block: IrBlockId, operation: Binding
           return
         }
       }
-      registerResult(ctx, operation, narrowedBindingRead(ctx, block, lineage, operation, operation.declaration, representation))
+      const placements = ctx.program.slots.input.placements
+      const aliasId = operation.exactReadAlias
+      const alias = aliasId && placements.get(aliasId)
+      const original = placements.get(operation.declaration)
+      const source =
+        aliasId &&
+        alias &&
+        alias.representation &&
+        original?.representation &&
+        alias.storage.kind === 'local' &&
+        operation.caller.kind === 'function' &&
+        alias.storage.owner === operation.caller.functionId &&
+        representationKey(alias.representation) === representationKey(representation) &&
+        representationKey(original.representation) !== representationKey(representation)
+          ? aliasId
+          : operation.declaration
+      registerResult(ctx, operation, narrowedBindingRead(ctx, block, lineage, operation, source, representation))
       return
     }
     case 'write':
@@ -595,9 +684,9 @@ const lowerControl = (
       // when the answer is no rather than compiled into a fall-through.
       const targeted = loop === null ? null : ctx.graph.operations.get(loop)
       if (targeted?.family === 'boundary' && targeted.boundary === 'label-target') {
-        throw new IrLoweringBlockedError(
-          'a break to a non-iteration label needs a post-label join block, which this CFG does not yet model'
-        )
+        if (operation.form === 'continue') throw new IrLoweringBlockedError('a continue must target an iteration label')
+        ctx.builder.jump(block, lineage, flow.statementExitOf(targeted.id))
+        return
       }
       if (targeted?.family === 'control' && targeted.form === 'switch') {
         if (operation.form === 'continue') {
@@ -607,7 +696,7 @@ const lowerControl = (
         // reserved by this very ask -- because a clause's arm end is no
         // longer where the switch ends: a clause may fall through into the
         // next one, and a statement may follow the break in its own clause.
-        ctx.builder.jump(block, lineage, flow.switchExitOf(targeted.id))
+        ctx.builder.jump(block, lineage, flow.statementExitOf(targeted.id))
         return
       }
       const structural =
@@ -710,7 +799,7 @@ const lowerControl = (
       // one thing left is the statement's own exit, which the breaks inside it
       // may have reserved and which control falling out of the last clause
       // must now join.
-      flow.closeSwitch(operation.id, null)
+      flow.closeStatementExit(operation.id, null)
       return
     case 'label':
       // A label around an iteration resolves at normalization to that loop's
@@ -855,7 +944,7 @@ const lowerOneOperation = (
       lowerProperty(ctx, flow, block, operation)
       return
     case 'invocation':
-      lowerInvocation(ctx, block, operation)
+      lowerInvocation(ctx, flow, block, operation)
       return
     case 'computation':
       lowerComputation(ctx, flow, block, operation)
@@ -873,6 +962,10 @@ const lowerOneOperation = (
       lowerControl(ctx, flow, blockStarts, block, operation)
       return
     case 'boundary':
+      if (operation.boundary === 'label-target') {
+        flow.closeStatementExit(operation.id, null)
+        return
+      }
       lowerBoundary(ctx, block, operation)
       return
     case 'class-lifecycle':
@@ -1121,6 +1214,7 @@ const generatorPrologueBoundaryOf = (
         return [...terminator.cases.map((c) => c.target), terminator.defaultTarget]
       case 'return':
       case 'throw':
+      case 'unreachable':
         return []
     }
   }
@@ -1358,6 +1452,15 @@ const lowerOwner = (
   // known. Nothing in the membership reads a position from the list it is
   // given, so this is a dependency, not a cycle.
   const membership = collectConditionalMembership(graph, operationIds, ownerEdges)
+  const provenBooleanGuards = new Map<SemanticResultId, boolean>()
+  for (const id of operationIds) {
+    const operation = graph.operations.get(id)
+    if (operation?.family !== 'computation' || (operation.form !== 'conditional' && operation.form !== 'logical')) continue
+    const guard = operandOf(operation, 'condition')?.source
+    if (guard?.kind !== 'result') continue
+    const truth = sealedBooleanGuardOf(graph, guard.result)
+    if (truth !== undefined) provenBooleanGuards.set(guard.result, truth)
+  }
   const { order, parameterPrologue } = orderOwnerOperations(graph, operationIds, membership, ownerEdges, regionParts)
   const builder = createIrBodyBuilder(physicalBodyId(owner, 'default'), owner, abi, construct)
   const ctx: LoweringContext = {
@@ -1395,14 +1498,24 @@ const lowerOwner = (
     builder,
     membership,
     resolveGuardOperand: (guard) => resolveResultValue(ctx, guard, `conditional guard ${guard}`),
+    provenBooleanGuards,
     renewPerIterationBindings: (loop, block) => {
       for (const renewal of program.perIterationRenewals.get(loop) ?? []) builder.bindingRenew(block, renewal.lineage, renewal.declaration)
     }
   })
+  const knownDeadScope = (scope: ReturnType<typeof membership.requiredScopeOf>): boolean =>
+    provenBooleanGuards.size !== 0 &&
+    scope.some((ref) => {
+      if (ref.kind !== 'guard' || (ref.takenWhen !== 'truthy' && ref.takenWhen !== 'falsy')) return false
+      const proven = provenBooleanGuards.get(ref.guard)
+      return proven !== undefined && (ref.takenWhen === 'truthy') !== proven
+    })
 
   for (const operationId of order) {
     const operation = graph.operations.get(operationId)
     if (!operation) continue
+    const scope = membership.requiredScopeOf(operationId)
+    if (knownDeadScope(scope)) continue
     // IteratorClose is owned by its `for`-`of` completion region. Positioning
     // it in ordinary flow would invoke `.return()` before the loop body.
     if (operation.family === 'protocol' && operation.step === 'close' && deferredIteratorCloses.has(operation.id)) continue
@@ -1424,11 +1537,15 @@ const lowerOwner = (
     // catch part's own opener before every non-prologue member of that part
     // (`lower-graph.ts`), so the scope is entered before anything in the
     // handler can terminate the block.
-    if (operation.family === 'boundary' && operation.results.length === 0 && operation.boundary !== 'exception-region') {
+    if (
+      operation.family === 'boundary' &&
+      operation.results.length === 0 &&
+      operation.boundary !== 'exception-region' &&
+      operation.boundary !== 'label-target'
+    ) {
       lowerOneOperation(ctx, flow, blockStarts, flow.currentBlock(), operation, plugins)
       continue
     }
-    const scope = membership.requiredScopeOf(operationId)
     // `branch`, `switch`, `debugger` and the two LOOP markers compute nothing
     // and place nothing: the transfers they stand for are built by the flow
     // controller out of scope membership, so `lowerControl` returns on sight.
@@ -1448,12 +1565,14 @@ const lowerOwner = (
     // marker there held zero operations and was reached from nothing, and
     // `builder.seal` rejected the whole body: certified clean, 0 lines of C++.
     const placesNothing =
-      operation.family === 'control' &&
-      (operation.form === 'branch' ||
-        operation.form === 'switch' ||
-        operation.form === 'debugger' ||
-        operation.form === 'loop' ||
-        operation.form === 'loop-tail')
+      (operation.family === 'boundary' && operation.boundary === 'label-target') ||
+      (operation.family === 'control' &&
+        (operation.form === 'branch' ||
+          operation.form === 'switch' ||
+          operation.form === 'label' ||
+          operation.form === 'debugger' ||
+          operation.form === 'loop' ||
+          operation.form === 'loop-tail'))
     // An optional chain's own value is a merge, and a merge needs both arms
     // closed. That is true exactly once this operation's own guards have
     // unwound, because unwinding is what closes them -- asking any earlier finds
@@ -1529,7 +1648,7 @@ const lowerOwner = (
         finallyEntry: info.finallyEntry,
         finallyExit: info.finallyExit,
         join: info.join,
-        ...(info.enclosingLoopBlocks.length > 0 ? { enclosingLoopBlocks: info.enclosingLoopBlocks } : {})
+        ...(info.externalTransferTargets.length > 0 ? { externalTransferTargets: info.externalTransferTargets } : {})
       })),
       iteratorCloseRegions
     )
@@ -1617,10 +1736,35 @@ const perIterationRenewalsOf = (graph: SemanticGraph): ReadonlyMap<OperationId, 
 export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
   const constantDeriver = input.deriver
   const reactiveFields = mergedReactiveClassFields(input.plugins)
+  const demandedResults = new Set<SemanticResultId>()
+  const valueOnlyInputs = new Map<SemanticResultId, SemanticResultId[]>()
+  for (const operation of input.graph.operations.values()) {
+    // Comma and conditional computations evaluate their operands separately.
+    // Their selected value matters only to a consumer of their result, but
+    // any guard is still needed to control operand evaluation.
+    const comma = operation.family === 'computation' && operation.form === 'comma'
+    const shortCircuit =
+      operation.family === 'computation' &&
+      operation.form === 'logical' &&
+      (operation.operator === '&&' || operation.operator === '||' || operation.operator === '??')
+    const conditional = operation.family === 'computation' && operation.form === 'conditional'
+    const result = comma || shortCircuit || conditional ? resultOf(operation, 'value')?.id : undefined
+    for (const operand of operation.operands) {
+      if (operand.source.kind !== 'result') continue
+      const isGuard = (shortCircuit && operand.role === 'left') || ((conditional || shortCircuit) && operand.role === 'condition')
+      if (result === undefined || isGuard) demandedResults.add(operand.source.result)
+      else if (!comma || operand.role === 'right') {
+        let inputs = valueOnlyInputs.get(result)
+        if (!inputs) valueOnlyInputs.set(result, (inputs = []))
+        inputs.push(operand.source.result)
+      }
+    }
+  }
   const program: LoweringProgram = {
     abis: input.abis,
     constructs: input.constructs,
     callableOrigins: input.callableOrigins,
+    demandedResults,
     callableOwnPropertyWrites: input.callableOwnPropertyWrites,
     functionPrototypePropertyWrites: input.functionPrototypePropertyWrites,
     classes: input.classes,
@@ -1687,11 +1831,15 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
   for (const [owner, operationIds] of owners) for (const id of operationIds) ownerOfOperation.set(id, owner)
   const edgesByOwner = new Map<OwnerId, SemanticEdge[]>()
   for (const edge of input.graph.edges) {
+    if (edge.kind === 'conditional') demandedResults.add(edge.guard)
     const owner = ownerOfOperation.get(edge.to)
     if (owner === undefined) continue
     const bucket = edgesByOwner.get(owner)
     if (bucket) bucket.push(edge)
     else edgesByOwner.set(owner, [edge])
+  }
+  for (const result of demandedResults) {
+    for (const operand of valueOnlyInputs.get(result) ?? []) demandedResults.add(operand)
   }
   // Global on purpose -- see `collectRegionParts`. Splitting this one per owner
   // would change which operation each group's opener is, and with it the order
@@ -1709,6 +1857,21 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
       const construct = input.constructs.get(owner as FunctionId) ?? null
       const abiRefusal = input.abiBlockers.get(owner as FunctionId) ?? null
       const facts = functionFacts.get(owner as FunctionId)
+      if (
+        abi !== null &&
+        (construct === null || input.unallocatedCallableBodies?.has(owner as FunctionId)) &&
+        abiRefusal === null &&
+        facts !== undefined &&
+        input.unenteredCallableBodies?.has(owner as FunctionId)
+      ) {
+        // The allocating object keeps its normal convention and independent
+        // Function metadata. A reference to that object does not enter its code.
+        const builder = createIrBodyBuilder(physicalBodyId(owner, 'default'), owner, abi, construct)
+        builder.unreachable(builder.openBlock())
+        const body = builder.seal()
+        bodies.set(body.owner, { ...body, ...facts })
+        continue
+      }
       const body = lowerOwner(
         input.graph,
         input.plan,

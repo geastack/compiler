@@ -1089,6 +1089,28 @@ inline bool reflectDelete(const T& target, const K& key) {
   return object.deleteProperty(host::toPropertyKey(reflectBox(key)));
 }
 
+template <typename T, typename A>
+inline Value reflectConstruct(const T& target, const A& argumentsList) {
+  Value ctor = reflectBox(target);
+  Value list = reflectBox(argumentsList);
+  if (!isObjectValue(list)) host::throwRuntimeError("TypeError", "Reflect.construct argumentsList must be an object");
+  std::vector<Value> args;
+  Value lengthVal = list.getProperty(PropertyKey::string("length"));
+  std::size_t length = 0;
+  if (lengthVal.tag() == Value::Tag::Number) {
+    double n = lengthVal.as<double>();
+    if (n > 0) length = static_cast<std::size_t>(n);
+  }
+  args.reserve(length);
+  for (std::size_t i = 0; i < length; ++i) args.push_back(list.getProperty(PropertyKey::string(std::to_string(i))));
+  return ctor.construct(args);
+}
+
+template <typename T, typename A, typename N>
+inline Value reflectConstruct(const T& target, const A& argumentsList, const N&) {
+  return reflectConstruct(target, argumentsList);
+}
+
 inline std::string objectTagText(const char* tag) {
   // One sized construction instead of `"[object " + tag + "]"`, which builds a
   // temporary from the prefix and then appends twice (three strlen/copies).

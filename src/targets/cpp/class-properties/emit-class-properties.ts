@@ -4,6 +4,7 @@ import type { CallableAbi, RecordField, Representation } from '../../../represen
 import { abiKey, representationKey } from '../../../representation/model.js'
 import { abiOfCallee } from '../../../projection/callee.js'
 import type { GetOperation } from '../../../ir/model.js'
+import { exactComputedPrototypeMethodsOf } from '../../../ir/native-method-frames.js'
 import type { DeclarationId, FunctionId } from '../../../identity/ids.js'
 import { runtimeClassLayoutsOf, sharedStaticOwnerOf, type ClassLayout } from '../../../projection/classes.js'
 import { classMethodOverrideOf, classPrototypeMethodMutableOf } from '../../../projection/fields.js'
@@ -967,6 +968,21 @@ export const computedClassPrototypeMethodText = (ctx: EmitContext, operation: Ge
     spelling: valueType,
     carrier: target
   }
+}
+
+export const exactComputedPrototypeMethodText = (ctx: EmitContext, operation: GetOperation): string | null => {
+  const methods = exactComputedPrototypeMethodsOf(operation, ctx.classes)
+  if (methods === null) return null
+  const result = operation.result.representation
+  const type = cppTypeOf(result)
+  const keyText = operandText(ctx, operation.key)
+  const absent = cppUndefinedIn(result)
+  if (absent === null) return null
+  const branches = methods.map(({ key, method }) => {
+    const value = method === null ? absent : classMethodValueText(ctx, operation, key, method, result).text
+    return `if (gea_method_key == ${cppStringLiteral(key)}) return ${value};`
+  })
+  return `([&]() -> ${type} { const std::string& gea_method_key = ${keyText}; ${branches.join(' ')} return gea::host::unreachableValue<${type}>(); })()`
 }
 
 /**

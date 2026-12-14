@@ -1,6 +1,7 @@
 import type { Representation } from '../../../representation/model.js'
+import type { IrValueId } from '../../../identity/ids.js'
 import { cppRecordFieldName, cppScalarType, cppTypeOf } from '../types.js'
-import { createCppEmitBlockedError, operandText, type EmitContext, type HostMemberRead } from '../emit-context.js'
+import { createCppEmitBlockedError, nameOfValue, operandText, type EmitContext, type HostMemberRead } from '../emit-context.js'
 import { fillHostTemplate, hostCallName, hostMemberOf, type HostCallSpelling } from './host-members.js'
 import { unboxedReadText } from '../emit-dynamic-properties.js'
 
@@ -42,6 +43,7 @@ import { unboxedReadText } from '../emit-dynamic-properties.js'
 export interface HostCallArgument {
   readonly text: string
   readonly representation: Representation
+  readonly required?: boolean
 }
 
 /** One host call site, with its trailing optional arguments held apart from the rest. */
@@ -115,12 +117,30 @@ export const hostArgumentText = (representation: Representation, text: string, a
  * receivers are native handles and native record refs, for which
  * `hostArgumentText` is the identity.
  */
-export const hostMemberReceiverText = (ctx: EmitContext, read: HostMemberRead): string | null => {
+export const hostMemberReceiverText = (ctx: EmitContext, read: HostMemberRead, original = false): string | null => {
+  if (!original && read.presenceValue !== undefined) return nameOfValue(ctx, conditionalHostReceiverId(read.presenceValue))
   if (read.receiver === null) return null
   const text = operandText(ctx, read.receiver)
+  if (read.sharedNativeReceiver) return sharedNativeReceiverText(read.receiver.representation, text)
   const host = hostMemberOf(ctx.hosts.members, read.protocol, read.member)
   if (host?.kind === 'method' && host.receiver === 'raw') return text
   return hostArgumentText(read.receiver.representation, text)
+}
+
+export const conditionalHostReceiverId = (value: IrValueId): IrValueId => `${value}:host_receiver` as IrValueId
+
+/** [[Get]] has already checked nullishness. This just projects the unchanged receiver value. */
+const sharedNativeReceiverText = (receiver: Representation, text: string): string => {
+  if (receiver.kind === 'native-handle' || receiver.kind === 'native-record-ref') return text
+  if (receiver.kind === 'optional') return sharedNativeReceiverText(receiver.payload, `(*(${text}))`)
+  if (receiver.kind !== 'tagged-union') throw new Error('an installed shared native receiver has no handle payload')
+  const branches = receiver.arms.flatMap(({ value }, index) => {
+    if (value.kind === 'null' || value.kind === 'undefined') return []
+    return [{ index, text: sharedNativeReceiverText(value, `(${text}).get<${index}>()`) }]
+  })
+  const last = branches.pop()
+  if (last === undefined) throw new Error('an installed shared native receiver has no native arm')
+  return branches.reduceRight((rest, branch) => `((${text}).is<${branch.index}>() ? ${branch.text} : ${rest})`, last.text)
 }
 
 /**
@@ -223,9 +243,11 @@ const callText = (spelling: HostCallSpelling, args: readonly string[]): string =
 }
 
 const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], indent: string, depth: number): readonly string[] => {
-  const union = passed.findIndex((argument) => argument.representation.kind === 'tagged-union')
-  const carrier = union < 0 ? null : passed[union]?.representation
-  if (carrier === null || carrier === undefined || carrier.kind !== 'tagged-union') {
+  const sum = passed.findIndex(
+    ({ representation, required }) => representation.kind === 'tagged-union' || (required && representation.kind === 'optional')
+  )
+  const carrier = passed[sum]?.representation
+  if (carrier?.kind !== 'tagged-union' && carrier?.kind !== 'optional') {
     const text = callText(
       call.spelling,
       passed.map((argument) => hostArgumentText(argument.representation, argument.text, call.spelling.arrayArguments))
@@ -249,11 +271,20 @@ const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], ind
   // and also removes a jump-over-initialization hazard: bodies branch with
   // `goto`, and a `const auto&` at function scope can be jumped past.
   const held = `${cppHostArgumentName}${depth}`
-  const lines = [`${indent}{`, `${indent}const auto& ${held} = ${passed[union]?.text};`]
+  const lines = [`${indent}{`, `${indent}const auto& ${held} = ${passed[sum]?.text};`]
+  const withArgument = (text: string, representation: Representation): readonly HostCallArgument[] =>
+    passed.map((argument, position) => (position === sum ? { ...argument, text, representation } : argument))
+  if (carrier.kind === 'optional') {
+    const absence = carrier.absence === 'null' ? 'nullptr' : 'gea::Undefined{}'
+    lines.push(`${indent}if (${held}.has_value()) {`)
+    lines.push(...callLines(call, withArgument(`(*${held})`, carrier.payload), `${indent}  `, depth + 1))
+    lines.push(`${indent}} else {`)
+    lines.push(...callLines(call, withArgument(absence, { kind: carrier.absence }), `${indent}  `, depth + 1))
+    lines.push(`${indent}}`, `${indent}}`)
+    return lines
+  }
   carrier.arms.forEach((arm, index) => {
-    const chosen = passed.map((argument, position) =>
-      position === union ? { text: `${held}.get<${index}>()`, representation: arm.value } : argument
-    )
+    const chosen = withArgument(`${held}.get<${index}>()`, arm.value)
     const last = index === carrier.arms.length - 1
     lines.push(last ? `${indent}} else {` : `${indent}${index === 0 ? 'if' : '} else if'} (${held}.index() == ${index}) {`)
     lines.push(...callLines(call, chosen, `${indent}  `, depth + 1))

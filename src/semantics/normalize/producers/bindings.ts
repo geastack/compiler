@@ -1,6 +1,7 @@
 import { enclosingArgumentsFunction, implicitArgumentsSlotOf, isBodiedSignatureDeclaration } from '../implicit-arguments.js'
 export { argumentsObjectPhantomOrdinalAt, isArgumentsObjectIdentifier } from '../implicit-arguments.js'
 import ts from '#typescript'
+import { nativeSidecarLogicalLocalTypeAt } from './properties.js'
 import { isUnresolvableModuleAmbient } from '../../ambient.js'
 import {
   operationId,
@@ -29,6 +30,7 @@ import { bindingKindOf, bindingKindOfElement, isBlockScopedDeclaration } from '.
 import { boundElementType, citeBoundElementValue } from './destructuring.js'
 import { assertsType } from './erasure.js'
 import { citeExpressionResult } from './references.js'
+import { citedValueTypeAt } from './cited-value-type.js'
 import { resultEdge } from './shared.js'
 
 /**
@@ -718,6 +720,7 @@ const contributeVariableDeclaration = (
 
   const { mutable, temporalDeadZone } = bindingKindOf(node)
   const initializer = node.initializer
+  const nativeLocal = nativeSidecarLogicalLocalTypeAt(context, node)
   const loopValueResult = initializer ? null : forOfLoopVariableNextResult(node, context)
 
   const operands: SemanticOperand[] = []
@@ -725,7 +728,13 @@ const contributeVariableDeclaration = (
     const cited = citeExpressionResult(initializer, context)
     if (cited.kind === 'unmodelled') return { kind: 'blocked', blocker: blocked(candidate.id, 'binding', cited.reason, null) }
     operands.push({
-      ...operand('initializer', 0, cited.source, context.types.typeAt(initializer)),
+      ...operand(
+        'initializer',
+        0,
+        cited.source,
+        nativeLocal ??
+          (ts.isConditionalExpression(initializer) ? citedValueTypeAt(context, initializer) : context.types.typeAt(initializer))
+      ),
       ...(assertsType(initializer, context.checker) ? { asserted: true as const } : {})
     })
   } else if (loopValueResult) {
@@ -751,7 +760,7 @@ const contributeVariableDeclaration = (
       : {}),
     caller: candidate.caller,
     operands,
-    results: [mintResult(id, 'value', context.types.typeAt(node))],
+    results: [mintResult(id, 'value', nativeLocal ?? context.types.typeAt(node))],
     completion: normalCompletion,
     effects: { ...pureEffects, writesMutableState: true },
     evaluationOrdinal: candidate.evaluationOrdinal,

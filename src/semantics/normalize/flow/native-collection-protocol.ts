@@ -5,6 +5,32 @@ import { deferredIntrinsicProtocolLedgerOf } from '../deferred-intrinsic-protoco
 import type { PrototypeKeyQuery } from '../host-mutation-keys.js'
 import { isModuleExportedDeclaration, isTypePositionReference, resolveFlowSymbolAlias } from './targets.js'
 
+/** A discarded fluent result cannot publish the collection's identity. */
+export const collectionResultIsDiscarded = (expression: ts.Expression): boolean => {
+  let current = outermostErasureOf(expression)
+  while (true) {
+    const parent = current.parent
+    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true
+    if (ts.isForStatement(parent) && (parent.initializer === current || parent.incrementor === current)) return true
+    if (ts.isConditionalExpression(parent) && (parent.whenTrue === current || parent.whenFalse === current)) {
+      current = outermostErasureOf(parent)
+      continue
+    }
+    if (!ts.isBinaryExpression(parent)) return false
+    const operator = parent.operatorToken.kind
+    if (operator === ts.SyntaxKind.CommaToken && parent.left === current) return true
+    if (
+      parent.right !== current ||
+      (operator !== ts.SyntaxKind.CommaToken &&
+        operator !== ts.SyntaxKind.AmpersandAmpersandToken &&
+        operator !== ts.SyntaxKind.BarBarToken &&
+        operator !== ts.SyntaxKind.QuestionQuestionToken)
+    )
+      return false
+    current = outermostErasureOf(parent)
+  }
+}
+
 export interface NativeCollectionProtocolPlan {
   readonly intrinsic: 'Array' | 'Map' | 'WeakMap'
   readonly location: ts.Node
@@ -205,7 +231,7 @@ const buildNativeCollectionProtocolPlan = (
       return false
     }
     // `set` returns its receiver; the shared engine must follow that result.
-    if (key === 'set') return ts.isExpressionStatement(call.parent) ? true : null
+    if (key === 'set') return collectionResultIsDiscarded(call) ? true : null
     if (key === 'get' || key === 'has' || key === 'delete') return true
     if (family === 'Map' && (key === 'clear' || key === 'keys' || key === 'values' || key === 'entries')) return true
     // forEach's third argument, method extraction and reflection can hand out

@@ -1,5 +1,7 @@
 import { writeHeapSnapshot } from 'v8'
 import { join } from 'path'
+import { Session } from 'node:inspector'
+import { Worker } from 'node:worker_threads'
 
 /**
  * `GEA_PROGRESS=1` prints a timestamped line as each phase, census round and
@@ -13,14 +15,136 @@ export const progress = (label: string): void => {
   process.stderr.write(`[PROGRESS +${process.uptime().toFixed(1)}s heap ${heap}GB] ${label}\n`)
 }
 
+/** In-process sampling exposes JavaScript frames without a debugger port or a profile file. */
+const profilePhase = <T>(label: string, action: () => T): T => {
+  const session = new Session()
+  session.connect()
+  session.post('Profiler.enable')
+  session.post('Profiler.start')
+  try {
+    return action()
+  } finally {
+    try {
+      session.post('Profiler.stop', (error, result) => {
+        if (error || !result) {
+          process.stderr.write(`[CPU-PROFILE] ${label}: ${error?.message ?? 'no profile'}\n`)
+          return
+        }
+        const hits = new Map<string, number>()
+        for (const { callFrame, hitCount } of result.profile.nodes) {
+          if (!hitCount) continue
+          const { functionName, url, lineNumber } = callFrame
+          const frame = `${functionName || '(anonymous)'}${url ? ` ${url}:${lineNumber + 1}` : ''}`
+          hits.set(frame, (hits.get(frame) ?? 0) + hitCount)
+        }
+        const hottest = [...hits].sort((a, b) => b[1] - a[1]).slice(0, 15)
+        process.stderr.write(`[CPU-PROFILE] ${label} ${JSON.stringify({ samples: result.profile.samples?.length ?? 0, hottest })}\n`)
+      })
+    } finally {
+      session.disconnect()
+    }
+  }
+}
+
+// Worker stderr normally forwards through the main thread's event loop.
+// Write to the original descriptor so a synchronous phase cannot delay the sample.
+const liveProfileWorker = String.raw`
+const { Session } = require('node:inspector')
+const { writeSync } = require('node:fs')
+const { parentPort, workerData: { label, milliseconds, delay } } = require('node:worker_threads')
+const session = new Session()
+let closed = false
+let start
+let sample
+let watchdog
+const finish = (message) => {
+  if (closed) return
+  closed = true
+  clearTimeout(start)
+  clearTimeout(sample)
+  clearTimeout(watchdog)
+  session.disconnect()
+  parentPort.close()
+  if (message) {
+    try { writeSync(2, '[CPU-PROFILE] ' + label + ' ' + message + '\n') } catch {}
+  }
+}
+parentPort.once('message', () => finish())
+watchdog = setTimeout(() => finish('live sample timed out'), delay + milliseconds + 5000)
+start = setTimeout(() => {
+  try {
+    session.connectToMainThread()
+    session.post('Profiler.enable', (error) => {
+      if (error || closed) return finish(error?.message)
+      session.post('Profiler.start', (error) => {
+        if (error || closed) return finish(error?.message)
+        sample = setTimeout(() => {
+          session.post('Profiler.stop', (error, result) => {
+            if (error || !result) return finish(error?.message ?? 'no live profile')
+            const hits = new Map()
+            for (const { callFrame, hitCount } of result.profile.nodes) {
+              if (!hitCount) continue
+              const { functionName, url, lineNumber } = callFrame
+              const frame = (functionName || '(anonymous)') + (url ? ' ' + url + ':' + (lineNumber + 1) : '')
+              hits.set(frame, (hits.get(frame) ?? 0) + hitCount)
+            }
+            const hottest = [...hits].sort((a, b) => b[1] - a[1]).slice(0, 15)
+            finish(JSON.stringify({ live: true, samples: result.profile.samples?.length ?? 0, hottest }))
+          })
+        }, milliseconds)
+      })
+    })
+  } catch (error) {
+    finish(error.message)
+  }
+}, delay)
+`
+
+const liveProfilePhase = <T>(label: string, milliseconds: number, delay: number, action: () => T): T => {
+  let worker: Worker
+  const reportFailure = (error: Error) => process.stderr.write(`[CPU-PROFILE] ${label}: ${error.message}\n`)
+  try {
+    worker = new Worker(liveProfileWorker, { eval: true, execArgv: [], workerData: { label, milliseconds, delay } })
+  } catch (error) {
+    reportFailure(error instanceof Error ? error : new Error(String(error)))
+    return action()
+  }
+  worker.on('error', reportFailure)
+  worker.unref()
+  try {
+    return action()
+  } finally {
+    worker.postMessage(null)
+  }
+}
+
+const profileSelectedPhase = <T>(label: string, action: () => T): T => {
+  const window = process.env['GEA_PROFILE_PHASE_WINDOW_MS']
+  if (window === undefined) return profilePhase(label, action)
+  const milliseconds = Number(window)
+  const delay = Number(process.env['GEA_PROFILE_PHASE_DELAY_MS'] ?? 0)
+  if (
+    Number.isSafeInteger(milliseconds) &&
+    milliseconds > 0 &&
+    Number.isSafeInteger(delay) &&
+    delay >= 0 &&
+    delay + milliseconds <= 2147483647 - 5000
+  )
+    return liveProfilePhase(label, milliseconds, delay, action)
+  process.stderr.write(`[CPU-PROFILE] ${label}: invalid live profile window or delay\n`)
+  return action()
+}
+
 /** Runs `action` between a start and a finish progress line carrying its duration. */
 export const progressed = <T>(label: string, action: () => T): T => {
-  if (process.env['GEA_PROGRESS'] !== '1') return action()
+  const watched = process.env['GEA_PROFILE_PHASE']
+  const profile = watched !== undefined && watched === label.trim()
+  if (process.env['GEA_PROGRESS'] !== '1') return profile ? profileSelectedPhase(label, action) : action()
   const start = performance.now()
   const cpu = process.cpuUsage()
   progress(`${label} ...`)
   try {
-    return action()
+    return profile ? profileSelectedPhase(label, action) : action()
   } finally {
     const used = process.cpuUsage(cpu)
     progress(`${label} done in ${((performance.now() - start) / 1000).toFixed(1)}s (cpu ${((used.user + used.system) / 1e6).toFixed(1)}s)`)

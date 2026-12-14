@@ -1,6 +1,7 @@
 import type { ConversionCensus } from '../conversion/nodes.js'
 import type { ConversionNodeId } from '../conversion/algebra.js'
 import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
+import { nativeSumHousesLeaves, nativeSumLeavesOf } from '../conversion/native-sum.js'
 import { dictionaryEntryReadIsLive, dictionaryEntryWriteIsTotal } from '../conversion/dictionary-view.js'
 import {
   recipeHasNormalResult,
@@ -12,8 +13,9 @@ import type { BindingPlacement } from '../projection/bindings.js'
 import type { CalleeRenderingInput } from '../projection/callee.js'
 import { nativeObjectDataStorageOf, nativeObjectDataTableStorageOf } from '../projection/native-object-data.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
-import { storedSourceValueOf } from '../representation/native-callable-data-storage.js'
+import { nativeCallableDataValueRepresentationOf, storedSourceValueOf } from '../representation/native-callable-data-storage.js'
 import { representationKey, type Representation } from '../representation/model.js'
+import { physicalCarrierKey } from '../representation/physical-carrier.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import { operandOf, resultOf } from '../semantics/model/operands.js'
 import type { AllocationOperation } from '../semantics/model/operations.js'
@@ -32,6 +34,8 @@ import {
   type IrOperation
 } from './model.js'
 import { resultOfIrOperation } from './queries.js'
+import { bodyOperationIndexOf } from './body-operation-index.js'
+import type { RetiredRecordAllocations } from './shake.js'
 
 /** Exact all-writer proof for one allocation's physical slot.
  * @semanticCategory generic-primitive
@@ -79,12 +83,21 @@ export interface NativeOwnAssignmentRecipe {
       /** Each evaluated public arm either is this storage or retains it through this exact live plan. */
       readonly readers: readonly { readonly surface: Representation; readonly conversion: ConversionNodeId | null }[]
     }[]
+    /** A physical operand arm can still name an exact shake-retired source.
+     * A non-null value with this arm is rejected before descriptor lookup. */
+    readonly retiredReaders?: readonly {
+      readonly surface: Representation
+      readonly allocation: SemanticResultId
+      readonly conversion: ConversionNodeId | null
+    }[]
     readonly fields: readonly {
       readonly key: string
       readonly storage: Representation
       readonly destination: 'held' | 'extension'
       readonly held: Representation
       readonly conversion: ConversionNodeId
+      /** Different authenticated donor slots read directly into the held carrier. */
+      readonly donorReads?: readonly { readonly source: Representation; readonly conversion: ConversionNodeId }[]
       readonly storageFits: readonly NativeOwnAssignmentStorageFit[]
       readonly installations: readonly NativeOwnAssignmentPresence[]
       readonly copiedPresent: boolean
@@ -107,6 +120,23 @@ export interface NativeOwnAssignmentInputs {
   /** Exact SSA definitions can precede a conditional argument's branch. */
   readonly definitionOf?: (value: IrValueId) => IrOperation | null
   readonly bodyOf?: (operation: CallOperation) => IrBody | null
+  readonly bodies?: ReadonlyMap<PhysicalBodyId, IrBody>
+  readonly retiredRecordAllocations?: RetiredRecordAllocations
+}
+
+const dynamicDescriptorReads = new WeakMap<ReadonlyMap<PhysicalBodyId, IrBody>, ReadonlySet<SemanticResultId>>()
+const dynamicDescriptorReadsOf = (bodies: ReadonlyMap<PhysicalBodyId, IrBody>): ReadonlySet<SemanticResultId> => {
+  const cached = dynamicDescriptorReads.get(bodies)
+  if (cached) return cached
+  const usesDynamicGet = (receiver: Representation): boolean =>
+    receiver.kind === 'dynamic' ||
+    (receiver.kind === 'optional' && usesDynamicGet(receiver.payload)) ||
+    (receiver.kind === 'tagged-union' && receiver.arms.some(({ value }) => usesDynamicGet(value)))
+  const reads = new Set<SemanticResultId>()
+  for (const operation of bodyOperationIndexOf(bodies).operations)
+    if (operation.kind === 'get' && usesDynamicGet(operation.receiver.representation)) reads.add(operation.lineage)
+  dynamicDescriptorReads.set(bodies, reads)
+  return reads
 }
 
 export const nativeOwnAssignmentLayoutOf = (
@@ -286,6 +316,43 @@ const allocationOf = (graph: SemanticGraph, result: SemanticResultId): Allocatio
     : null
 }
 
+/** Resolve a copied object value back to its literal allocation. Its result
+ * may cite a final initializer, whose value is the exact receiver it filled. */
+export const nativeOwnAssignmentNestedAllocationOf = (graph: SemanticGraph, value: NativeOwnAssignmentValue): SemanticResultId | null => {
+  if (value.source.kind !== 'result') return null
+  const result = value.source.result
+  if (allocationOf(graph, result) !== null) return result
+  const ownerId = graph.results.get(result)
+  const owner = ownerId === undefined ? undefined : graph.operations.get(ownerId)
+  if (owner?.family !== 'property' || owner.internalMethod !== 'define-own-property' || resultOf(owner, 'value')?.id !== result) return null
+  const receiver = operandOf(owner, 'receiver')
+  if (receiver?.evaluation.kind !== 'provenance' || receiver.source.kind !== 'result') return null
+  const allocation = allocationOf(graph, receiver.source.result)
+  return allocation && resultOf(allocation, 'value')?.type === receiver.type && resultOf(owner, 'value')?.type === receiver.type
+    ? receiver.source.result
+    : null
+}
+
+const copyRecordAllocationIsRetired = (retired: RetiredRecordAllocations | undefined, origin: SemanticResultId): boolean => {
+  const allocations = retired?.get(origin)
+  return (
+    !!allocations?.length &&
+    allocations.every((allocation) => allocation.lineage === origin && sharedRecord(allocation.result.representation))
+  )
+}
+
+const possibleCopyValuesOf = (
+  values: readonly NativeOwnAssignmentValue[],
+  input: Pick<NativeOwnAssignmentInputs, 'graph' | 'retiredRecordAllocations'>
+): readonly NativeOwnAssignmentValue[] => {
+  const retired = input.retiredRecordAllocations
+  if (!retired?.size) return values
+  return values.filter((value) => {
+    const origin = nativeOwnAssignmentNestedAllocationOf(input.graph, value)
+    return origin === null || !copyRecordAllocationIsRetired(retired, origin)
+  })
+}
+
 /** The same-block SSA identity spine. A live view can retain the original
  * allocation, but its public placeholder fields are never its held storage.
  */
@@ -444,6 +511,12 @@ export const nativeOwnAssignmentRecipeOf = (
   operations: readonly IrOperation[],
   input: NativeOwnAssignmentInputs
 ): NativeOwnAssignmentRecipe | null => {
+  const watched = process.env.GEA_DEBUG_NATIVE_COPY
+  const reject = (stage: string, details?: unknown): null => {
+    if (watched && operation.lineage.includes(`|${watched}|invocation|`))
+      console.error('[NATIVE-COPY-REJECT]', operation.lineage, stage, JSON.stringify(details))
+    return null
+  }
   const semanticId = input.graph.results.get(operation.lineage)
   const semantic = semanticId === undefined ? undefined : input.graph.operations.get(semanticId)
   if (
@@ -452,10 +525,27 @@ export const nativeOwnAssignmentRecipeOf = (
     !semantic.nativeOwnAssignment ||
     operation.argumentsAreSpread
   )
-    return null
+    return reject('semantic-copy', {
+      family: semantic?.family,
+      nativeOwnAssignment: semantic?.family === 'invocation' && !!semantic.nativeOwnAssignment
+    })
   const fact = semantic.nativeOwnAssignment
+  const observedReads = input.bodies && dynamicDescriptorReadsOf(input.bodies)
+  const sourceObservedKeys = new Set<string>()
+  if (observedReads) {
+    for (const target of fact.targetSlots)
+      for (const slot of target.slots)
+        if (
+          slot.readers?.some((id) => {
+            const reader = input.graph.operations.get(id)
+            const result = reader && resultOf(reader, 'value')
+            return result !== undefined && observedReads.has(result.id)
+          })
+        )
+          sourceObservedKeys.add(slot.key)
+  }
   const operationIndex = operations.indexOf(operation)
-  if (operationIndex < 0) return null
+  if (operationIndex < 0) return reject('call-position')
   const before = operations.slice(0, operationIndex)
   const definitions = new Map(
     operations.flatMap((one) => {
@@ -471,16 +561,16 @@ export const nativeOwnAssignmentRecipeOf = (
     !authenticatedTemplateCallEntry(operation, semantic, input.calleeRendering, definitionOf) ||
     (describedFact ? fact.targets.length !== 0 : fact.targets.length !== 1)
   )
-    return null
+    return reject('authenticated-template', { described: describedFact, targets: fact.targets.length })
   for (let ordinal = 0; ordinal < operation.arguments.length; ordinal++)
-    if (!intrinsicCallArgumentMatches(operation, semantic, ordinal, definitionOf)) return null
+    if (!intrinsicCallArgumentMatches(operation, semantic, ordinal, definitionOf)) return reject('argument-identity', { ordinal })
   const target = operation.arguments[0]
   if (
     !target ||
     !sharedRecord(target.representation) ||
     (operation.result && representationKey(operation.result.representation) !== representationKey(target.representation))
   )
-    return null
+    return reject('target-surface', { target: target?.representation.kind, result: operation.result?.representation.kind })
   const local = nativeOwnAssignmentRootOf(target.value, operations, input)
   // A conditional source argument splits a described copy from its target
   // too. The target argument must then be the exact native allocation, seen
@@ -492,7 +582,7 @@ export const nativeOwnAssignmentRecipeOf = (
     return one?.kind === 'set' || one?.kind === 'define-own-property' ? splitRootOf(one.receiver.value, depth + 1) : null
   }
   const describedRoot = local ?? (describedFact ? splitRootOf(target.value, 0) : null)
-  if (describedFact && describedRoot === null) return null
+  if (describedFact && describedRoot === null) return reject('described-target')
   const targetResult = describedFact ? describedRoot!.lineage : fact.targets[0]!
   const allocation = allocationOf(input.graph, targetResult)
   const body = input.bodyOf?.(operation)
@@ -511,12 +601,12 @@ export const nativeOwnAssignmentRecipeOf = (
     original.lineage !== targetResult ||
     representationKey(original.result.representation) !== representationKey(target.representation)
   )
-    return null
+    return reject('original-target', { targetResult, allocation: allocation?.id, original: original?.lineage })
   const layout = nativeOwnAssignmentLayoutOf(original.result.representation, input.deriver)
-  if (layout === null) return null
+  if (layout === null) return reject('target-layout')
   const census = nativeObjectDataSlotSchemasOf(input.graph)
   const targetSlots = fact.targetSlots.find((entry) => entry.allocation === fact.targets[0])
-  if (targetSlots === undefined && !describedFact) return null
+  if (targetSlots === undefined && !describedFact) return reject('target-slots')
   const sources: NativeOwnAssignmentRecipe['sources'][number][] = []
   for (const source of fact.sources) {
     const receiver = operation.arguments[source.ordinal]
@@ -549,70 +639,177 @@ export const nativeOwnAssignmentRecipeOf = (
         : surfaces.every(sharedRecord)
           ? 'native-record'
           : null
-    if (protocol === null) return null
+    if (protocol === null)
+      return reject('source-surface', {
+        ordinal: source.ordinal,
+        type: semanticSource.type,
+        surfaces: surfaces.map(representationKey),
+        ...(watched && operation.lineage.includes(`|${watched}|invocation|`)
+          ? {
+              roots: source.roots.map(({ allocation }) => {
+                const backing = input.selected.get(allocation)
+                return { allocation, backing: backing && representationKey(backing) }
+              })
+            }
+          : {})
+      })
     const roots: NativeOwnAssignmentRecipe['sources'][number]['roots'][number][] = []
-    const keys = new Set(source.roots.flatMap((root) => root.slots.map((slot) => slot.key)))
+    // A physical arm needs a live original reader or independently retired
+    // variants of a closed source allocation that could have supplied it.
+    const liveRoots = source.roots.filter((root) => !copyRecordAllocationIsRetired(input.retiredRecordAllocations, root.allocation))
+    const keys = new Set(liveRoots.flatMap((root) => root.slots.map((slot) => slot.key)))
     const fields: NativeOwnAssignmentRecipe['sources'][number]['fields'][number][] = []
-    for (const root of source.roots) {
+    const readerOf = (carrier: Representation, surface: Representation) => {
+      if (representationKey(surface) === representationKey(carrier)) return { surface, conversion: null }
+      if (protocol !== 'native-record') return null
+      const node = input.conversions.nodeFor(carrier, surface)
+      return representationKey(node.source) === representationKey(carrier) &&
+        representationKey(node.target) === representationKey(surface) &&
+        nativeFieldViewIdentityTransportOf(node) &&
+        recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)
+        ? { surface, conversion: node.id }
+        : null
+    }
+    for (const root of liveRoots) {
       const allocation = allocationOf(input.graph, root.allocation)
       const carrier = input.selected.get(root.allocation)
-      if (!allocation || !carrier) return null
+      if (!allocation || !carrier) return reject('source-allocation', { ordinal: source.ordinal, allocation: root.allocation })
       if (protocol === 'dictionary-entry') {
         // The bounded table route owns initial data slots only. A descriptor
         // replacement or later-added key loses this exact source witness.
         if (!declaredDynamicDictionary(carrier) || root.slots.some((slot) => !slot.copyPresent)) return null
-      } else if (!sharedRecord(carrier) || nativeOwnAssignmentLayoutOf(carrier, input.deriver) === null) return null
-      const readers: NativeOwnAssignmentRecipe['sources'][number]['roots'][number]['readers'][number][] = []
-      for (const surface of surfaces) {
-        if (representationKey(surface) === representationKey(carrier)) readers.push({ surface, conversion: null })
-        else if (protocol === 'native-record') {
-          const node = input.conversions.nodeFor(carrier, surface)
-          if (
-            representationKey(node.source) === representationKey(carrier) &&
-            representationKey(node.target) === representationKey(surface) &&
-            nativeFieldViewIdentityTransportOf(node) &&
-            recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)
-          )
-            readers.push({ surface, conversion: node.id })
-        }
-      }
-      if (readers.length === 0) return null
+      } else if (!sharedRecord(carrier) || nativeOwnAssignmentLayoutOf(carrier, input.deriver) === null)
+        return reject('source-layout', { ordinal: source.ordinal, allocation: root.allocation, carrier: representationKey(carrier) })
+      const readers = surfaces.flatMap((surface) => {
+        const reader = readerOf(carrier, surface)
+        return reader === null ? [] : [reader]
+      })
+      if (readers.length === 0)
+        return reject('original-reader', {
+          ordinal: source.ordinal,
+          allocation: root.allocation,
+          carrier: representationKey(carrier),
+          surfaces: surfaces.map(representationKey)
+        })
       roots.push({ allocation: allocation.id, carrier, readers })
     }
-    if (
-      surfaces.some(
-        (surface) => !roots.some((root) => root.readers.some((reader) => representationKey(reader.surface) === representationKey(surface)))
-      )
-    )
-      return null
+    const retiredReaders: NonNullable<NativeOwnAssignmentRecipe['sources'][number]['retiredReaders']>[number][] = []
+    for (const surface of surfaces) {
+      if (roots.some((root) => root.readers.some((reader) => representationKey(reader.surface) === representationKey(surface)))) continue
+      const retired =
+        protocol === 'native-record'
+          ? source.roots.flatMap(({ allocation }) => {
+              if (!allocationOf(input.graph, allocation) || !copyRecordAllocationIsRetired(input.retiredRecordAllocations, allocation))
+                return []
+              return (input.retiredRecordAllocations?.get(allocation) ?? []).flatMap(({ result }) => {
+                const reader = readerOf(result.representation, surface)
+                return reader === null ? [] : [{ allocation, ...reader }]
+              })
+            })
+          : []
+      if (retired.length === 0)
+        return reject('source-coverage', {
+          ordinal: source.ordinal,
+          surface: representationKey(surface),
+          surfaces: surfaces.map(representationKey),
+          roots: source.roots.map(({ allocation }) => {
+            const carrier = input.selected.get(allocation)
+            return {
+              allocation,
+              carrier: carrier && representationKey(carrier),
+              retired: input.retiredRecordAllocations?.get(allocation)?.map(({ result }) => representationKey(result.representation))
+            }
+          }),
+          liveReaders: roots.map(({ allocation, readers }) => ({
+            allocation,
+            surfaces: readers.map(({ surface }) => representationKey(surface))
+          }))
+        })
+      retiredReaders.push(...retired)
+    }
     for (const key of keys) {
-      const slots = source.roots.flatMap((root) => root.slots.filter((slot) => slot.key === key))
-      const values = slots.flatMap((slot) => slot.values).map((value) => nativeOwnAssignmentValueRepresentationOf(value, input.deriver))
-      if (values.length === 0 || values.some((value) => value === null)) return null
-      let storage: Representation | undefined
+      const slots = liveRoots.flatMap((root) => root.slots.filter((slot) => slot.key === key))
+      const values = possibleCopyValuesOf(
+        slots.flatMap((slot) => slot.values),
+        input
+      ).map((value) => nativeOwnAssignmentValueRepresentationOf(value, input.deriver))
+      if (values.length === 0 || values.some((value) => value === null)) return reject('source-values', { ordinal: source.ordinal, key })
+      const donorStorage = new Map<string, Representation>()
       const storageFits: NativeOwnAssignmentStorageFit[] = []
       const installations: NativeOwnAssignmentPresence[] = []
       // Every native root either holds this exact carrier in its own layout,
       // or in a closed native descriptor slot. Public view fields alone do
       // not authenticate that source storage.
-      for (const [index, root] of source.roots.entries()) {
+      for (const [index, root] of liveRoots.entries()) {
         if (!root.slots.some((slot) => slot.key === key)) continue
         const actual = roots[index]!
         const dictionary = protocol === 'dictionary-entry' && declaredDynamicDictionary(actual.carrier) ? actual.carrier : null
         const fixedStorage = nativeOwnAssignmentLayoutOf(actual.carrier, input.deriver)?.fields.find((field) => field.key === key)?.value
         const schema = census.schemas.get(actual.allocation)?.get(key)
-        if (dictionary === null && (schema === undefined || schema.blockers.length !== 0)) return null
+        if (dictionary === null && (schema === undefined || schema.blockers.length !== 0))
+          return reject('source-schema', {
+            ordinal: source.ordinal,
+            key,
+            allocation: actual.allocation,
+            blockers: schema?.blockers.map((blocker) => blocker.kind)
+          })
         const extension = fixedStorage || dictionary || schema === undefined ? null : nativeObjectDataStorageOf(schema, input.deriver)
         const readStorage = dictionary?.value ?? fixedStorage ?? extension?.storage
+        const sourceValues = possibleCopyValuesOf(root.slots.find((slot) => slot.key === key)!.values, input)
         const sourceFits = readStorage
           ? (dictionary ? dictionaryStoredValueConversionsOf : nativeOwnAssignmentStoredValueConversionsOf)(
-              root.slots.find((slot) => slot.key === key)!.values,
+              sourceValues,
               readStorage,
               input
             )
           : null
-        if (!readStorage || (storage !== undefined && representationKey(readStorage) !== representationKey(storage)) || sourceFits === null)
-          return null
+        if (!readStorage || sourceFits === null) {
+          const schemaDetails =
+            watched && operation.lineage.includes(`|${watched}|invocation|`) && schema
+              ? {
+                  writers: schema.writers.map((writer) => {
+                    const item = writer.mutation.operation
+                    const value = writer.value && nativeCallableDataValueRepresentationOf(writer.value, input.deriver)
+                    return {
+                      operation: item.id,
+                      family: item.family,
+                      ordinary: (item.family === 'property' || item.family === 'invocation') && item.ordinaryObjectDataWriteAbsent,
+                      carrier: value && representationKey(value),
+                      copied: writer.mutation.copiedSlot !== undefined,
+                      spread: writer.spreadSource?.source
+                    }
+                  }),
+                  storedValues: schema.storedValues?.map((value) => {
+                    const carrier = nativeOwnAssignmentValueRepresentationOf(value, input.deriver)
+                    return { source: value.source, carrier: carrier && representationKey(carrier), absence: value.absence }
+                  }),
+                  rejectedValues:
+                    readStorage && !dictionary
+                      ? [
+                          ...new Map(
+                            sourceValues.flatMap((value) => {
+                              if (nativeOwnAssignmentStoredValueConversionsOf([value], readStorage, input) !== null) return []
+                              const carrier = nativeOwnAssignmentValueRepresentationOf(value, input.deriver)
+                              const node = carrier && input.conversions.nodeFor(carrier, readStorage)
+                              const key = carrier && representationKey(carrier)
+                              return [[key, { source: value.source, carrier: key, capability: node?.capability }]] as const
+                            })
+                          ).values()
+                        ]
+                      : undefined,
+                  storageArms: readStorage && surfacesOf(readStorage).map(representationKey)
+                }
+              : undefined
+          return reject('source-storage', {
+            ordinal: source.ordinal,
+            key,
+            allocation: actual.allocation,
+            storage: [...donorStorage.keys()],
+            readStorage: readStorage && representationKey(readStorage),
+            sourceFits: sourceFits !== null,
+            schema: schemaDetails
+          })
+        }
         storageFits.push(...sourceFits.map((fit) => ({ ...fit, allocation: actual.allocation })))
         if (!root.slots.find((slot) => slot.key === key)!.copyPresent) {
           const installed = nativeOwnAssignmentInstalledPresenceOf(actual.allocation, key, before, input, { operation, operations })
@@ -621,17 +818,86 @@ export const nativeOwnAssignmentRecipeOf = (
         // A contextual optional field can hold only present values in this
         // closed source family. Its native reader still returns the physical
         // Optional carrier, rather than the initializer's narrower bool/number.
-        storage = readStorage
+        donorStorage.set(representationKey(readStorage), readStorage)
       }
       const fixed = layout.fields.find((field) => field.key === key)
       const targetSchema = census.schemas.get(allocation.id)?.get(key)
       const extension = fixed || targetSchema === undefined ? null : nativeObjectDataStorageOf(targetSchema, input.deriver)
       const held = fixed?.value ?? extension?.storage
       const domain = targetSlots.slots.find((slot) => slot.key === key)
-      const targetFits = held && domain ? nativeOwnAssignmentStoredValueConversionsOf(domain.values, held, input) : null
-      if (!held || !storage || targetSchema === undefined || targetSchema.blockers.length !== 0 || !domain || targetFits === null)
-        return null
+      const targetFits =
+        held && domain ? nativeOwnAssignmentStoredValueConversionsOf(possibleCopyValuesOf(domain.values, input), held, input) : null
+      if (
+        !held ||
+        donorStorage.size === 0 ||
+        targetSchema === undefined ||
+        targetSchema.blockers.length !== 0 ||
+        !domain ||
+        targetFits === null
+      )
+        return reject('target-storage', {
+          ordinal: source.ordinal,
+          key,
+          held: held && representationKey(held),
+          targetHasSchema: targetSchema !== undefined,
+          targetHasDomain: domain !== undefined,
+          targetFits: targetFits !== null
+        })
       storageFits.push(...targetFits.map((fit) => ({ ...fit, allocation: allocation.id })))
+      const donorReads: { source: Representation; conversion: ConversionNodeId }[] = []
+      if (donorStorage.size > 1) {
+        if (protocol !== 'native-record')
+          return reject('unsupported-mixed-donor-storage', { ordinal: source.ordinal, key, storage: [...donorStorage.keys()] })
+        const readers = new Set<string>()
+        for (const donor of donorStorage.values()) {
+          const donorKey = representationKey(donor)
+          const physical = physicalCarrierKey(donor)
+          const leavesFit = nativeSumHousesLeaves(donor, held)
+          if (physical === null || readers.has(physical) || !leavesFit)
+            return reject('unsupported-mixed-donor-storage', {
+              ordinal: source.ordinal,
+              key,
+              physical,
+              duplicateReader: physical !== null && readers.has(physical),
+              leavesFit,
+              donor: donorKey,
+              held: representationKey(held),
+              ...(watched && operation.lineage.includes(`|${watched}|invocation|`)
+                ? {
+                    donorLeaves: nativeSumLeavesOf(donor).map(representationKey),
+                    heldLeaves: nativeSumLeavesOf(held).map(representationKey),
+                    sourceFits: storageFits
+                      .filter((fit) => representationKey(fit.storage) === donorKey)
+                      .map((fit) => ({
+                        allocation: fit.allocation,
+                        source: representationKey(fit.source),
+                        conversion: fit.conversion
+                      })),
+                    targetValues: domain.values.map((value) => {
+                      const carrier = nativeOwnAssignmentValueRepresentationOf(value, input.deriver)
+                      const origin = nativeOwnAssignmentNestedAllocationOf(input.graph, value)
+                      return {
+                        source: value.source,
+                        carrier: carrier && representationKey(carrier),
+                        origin,
+                        retired: origin !== null && copyRecordAllocationIsRetired(input.retiredRecordAllocations, origin)
+                      }
+                    })
+                  }
+                : {})
+            })
+          readers.add(physical)
+          const conversion = input.conversions.nodeFor(donor, held)
+          if (
+            !recipeIsMaterializableWithoutPriorSourceGuard(conversion, input.conversions.nodeById) ||
+            !recipeHasNormalResult(conversion, input.conversions.nodeById) ||
+            !recipePreservesNativePayload(conversion, input.conversions.nodeById)
+          )
+            return reject('mixed-donor-conversion', { ordinal: source.ordinal, key, conversion: conversion.id })
+          donorReads.push({ source: donor, conversion: conversion.id })
+        }
+      }
+      const storage = donorReads.length > 0 ? held : donorStorage.values().next().value!
       const node =
         protocol === 'dictionary-entry' ? input.conversions.dictionaryReadFor(storage, held) : input.conversions.nodeFor(storage, held)
       if (
@@ -639,12 +905,13 @@ export const nativeOwnAssignmentRecipeOf = (
         !recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById) ||
         (protocol === 'dictionary-entry' && !dictionaryEntryReadIsLive(node, input.conversions.nodeById))
       )
-        return null
+        return reject('conversion', { ordinal: source.ordinal, key, storage: representationKey(storage), held: representationKey(held) })
       const observed =
-        !fixed && targetSchema.observers.length > 0
+        !fixed && (targetSchema.observers.length > 0 || sourceObservedKeys.has(key))
           ? input.conversions.nodeFor(held, { kind: 'dynamic', reason: 'declared-any-never-narrowed' })
           : null
-      if (observed !== null && !recipeIsMaterializableWithoutPriorSourceGuard(observed, input.conversions.nodeById)) return null
+      if (observed !== null && !recipeIsMaterializableWithoutPriorSourceGuard(observed, input.conversions.nodeById))
+        return reject('materialization', { ordinal: source.ordinal, key, conversion: observed.id })
       fields.push({
         key,
         storage,
@@ -652,6 +919,7 @@ export const nativeOwnAssignmentRecipeOf = (
         ...(observed === null ? {} : { materialization: observed.id }),
         held,
         conversion: node.id,
+        ...(donorReads.length > 0 ? { donorReads } : {}),
         storageFits,
         installations,
         copiedPresent:
@@ -666,7 +934,14 @@ export const nativeOwnAssignmentRecipeOf = (
           )
       })
     }
-    sources.push({ ordinal: source.ordinal, protocol, receiver, roots, fields })
+    sources.push({
+      ordinal: source.ordinal,
+      protocol,
+      receiver,
+      roots,
+      ...(retiredReaders.length === 0 ? {} : { retiredReaders }),
+      fields
+    })
   }
   // A described source keeps the open copy wherever the target's own layout
   // already homes every typed key: only a key it lacks owes native storage.

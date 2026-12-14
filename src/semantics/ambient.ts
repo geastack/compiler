@@ -68,8 +68,18 @@ export const isAmbientDeclaration = (declaration: ts.Declaration): boolean =>
 
 export const isAmbientSymbol = (symbol: ts.Symbol): boolean => {
   const declarations = symbol.declarations
-  if (!declarations || declarations.length === 0) return false
-  return declarations.every(isAmbientDeclaration)
+  if (!declarations || !declarations.some(isAmbientDeclaration)) return false
+  return declarations.every((declaration) => {
+    if (isAmbientDeclaration(declaration)) return true
+    // CheckJS attaches the receiver of an expando assignment to the
+    // builtin's symbol as a declaration. It declares a property on that
+    // value, while the receiver's binding still belongs to the host.
+    if (!ts.isIdentifier(declaration) || !/\.[cm]?jsx?$/.test(declaration.getSourceFile().fileName)) return false
+    const access = declaration.parent
+    if ((!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) || access.expression !== declaration) return false
+    const assignment = access.parent
+    return ts.isBinaryExpression(assignment) && assignment.left === access && assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  })
 }
 
 /**

@@ -196,7 +196,7 @@ export const closedRecordCallablesOf = (
       if (operation.kind === 'call') matched = nativeCallFrameOf(operation, abi, observed, conversions) !== undefined
       else {
         const target = operation.target
-        const entry = explicitObjectConstructEntryOf(operation, abi)
+        const entry = operation.entry ?? explicitObjectConstructEntryOf(operation, abi)
         const construct = entry?.abi ?? body.construct
         const classLayouts = fieldContext ? classLayoutsConstructedBy(fieldContext.classes, callable) : []
         matched =

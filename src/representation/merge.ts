@@ -55,7 +55,9 @@ export const mergeMaterialization = (
   // : fail()` is a standing idiom for an exhaustive chain,
   // and its last arm never delivers anything to convert. Both are
   // branch-local: neither installs a general `void -> object` conversion.
-  if (shape?.kind === 'primitive' && shape.primitive === 'never') return carriesMergeAbsence(target) ? 'absence' : 'unreachable'
+  // A null-only target can supply that placeholder directly too.
+  if (shape?.kind === 'primitive' && shape.primitive === 'never')
+    return target.kind === 'null' || carriesMergeAbsence(target) ? 'absence' : 'unreachable'
   // A `void` call as a default (`[w = counter()]`) publishes no value at all;
   // what the merge receives from that arm is `undefined`, spelled in the
   // target's own absence -- the call itself still runs in the arm.

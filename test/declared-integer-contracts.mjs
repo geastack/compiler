@@ -41,6 +41,15 @@ const plugin = {
 }
 const scenarios = [
   {
+    name: 'fractional-constant-read-across-bodies',
+    source: `const tilt = 0.94;
+      const scale: i32 = 4096;
+      function project(): i32 { return Math.round(tilt * scale); }
+      console.log(project());`,
+    expected: '3850\n',
+    signature: /int32_t/
+  },
+  {
     name: 'integer-css-union-fields',
     source: `interface Style { left?: number | string; top?: number | string }
       class Position { x: int32 = 0; y: int = 0; }

@@ -608,3 +608,37 @@ test('core host reads use their authenticated receiver protocol and exact key wi
   assert.equal(hostReadIgnoresLogicalReceiver(read, hosts), false)
   assert.equal(hostReadIgnoresLogicalReceiver({ ...read, receiver: operand('receiver', dynamic) }, hosts, 'now'), false)
 })
+
+test('a callable sum preserves a returned array beside an abruptly completing arm', () => {
+  const entry = resolve('test/fixtures/native-callable-return.js')
+  const source = `// @ts-nocheck
+export {};
+const state = { dispatch: null };
+const failure = { run: function () { throw Error('wrong'); } };
+const success = { run: function () { return [5, 7]; } };
+function install(dispatch) { state.dispatch = dispatch; }
+function use() { return state.dispatch.run(); }
+function exercise(flag) {
+  install(flag ? failure : success);
+  try { console.log(use()[0]); } catch { console.log('caught'); }
+}
+exercise(false);
+exercise(true);
+`
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    javaScriptSources: true,
+    includeIr: true,
+    sourceOverlay: new Map([[entry, source]])
+  })
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const body = result.irBodies?.find((body) => body.functionName === 'use')
+  const calls = [...(body?.blocks.values() ?? [])].flatMap((block) => block.operations)
+  const call = calls.find((operation) => operation.kind === 'call' && operation.callee.representation.kind === 'tagged-union')
+  assert.equal(call?.kind, 'call')
+  assert.equal(call.result?.representation.kind, 'optional')
+  assert.equal(call.result.representation.payload.kind, 'array-object')
+  assert.equal(call.result.representation.absence, 'undefined')
+  assert.deepEqual(body?.abi?.result, call.result.representation)
+})

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { StructuralTypeId } from '../identity/ids.js'
+import type { StructuralShape } from '../semantics/model/structural-types.js'
+import { createUnionDeriver } from './union.js'
 import { contributesOnlyAbsence, isDeadMergeContribution, type Representation } from './model.js'
 
 const ref: Representation = { kind: 'native-record-ref', native: null, shapeId: 'node', ownership: 'shared-refcount' }
@@ -31,4 +34,26 @@ test('tagged native object arms cannot supply a falsy payload while primitive ar
   assert.equal(isDeadMergeContribution(sum([ref, { kind: 'undefined' }])), false)
   assert.equal(contributesOnlyAbsence(sum([ref, { kind: 'undefined' }])), false)
   assert.equal(contributesOnlyAbsence({ kind: 'optional', payload: { kind: 'string' }, absence: 'undefined' }), false)
+})
+
+test('void and undefined contribute one arm when null is also present', () => {
+  const values = ['void', 'null', 'undefined', 'string'] as const
+  const types = values.map((value) => value as StructuralTypeId)
+  const shapes = new Map<StructuralTypeId, StructuralShape>(
+    values.map((primitive, index) => [types[index]!, { kind: 'primitive', primitive }])
+  )
+  const derive = createUnionDeriver({
+    shapeOf: (id) => shapes.get(id) ?? null,
+    isNeverType: () => false,
+    derive: (id) => ({ kind: values[types.indexOf(id)]! })
+  })
+  for (const members of [types.slice(0, 3), types]) {
+    const result = derive({ kind: 'union', members })
+    assert.equal(result.kind, 'tagged-union')
+    assert.deepEqual(
+      result.arms.map(({ tag }) => tag),
+      members.length === 3 ? ['undefined', 'null'] : ['undefined', 'null', 'present']
+    )
+    assert.equal(result.arms[0]?.semanticType, types[2])
+  }
 })

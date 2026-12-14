@@ -2,6 +2,30 @@ import ts from '#typescript'
 import { isUnresolvableModuleAmbient } from '../ambient.js'
 
 /**
+ * Whether `node` sits directly in a `typeof` expression's operand position,
+ * over any purely syntactic `(...)` wrapper (`dead-typeof-guards.ts`'s
+ * `unwrapParens` strips the identical wrapper for the whole guard; this
+ * strips it for the operand alone).
+ *
+ * ECMA-262 13.5.1.2 `typeof`: it evaluates its operand to a Reference Record
+ * and only THEN asks `IsUnresolvableReference` -- and if that is true,
+ * returns `"undefined"` directly, WITHOUT ever calling `GetValue`. That is a
+ * carve-out `typeof` alone has: `x` with no cell anywhere still throws for
+ * every other reader (an ordinary read, an argument, a callee), because
+ * `GetValue` really does throw for them -- `typeof x` is the one shape the
+ * spec defines a non-throwing answer for. `censusUnresolvableNames`'s own doc
+ * comment is written about exactly this idiom (`typeof Float16Array !==
+ * 'undefined'` feature detection), which is what makes skipping this carve-out a
+ * silent miscompile rather than a missed optimization: `typeof Deno !==
+ * 'undefined'` would abort where the language returns `false`.
+ */
+export const isTypeofOperand = (node: ts.Node): boolean => {
+  let current: ts.Node = node
+  while (ts.isParenthesizedExpression(current.parent)) current = current.parent
+  return ts.isTypeOfExpression(current.parent) && current.parent.expression === current
+}
+
+/**
  * Which value-position names resolve to no binding anywhere in the program.
  *
  * `typeof Float16Array !== 'undefined' && array instanceof Float16Array` --
@@ -97,8 +121,9 @@ const isDeclarationName = (node: ts.Identifier): boolean => {
  * Checked JavaScript: the checker binds the `module` of `module.exports = f`
  * (and the `exports` of `exports.x = ...`) to the FILE's own synthetic
  * `export=` symbol -- an `Assignment` symbol whose declarations are the
- * assignment itself, or an `Alias | Assignment` onto `f` when `f` is a
- * function or class -- not to whatever the identifier resolves to lexically.
+ * assignment itself, or an alias onto the assigned local. A named store
+ * whose right side is a local identifier can produce an Alias-only symbol.
+ * Neither shape describes what the receiver identifier denotes lexically.
  * That synthesis is the checker's module-shape bookkeeping; a value cell is
  * a question about the lexical declaration, and for these names that is
  * Node's wrapper parameter, declared by the host. The scope chain of a
@@ -107,11 +132,33 @@ const isDeclarationName = (node: ts.Identifier): boolean => {
  * answer was not that synthesis, or nothing lexical declares the name.
  */
 const lexicalSymbolBehindExportSynthesis = (checker: ts.TypeChecker, node: ts.Identifier, symbol: ts.Symbol): ts.Symbol | null => {
-  if ((symbol.flags & (ts.SymbolFlags.Assignment | ts.SymbolFlags.ModuleExports)) === 0) return null
+  const file: ts.SourceFile & { readonly commonJsModuleIndicator?: ts.Node } = node.getSourceFile()
+  const isFileExportsSymbol = (candidate: ts.Symbol): boolean =>
+    (candidate.flags & ts.SymbolFlags.ValueModule) !== 0 &&
+    (node.text === 'exports' || node.text === 'module') &&
+    file.commonJsModuleIndicator !== undefined &&
+    candidate.declarations?.length === 1 &&
+    candidate.declarations[0] === file
+  const isNamedExportSymbol =
+    node.text === 'exports' &&
+    file.commonJsModuleIndicator !== undefined &&
+    ((symbol.flags & ts.SymbolFlags.Alias) !== 0 ||
+      (symbol.flags & (ts.SymbolFlags.Property | ts.SymbolFlags.ExportValue)) === (ts.SymbolFlags.Property | ts.SymbolFlags.ExportValue)) &&
+    ts.isPropertyAccessExpression(node.parent) &&
+    node.parent.expression === node &&
+    symbol.declarations?.includes(node.parent) === true
+  if (
+    (symbol.flags & (ts.SymbolFlags.Assignment | ts.SymbolFlags.ModuleExports)) === 0 &&
+    !isFileExportsSymbol(symbol) &&
+    !isNamedExportSymbol
+  )
+    return null
   if ((symbol.declarations ?? []).some((declaration) => ts.isVariableDeclaration(declaration) || ts.isParameter(declaration))) return null
   const scoped = checker.resolveName(node.text, node, ts.SymbolFlags.Value, false)
   const lexical =
-    scoped !== undefined && (scoped.flags & (ts.SymbolFlags.ModuleExports | ts.SymbolFlags.Assignment)) === 0
+    scoped !== undefined &&
+    (scoped.flags & (ts.SymbolFlags.ModuleExports | ts.SymbolFlags.Assignment)) === 0 &&
+    !isFileExportsSymbol(scoped)
       ? scoped
       : checker.resolveName(node.text, undefined, ts.SymbolFlags.Value, false)
   return lexical ?? null

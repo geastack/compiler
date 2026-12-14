@@ -128,7 +128,8 @@ export const unobservedCallableAllocationsOf = (
         return operation.source.value === value &&
           operation.thisArgument?.value !== value &&
           operation.receiver?.value !== value &&
-          !operation.bound.some((argument) => argument.value === value)
+          !operation.bound.some((argument) => argument.value === value) &&
+          !operation.shadowArguments?.some((argument) => argument.value === value)
           ? []
           : false
       case 'construct': {

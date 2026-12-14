@@ -6,10 +6,19 @@ import { indexValueFlow } from './value-flow.js'
 import { wholeProgram } from '../reachability.js'
 import { attachStatedModuleSet } from './targets.js'
 import type { ValueFlowIndex } from './model.js'
-import { computedKeySetVerdictOf, type ComputedKeySetAuthority, type ComputedKeySetVerdict } from './computed-key-set.js'
+import {
+  computedKeySetOf,
+  computedKeySetVerdictOf,
+  lexicalComputedKeySetOf,
+  type ComputedKeySetAuthority,
+  type ComputedKeySetVerdict
+} from './computed-key-set.js'
 import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from '../deferred-intrinsic-protocols.js'
 import { censusArgumentsObjects } from '../arguments-objects.js'
 import { closedCallableAuthorityOf } from './callable-reach.js'
+import { sourceValueSessionOf } from './source-value-session.js'
+import { sourceRecordDataWritePlanOf } from './source-record-data.js'
+import { privateDirectOrdinaryRecordOriginsOf } from '../property-key-domain.js'
 
 const originAuthorityOf = (checker: ts.TypeChecker, flow: ValueFlowIndex): ComputedKeySetAuthority => {
   const argumentsByFile = new Map<ts.SourceFile, ReturnType<typeof censusArgumentsObjects>>()
@@ -114,6 +123,184 @@ test('literal keys, their conditionals and their closed bindings are the set', (
   assert.deepEqual(keySet(`function put(key) { target[key] = 1 } put('x'); put('y');`), ['x', 'y'])
 })
 
+test('a lexical key proof retains paired switch arguments, unknown selectors and fallthrough', () => {
+  const { checker, flow, file } = programOf(
+    resolve('test/fixtures/computed-key-set.ts'),
+    `export {};
+    declare const target: Record<string, number>;
+    declare const selector: string;
+    function write(key, branch) {
+      switch (branch) {
+        case 'exit': return;
+        case 'fall': ;
+        case 'write': target[key] = 1; break;
+        default: break;
+      }
+    }
+    write('excluded', 'exit'); write('falling', 'fall');
+    write('known', 'write'); write('unknown', selector); write('other', 'missing');`,
+    false
+  )
+  const ledger = createDeferredIntrinsicProtocolLedger()
+  attachDeferredIntrinsicProtocolLedger(flow, ledger)
+  const session = sourceValueSessionOf(checker, flow)
+  const authority: ComputedKeySetAuthority = {
+    ...originAuthorityOf(checker, flow),
+    directParameterSourcesAt: (parameter, use) => session.directParameterSourcesAt(parameter, use),
+    parameterValuesOf: () => assert.fail('the lexical key proof opened the full parameter graph')
+  }
+  const names = ledger.capture(() => computedKeySetOf(checker, flow, keyOf(file, 'target'), authority)).value
+  assert.deepEqual(names && [...names].sort(), ['falling', 'known', 'unknown'])
+})
+
+test('a lexical mutator key proof follows a private conditional local into a forwarded formal', () => {
+  const keysFor = (extra: string) => {
+    const { checker, flow, file } = programOf(
+      resolve('test/fixtures/computed-key-set.ts'),
+      `export {};
+      declare const target: object;
+      declare const enabled: boolean;
+      declare function opaque(): string;
+      function install(node, key) { Object.defineProperty(node, key, { value: 1 }); }
+      function track(node, test) {
+        const field = test ? 'checked' : 'value';
+        install(node, field);
+      }
+      track(target, enabled);
+      ${extra}`,
+      false
+    )
+    const install = file.statements.find(
+      (statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === 'install'
+    )!
+    const body = install.body!.statements[0]!
+    assert.ok(ts.isExpressionStatement(body) && ts.isCallExpression(body.expression))
+    const key = body.expression.arguments[1]!
+    const ledger = createDeferredIntrinsicProtocolLedger()
+    attachDeferredIntrinsicProtocolLedger(flow, ledger)
+    const session = sourceValueSessionOf(checker, flow)
+    const authority: ComputedKeySetAuthority = {
+      ...originAuthorityOf(checker, flow),
+      directParameterSourcesAt: (parameter, use) => session.directParameterSourcesAt(parameter, use),
+      parameterValuesOf: () => assert.fail('the lexical key proof opened the full parameter graph')
+    }
+    const keys = ledger.capture(() => lexicalComputedKeySetOf(checker, flow, key, authority)).value
+    return keys && [...keys].sort()
+  }
+  assert.deepEqual(keysFor(''), ['checked', 'value'])
+  assert.deepEqual(keysFor("install(target, '__proto__')"), ['__proto__', 'checked', 'value'])
+  assert.equal(keysFor('install(target, opaque())'), null)
+})
+
+test('a raw direct key operand preserves the loop binding and falls back on a later write', () => {
+  const keyNames = (store: string) => {
+    const { checker, flow, file } = programOf(
+      resolve('test/fixtures/computed-key-set.ts'),
+      `export {};
+      declare const target: Record<string, number>;
+      function write(key) { target[key] = 1; }
+      function forward(style, branch) {
+        switch (branch) {
+          case 'enter': for (var key in style) { ${store} write(key); } break;
+        }
+      }
+      forward({ alpha: 0 }, 'enter'); forward({ beta: 0 }, 'enter'); forward('other', 'exit');`,
+      false
+    )
+    const ledger = createDeferredIntrinsicProtocolLedger()
+    attachDeferredIntrinsicProtocolLedger(flow, ledger)
+    const session = sourceValueSessionOf(checker, flow)
+    let fallbacks = 0
+    const exact = originAuthorityOf(checker, flow)
+    const authority: ComputedKeySetAuthority = {
+      ...exact,
+      directParameterSourcesAt: (parameter, use) => session.directParameterSourcesAt(parameter, use),
+      parameterValuesOf: (parameter, use, purpose) => {
+        fallbacks++
+        return exact.parameterValuesOf(parameter, use, purpose)
+      }
+    }
+    const proof = ledger.capture(() => computedKeySetOf(checker, flow, keyOf(file, 'target'), authority))
+    return { names: proof.value && [...proof.value].sort(), fallbacks, requirements: proof.requirements }
+  }
+  const projected = keyNames('')
+  assert.deepEqual(projected.names, ['alpha', 'beta'])
+  assert.equal(projected.fallbacks, 0)
+  assert.ok(projected.requirements.some(({ intrinsic }) => intrinsic === 'Object'))
+  const modified = keyNames("key = 'replacement';")
+  assert.ok(modified.fallbacks > 0)
+  assert.ok(modified.names === null || modified.names.includes('replacement'))
+})
+
+test('a forwarded nullish for-in source contributes no keys without an inherited lookup', () => {
+  const loop = 'function scan(source) { for (const key in source) target[key] = 1; }'
+  assert.deepEqual(keySet(`${loop} scan(null); scan(void 0);`, { intrinsics: () => false }), [])
+  assert.deepEqual(keySet(`${loop} scan(null); scan({ present: true });`), ['present'])
+  const opaque = keySet(`${loop} declare function open(): object; scan(null); scan(open());`)
+  assert.equal(typeof opaque, 'string')
+  assert.ok(String(opaque).startsWith('refused:'))
+})
+
+test('record descriptor inference keeps the payload paired with the selected sibling parameter', () => {
+  const { checker, flow, file } = programOf(
+    resolve('test/fixtures/computed-key-set.ts'),
+    `export {};
+    function install(payload, branch) {
+      switch (branch) {
+        case 'data': payload.updated = true; break;
+        case 'other': break;
+      }
+    }
+    install({ updated: false }, 'data'); install('not a record', 'other');`,
+    false
+  )
+  let receiver: ts.Expression | undefined
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'updated') receiver = node.expression
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  assert.ok(receiver)
+  const ledger = createDeferredIntrinsicProtocolLedger()
+  attachDeferredIntrinsicProtocolLedger(flow, ledger)
+  const previous = process.env.GEA_SOLVER_LEXICAL_KEY_SOURCES
+  process.env.GEA_SOLVER_LEXICAL_KEY_SOURCES = '1'
+  try {
+    const authority = originAuthorityOf(checker, flow)
+    const plan = ledger.capture(() => sourceRecordDataWritePlanOf(flow, receiver!, 'updated', authority)).value
+    assert.deepEqual(
+      plan?.roots.map((root) => root.getText()),
+      ['{ updated: false }']
+    )
+    assert.equal(plan?.needsDefaultPrototype, false)
+  } finally {
+    if (previous === undefined) delete process.env.GEA_SOLVER_LEXICAL_KEY_SOURCES
+    else process.env.GEA_SOLVER_LEXICAL_KEY_SOURCES = previous
+  }
+})
+
+test('record descriptor inference follows closed forwarding without a value solve', () => {
+  const origins = (extra: string) => {
+    const { checker, flow, file } = programOf(
+      resolve('test/fixtures/computed-key-set.ts'),
+      `export {};
+      function install(target) { target.updated = true; }
+      function relay(value) { install(value); }
+      function forward(value) { relay(value); }
+      forward({ updated: false }); ${extra}`,
+      false
+    )
+    const install = file.statements.find(ts.isFunctionDeclaration)!
+    const statement = install.body!.statements[0] as ts.ExpressionStatement
+    const access = (statement.expression as ts.BinaryExpression).left as ts.PropertyAccessExpression
+    const proof = privateDirectOrdinaryRecordOriginsOf(checker, flow, install.parameters[0]!, access.expression as ts.Identifier)
+    return proof?.map((record) => record.getText()) ?? null
+  }
+  assert.deepEqual(origins(''), ['{ updated: false }'])
+  assert.equal(origins("forward('external');"), null)
+  assert.equal(origins('export { forward };'), null)
+})
+
 test('a key the checker and the flow disagree on, or one the flow cannot bound, refuses', () => {
   assert.equal(keySet(`const key = 'a' as 'b'; target[key] = 1;`), 'refused:key-checker-flow-disagree')
   assert.equal(keySet(`let key: string; key = 'a'; target[key] = 1;`), 'refused:key-binding-uninitialized')
@@ -122,6 +309,28 @@ test('a key the checker and the flow disagree on, or one the flow cannot bound, 
   assert.equal(keySet(`export function put(key) { target[key] = 1 } put('x');`), 'refused:key-parameter-open')
   assert.equal(keySet(`let key = 'a'; key += 'b'; target[key] = 1;`), 'refused:key-write-compound-assignment')
   assert.equal(keySet(`target[String(1)] = 1;`), 'refused:key-origin-unsupported')
+})
+
+test('strict function-local var enumeration keys are written before their in-body use', () => {
+  assert.deepEqual(keySet(`function copy() { "use strict"; for (var key in { a: 1 }) target[key] = 1 } copy();`), ['a'])
+  assert.deepEqual(
+    keySet(
+      `function write(key) { target[key] = 1 } function copy() { "use strict"; var key = 'before'; for (key in { a: 1 }) write(key); key = 'after'; } copy();`
+    ),
+    ['a']
+  )
+  assert.equal(keySet(`function copy() { "use strict"; for (var key in { a: 1 }) {} target[key] = 1 } copy();`), 'refused:key-binding-var')
+  assert.equal(
+    keySet(`function copy() { "use strict"; for (var key in { a: 1 }) { key = 'b'; target[key] = 1 } } copy();`),
+    'refused:key-binding-var'
+  )
+  assert.deepEqual(
+    keySet(`function write(key) { target[key] = 1 } function copy() { "use strict"; var key;
+      for (key in { a: 1 }) write(key);
+      for (key in { b: 1 }) write(key);
+    } copy();`),
+    ['a', 'b']
+  )
 })
 
 test('a public symbol alternative retains the restrictions on complete actual string keys', () => {
@@ -242,14 +451,18 @@ test('without an intrinsic authority the Object.prototype obligation goes to the
   )
 })
 
+test('property deletions preserve the upper bound on enumerated keys', () => {
+  assert.deepEqual(keySet(`const values = { a: 1 }; delete values.a; ${FOR_IN}`), ['a'])
+  assert.deepEqual(keySet(`const values = { a: 1 }; const alias = values; delete alias[dynamicKey]; ${FOR_IN}`), ['a'])
+  assert.match(keySet(`const values = { a: 1 }; delete values[external(values)]; ${FOR_IN}`) as string, /^refused:/)
+})
+
 test('every way an origin can gain an unenumerated key refuses', () => {
   const cases: readonly (readonly [string, string])[] = [
     // mutation through the origin or an alias
     ['const values = { a: 1 }; values[dynamicKey] = 2;', 'origin-computed-write'],
     ['const values = { a: 1 }; const alias = values; alias[dynamicKey] = 2;', 'origin-computed-write'],
     ['const values = { a: 1 }; function mutate(v) { v[dynamicKey] = 1 } mutate(values);', 'origin-computed-write'],
-    ['const values = { a: 1 }; delete values.a;', 'origin-delete'],
-    ['const values: { a?: number } = { a: 1 }; delete values[dynamicKey];', 'origin-computed-write'],
     ['const values = { a: 1 }; Object.assign(values, globalThis);', 'origin-object-assign'],
     ['const values: any = { a: 1 }; values.__proto__ = globalThis;', 'origin-proto-write'],
     ['const values = { a: 1, m() {} }; values.m();', 'origin-method-call'],

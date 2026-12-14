@@ -103,11 +103,17 @@ const optionalCapabilities = new Set([
   'commonJsBuiltinModuleSources',
   'nativeTypesByDeclaration',
   'nativeReferenceIdentities',
+  'nativeNonNullableCarriers',
   'nativeIterableProviders',
   'hostSingletonDeclarations',
   'hostInvocations',
   'hostInstanceTests',
-  'hostNamespaceRootDeclarations'
+  'hostPropertyPresence',
+  'hostNamedPropertyPresence',
+  'hostStringPropertyPresence',
+  'hostStringIndexStores',
+  'hostNamespaceRootDeclarations',
+  'hostEffectDeclarations'
 ])
 
 /** Check the runtime contract before an invalid instance can enter certification. */
@@ -150,7 +156,8 @@ const validateInstance = (value: unknown): PluginInstance => {
     'hostArraySnapshotFunctions',
     'hostNativeArrayFunctions',
     'parallelRegionEntries',
-    'nativeReferenceIdentities'
+    'nativeReferenceIdentities',
+    'nativeNonNullableCarriers'
   ]) {
     if (capabilities[key] !== undefined) checkShape(capabilities[key], new Set(), `capabilities.${key}`)
   }
@@ -161,10 +168,10 @@ const validateInstance = (value: unknown): PluginInstance => {
     }
   }
   if (capabilities['nativeIterableProviders'] !== undefined) readNativeIterableProviders(capabilities['nativeIterableProviders'])
-  if (capabilities['nativeReferenceIdentities'] !== undefined) {
-    for (const native of capabilities['nativeReferenceIdentities'] as Set<unknown>) {
-      if (typeof native !== 'string' || native.length === 0)
-        throw new Error('invalid PluginInstance: nativeReferenceIdentities must contain nonempty strings')
+  for (const key of ['nativeReferenceIdentities', 'nativeNonNullableCarriers']) {
+    if (capabilities[key] === undefined) continue
+    for (const native of capabilities[key] as Set<unknown>) {
+      if (typeof native !== 'string' || native.length === 0) throw new Error(`invalid PluginInstance: ${key} must contain nonempty strings`)
     }
   }
   for (const [name, lines] of capabilities['hostPreambles'] as Map<unknown, unknown>) {

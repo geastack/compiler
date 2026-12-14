@@ -1,5 +1,6 @@
 import { abiOfCallee } from '../projection/callee.js'
 import { hasReferenceIdentity } from '../representation/collections.js'
+import { keyedCollectionForEachArguments } from '../representation/prototype-domains.js'
 import type { Representation } from '../representation/model.js'
 import type { CallOperation } from './model.js'
 import type { NativePrototypeCallClaim } from './native-prototype-calls.js'
@@ -18,12 +19,13 @@ export const nativePrototypeConversionInputsOf = (
     const carrier = claim.carrier
     if (claim.nativeReceiver) add('native-base-view', claim.nativeReceiver, carrier)
     if (carrier.kind !== 'keyed-collection') continue
-    if (carrier.family === 'set' && claim.member === 'forEach') {
+    if (claim.member === 'forEach') {
       const callback = operation.arguments[0]
       const abi = callback && abiOfCallee(callback.representation)
-      if (!abi || abi.restFrom !== null) continue
+      const argumentsFromCollection = keyedCollectionForEachArguments(carrier)
+      if (!abi || abi.restFrom !== null || !argumentsFromCollection || operation.arguments.length > 2) continue
       for (const [index, parameter] of abi.parameters.entries())
-        add('prototype-callback', index < 2 ? carrier.key : index === 2 ? carrier : { kind: 'undefined' }, parameter.value)
+        add('prototype-callback', argumentsFromCollection[index] ?? { kind: 'undefined' }, parameter.value)
       if (abi.receiver) add('prototype-callback', operation.arguments[1]?.representation ?? { kind: 'undefined' }, abi.receiver)
       continue
     }

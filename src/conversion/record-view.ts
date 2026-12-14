@@ -161,7 +161,12 @@ export type RecordFieldRead =
       readonly from?: 'index'
     }
   /** The source's own field, converted by the registry's pair answer. */
-  | { readonly kind: 'held'; readonly held: RecordField }
+  | {
+      readonly kind: 'held'
+      readonly held: RecordField
+      /** A recursive field is transported through an original-slot callback, never sampled at view creation. */
+      readonly nativeRecursive?: true
+    }
   /**
    * The source's own field, built as the target field's shape by a nested
    * view -- a field the registry has no pair answer for, but which is itself
@@ -418,6 +423,7 @@ const fieldReadIsDirect = (
   // Installing a descriptor forwarder performs no Get. Actual observations
   // need their own source/all-writer receipt and conversion citations.
   read.kind === 'native-descriptor' ||
+  (read.kind === 'held' && read.nativeRecursive === true) ||
   (read.kind === 'held' &&
     (representationKey(read.held.value) === representationKey(field.value) ||
       (heldPairUnused !== undefined && heldPairUnused(read.held.value, field.value)))) ||
@@ -1123,6 +1129,29 @@ export const structuralRecordViewPlan = (
     }
     if (convertible(held.value, field.value, 'field-read')) {
       fields.push({ field, read: { kind: 'held', held } })
+      continue
+    }
+    if (
+      (source.kind === 'record' || source.kind === 'native-record-ref') &&
+      source.ownership === 'shared-refcount' &&
+      target.ownership === 'shared-refcount' &&
+      held.required === field.required &&
+      held.value.kind === 'optional' &&
+      field.value.kind === 'optional' &&
+      held.value.absence === field.value.absence &&
+      held.value.payload.kind === 'native-record-ref' &&
+      field.value.payload.kind === 'native-record-ref' &&
+      held.value.payload.ownership === 'shared-refcount' &&
+      field.value.payload.ownership === 'shared-refcount' &&
+      held.value.payload.native === null &&
+      field.value.payload.native === null &&
+      held.value.payload.shapeId === source.shapeId &&
+      field.value.payload.shapeId === target.shapeId
+    ) {
+      // Following this slot while constructing the view revisits the very
+      // same adapter pair. A live adapter returns the original slot carrier;
+      // any later Get or Set must prove its conversion separately.
+      fields.push({ field, read: { kind: 'held', held, nativeRecursive: true } })
       continue
     }
     // A fresh literal's `null` placeholder asserted into a record-reference

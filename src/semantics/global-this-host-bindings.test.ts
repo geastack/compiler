@@ -13,6 +13,7 @@ import { wholeProgram } from './normalize/reachability.js'
 import { censusUnresolvableNames } from './normalize/unresolvable-names.js'
 import { createCensusComputedKeysOf } from './normalize/host-mutation-computed-keys.js'
 import { closedCallableAuthorityOf } from './normalize/flow/callable-reach.js'
+import { attachSourceNativeGlobals } from './host-declaration-provenance.js'
 import type { DeclarationId } from '../identity/ids.js'
 
 const hostDeclaration = resolve('test/fixtures/global-this-host-bindings.d.ts')
@@ -20,6 +21,108 @@ const entry = resolve('test/fixtures/global-this-host-bindings.ts')
 const builtinSource = resolve('test/fixtures/global-this-host-builtin.ts')
 const processCarrier = 'test::Process'
 const isolatedProject = resolve('test/runtime/inferred-array-index-absence.tsconfig.json')
+
+test('a JavaScript DOM extension write emits native descriptor storage', () => {
+  const file = resolve('test/fixtures/native-dom-extension.js')
+  const host: CompilerPlugin = {
+    name: 'native-dom-extension-test',
+    instantiate: () => ({
+      producers: () => [],
+      lower: () => false,
+      capabilities: {
+        ...noPluginCapabilities,
+        nativeTypesByDeclaration: new Map([
+          ['NativeNode', { declarationName: 'NativeNode', declarationFileName: hostDeclaration, native: 'gea::embedded::ui::NodeHandle' }],
+          [
+            'NativeDocument',
+            { declarationName: 'NativeDocument', declarationFileName: hostDeclaration, native: 'gea::host::DocumentFacade' }
+          ]
+        ]),
+        hostNamespaceRootDeclarations: [{ declarationName: 'HostDOM', declarationFileName: hostDeclaration }],
+        hostNamedPropertyPresence: new Map([
+          [
+            'gea::embedded::ui::NodeHandle',
+            new Map([
+              ['nodeType', 'gea::host::element::hasKnownNativeProperty({receiver})'],
+              ['selectionStart', 'gea::host::element::hasOwnNativeProperty({receiver}, {arg0})']
+            ])
+          ]
+        ]),
+        hostNamespaces: {
+          roots: new Set(['HostDOM']),
+          typeofs: new Map(),
+          methods: new Map(),
+          properties: new Map([
+            ['HostDOM.node', 'test::hostNode'],
+            ['HostDOM.document', 'test::hostDocument']
+          ]),
+          propertySetters: new Map()
+        }
+      }
+    })
+  }
+  const compileStore = (prefix = '', computedReceiver?: 'document' | 'node', source?: string) =>
+    compile({
+      rootFileNames: [file, hostDeclaration],
+      projectFileName: null,
+      sourceOverlay: new Map([
+        [
+          hostDeclaration,
+          `interface NativeNode { readonly nodeType: number }
+          interface NativeDocument { readonly nodeType: 9 }
+          declare namespace HostDOM { const node: NativeNode; const document: NativeDocument; }`
+        ],
+        [
+          file,
+          source ??
+            (computedReceiver
+              ? `export {};\n${prefix}\n/** @param {${computedReceiver === 'document' ? 'NativeDocument' : 'NativeNode'}} root @param {string} suffix */
+             function write(root, suffix) { const key = '__cache$' + suffix; root[key] = 42; }
+             write(HostDOM.${computedReceiver}, 'styles');`
+              : `export {};\n${prefix}\n/** @param {NativeNode} node */\nfunction write(node) { node.extra = 42; }\nwrite(HostDOM.node);`)
+        ]
+      ]),
+      plugins: [host]
+    })
+  const result = compileStore()
+  assert.ok(
+    result.source,
+    JSON.stringify([result.diagnostics.diagnostics, result.refusals, result.emissionRefusals, result.loweringBlockers])
+  )
+  assert.match(result.source, /gea::host::element::setOwnNativeProperty<gea::NativeFieldLeafPolicy>/)
+  const membership = `export {};
+    const node = HostDOM.node;
+    const alias = node;
+    console.log('nodeType' in node, 'selectionStart' in alias);
+    node.selectionStart = void 0;
+    console.log('selectionStart' in node);`
+  const has = compileStore('', undefined, membership)
+  assert.ok(has.source, JSON.stringify([has.diagnostics.diagnostics, has.refusals, has.emissionRefusals]))
+  assert.match(has.source, /gea::host::element::hasKnownNativeProperty\(/)
+  assert.match(has.source, /gea::host::element::hasOwnNativeProperty\(/)
+  const inherited = compileStore(
+    '',
+    undefined,
+    `export {};
+     Object.defineProperty(Object.prototype, 'selectionStart', { value: 4 });
+     console.log('selectionStart' in HostDOM.node);`
+  )
+  assert.equal(inherited.source, null)
+  assert.ok(inherited.refusals.some((refusal) => refusal.key.startsWith('runtime-helper:computation:in:static-string:')))
+  const intercepted = compileStore('Object.defineProperty(Object.prototype, "extra", { set(value) {} });')
+  assert.equal(intercepted.source, null)
+  assert.ok(intercepted.diagnostics.diagnostics.some((diagnostic) => /Property 'extra' does not exist/.test(diagnostic.message)))
+  for (const receiver of ['document', 'node'] as const) {
+    const computed = compileStore('', receiver)
+    assert.ok(
+      computed.source,
+      JSON.stringify([computed.diagnostics.diagnostics, computed.refusals, computed.emissionRefusals, computed.loweringBlockers])
+    )
+    assert.match(computed.source, /gea::host::element::setOwnNativeProperty<gea::NativeFieldLeafPolicy>/)
+    const computedIntercepted = compileStore('Object.defineProperty(Object.prototype, "__cache$styles", { set(value) {} });', receiver)
+    assert.equal(computedIntercepted.source, null)
+  }
+})
 const scaleFileName = resolve('test/fixtures/global-host-mutation-scale.ts')
 
 type GlobalHostMutationAudit = {
@@ -35,7 +138,8 @@ const globalHostMutationAuditOf = (
   useSettledCalls = false,
   modules: ReadonlyMap<string, string> = new Map(),
   computedKeys = false,
-  statedModules = false
+  statedModules = false,
+  nativeGlobals: Parameters<typeof attachSourceNativeGlobals>[1] = new Map()
 ): GlobalHostMutationAudit => {
   const options: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2022,
@@ -98,6 +202,7 @@ const globalHostMutationAuditOf = (
   }
   const parameters = useSettledCalls ? censusParameterBindings(checker, files, wholeProgram) : null
   const flow = indexValueFlow(checker, files, wholeProgram, undefined, parameters?.callDeclarationAt, parameters?.callTargetsAt)
+  if (nativeGlobals.size > 0) attachSourceNativeGlobals(flow, nativeGlobals)
   // These programs are complete: the helper builds the whole program from
   // exactly these sources. Without that fact every top-level `const`/`class`
   // is a global lexical binding an unseen classic script could reach, so an
@@ -139,6 +244,42 @@ const globalHostMutationAuditOf = (
 }
 
 const globalHostMutationTaintOf = (source: string): GlobalHostMutationTaint => globalHostMutationAuditOf(source).taint
+
+test('intrinsic replacement does not turn an unchanged lexical function into an external callee', () => {
+  const source = `
+    export {};
+    declare var hostProcess: object;
+    declare function external(value: unknown): void;
+    function consume(value: unknown) { void value; }
+    Object.keys = () => [];
+    REBIND
+    consume(globalThis);
+  `
+  assert.equal(globalHostMutationTaintOf(source.replace('REBIND', '')).has('*'), false)
+  assert.equal(globalHostMutationTaintOf(source.replace('REBIND', 'consume = external;')).has('*'), true)
+})
+
+test('reflective host writes retain finite keys from a closed direct caller before inference', () => {
+  const writer = `function write(target, key) { Object.defineProperty(target, key, { value: 1 }); }`
+  const caller = `const key = Math.random() > 0.5 ? 'firstSlot' : 'secondSlot'; write(globalThis, key);`
+  const closed = globalHostMutationAuditOf(`export {}; ${writer} ${caller}`, []).taint
+  assert.equal(closed.hasEntry('*'), false)
+  assert.deepEqual([...closed.writtenGlobalNames].sort(), ['firstSlot', 'secondSlot'])
+  const open = globalHostMutationAuditOf(`export ${writer} ${caller}`, []).taint
+  assert.equal(open.hasEntry('*'), true)
+  const withTrap = globalHostMutationAuditOf(
+    `
+    export {};
+    ${writer}
+    const target = new Proxy({}, {
+      defineProperty() { globalThis.outsideTheWrittenKey = true; return true; }
+    });
+    write(target, Math.random() > 0.5 ? 'firstSlot' : 'secondSlot');
+  `,
+    []
+  ).taint
+  assert.ok(withTrap.hasEntry('*') || withTrap.writtenGlobalNames.has('outsideTheWrittenKey'))
+})
 
 test('deferred source completions retain observable global values for opaque consumers', () => {
   for (const declaration of [
@@ -244,6 +385,38 @@ test('stored intrinsic singleton identities survive structural local aliases', (
   const replaced = `${source.replace('selected.max', 'declare const replacement: any; selected = replacement; selected.max')}
 ${globalReachesData}`
   assert.ok(globalHostMutationAuditOf(replaced).taint.has('*'))
+})
+
+test('opaque descriptor effects in the Reflect.construct fallback require a reachable branch', () => {
+  const audit = (setup: string, branch = 'else', effect = "Object.getOwnPropertyDescriptor(target.prototype, 'props')") =>
+    globalHostMutationAuditOf(
+      `
+      export {}
+      declare var hostProcess: object
+      declare function getTarget(): any
+      const target = getTarget()
+      ${setup}
+      if (typeof Reflect === 'object' && Reflect.construct) ${branch ? '{} else' : ''}
+        ${effect}
+    `,
+      ['hostProcess'],
+      [],
+      undefined,
+      true
+    ).taint
+  assert.deepEqual([...audit('')], [])
+  assert.ok([...audit('', '')].length > 0)
+  for (const replacement of ['delete (Reflect as any).construct', 'const Reflect = { construct: undefined }']) {
+    const reachable = [...audit(replacement, '')].sort()
+    assert.ok(reachable.length > 0, replacement)
+    assert.deepEqual([...audit(replacement)].sort(), reachable, replacement)
+  }
+  const definition = "Object.defineProperty(target.prototype, 'selected', { value: 1 })"
+  assert.equal(audit('', 'else', definition).surfaceKeys.names.has('selected'), false)
+  assert.equal(audit('', '', definition).surfaceKeys.names.has('selected'), true)
+  assert.equal(audit('delete (Reflect as any).construct', 'else', definition).surfaceKeys.names.has('selected'), true)
+  assert.ok(audit('', '', definition).unresolvedMemberWrites?.has('selected'))
+  assert.equal(audit('', '', definition.replace('target.prototype', '{}')).unresolvedMemberWrites?.has('selected'), false)
 })
 
 test('record holder provenance refuses opaque, replaced and accessor backed objects', () => {
@@ -1463,6 +1636,489 @@ test('own-key reflection dependencies revoke source slot closure after method re
     `)
     assert.equal(audit.taint.has('*'), replaced)
   }
+})
+
+const reportsMutation = (pattern: string, run: () => void): boolean => {
+  const previous = process.env.GEA_DEBUG_GLOBAL_MUTATION
+  const write = process.stderr.write
+  let reported = false
+  process.env.GEA_DEBUG_GLOBAL_MUTATION = '1'
+  process.stderr.write = ((message: string) => {
+    if (message.includes(pattern)) reported = true
+    return true
+  }) as typeof write
+  try {
+    run()
+    return reported
+  } finally {
+    process.stderr.write = write
+    if (previous === undefined) delete process.env.GEA_DEBUG_GLOBAL_MUTATION
+    else process.env.GEA_DEBUG_GLOBAL_MUTATION = previous
+  }
+}
+
+test('a nullish intrinsic extension cannot install a replacement callable', () => {
+  const breaksReflection = (statement: string, modules?: ReadonlyMap<string, string>) =>
+    reportsMutation('first intrinsic surface replacement invalidates reflection trust', () =>
+      globalHostMutationAuditOf(
+        `${modules ? '/// <reference path="./ambient-error-extension.d.ts" />\n' : ''}export {}; declare var hostProcess: object; ${statement}`,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        modules
+      )
+    )
+  assert.equal(breaksReflection('Error.extension = void 0'), false)
+  assert.equal(breaksReflection('Error.extension = () => 1'), true)
+  assert.equal(breaksReflection('Error.__proto__ = null'), true)
+  assert.equal(breaksReflection('Object.keys = undefined'), true)
+  const restore = `function run() {
+    let previous = Error.extension;
+    Error.extension = void 0;
+    try { return 1 } finally { Error.extension = previous }
+  } run()`
+  assert.equal(breaksReflection(restore), false)
+  assert.equal(breaksReflection(restore.replace('return 1', 'previous = () => 1; return 1')), true)
+  assert.equal(breaksReflection(restore.replace('previous = Error.extension', 'previous = Math.extension')), true)
+  const ambient = new Map([[resolve('test/fixtures/ambient-error-extension.d.ts'), 'interface ErrorConstructor { extension?: unknown }']])
+  assert.equal(breaksReflection(restore, ambient), false)
+  assert.equal(breaksReflection('Error.extension = () => 1', ambient), true)
+})
+
+test('a fresh native host allocation can receive a computed write', () => {
+  const source = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const key: string
+    /** @gea-host-fresh-ordinary-result */
+    declare function create(): HostResult
+    const value = create()
+    value[key] = 1
+  `
+  const refusesOrigin = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => globalHostMutationAuditOf(text, [], ['HostResult']))
+  assert.equal(refusesOrigin(source), false)
+  assert.equal(refusesOrigin(source.replace('/** @gea-host-fresh-ordinary-result */', '')), true)
+  const conditional = source.replace(
+    'const value = create()',
+    'declare const choose: boolean; declare const input: HostResult; const value = (choose ? create() : ((input as any) | 0)) as HostResult'
+  )
+  assert.equal(refusesOrigin(conditional), false)
+  assert.equal(refusesOrigin(conditional.replace('(input as any) | 0', 'input || 0')), true)
+})
+
+test('an authenticated native lookup gives a computed write an ordinary receiver', () => {
+  const declaration = resolve('test/fixtures/native-lookup-origin.d.ts')
+  const source = `
+    /// <reference path="${declaration}" />
+    export {}
+    declare const key: string
+    const result = hostDOM.find()
+    if (result !== null) result[key] = 1
+  `
+  const host = `
+    interface HostResult { [key: string]: unknown }
+    interface HostDOM {
+      /** @gea-host-call-ordinary-or-null */
+      find(): HostResult | null
+    }
+    declare const hostDOM: HostDOM
+  `
+  const refusesOrigin = (ambient: string, authenticate: boolean) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () =>
+      globalHostMutationAuditOf(
+        source,
+        [],
+        ['HostResult'],
+        undefined,
+        false,
+        new Map([[declaration, ambient]]),
+        false,
+        false,
+        authenticate ? new Map([['hostDOM', { declarationName: 'hostDOM', declarationFileName: declaration }]]) : new Map()
+      )
+    )
+  assert.equal(refusesOrigin(host, true), false)
+  assert.equal(refusesOrigin(host, false), true)
+  assert.equal(refusesOrigin(host.replace('/** @gea-host-call-ordinary-or-null */', ''), true), true)
+})
+
+test('computed write receivers exclude later local stores after conditional initialization', () => {
+  const refusesOrigin = (before: string, after: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () =>
+      globalHostMutationAuditOf(
+        `
+        export {}
+        declare const flag: boolean
+        declare const key: string
+        interface HostResult { [key: string]: unknown }
+        declare const opaque: HostResult
+        function run() {
+          let receiver: HostResult = {}
+          if (flag) receiver = { alternate: true }
+          ${before}
+          receiver[key] = 1
+          ${after}
+        }
+        run()
+      `,
+        [],
+        ['HostResult']
+      )
+    )
+  assert.equal(refusesOrigin('', 'receiver = opaque'), false)
+  assert.equal(refusesOrigin('if (flag) receiver = opaque', ''), true)
+})
+
+test('computed writes distinguish preserved constructor receivers from opaque replacements', () => {
+  const source = `
+    export {}
+    declare const key: string
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    class Receiver {
+      [key: string]: unknown
+      constructor() { return this }
+    }
+    const value: HostResult = new Receiver()
+    value[key] = 1
+  `
+  const refusesOrigin = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => globalHostMutationAuditOf(text, [], ['HostResult']))
+  assert.equal(refusesOrigin(source), false)
+  assert.equal(refusesOrigin(source.replace('return this', 'return {} as Receiver')), false)
+  assert.equal(refusesOrigin(source.replace('return this', 'return opaque')), true)
+  const derived = source
+    .replace('class Receiver {', 'class Base { constructor() { return opaque } } class Receiver extends Base {')
+    .replace('return this', 'super(); return this')
+  assert.equal(refusesOrigin(derived), true)
+})
+
+test('a fresh host member result can use an inferred native receiver', () => {
+  const source = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare interface HostFactory {
+      /** @gea-host-fresh-ordinary-result */
+      make(): HostResult
+    }
+    declare function hostFactory(): HostFactory
+    declare const opaque: any
+    declare const key: string
+    const factory: any = hostFactory()
+    const result: HostResult = factory.make()
+    result[key] = 1
+  `
+  const refuses = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => {
+      globalHostMutationAuditOf(text, [], ['HostFactory', 'HostResult'], (checker, file) => {
+        const owner = file.statements.find((node) => ts.isInterfaceDeclaration(node) && node.name.text === 'HostFactory')!
+        const native = checker.getTypeAtLocation(owner)
+        return (expression) =>
+          ts.isIdentifier(expression) && expression.text === 'factory' ? native : checker.getTypeAtLocation(expression)
+      })
+    })
+  assert.equal(refuses(source), false)
+  assert.equal(refuses(source.replace('= hostFactory()', '= opaque')), true)
+  assert.equal(refuses(source.replace('const result:', 'factory.make = () => opaque; const result:')), true)
+  assert.equal(refuses(source.replace('const result:', 'const alias = factory; alias.make = () => opaque; const result:')), true)
+  assert.equal(
+    refuses(source.replace('const result:', "const alias = factory; const member = 'make'; alias[member] = () => opaque; const result:")),
+    true
+  )
+})
+
+test('an unentered predicate-guarded helper does not invalidate intrinsic trust', () => {
+  const source = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    declare const key: string
+    function isSpecial(tag: string) {
+      if (-1 === tag.indexOf('-')) return false
+      return true
+    }
+    function store(tag: string) {
+      const receiver = opaque
+      receiver[key] = tag
+    }
+    function dispatch(tag: string) {
+      if (isSpecial(tag)) store(tag)
+    }
+    dispatch('button')
+  `
+  const refuses = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => globalHostMutationAuditOf(text, [], ['HostResult']))
+  assert.equal(refuses(source), false)
+  assert.equal(refuses(source.replace("'button'", "'custom-button'")), true)
+  assert.equal(refuses(source + "\nstore('outside')"), true)
+  assert.equal(
+    refuses(
+      source.replace('dispatch(tag: string)', "dispatch(tag = 'custom-button')").replace("dispatch('button')", 'dispatch(undefined)')
+    ),
+    true
+  )
+  assert.equal(refuses(source.replace("dispatch('button')", "String.prototype.indexOf = () => 0; dispatch('button')")), true)
+  const selfMutating = source.replace('const receiver = opaque', 'String.prototype.indexOf = () => 0; const receiver = opaque')
+  assert.equal(refuses(selfMutating), false)
+  assert.equal(refuses(selfMutating.replace("'button'", "'custom-button'")), true)
+  assert.equal(refuses(selfMutating.replace("dispatch('button')", "String.prototype.indexOf = () => 0; dispatch('button')")), true)
+  assert.equal(refuses(selfMutating + "\nstore('outside')"), true)
+  assert.equal(refuses(source + '\nfunction Component() {} dispatch(Component as any)'), false)
+  assert.equal(refuses(source + '\nfunction Component() {} (Component as any).indexOf = () => 0; dispatch(Component as any)'), true)
+})
+
+test('a deferred computed store retains a sealed property key for an open receiver', () => {
+  const audit = (key: string) =>
+    globalHostMutationAuditOf(
+      `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    declare const unknownKey: string
+    function choose(): string { return ${key} }
+    function write() {
+      const receiver = opaque
+      receiver[choose()] = 1
+    }
+    write()
+  `,
+      [],
+      ['HostResult']
+    )
+  assert.equal(audit("'ordinary'").taint.has('*'), false)
+  assert.ok(audit("'ordinary'").taint.surfaceKeys.names.has('ordinary'))
+  const invalidates = (key: string) => reportsMutation('invalidates all intrinsic trust', () => audit(key))
+  assert.equal(invalidates("'ordinary'"), false)
+  assert.equal(invalidates('unknownKey'), true)
+  assert.equal(invalidates("'__proto__'"), true)
+})
+
+test('a deferred computed store retains the own-key domain of guarded enumeration', () => {
+  const audit = (use: string, setup = '', record = '{ ordinary: 1 }') =>
+    globalHostMutationAuditOf(
+      `
+      export {}
+      interface HostResult { [key: string]: unknown }
+      declare const opaque: HostResult
+      declare const choice: boolean
+      declare const suffix: string
+      function write(key: string) {
+        const receiver = opaque
+        receiver[key] = 1
+      }
+      ${setup}
+      const props = choice ? ${record} : 'text:' + suffix
+      for (const key in props) ${use}
+    `,
+      [],
+      ['HostResult']
+    ).taint
+  for (const use of ['props.hasOwnProperty(key) && write(key)', '!props.hasOwnProperty(key) || write(key)']) {
+    const taint = audit(use)
+    assert.equal(taint.has('*'), false)
+    assert.ok(taint.surfaceKeys.names.has('ordinary'))
+    assert.ok(taint.surfaceKeys.numeric)
+  }
+  const invalidates = (use: string, setup?: string, record?: string) =>
+    reportsMutation('invalidates all intrinsic trust', () => audit(use, setup, record))
+  assert.equal(invalidates('write(key)'), true)
+  assert.equal(invalidates('props.hasOwnProperty(key) || write(key)'), true)
+  const guarded = 'props.hasOwnProperty(key) && write(key)'
+  assert.equal(invalidates(guarded, 'Object.prototype.hasOwnProperty = () => true;'), true)
+  assert.equal(invalidates(guarded, '', '{ ordinary: 1, ["__proto__"]: 2 }'), true)
+  assert.equal(invalidates(guarded, 'const trap = { set 0(value: unknown) {} };'), true)
+})
+
+test('a dormant switch arm does not invalidate intrinsic trust through a computed store', () => {
+  const source = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    declare const key: string
+    function write(mode: string) {
+      switch (mode) {
+        case 'safe': break
+        case 'unsafe': {
+          const receiver = opaque
+          receiver[key] = 1
+        }
+      }
+    }
+    write('safe')
+  `
+  const refusesOrigin = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => globalHostMutationAuditOf(text, [], ['HostResult']))
+  assert.equal(refusesOrigin(source), false)
+  assert.equal(refusesOrigin(source.replace("write('safe')", "write('unsafe')")), true)
+  assert.equal(refusesOrigin(source.replace("case 'safe': break", "case 'safe':")), true)
+
+  const stored = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    declare const key: string
+    /** @gea-host-fresh-ordinary-result */
+    declare function create(): HostResult
+    function write(mode: string) {
+      let receiver = create()
+      switch (mode) {
+        case 'safe': break
+        case 'unsafe': receiver = opaque
+      }
+      receiver[key] = 1
+    }
+    write('safe')
+  `
+  assert.equal(refusesOrigin(stored), false)
+  assert.equal(refusesOrigin(stored.replace("write('safe')", "write('unsafe')")), true)
+})
+
+test('a complete nested switch replaces earlier receiver values before a computed write', () => {
+  const source = `
+    export {}
+    interface HostResult { [key: string]: unknown }
+    declare const opaque: HostResult
+    declare const mode: number
+    declare const key: string
+    /** @gea-host-fresh-ordinary-result */
+    declare function create(): HostResult
+    function write() {
+      var receiver = opaque
+      switch (mode) {
+        case 1: receiver = create(); break
+        default:
+          switch (key) {
+            case 'node': receiver = create(); break
+            default: receiver = {};
+          }
+      }
+      receiver[key] = 1
+    }
+    write()
+  `
+  const refusesOrigin = (text: string) =>
+    reportsMutation('intrinsic effect receiver has no complete ordinary origin', () => globalHostMutationAuditOf(text, [], ['HostResult']))
+  assert.equal(refusesOrigin(source), false)
+  assert.equal(refusesOrigin(source.replace('default: receiver = {};', "case 'other': receiver = {};")), true)
+  assert.equal(refusesOrigin(source.replace('receiver[key] = 1', 'if (mode > 2) receiver = opaque; receiver[key] = 1')), true)
+  assert.equal(
+    refusesOrigin(
+      source
+        .replace('switch (mode)', 'outer: switch (mode)')
+        .replace("case 'node': receiver = create(); break", "case 'node': break outer")
+        .replace('default: receiver = {};\n          }', 'default: receiver = {};\n          }\n          receiver = create()')
+    ),
+    true
+  )
+})
+
+test('a character guard narrows keys passed exclusively from for-in bindings', () => {
+  const source = `
+    export {}
+    declare var hostProcess: object
+    declare const properties: Record<string, unknown>
+    function write(key: any) {
+      if ('o' === key[0]) String[key] = 0
+    }
+    function iterate() {
+      for (const key in properties) write(key)
+    }
+    iterate()
+    ;(String.fromCharCode(65) as any).hostProcess = undefined
+  `
+  const invalidatesIntrinsics = (text: string) =>
+    reportsMutation('invalidates all intrinsic trust: String[key]', () => globalHostMutationAuditOf(text))
+  assert.equal(invalidatesIntrinsics(source), false)
+  const reused = source.replace('for (const key in properties) write(key)', 'let key: any = 0; for (key in properties) write(key)')
+  assert.equal(invalidatesIntrinsics(reused), false)
+  const overwritten = reused.replace('write(key)\n', '{ key = { 0: "o", toString: () => "fromCharCode" }; write(key); }\n')
+  assert.equal(invalidatesIntrinsics(overwritten), true)
+  assert.equal(
+    invalidatesIntrinsics(source.replace('iterate()\n    ;', 'iterate(); write({ 0: "o", toString: () => "fromCharCode" });\n    ;')),
+    true
+  )
+})
+
+test('a finite computed descriptor key preserves unrelated intrinsic statics', () => {
+  const audit = (alternative: string) =>
+    globalHostMutationAuditOf(
+      `
+      export {}
+      declare var hostProcess: object
+      declare const useFirst: boolean
+      const key = useFirst ? 'value' : '${alternative}'
+      Object.defineProperty(String, key, { value: () => globalThis })
+      ;(String.fromCharCode(65) as any).hostProcess = undefined
+      `,
+      ['hostProcess'],
+      [],
+      undefined,
+      false,
+      new Map(),
+      true
+    )
+  const distinct = audit('checked')
+  assert.equal(distinct.taint.has('*'), false)
+  assert.equal(distinct.taint.has(distinct.bindings.get('hostProcess')!), false)
+  const replaced = audit('fromCharCode')
+  assert.ok(replaced.taint.has('*') || replaced.taint.has(replaced.bindings.get('hostProcess')!))
+})
+
+test('a dominating local allocation isolates a computed write from the incoming object', () => {
+  const source = `
+    export {}
+    declare var hostProcess: object
+    declare const key: string
+    declare const copy: boolean
+    function update(original: any) {
+      let props = original
+      if (copy) {
+        props = {}
+        props[key] = () => globalThis
+      }
+    }
+    update(String)
+    ;(String.fromCharCode(65) as any).hostProcess = undefined
+  `
+  const owned = globalHostMutationAuditOf(source)
+  assert.equal(owned.taint.has('*'), false)
+  assert.equal(owned.taint.has(owned.bindings.get('hostProcess')!), false)
+  const incoming = globalHostMutationAuditOf(source.replace('props = {}', 'props = original'))
+  assert.ok(incoming.taint.has('*') || incoming.taint.has(incoming.bindings.get('hostProcess')!))
+  const declared = globalHostMutationAuditOf(
+    source
+      .replace('let props = original', '')
+      .replace('props = {}', 'var props = {}')
+      .replace('props[key] = () => globalThis\n      }', 'props[key] = () => globalThis\n      } else props = original')
+  )
+  assert.equal(declared.taint.has('*'), false)
+  assert.equal(declared.taint.has(declared.bindings.get('hostProcess')!), false)
+})
+
+test('an equality-guarded copy excludes the original alias from later writes', () => {
+  const source = `
+    export {}
+    declare var hostProcess: object
+    declare const input: any
+    declare const key: string
+    declare const alreadyCopied: boolean
+    const assign = Object.assign
+    function update(original: any) {
+      let props = original
+      if (alreadyCopied) props = {}
+      props === original && (props = assign({}, props))
+      props[key] = () => globalThis
+    }
+    update(input)
+    ;(String.fromCharCode(65) as any).hostProcess = undefined
+  `
+  const copied = globalHostMutationAuditOf(source)
+  assert.equal(copied.taint.has('*'), false)
+  assert.equal(copied.taint.has(copied.bindings.get('hostProcess')!), false)
+  const inverted = globalHostMutationAuditOf(source.replace('props === original', 'props !== original'))
+  assert.ok(inverted.taint.has('*') || inverted.taint.has(inverted.bindings.get('hostProcess')!))
 })
 
 test('a patched native host method invalidates its result provenance', () => {
@@ -2737,6 +3393,27 @@ test('fresh literal identity prevents structural native-interface matches from p
     ['Uint8Array']
   )
   assert.ok(unknown.taint.has('*'), 'an actual native allocation must retain mutation taint despite its empty structural annotation')
+})
+
+test('finite prototype argument effects retain the calls that can expose them', () => {
+  const { taint } = globalHostMutationAuditOf(
+    `
+      delete Array.prototype.started;
+      const readKeys = Math.random() ? Object.keys : Object.values;
+      readKeys(Object.prototype);
+      const prototype = Object.prototype;
+      readKeys(prototype);
+    `,
+    []
+  )
+  const effects = taint
+    .taintedObjects()
+    .map((owner) => taint.objectNamedSitesOf?.(owner, 'started'))
+    .filter((sites) => sites && [...sites].some(ts.isCallExpression))
+  assert.ok(effects.length > 0)
+  for (const sites of effects) {
+    assert.deepEqual([...sites!].map((site) => site.getText()).sort(), ['readKeys(Object.prototype)', 'readKeys(prototype)'])
+  }
 })
 
 test('computed intrinsic writes taint only method names admitted by the key domain', () => {

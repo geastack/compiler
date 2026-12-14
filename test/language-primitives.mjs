@@ -30,6 +30,7 @@ for (const [name, expected] of [
   ['explicit-void-this', '5 7 0.6931471805599453'],
   ['iterable-return-carrier', '7'],
   ['switch-completion', '10 20 21 30\n1 2 3 4'],
+  ['labeled-break-finally', '3 7 9'],
   ['computed-literal-union-keys', '3 3 2\n7 7'],
   ['switch-lazy-labels', '10 1\n10 12\n10 123\n20 1234\n20 12345\n30 12345\n40 \n40 getter'],
   ['optional-chain-tails', '-1\n-1\n-1\n-1\n0\n7\n9\n9\n11\n3\n-1 7']

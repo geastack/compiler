@@ -54,3 +54,42 @@ test('nonliteral and unavailable host builtin lookups retain no guessed source',
   const program = compile(`const name = 'demo'; host.getBuiltinModule(name); host.getBuiltinModule('v8')`)
   assert.deepEqual(program.commonJsSourceFiles, [])
 })
+
+test('stated runtime roots exclude CommonJS targets that only the checker reaches', () => {
+  const wrapper = resolve('test/fixtures/runtime-roots-wrapper.d.ts')
+  const start = resolve('test/fixtures/runtime-roots-entry.ts')
+  const metadata = resolve('test/fixtures/runtime-roots-metadata.ts')
+  const runtime = resolve('test/fixtures/runtime-roots-live.ts')
+  const observer = resolve('test/fixtures/runtime-roots-observer.cjs')
+  const required = resolve('test/fixtures/runtime-roots-required.cjs')
+  const transitivelyRequired = resolve('test/fixtures/runtime-roots-transitive.cjs')
+  const collect = (statedModuleSet: boolean, activateMetadata = false) => {
+    const compiled = createProgram({
+      rootFileNames: [start],
+      options: { ...defaultCompilerOptions, allowJs: true, types: [] },
+      statedModuleSet,
+      sourceOverlay: new Map([
+        [
+          start,
+          `import type { Metadata } from "./runtime-roots-metadata.js";
+                 import "./runtime-roots-live.js";
+                 ${activateMetadata ? 'import "./runtime-roots-metadata.js";' : ''}
+                 export type Test = Metadata;`
+        ],
+        [wrapper, 'export {}; declare global { var require: (specifier: string) => any; }'],
+        [metadata, 'require("./runtime-roots-observer.cjs"); export interface Metadata {}'],
+        [runtime, 'require("./runtime-roots-required.cjs"); export {};'],
+        [observer, 'module.exports = 1;'],
+        [required, 'module.exports = require("./runtime-roots-transitive.cjs");'],
+        [transitivelyRequired, 'module.exports = 2;']
+      ]),
+      commonJsGlobals: new Map([['require', { global: 'require', declarationName: 'require', declarationFileName: wrapper }]])
+    })
+    assert.ok(compiled.program.getSourceFile(metadata))
+    assert.ok(compiled.program.getSourceFile(observer))
+    return new Set(compiled.commonJsSourceFiles.map((file) => resolve(file.fileName)))
+  }
+  assert.deepEqual(collect(true), new Set([required, transitivelyRequired]))
+  assert.deepEqual(collect(true, true), new Set([observer, required, transitivelyRequired]))
+  assert.deepEqual(collect(false), new Set([observer, required, transitivelyRequired]))
+})

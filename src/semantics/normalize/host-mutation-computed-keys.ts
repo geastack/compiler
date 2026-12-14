@@ -1,8 +1,10 @@
-import type ts from '#typescript'
+import ts from '#typescript'
 import type { ValueFlowIndex } from './flow/model.js'
 import { arrayIterationKeys, computedKeySetOf, type ComputedKeySetAuthority } from './flow/computed-key-set.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from './deferred-intrinsic-protocols.js'
-import { sourceExecutingParameterValuesOf } from './flow/source-executing-parameter-values.js'
+import { directParameterArgumentUpperBoundOf, sourceExecutingParameterValuesOf } from './flow/source-executing-parameter-values.js'
+import { sourceValueSessionOf } from './flow/source-value-session.js'
+import { unwrapErasedExpression } from './producers/erasure.js'
 
 /**
  * A computed write key the host-mutation census may narrow from `every` to a
@@ -23,7 +25,7 @@ import { sourceExecutingParameterValuesOf } from './flow/source-executing-parame
  *   anything in particular: the census proves that side independently.
  * - `Object.keys` and the Array iteration protocol are per-key requirements
  *   the census discharges against its own taint; a failed one re-runs the
- *   census with every computed key unknown.
+ *   census with that key unknown.
  * - Anything the key-set proof registers on the flow's ledger by itself is
  *   captured here, never published, and checked the same way.
  * @semanticCategory generic-primitive
@@ -37,29 +39,57 @@ export interface CensusComputedKeys {
   readonly requirements: readonly IntrinsicProtocolRequirement[]
 }
 
-export type CensusComputedKeysOf = (key: ts.Expression) => CensusComputedKeys | null
+export type CensusComputedKeysOf = (key: ts.Expression, mode?: 'lexical-upper-bound') => CensusComputedKeys | null
 
 export const createCensusComputedKeysOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   authority: Omit<ComputedKeySetAuthority, 'intrinsicIntact'>
 ): CensusComputedKeysOf => {
-  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
-  return (key) => {
+  return (key, mode) => {
+    const upperBound = mode === 'lexical-upper-bound'
+    const ledger = deferredIntrinsicProtocolLedgerOf(flow)
     let inherits = false
     const assumed: IntrinsicProtocolRequirement[] = []
     const work = (): ReadonlySet<string> | null =>
       computedKeySetOf(checker, flow, key, {
         ...authority,
         checker,
+        forInKeysOf: (source) => {
+          if (!ledger) return null
+          const session = sourceValueSessionOf(checker, flow)
+          const value = unwrapErasedExpression(source)
+          const declaration = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : undefined
+          if (upperBound) {
+            const inputs =
+              declaration && ts.isParameter(declaration) ? directParameterArgumentUpperBoundOf(checker, flow, declaration) : null
+            return inputs === null ? null : session.forInKeysOf(source, inputs)
+          }
+          if (declaration && ts.isParameter(declaration)) {
+            // Use the same guarded executing frames as the record walk.
+            // The whole parameter family can include arguments from calls
+            // whose selector prevents them from entering this loop.
+            const projected = ledger.guard(
+              () => {
+                const inputs = sourceExecutingParameterValuesOf(checker, flow, declaration, source)
+                return inputs === null ? null : session.forInKeysOf(source, inputs)
+              },
+              (keys) => keys !== null
+            )
+            if (projected !== null) return projected
+          }
+          return session.forInKeysOf(source)
+        },
         // A stated public key annotation need not nominate inferred storage.
         // It still has exact actual inputs when the shared caller/consumer
         // graph and every executing frame close. That complete execution
         // receipt takes precedence over a nominal inventory which includes
         // callers inside proven unentered wrappers. An incomplete execution
         // proof leaves the existing conservative family query responsible.
-        parameterValuesOf: (parameter) =>
-          sourceExecutingParameterValuesOf(checker, flow, parameter) ?? authority.parameterValuesOf(parameter),
+        parameterValuesOf: (parameter, use) =>
+          upperBound
+            ? directParameterArgumentUpperBoundOf(checker, flow, parameter)
+            : (sourceExecutingParameterValuesOf(checker, flow, parameter, use) ?? authority.parameterValuesOf(parameter, use)),
         intrinsicIntact: (intrinsic, member, location) => {
           if (intrinsic === 'Object' && member === undefined) inherits = true
           else if (intrinsic === 'Object') assumed.push({ intrinsic, member: member!, location })

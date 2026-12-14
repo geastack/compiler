@@ -5,6 +5,7 @@ import { indexCallableReach, type CallableReachIndex } from './callable-reach.js
 import { ownedClassReceiverInventoryOf } from './owned-class-receivers.js'
 import { isModuleExportedDeclaration, isTypePositionReference, runtimeParametersOf } from './targets.js'
 import { enterHypothesisGuard, exitHypothesisGuard, hypothesisGuardIsOpen, noteHypothesis } from './proof-hypotheses.js'
+import { noteFlowCallDeclarationLookup, traceFlowCensus } from './flow-census-diagnostics.js'
 
 /**
  * # Parameter values over closed callers
@@ -191,6 +192,7 @@ const callableCallsOf = (checker: ts.TypeChecker, flow: ValueFlowIndex, callable
     const enumerated = reach.enumeratedCallSitesOf(callable)
     if (!enumerated) return null
     for (const call of enumerated) calls.add(call)
+    if (traceFlowCensus) noteFlowCallDeclarationLookup(callable)
     for (const site of flow.calls) {
       if (site.checkerDeclaration !== callable && site.inferredDeclaration !== callable && !site.targets.includes(callable)) continue
       if (site.explicitThis) return null

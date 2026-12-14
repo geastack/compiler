@@ -5,6 +5,10 @@ import { dirname, relative, resolve } from 'node:path'
 export interface HostMethodBinding {
   readonly protocol: string
   readonly member: string
+  /** One source-authenticated method on a sum of handles with the same provider carrier. */
+  readonly sharedNativeReceiver?: true
+  readonly perNativeReceiver?: true
+  readonly receiverPresence?: true
   /**
    * This method returns a module selected at runtime from the native
    * CommonJS-builtin registry.  The compiler retains records only for its

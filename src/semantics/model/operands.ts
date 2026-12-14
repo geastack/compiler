@@ -110,6 +110,10 @@ export interface SemanticOperand {
    * wrote. An assertion to `any`/`unknown` states no arm and is not marked.
    */
   readonly asserted?: true
+  /** This actual passed the sealed Array.isArray guard for the same binding revision. */
+  readonly guardedArrayArgument?: true
+  /** Closed source proof selects existing native leaves before text conversion. */
+  readonly guardedTextOperand?: { readonly kind: 'typeof'; readonly types: readonly string[] } | { readonly kind: 'non-array' }
   /**
    * A JSDoc type assertion (`/** @type {T} *\/ (x)`) wraps the expression this
    * operand cites -- the JavaScript spelling of `asserted`'s promise. It is a
@@ -275,12 +279,13 @@ export const identityOperandOf = (operation: SemanticOperation): SemanticOperand
 
 const immutableInitializers = new WeakMap<ReadonlyMap<OperationId, SemanticOperation>, ReadonlyMap<DeclarationId, SemanticOperand | null>>()
 
-/** A const read aliases its one actual initializer, never a same-typed mutable or external cell. */
+/** A const read or a read with proven initialization aliases its one actual initializer. */
 export const immutableBindingInitializerOf = (
   graph: Pick<SemanticGraph, 'operations'>,
-  operation: SemanticOperation
+  operation: SemanticOperation,
+  provenInitialization = false
 ): SemanticOperand | undefined => {
-  if (operation.family !== 'binding' || operation.action !== 'read' || operation.mutable) return undefined
+  if (operation.family !== 'binding' || operation.action !== 'read' || (operation.mutable && !provenInitialization)) return undefined
   let initializers = immutableInitializers.get(graph.operations)
   if (initializers === undefined) {
     const collected = new Map<DeclarationId, SemanticOperand | null>()

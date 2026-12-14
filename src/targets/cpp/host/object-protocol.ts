@@ -1,6 +1,7 @@
 import { nativePrototypeMethodOf, nativePrototypeShapeMethodOf } from '../../../ir/native-prototype-calls.js'
 import { isNativeCallableCarrier, ownershipOfGeneratedCarrier, propertyKeyText } from '../emit-dynamic-properties.js'
 import { intrinsicMemberValueOf } from './emit-host-object.js'
+import { hasIntrinsicSidecarAccess } from './host-members.js'
 import type { RecordField, Representation } from '../../../representation/model.js'
 import { representationKey } from '../../../representation/model.js'
 import type { GetOperation, IrOperand } from '../../../ir/model.js'
@@ -629,6 +630,15 @@ export const setOwnText = (
 export const deferredObjectShapeMethodClaim = (ctx: EmitContext, operation: GetOperation): PrototypeMethodRead | null => {
   const staticKey = ctx.staticKeyTexts.get(operation.key.value)
   const representation = operation.receiver.representation
+  if (staticKey === 'hasOwnProperty' && operation.nativeInheritedOwnMembership === true) {
+    return {
+      receiverKind: 'object-shape',
+      member: staticKey,
+      receiver: { kind: 'operand', operand: operation.receiver },
+      receiverElement: null,
+      nativeOwnMembership: true
+    }
+  }
   if (staticKey === undefined || !nativePrototypeShapeMethodOf(representation, staticKey, ctx.classes, ctx.deriver)) return null
   const view = objectViewFrom(ctx, staticKey, representation, '', 'receiver')
   if (view.kind !== 'known') return null
@@ -638,12 +648,24 @@ export const deferredObjectShapeMethodClaim = (ctx: EmitContext, operation: GetO
     receiver: { kind: 'operand', operand: operation.receiver },
     receiverElement: null,
     objectShapeFields: view.fields,
-    objectShapeAccessor: view.accessor
+    objectShapeAccessor: view.accessor,
+    ...(staticKey === 'hasOwnProperty' &&
+    (representation.kind === 'record' || (representation.kind === 'native-record-ref' && representation.native === null)) &&
+    representation.ownership === 'shared-refcount'
+      ? { objectShapeOwnExtension: true }
+      : {})
   }
 }
 
 export const objectShapePrototypeMemberRead = (ctx: EmitContext, operation: GetOperation): boolean => {
   return deferredObjectShapeMethodClaim(ctx, operation) !== null
+}
+
+export const nativeOwnMembershipCallText = (ctx: EmitContext, receiver: string, key: IrOperand | undefined): string => {
+  if (key === undefined) {
+    throw createCppEmitBlockedError('host-member-call:Object.prototype.hasOwnProperty', 'the native own-membership call has no key')
+  }
+  return `gea::nativeDynamicHas(${receiver}, ${propertyKeyText(ctx, key, 'Object.prototype.hasOwnProperty')})`
 }
 
 /**
@@ -681,7 +703,8 @@ export const objectShapeCallText = (
   receiver: string,
   accessor: string,
   fields: readonly RecordField[],
-  args: readonly IrOperand[]
+  args: readonly IrOperand[],
+  ownExtension = false
 ): string => {
   const key = args[0]
   if (key === undefined) {
@@ -694,10 +717,18 @@ export const objectShapeCallText = (
   const spelled = ctx.staticKeyTexts.get(key.value)
   if (spelled !== undefined) {
     const field = fields.find((candidate) => candidate.key === spelled)
-    return field === undefined ? 'false' : shapeKeyPresenceText(receiver, accessor, field, member)
+    if (field !== undefined) return shapeKeyPresenceText(receiver, accessor, field, member)
+    // Object.assign and ordinary extensions own descriptors on the same
+    // native identity even when the generated layout has no field for the key.
+    return ownExtension ? nativeOwnMembershipCallText(ctx, receiver, key) : 'false'
   }
-  return runtimeOwnKeyText(ctx, `Object.prototype.${member}`, key, fields, (field) =>
-    shapeKeyPresenceText(receiver, accessor, field, member)
+  return runtimeOwnKeyText(
+    ctx,
+    `Object.prototype.${member}`,
+    key,
+    fields,
+    (field) => shapeKeyPresenceText(receiver, accessor, field, member),
+    ownExtension ? (property) => `gea::nativeDynamicHas(${receiver}, ${property})` : undefined
   )
 }
 
@@ -713,7 +744,8 @@ export const runtimeOwnKeyText = (
   operationName: string,
   key: IrOperand,
   fields: readonly RecordField[],
-  presence: (field: RecordField) => string
+  presence: (field: RecordField) => string,
+  extension?: (property: string) => string
 ): string => {
   if (key.representation.kind === 'symbol') {
     // The identical declared-field dispatch `records.ts`'s field dispatcher
@@ -725,7 +757,7 @@ export const runtimeOwnKeyText = (
     // symbol-keyed field is matched by the id its cell registered
     // (`gea::detail::registerDeclaredSymbol`) rather than by name.
     const symbolFields = fields.filter((field) => cppRecordFieldKeyIsSymbol(field.key))
-    if (symbolFields.length > 0) {
+    if (symbolFields.length > 0 || extension) {
       const keyText = propertyKeyText(ctx, key, `an "${operationName}" call`)
       const arms = symbolFields
         .map(
@@ -733,7 +765,7 @@ export const runtimeOwnKeyText = (
             `if (__gea_key.symbolId() == gea::detail::declaredSymbolId<${cppStringLiteral(field.key)}>()) return ` + `${presence(field)};`
         )
         .join(' ')
-      return `([&]() -> bool { const gea::PropertyKey __gea_key = ${keyText}; ${arms} return false; })()`
+      return `([&]() -> bool { const gea::PropertyKey __gea_key = ${keyText}; ${arms} return ${extension?.('__gea_key') ?? 'false'}; })()`
     }
   }
   if (key.representation.kind !== 'string') {
@@ -743,10 +775,10 @@ export const runtimeOwnKeyText = (
         'string, and ToPropertyKey of anything else runs ToPrimitive, which this backend does not perform'
     )
   }
-  if (fields.length === 0) return 'false'
+  if (fields.length === 0 && !extension) return 'false'
   const runtimeKey = operandText(ctx, key)
   const arms = fields.map((field) => `if (__gea_key == ${cppStringLiteral(field.key)}) return ${presence(field)};`).join(' ')
-  return `([&]() -> bool { const std::string& __gea_key = ${runtimeKey}; ${arms} return false; })()`
+  return `([&]() -> bool { const std::string& __gea_key = ${runtimeKey}; ${arms} return ${extension?.('gea::PropertyKey::string(__gea_key)') ?? 'false'}; })()`
 }
 
 /**
@@ -792,7 +824,9 @@ export const callableShapeCallText = (ctx: EmitContext, member: string, receiver
 }
 
 export const nativeHandleShapeCallText = (ctx: EmitContext, member: string, protocol: string, args: readonly IrOperand[]): string => {
-  if (member === 'propertyIsEnumerable') return 'false'
+  const sidecar = hasIntrinsicSidecarAccess(ctx.hosts.members, protocol)
+  const enumerable = member === 'propertyIsEnumerable'
+  if (enumerable && !sidecar) return 'false'
   const members = ctx.hosts.intrinsicMembers.get(protocol) ?? []
   const key = args[0]
   if (key === undefined) {
@@ -812,14 +846,22 @@ export const nativeHandleShapeCallText = (ctx: EmitContext, member: string, prot
   // a configurability check deletes the member and then asks exactly this
   // question, and an answer read off the static table alone would say the
   // deleted member is still there.
-  if (named !== undefined && !intrinsicMemberValueOf(ctx, protocol, named, site).configurable) return 'true'
-  if (members.length === 0) return 'false'
+  if (!enumerable && named !== undefined && !intrinsicMemberValueOf(ctx, protocol, named, site).configurable) return 'true'
+  if (!sidecar && members.length === 0) return 'false'
   const arms = members.map((candidate) => `__gea_name == ${cppStringLiteral(candidate.name)}`).join(' || ')
+  const fallback =
+    enumerable || !arms
+      ? 'return false;'
+      : `if (__gea_key.isSymbol()) return false; const std::string& __gea_name = __gea_key.text(); return ${arms};`
+  const own = sidecar
+    ? `gea::PropertyDescriptor __gea_own; if (__gea_side.ownDescriptor(__gea_key, __gea_own)) return ${enumerable ? '__gea_own.enumerable' : 'true'}; `
+    : 'if (__gea_side.hasOverride(__gea_key)) return true; '
+
   return (
     `([&]() -> bool { const gea::PropertyKey __gea_key = ${propertyKeyText(ctx, key, site)}; ` +
     `auto& __gea_side = gea::detail::hostIntrinsicSidecar(${cppStringLiteral(protocol)}); ` +
-    `if (__gea_side.hasOverride(__gea_key)) return true; if (__gea_side.isRemoved(__gea_key)) return false; ` +
-    `if (__gea_key.isSymbol()) return false; const std::string& __gea_name = __gea_key.text(); return ${arms}; })()`
+    own +
+    `if (__gea_side.isRemoved(__gea_key)) return false; ${fallback} })()`
   )
 }
 

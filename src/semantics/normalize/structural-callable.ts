@@ -15,6 +15,9 @@ export interface StructuralOwnCallableInvocation {
   readonly observedResult: StructuralTypeId
 }
 
+export const isStructuralOwnCallableInvocationCandidate = (node: ts.Node): node is ts.CallExpression =>
+  ts.isCallExpression(node) && !node.questionDotToken && !node.typeArguments?.length
+
 /** The installed source, rather than an inherited library member or an
  * asserted alias, owns every slot of this executable frame.
  */
@@ -27,7 +30,7 @@ export const createStructuralOwnCallableInvocationResolver = (
 ): ((node: ts.Node) => StructuralOwnCallableInvocation | null) => {
   const pending = new Set<ts.Node>()
   return (node) => {
-    if (!flow || !ts.isCallExpression(node) || node.questionDotToken || node.typeArguments?.length || pending.has(node)) return null
+    if (!flow || !isStructuralOwnCallableInvocationCandidate(node) || pending.has(node)) return null
     pending.add(node)
     try {
       const body = admittedSourceOf ? admittedSourceOf(node) : sourceValueSessionOf(checker, flow).ordinaryOwnCallableSourceOf(node)
@@ -59,7 +62,8 @@ export const structuralCallSignatures = (
   id: StructuralTypeId,
   seen: ReadonlySet<StructuralTypeId> = new Set<StructuralTypeId>()
 ): readonly SignatureShape[] | null => {
-  if (seen.has(id)) return null
+  // During recursive translation the enclosing walk still owns open anchors.
+  if (seen.has(id) || table.isOpen(id) || !table.reusable(id)) return null
   const next = new Set(seen).add(id)
   const shape = table.get(id).shape
   if (shape.kind === 'declared') return shape.body ? structuralCallSignatures(table, shape.body, next) : null
@@ -67,6 +71,30 @@ export const structuralCallSignatures = (
   if (shape.kind !== 'union') return null
   const arms = shape.members.map((member) => structuralCallSignatures(table, member, next))
   return arms.length && arms.every((arm) => arm !== null) ? arms.flatMap((arm) => arm ?? []) : null
+}
+
+/** A selected callable retains its result; a callable sum retains each
+ * arm's complete result, including undefined for a completed void call. */
+export const structuralCallCompletionResult = (
+  table: StructuralTypeTable,
+  signatures: readonly SignatureShape[]
+): StructuralTypeId | null => {
+  const first = signatures[0]
+  if (!first) return null
+  if (signatures.length === 1) return first.result
+  const members = new Set<StructuralTypeId>()
+  for (const signature of signatures) {
+    if (table.isOpen(signature.result)) return null
+    const result = table.get(signature.result).shape
+    // Both Void and Never currently use a void physical ABI. Keep an
+    // undefined-capable result until an abrupt arm has its own IR receipt.
+    members.add(
+      result.kind === 'primitive' && (result.primitive === 'void' || result.primitive === 'never')
+        ? table.intern({ kind: 'primitive', primitive: 'undefined' })
+        : signature.result
+    )
+  }
+  return members.size === 1 ? ([...members][0] ?? null) : table.intern({ kind: 'union', members: [...members] })
 }
 
 /** A native constructor choice returns every arm's instance, even when the checker merges their identical shapes. */
@@ -101,7 +129,7 @@ export const createStructuralConstructResultResolver = (
 
 /** An unchecked call through known native alternatives returns their results. */
 export const createStructuralCallResultResolver = (
-  _checker: ts.TypeChecker,
+  checker: ts.TypeChecker,
   table: StructuralTypeTable,
   read: (node: ts.Node) => StructuralTypeId,
   ownInvocationAt?: (node: ts.Node) => StructuralOwnCallableInvocation | null
@@ -116,12 +144,28 @@ export const createStructuralCallResultResolver = (
     // authenticated callable receiver directly. Asking the checker to resolve
     // every arbitrary call here recursively instantiated a library's conditional
     // types until the host stack overflowed.
+    if (ts.isIdentifier(node.expression)) {
+      const resultType = checker.getTypeAtLocation(node)
+      const symbolName = resultType.getSymbol()?.getName()
+      if (symbolName === 'Map' || symbolName === 'Set' || symbolName === 'WeakMap' || symbolName === 'WeakSet') {
+        pending.add(node)
+        const calls = structuralCallSignatures(table, read(node.expression))
+        pending.delete(node)
+        if (calls?.length === 1) {
+          const shape = table.get(calls[0]!.result).shape
+          if (shape.kind === 'declared') return calls[0]!.result
+        }
+      }
+      return null
+    }
     if (!ts.isPropertyAccessExpression(node.expression)) return null
-    if (node.expression.name.text !== 'call' && node.expression.name.text !== 'apply') return null
+    const explicitThis = node.expression.name.text === 'call' || node.expression.name.text === 'apply'
+    if (!explicitThis && (checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
     pending.add(node)
-    const calls = structuralCallSignatures(table, read(node.expression.expression))
+    const calls = structuralCallSignatures(table, read(explicitThis ? node.expression.expression : node.expression))
     pending.delete(node)
     if (!calls) return null
+    if (!explicitThis) return calls.length > 1 ? structuralCallCompletionResult(table, calls) : null
     const members = calls.map((call) => {
       const result = table.get(call.result).shape
       return result.kind === 'primitive' && result.primitive === 'void'

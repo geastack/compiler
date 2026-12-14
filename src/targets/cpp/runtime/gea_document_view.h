@@ -1336,7 +1336,8 @@ struct NativeRecordDocumentBridge {
 }
 
 /** `nativeDynamicHas` of a shared-record type. */
-[[gnu::noinline]] inline bool recordDynamicHas(const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key) {
+[[gnu::noinline]] inline bool recordDynamicHas(
+    const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key, bool includeExpandoPrototype) {
   if (!source) return false;
   if (record::hasLiveFieldView(source)) return record::hasOwnFieldView(source, key);
   if (bridge.ownFieldPresent) {
@@ -1357,7 +1358,7 @@ struct NativeRecordDocumentBridge {
     }
   }
   const Ref<DynamicObject> expando = expandoFor(source, false);
-  return expando ? expando->hasProperty(key) : false;
+  return expando && (includeExpandoPrototype ? expando->hasProperty(key) : expando->ownProperty(key) != nullptr);
 }
 
 /** `nativeEnumerableStringKeys` of a shared-record type. */
@@ -1795,8 +1796,15 @@ inline bool defineDocumentField(const Ref<Dictionary<Value>>& table, const Prope
   requireDocument(table);
   return detail::nativeDocumentDefine(table, key, descriptor);
 }
-inline bool hasOwnDocumentField(const Ref<Dictionary<Value>>& table, const PropertyKey& key) {
-  requireDocument(table);
+template <typename V>
+bool hasOwnDocumentField(const Ref<Dictionary<V>>& table, const PropertyKey& key) {
+  if (!table) host::throwRuntimeError("TypeError", "Cannot access a property of a nullish dictionary");
+  if constexpr (!std::is_same_v<V, Value>) {
+    if (const auto* owner = table->nativeOwner()) return owner->operations->has(owner->held, key, true);
+    if constexpr (!detail::TypedStringDictionaryTable<Dictionary<V>>) {
+      if (!key.isSymbol() && table->hasOwn(key.text())) return true;
+    }
+  }
   return detail::nativeDocumentHas(table, key, true);
 }
 inline bool hasDocumentField(const Ref<Dictionary<Value>>& table, const PropertyKey& key) {

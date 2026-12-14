@@ -78,6 +78,7 @@ inline void gea_profile_print_backtrace(void* const* frames, int count) { ::back
 #include <iterator>
 #include <cstring>
 #include <tuple>
+#include <utility>
 #include "gea_pcm.h"
 #if defined(_WIN32)
 #include <fcntl.h> // _O_BINARY
@@ -230,7 +231,7 @@ inline void collectReferenceCycles(bool full);
  */
 class RuntimeRealm {
  public:
-  RuntimeRealm() : identity_(nextIdentity().fetch_add(1, std::memory_order_relaxed)) {}
+  RuntimeRealm() = default;
   RuntimeRealm(const RuntimeRealm&) = delete;
   RuntimeRealm& operator=(const RuntimeRealm&) = delete;
   ~RuntimeRealm() { clear(); }
@@ -1396,7 +1397,6 @@ public:
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 /**
@@ -3753,6 +3753,9 @@ struct DipCache {
 struct CycleState {
   std::vector<CycleReference> candidates;
   bool collecting = false;
+  // Set for the collection that retires an unloading program: it traces far
+  // more than the next program will, so its graph storage is freed after.
+  bool releaseGraphStorage = false;
   std::size_t deferDepth = 0;
   std::chrono::milliseconds minimumInterval{0};
   std::chrono::milliseconds maximumInterval{0};
@@ -4251,6 +4254,11 @@ class CycleGraphStorage {
   }
   // Keeps the chunks: the next collection traces about as many nodes again.
   void clear() { size_ = 0; }
+  void release() {
+    for (T* chunk : chunks_) ::operator delete(chunk);
+    std::vector<T*>().swap(chunks_);
+    size_ = 0;
+  }
 
   template <typename Owner, typename Value>
   class Iterator {
@@ -4603,7 +4611,7 @@ GEA_EH_NOINLINE inline void collectReferenceCycles(bool full = false) {
   if (!full && (state.collections == 0 || state.candidatesSinceFullCollection >= fullCollectionBudget(state))) full = true;
   // A full collection also owes the deferred survivors an answer (see
   // `CycleState::deferred`), so it runs for them even with no fresh candidate.
-  if (state.candidates.empty() && !(full && !state.deferred.empty())) return;
+  if (state.candidates.empty() && !(full && !state.deferred.empty()) && !state.releaseGraphStorage) return;
   struct Node {
     CycleReference reference;
     std::size_t incoming = 0;
@@ -4631,6 +4639,17 @@ GEA_EH_NOINLINE inline void collectReferenceCycles(bool full = false) {
     // Index of the node whose `trace()` is currently running, so `edge` can
     // blame a skipped edge on its source.
     std::size_t tracingIndex = 0;
+    void release() {
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+      nodes.release();
+      edges.release();
+      live.release();
+#else
+      decltype(nodes)().swap(nodes);
+      decltype(edges)().swap(edges);
+      decltype(live)().swap(live);
+#endif
+    }
     void clear() {
       nodes.clear();
       edges.clear();
@@ -4721,6 +4740,26 @@ GEA_EH_NOINLINE inline void collectReferenceCycles(bool full = false) {
   // collector runs; the loops over them were 8% of client CPU.
   try {
     filterCycleCandidates(roots, filtered, /* pin = */ false, /* prefix = */ true);
+    // A self-loop the filter reclaims runs a destructor, and its releases can
+    // buffer objects afresh -- into the dip cache, `state.candidates`, or
+    // `state.deferred` for a permanent one -- with `cycleBuffered` set.
+    // `Graph::add` reads that bit as "already indexed here", so such an
+    // object reached by an edge was taken for a node with its flag word as
+    // the index. Fold them into the roots (a young graph skips a mature
+    // target before `add`, so only a full one owes the deferred list this)
+    // until filtering adds none.
+    flushDipCache(state);
+    while (!state.candidates.empty() || (full && !state.deferred.empty())) {
+      const std::size_t probed = roots.size();
+      roots.insert(roots.end(), state.candidates.begin(), state.candidates.end());
+      state.candidates.clear();
+      if (full) {
+        roots.insert(roots.end(), state.deferred.begin(), state.deferred.end());
+        state.deferred.clear();
+      }
+      filterCycleCandidates(roots, probed, /* pin = */ false, /* prefix = */ true);
+      flushDipCache(state);
+    }
   } catch (...) {
     for (const auto& root : roots) root.counts->weak |= cycleBuffered;
     state.candidates.insert(state.candidates.end(), roots.begin(), roots.end());
@@ -5003,7 +5042,9 @@ GEA_EH_NOINLINE inline void collectReferenceCycles(bool full = false) {
   }
 #endif
   if (full) state.survivorsOfLastFullCollection = graph.live.size();
-  graph.clear();
+  if (state.releaseGraphStorage) graph.release();
+  else graph.clear();
+  state.releaseGraphStorage = false;
   state.collecting = false;
   state.allocationPressure = 0;
   ++state.collections;
@@ -9488,7 +9529,7 @@ struct CallableConstructorObject<Result(Arguments...), Constructed(ConstructArgu
 
   using PhysicalArguments = std::tuple<Arguments...>;
   using Invoke = Result (*)(void*, Arguments...);
-  using Construct = Constructed (*)(void*, ConstructArguments...);
+  using Construct = Constructed (*)(void*, const Ref<DynamicObject>&, ConstructArguments...);
 
   using CallableView = CallableObject<Result(Arguments...)>;
   using RecordedEntry = typename CallableView::RecordedEntry;
@@ -9658,10 +9699,9 @@ struct CallableConstructorObject<Result(Arguments...), Constructed(ConstructArgu
     }
     return invoke(environment, std::forward<Actual>(arguments)...);
   }
-  Constructed construct(ConstructArguments... arguments) const {
-    const auto keepAlive = environmentOwner;
-    return construct_(environment, std::forward<ConstructArguments>(arguments)...);
-  }
+  Constructed construct(ConstructArguments... arguments) const;
+  template <typename NewTarget>
+  Constructed constructWithNewTarget(const NewTarget& newTarget, ConstructArguments... arguments) const;
 };
 
 namespace detail {
@@ -10855,7 +10895,7 @@ struct ArrayObject {
     return readElementAtChecked(key);
   }
   [[gnu::noinline]] Element readElementAtChecked(double key) const {
-    if constexpr (IsOptional<Element>::value || IsRefElement<Element>::value) {
+    if constexpr (IsOptional<Element>::value || IsRefElement<Element>::value || std::is_same_v<Element, Undefined>) {
       const bool canonical = key >= 0 && key < 4294967295.0 && static_cast<double>(static_cast<std::size_t>(key)) == key;
       if (!canonical || static_cast<std::size_t>(key) >= size() || !present(static_cast<std::size_t>(key)) ||
           elementIsUndefined(static_cast<std::size_t>(key))) {
@@ -10914,7 +10954,7 @@ struct ArrayObject {
     // An element carrier that holds absence answers a missing index, a hole or
     // an `undefined` element with that absence, as the language reads `xs[0]`
     // of an empty `(string | undefined)[]`; only a carrier without one aborts.
-    if constexpr (IsOptional<Element>::value || IsRefElement<Element>::value) {
+    if constexpr (IsOptional<Element>::value || IsRefElement<Element>::value || std::is_same_v<Element, Undefined>) {
       if (index < 0 || static_cast<unsigned long long>(index) >= size() || !present(static_cast<std::size_t>(index)) ||
           elementIsUndefined(static_cast<std::size_t>(index))) {
         if constexpr (IsRefElement<Element>::value) return Element::undefined();
@@ -21213,10 +21253,11 @@ struct ValueMetadata {
   bool nativeError;
   NativeConstructThunk construct;
   Ref<void> (*nativeAnchor)(const void*);
+  const void* (*hostOwnerIdentity)(const void*);
   bool (*nativeViewValue)(const void*, Value&);
   const NativeDocumentOps* document;
 };
-inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nullptr, nullptr, -1, false, false, false, false, false, nullptr, nullptr, nullptr, nullptr};
+inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nullptr, nullptr, -1, false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 /**
  * Whether a boxed `Ref<T>` carries no dynamic protocol: no document table and
@@ -21239,6 +21280,7 @@ const ValueMetadata* valueMetadataFor() {
     if constexpr (RestFrom < 0) calls = nativeCallOpsFor<T>();
     else calls = nativeRestCallOpsFor<T, static_cast<std::size_t>(RestFrom), ActualArguments>();
     Ref<void> (*anchor)(const void*) = nullptr;
+    const void* (*hostOwnerIdentity)(const void*) = nullptr;
     bool (*viewValue)(const void*, Value&) = nullptr;
     const NativeDocumentOps* document = nullptr;
     const NativeArrayOps* elements = nullptr;
@@ -21249,6 +21291,14 @@ const ValueMetadata* valueMetadataFor() {
       }
     } else {
       elements = nativeArrayOpsFor<T>();
+      if constexpr (requires(const T& value) {
+        { value.identity() } -> std::convertible_to<const void*>;
+        value.weakIdentityOwner();
+      }) {
+        hostOwnerIdentity = +[](const void* payload) -> const void* {
+          return weakCollectionIdentity(*static_cast<const T*>(payload));
+        };
+      }
     }
     if constexpr (IsRefPayload<T>::value && requires(const T& value) { value->viewAnchor(); }) {
       anchor = +[](const void* payload) -> Ref<void> {
@@ -21264,7 +21314,7 @@ const ValueMetadata* valueMetadataFor() {
     return ValueMetadata{nativeFieldOpsFor<T>(), nativePrototypeOpsFor<T>(), calls,
                          elements, payloadTypeTagFor<T>(), RestFrom, ActualArguments,
                          IsArrayPayload<T>::value, IsMapPayload<T>::value, IsSetPayload<T>::value, IsNativeErrorRefPayload<T>::value,
-                         nativeConstructFor<T>(), anchor, viewValue, document};
+                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document};
   }();
   return &metadata;
 }
@@ -21751,7 +21801,31 @@ class Value {
    * The identity protocol stays private; callers obtain only the equality.
    */
   static bool strictEqualsNativeObjectIdentity(const Value& box, const Ref<void>& identity) {
-    return box.tag_ == Tag::Object && identity && identity == box.expandoAnchor();
+    return box.tag_ == Tag::Object && identity && identity.get() == box.strictObjectIdentity();
+  }
+
+  template <typename T>
+  static bool strictEqualsNativeOwner(const Value& box, const T& native) {
+    const void* identity = weakCollectionIdentity(native);
+    if (identity == nullptr) return box.tag_ == Tag::Null;
+    return box.tag_ == Tag::Object && identity == box.strictObjectIdentity();
+  }
+
+  template <typename T>
+  static bool strictEqualsNativeReference(const Value& box, const Ref<T>& native) {
+    if (native.isUndefined()) return box.tag_ == Tag::Undefined;
+    if (!native) return box.tag_ == Tag::Null;
+    if (box.tag_ != Tag::Object) return false;
+    const Ref<void> erased(native);
+    const auto origin = record::nativeViewOrigin(erased);
+    return strictEqualsNativeObjectIdentity(box, origin ? origin : erased);
+  }
+
+  const void* strictObjectIdentity() const {
+    if (metadata_->hostOwnerIdentity != nullptr) {
+      if (const void* identity = metadata_->hostOwnerIdentity(payload())) return identity;
+    }
+    return expandoAnchor().get();
   }
 
 
@@ -22193,6 +22267,9 @@ struct NativeDescriptorHolder {
 struct NativeFieldRead;
 struct NativeFieldWrite;
 struct NativeFieldLeafPolicy;
+struct NativePrototypeDataPolicy {};
+template <typename T>
+Ref<DynamicObject> ordinaryNativePrototypeView(const Ref<T>& object);
 template <typename T, typename Policy>
 bool assignNativeDescriptorRead(const T& value, const NativeFieldRead& answer);
 template <typename T, typename Policy>
@@ -22220,6 +22297,9 @@ class NativeDescriptorData {
   const void* identity() const { return operations_ == nullptr ? nullptr : operations_->identity(held_); }
   bool read(const NativeFieldRead& answer) const { return operations_ != nullptr && operations_->read(held_, answer); }
   NativeFieldWrite nativeWrite() const;
+  Ref<DynamicObject> prototypeTable() const {
+    return operations_ != nullptr && operations_->prototype != nullptr ? operations_->prototype(held_) : Ref<DynamicObject>{};
+  }
 
   template <typename T>
   const T* get() const {
@@ -22231,11 +22311,11 @@ class NativeDescriptorData {
   // attributes. An earlier freeze may therefore precede the first dynamic
   // read without forcing eager Function/prototype materialization.
   template <typename T>
-  bool publishMaterializer(Materializer<T> materializer) const {
+  bool publishMaterializer(Materializer<T> materializer, Materializer<T> fallback = nullptr) const {
     if (materializer == nullptr) return true;
     if (type() != detail::payloadTypeTagFor<T>()) return false;
     const auto holder = held_.template staticCast<detail::NativeDescriptorHolder<T>>();
-    if (holder->materializer == nullptr) holder->materializer = materializer;
+    if (holder->materializer == nullptr || holder->materializer == fallback) holder->materializer = materializer;
     return true;
   }
 
@@ -22274,6 +22354,7 @@ class NativeDescriptorData {
     const void* (*identity)(const Ref<void>&);
     bool (*read)(const Ref<void>&, const NativeFieldRead&);
     void (*write)(const Ref<void>&, void*);
+    Ref<DynamicObject> (*prototype)(const Ref<void>&);
   };
 
   template <typename T, typename Policy>
@@ -22292,6 +22373,11 @@ class NativeDescriptorData {
 
   template <typename T, typename Policy>
   static const Operations& operationsFor() {
+    const auto prototype = []() -> Ref<DynamicObject> (*)(const Ref<void>&) {
+      if constexpr (std::is_same_v<Policy, NativePrototypeDataPolicy>)
+        return +[](const Ref<void>& held) { return ordinaryNativePrototypeView(native<T>(held)); };
+      return nullptr;
+    }();
     static const Operations operations{
       detail::payloadTypeTagFor<T>(),
       detail::payloadTypeTagFor<Policy>(),
@@ -22319,7 +22405,8 @@ class NativeDescriptorData {
       },
       +[](const Ref<void>& held, void* answer) {
         makeNativeDescriptorWrite<T, Policy>(native<T>(held), answer);
-      }
+      },
+      prototype
     };
     return operations;
   }
@@ -22616,8 +22703,16 @@ inline DictionaryAliasHandle<Value> makeDictionaryAlias(Value viewed) {
  */
 class DynamicObject {
  public:
+  struct NativePrototypeView {
+    gea::Ref<void> owner;
+    const void* identity;
+    bool (*describe)(const gea::Ref<void>&, const PropertyKey&, PropertyDescriptor&);
+    Value (*observe)(const gea::Ref<void>&);
+  };
+
   friend void geaTraceRefs(const DynamicObject& value, detail::RefVisitor& visitor) {
     detail::traceRefs(value.prototype_, visitor);
+    if (value.nativePrototypeView_) detail::traceRefs(value.nativePrototypeView_->owner, visitor);
     for (const auto& property : value.properties_) {
       detail::traceRefs(property.descriptor.value, visitor);
       detail::traceRefs(property.descriptor.nativeValue, visitor);
@@ -22637,6 +22732,19 @@ class DynamicObject {
 
   /** 10.1.2 -- the `[[Prototype]]` slot. Null for `Object.create(null)` and for the root of every chain this runtime builds. */
   const gea::Ref<DynamicObject>& prototype() const { return prototype_; }
+
+  void retainNativePrototype(NativePrototypeView view) {
+    nativePrototypeView_ = std::make_unique<NativePrototypeView>(std::move(view));
+  }
+
+  const void* prototypeIdentity() const {
+    return nativePrototypeView_ ? nativePrototypeView_->identity : static_cast<const void*>(this);
+  }
+
+  static Value observePrototype(const gea::Ref<DynamicObject>& prototype) {
+    const auto* view = prototype->nativePrototypeView_.get();
+    return view == nullptr ? Value::fromDynamicObject(prototype) : view->observe(view->owner);
+  }
 
   /** 10.1.2.1 OrdinarySetPrototypeOf, minus the extensibility refusal: returns false for a cycle, which is the one case that must never be installed. */
   bool setPrototype(gea::Ref<DynamicObject> next) {
@@ -22689,6 +22797,16 @@ class DynamicObject {
   const PropertyDescriptor* ownProperty(const PropertyKey& key) const {
     const Property* found = findProperty(key);
     return found == nullptr ? nullptr : &found->descriptor;
+  }
+
+  const PropertyDescriptor* prototypeLookupDescriptor(
+      const PropertyKey& key, std::optional<PropertyDescriptor>& native) const {
+    if (const auto* stored = ownProperty(key)) return stored;
+    if (!nativePrototypeView_) return nullptr;
+    native.emplace();
+    if (nativePrototypeView_->describe(nativePrototypeView_->owner, key, *native)) return &*native;
+    native.reset();
+    return nullptr;
   }
 
   /** Copy-out form of OrdinaryGetOwnProperty for sidecars that expose a descriptor protocol. */
@@ -22809,8 +22927,9 @@ class DynamicObject {
    * in real programs and they are not the same question.
    */
   bool hasProperty(const PropertyKey& key) const {
+    std::optional<PropertyDescriptor> native;
     for (const DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
-      if (cursor->ownProperty(key) != nullptr) return true;
+      if (cursor->prototypeLookupDescriptor(key, native) != nullptr) return true;
     }
     return false;
   }
@@ -22845,8 +22964,9 @@ class DynamicObject {
   }
 
   Value getWithNativeReceiver(const PropertyKey& key, const NativeCallReceiver& receiver) const {
+    std::optional<PropertyDescriptor> native;
     for (const DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
-      const PropertyDescriptor* found = cursor->ownProperty(key);
+      const PropertyDescriptor* found = cursor->prototypeLookupDescriptor(key, native);
       if (found == nullptr) continue;
       if (!found->isAccessor()) return found->dataValue();
       if (!found->hasGet) return Value();
@@ -22861,8 +22981,9 @@ class DynamicObject {
   // property suppresses an intrinsic default just as a string-valued one does.
   template <typename Receiver>
   bool readWithReceiver(const PropertyKey& key, Receiver&& receiver, Value& answer) const {
+    std::optional<PropertyDescriptor> native;
     for (const DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
-      const PropertyDescriptor* found = cursor->ownProperty(key);
+      const PropertyDescriptor* found = cursor->prototypeLookupDescriptor(key, native);
       if (found == nullptr) continue;
       if (!found->isAccessor()) answer = found->dataValue();
       else if (found->hasGet && found->nativeGet)
@@ -22898,10 +23019,11 @@ class DynamicObject {
 
   template <typename Receiver>
   bool setWithReceiver(const PropertyKey& key, const Value& written, Receiver&& receiver) {
+    std::optional<PropertyDescriptor> native;
     for (DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
       Property* holder = cursor->findProperty(key);
-      if (holder == nullptr) continue;
-      PropertyDescriptor* found = &holder->descriptor;
+      const auto* found = holder ? &holder->descriptor : cursor->prototypeLookupDescriptor(key, native);
+      if (found == nullptr) continue;
       if (found->isAccessor()) {
         if (!found->hasSet) return false;
         const auto nativeReceiver = [&]() -> NativeCallReceiver {
@@ -22928,7 +23050,8 @@ class DynamicObject {
       // through `found` when the holder is not `this`.
       if (!found->writable) return false;
       if (cursor != this) break;
-      found->setDataValue(written);
+      if (!holder) return false;
+      holder->descriptor.setDataValue(written);
       return true;
     }
     if (!extensible_) return false;
@@ -22966,10 +23089,12 @@ class DynamicObject {
   bool setNativeDataWithReceiver(
       const PropertyKey& key, const T& written,
       typename NativeDescriptorData::template Materializer<T> materializer, Receiver&& receiver) {
+    std::optional<PropertyDescriptor> native;
     for (DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
       Property* holder = cursor->findProperty(key);
-      if (holder == nullptr) continue;
-      auto& found = holder->descriptor;
+      const auto* descriptor = holder ? &holder->descriptor : cursor->prototypeLookupDescriptor(key, native);
+      if (!descriptor) continue;
+      const auto& found = *descriptor;
       if (found.isAccessor()) {
         if (!found.hasSet || !found.set) return false;
         const auto payload = NativeDescriptorData::make<T, Policy>(written, materializer);
@@ -22978,8 +23103,9 @@ class DynamicObject {
       }
       if (!found.writable) return false;
       if (cursor != this) break;
-      found.nativeValue = NativeDescriptorData::make<T, Policy>(written, materializer);
-      found.value = Value();
+      if (!holder) return false;
+      holder->descriptor.nativeValue = NativeDescriptorData::make<T, Policy>(written, materializer);
+      holder->descriptor.value = Value();
       return true;
     }
     if (!extensible_) return false;
@@ -23211,6 +23337,7 @@ class DynamicObject {
   std::vector<std::uint32_t> slots_{};
   std::size_t indexed_ = 0;
   gea::Ref<DynamicObject> prototype_{};
+  std::unique_ptr<NativePrototypeView> nativePrototypeView_;
   bool extensible_ = true;
   bool nativeFieldsFrozen_ = false;
   bool nativeExpando_ = false;
@@ -23415,7 +23542,15 @@ bool applyNativeFieldDescriptorLoaded(
   std::optional<T> nativeValue;
   if (incoming.nativeValue && !detail::nativeDescriptorFieldValue<T, Policy>(incoming.nativeValue, nativeValue)) return false;
   const T* native = nativeValue ? &*nativeValue : nullptr;
-  const auto incomingValue = [&]() -> T { return native == nullptr ? T(load(incoming.value)) : *native; };
+  const auto incomingValue = [&]() -> T {
+    if (native) return *native;
+    // As in applyNativeFieldDescriptor, the empty handle represents JS
+    // null. Only present payloads require the generated object loader.
+    if constexpr (detail::IsRefPayload<T>::value) {
+      if (incoming.value.tag() == Value::Tag::Null) return T{};
+    }
+    return T(load(incoming.value));
+  };
   if (present && !attributes.configurable) {
     if (incoming.hasConfigurable && incoming.configurable) return false;
     if (incoming.hasEnumerable && incoming.enumerable != attributes.enumerable) return false;
@@ -23599,6 +23734,7 @@ namespace detail {
 }
 namespace host::detail {
 inline bool toBoolean(const Value&);
+inline std::string toString(const Value&);
 }
 inline Value dynamicProxyCall(const Value&, const Value&, const std::vector<Value>&);
 inline Value dynamicProxyCall(const Value&, const NativeCallReceiver&, const std::vector<Value>&);
@@ -24286,6 +24422,12 @@ inline void installCallableConstructorPrototype(const Callable& callable) {
   properties->defineOwnProperty(PropertyKey::string("prototype"), ownPrototype);
 }
 
+// A later ABI-specific observer may supersede this identity-only fallback.
+// Keep a single function address across callable specializations.
+inline Value observeOrdinaryPrototype(const Ref<DynamicObject>& table) {
+  return Value::fromDynamicObject(table);
+}
+
 /** MakeConstructor with native data descriptors. Installing, comparing or
  * freezing either descriptor observes neither payload dynamically. The
  * compiler may publish a callback only for the exact current executable ABI.
@@ -24304,7 +24446,7 @@ inline void installCallableNativePrototype(
     // value. Only the original native table has callbacks to publish.
     const auto* prototype = existing->nativeValue.template get<Ref<DynamicObject>>();
     if (prototype == nullptr) return;
-    if (!existing->nativeValue.template publishMaterializer<Ref<DynamicObject>>(observePrototype))
+    if (!existing->nativeValue.template publishMaterializer<Ref<DynamicObject>>(observePrototype, &observeOrdinaryPrototype))
       detail::refusePayloadMismatch("a native Function prototype changed its storage carrier");
     const auto* constructor = (*prototype)->ownProperty(PropertyKey::string("constructor"));
     if (constructor != nullptr && constructor->nativeValue.template get<Callable>() != nullptr &&
@@ -24317,7 +24459,8 @@ inline void installCallableNativePrototype(
   backPointer.enumerable = false;
   if (!prototype->defineOwnProperty(PropertyKey::string("constructor"), backPointer))
     detail::refusePayloadMismatch("a fresh native Function prototype refused its constructor");
-  auto ownPrototype = PropertyDescriptor::nativeAssignment(prototype, observePrototype);
+  auto ownPrototype = PropertyDescriptor::nativeAssignment(
+      prototype, observePrototype != nullptr ? observePrototype : observeOrdinaryPrototype);
   ownPrototype.enumerable = false;
   ownPrototype.configurable = false;
   if (!identity->properties->defineOwnProperty(key, ownPrototype))
@@ -24339,6 +24482,56 @@ template <typename Callable>
 inline Callable withNativeCallablePrototype(Callable callable) {
   installCallableNativePrototype(callable);
   return callable;
+}
+
+inline Ref<DynamicObject> ordinaryConstructPrototypeTable(const PropertyDescriptor& descriptor) {
+  const auto* ordinary = descriptor.nativeValue.get<Ref<DynamicObject>>();
+  if (ordinary != nullptr) return *ordinary;
+  if (auto native = descriptor.nativeValue.prototypeTable()) return native;
+  return descriptor.dataValue().asDynamicObject();
+}
+
+template <typename Callable, typename Owner>
+inline bool callableNativePrototypeSet(const Callable& callable, const Ref<Owner>& prototype) {
+  installCallableNativePrototype(callable);
+  const auto& properties = callable.functionObjectIdentity()->properties;
+  const auto key = PropertyKey::string("prototype");
+  const auto* previous = properties->ownProperty(key);
+  if (previous == nullptr || !previous->isData() || !previous->writable) return false;
+  PropertyDescriptor replacement;
+  replacement.hasValue = true;
+  replacement.nativeValue = NativeDescriptorData::make<Ref<Owner>, NativePrototypeDataPolicy>(
+      prototype, +[](const Ref<Owner>& source) -> Value { return Value::box(Value::Tag::Object, source); });
+  return properties->defineOwnProperty(key, replacement);
+}
+
+inline const PropertyDescriptor* nativeCallableOwnPrototypeDescriptor(const Ref<FunctionObjectIdentity>& identity) {
+  // Callable identity may be observed while its property table remains lazy.
+  return identity && identity->properties ? identity->properties->ownProperty(PropertyKey::string("prototype")) : nullptr;
+}
+
+template <typename Callable>
+inline Ref<DynamicObject> ordinaryNativeConstructorPrototypeOf(const Callable& callable) {
+  const auto* own = nativeCallableOwnPrototypeDescriptor(callable.functionObjectIdentity());
+  return own != nullptr && own->isData() ? ordinaryConstructPrototypeTable(*own) : Ref<DynamicObject>();
+}
+
+template <typename Result, typename... Arguments, typename Constructed, typename... ConstructArguments>
+inline Constructed CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>::construct(
+    ConstructArguments... arguments) const {
+  const auto keepAlive = environmentOwner;
+  const auto prototype = ordinaryNativeConstructorPrototypeOf(*this);
+  return construct_(environment, prototype, std::forward<ConstructArguments>(arguments)...);
+}
+
+template <typename Result, typename... Arguments, typename Constructed, typename... ConstructArguments>
+template <typename NewTarget>
+inline Constructed CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>::constructWithNewTarget(
+    const NewTarget& newTarget, ConstructArguments... arguments) const {
+  const auto keepAlive = environmentOwner;
+  installCallableNativePrototype(newTarget);
+  const auto prototype = ordinaryNativeConstructorPrototypeOf(newTarget);
+  return construct_(environment, prototype, std::forward<ConstructArguments>(arguments)...);
 }
 
 /**
@@ -24373,7 +24566,14 @@ template <typename Result, typename... Arguments, typename Constructed, typename
 inline Value callableDynamicGet(const CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>& callable, const PropertyKey& key) {
   const auto& identity = callable.functionObjectIdentity();
   installCallableOwnFacts(identity, callable.name(), callable.length());
-  if (!key.isSymbol() && key.text() == "prototype") installCallableConstructorPrototype(callable);
+  if (!key.isSymbol() && key.text() == "prototype") {
+    installCallableConstructorPrototype(callable);
+    // MakeConstructor may already have installed the native table. Publish
+    // its identity-preserving observation at this dynamic property read.
+    const auto* descriptor = identity->properties->ownProperty(key);
+    if (descriptor != nullptr && descriptor->nativeValue.template get<Ref<DynamicObject>>() != nullptr)
+      return callableNativeOwnPrototypeGet(callable, nullptr);
+  }
   if (identity->properties->hasProperty(key))
     return identity->properties->getWithReceiver(key, [&] { return Value::box(Value::Tag::Function, callable); });
   return dynamicFunctionPrototypeGet(key);
@@ -24784,8 +24984,13 @@ inline Value Value::construct(const std::vector<Value>& arguments) const {
     return metadata_->construct(payload(), arguments.data(), arguments.size());
   Value instance = Value::object();
   const Ref<DynamicObject>& properties = functionProperties();
-  const Value prototypeProperty = properties ? properties->get(PropertyKey::string("prototype"), *this) : Value();
-  gea::refStaticCast<DynamicObject>(instance.held_)->setPrototype(prototypeProperty.asDynamicObject());
+  const PropertyKey key = PropertyKey::string("prototype");
+  if (properties) {
+    const auto* own = properties->ownProperty(key);
+    const auto prototype = own != nullptr && own->isData() ? ordinaryConstructPrototypeTable(*own)
+                                                         : properties->get(key, *this).asDynamicObject();
+    gea::refStaticCast<DynamicObject>(instance.held_)->setPrototype(prototype);
+  }
   const Value result = callWithReceiver(instance, arguments);
   return result.tag() == Tag::Object ? result : instance;
 }
@@ -25377,6 +25582,31 @@ const NativePrototypeOps* nativePrototypeOpsFor() {
                                    : target->gea_setPrototypeProperty(key, value, receiver);
         }};
     return &ops;
+  } else if constexpr (!std::is_void_v<Target> && requires(const Target& h) {
+                         h.nodeType;
+                         h.domNodeName();
+                         h.setDomTextContent("");
+                         h.weakIdentityOwner();
+                         h.propertyStorage();
+                       }) {
+    // DOM setters are inherited. Reflect.set must invoke them before it
+    // creates an expando, without making them enumerable own properties.
+    static const NativePrototypeOps ops{
+        [](const void* payload, const PropertyKey& key, Value& out) {
+          return nativeFieldOpsFor<T>()->read(payload, key, out);
+        },
+        [](const void* payload, const PropertyKey& key) {
+          Value ignored;
+          return nativeFieldOpsFor<T>()->read(payload, key, ignored);
+        },
+        [](void*, const PropertyKey& key, const Value& value, const Value& receiver) {
+          using Result = NativePrototypeOps::SetResult;
+          if (receiver.payloadType() != payloadTypeTagFor<T>()) return Result::Absent;
+          T handle = receiver.as<T>();
+          return nativeFieldOpsFor<T>()->write(&handle, key, value, true)
+                     ? Result::Accepted : Result::Absent;
+        }};
+    return &ops;
   } else {
     return nullptr;
   }
@@ -25464,6 +25694,17 @@ inline void forgetNativeOwnKey(const void* address, const PropertyKey& key);
 template <typename T>
 bool nativeDefineOwnField(T& object, const PropertyKey& key, const PropertyDescriptor& descriptor,
                           bool extensible, const gea::Ref<void>& owner);
+
+// These provider-declared singleton readers access the host's one object
+// directly. Neither the fixed fields nor the index table require a payload.
+template <typename T>
+Value readNativeSingletonField(const PropertyKey& key) {
+  const auto* ops = nativeFieldOpsFor<T>();
+  Value out;
+  if (ops->readIndex && ops->readIndex(nullptr, key, out)) return out;
+  if (ops->read && ops->read(nullptr, key, out)) return out;
+  return Value{};
+}
 
 template <typename T>
 const NativeFieldOps* nativeFieldOpsFor() {
@@ -25675,6 +25916,392 @@ const NativeFieldOps* nativeFieldOpsFor() {
             })
           : nullptr};
     return &ops;
+  } else if constexpr (!std::is_void_v<Target> && requires(const Target& h) {
+                         h.nodeType;
+                         h.domNodeName();
+                         h.setDomTextContent("");
+                         h.weakIdentityOwner();
+                         h.propertyStorage();
+                       }) {
+    using BaseNode = decltype(std::declval<const Target&>().parentHandle());
+    static auto domExpandoOf = [](const Target& h) -> Value& {
+      static std::unordered_map<const void*, Value> table;
+      const void* id = h.identity();
+      auto it = table.find(id);
+      if (it == table.end()) it = table.emplace(id, Value::object()).first;
+      return it->second;
+    };
+    static auto boxNodeOrNull = [](BaseNode n) -> Value {
+      return n.valid() ? Value::box(Value::Tag::Object, std::move(n)) : Value::box(Value::Tag::Null, nullptr);
+    };
+    static const NativeFieldOps ops{
+      [](const void* payload, const PropertyKey& key, Value& out) -> bool {
+        const Target* h = NativeFieldPayload<T>::reader(payload);
+        if (h == nullptr || key.isSymbol()) return false;
+        const std::string& name = key.text();
+        if (name == "nodeType") { out = Value::box(Value::Tag::Number, static_cast<double>(static_cast<int>(h->nodeType))); return true; }
+        if (name == "nodeName") { out = Value::box(Value::Tag::String, h->domNodeName()); return true; }
+        if (name == "tagName") {
+          const char* tag = h->tagName();
+          out = tag ? Value::box(Value::Tag::String, std::string(tag)) : Value{};
+          return true;
+        }
+        if (name == "textContent") { out = Value::box(Value::Tag::String, h->domTextContent()); return true; }
+        if (name == "nodeValue") {
+          const std::string* data = h->characterData();
+          out = data ? Value::box(Value::Tag::String, *data) : Value::box(Value::Tag::Null, nullptr);
+          return true;
+        }
+        if (name == "parentNode" || name == "parentElement") { out = boxNodeOrNull(h->parentHandle()); return true; }
+        if (name == "firstChild") { out = boxNodeOrNull(h->firstChildHandle()); return true; }
+        if (name == "lastChild") { out = boxNodeOrNull(h->lastChildHandle()); return true; }
+        if (name == "nextSibling") { out = boxNodeOrNull(h->nextSiblingHandle()); return true; }
+        if (name == "previousSibling") { out = boxNodeOrNull(h->previousSiblingHandle()); return true; }
+        if (name == "isConnected") { out = Value::box(Value::Tag::Boolean, h->isConnected()); return true; }
+        if (name == "disabled") { out = Value::box(Value::Tag::Boolean, h->disabled()); return true; }
+        if (name == "className") {
+          const char* cls = h->getAttribute("class");
+          out = Value::box(Value::Tag::String, std::string(cls ? cls : ""));
+          return true;
+        }
+        if (name == "id") {
+          const char* id = h->getAttribute("id");
+          out = Value::box(Value::Tag::String, std::string(id ? id : ""));
+          return true;
+        }
+        if (name == "namespaceURI") {
+          const std::string* ns = h->namespaceURI();
+          out = Value::box(Value::Tag::String, ns ? *ns : std::string("http://www.w3.org/1999/xhtml"));
+          return true;
+        }
+#if defined(GEA_HOST_DECLARED)
+        if (name == "ownerDocument") { out = Value::box(Value::Tag::Object, gea::host::documentValue); return true; }
+#endif
+        if (name == "appendChild") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void* env, Value child) -> Value {
+              const Target& self = *static_cast<Target*>(env);
+              if (child.tag() == Value::Tag::Object && child.payloadType() == payloadTypeTagFor<BaseNode>()) {
+                const BaseNode& c = child.as<BaseNode>();
+                if (c.valid()) self.appendChild(c);
+              }
+              return child;
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "insertBefore") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value, Value)>(
+            +[](void* env, Value child, Value ref) -> Value {
+              const Target& self = *static_cast<Target*>(env);
+              if (child.tag() == Value::Tag::Object && child.payloadType() == payloadTypeTagFor<BaseNode>()) {
+                const BaseNode& c = child.as<BaseNode>();
+                BaseNode r;
+                if (ref.tag() == Value::Tag::Object && ref.payloadType() == payloadTypeTagFor<BaseNode>()) r = ref.as<BaseNode>();
+                if (c.valid()) self.insertBefore(c, r);
+              }
+              return child;
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "removeChild") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void* env, Value child) -> Value {
+              const Target& self = *static_cast<Target*>(env);
+              if (child.tag() == Value::Tag::Object && child.payloadType() == payloadTypeTagFor<BaseNode>()) {
+                const BaseNode& c = child.as<BaseNode>();
+                if (c.valid()) self.removeChild(c);
+              }
+              return child;
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "setAttribute") {
+          out = Value::box(Value::Tag::Function, CallableObject<void(Value, Value)>(
+            +[](void* env, Value attr, Value val) -> void {
+              const Target& self = *static_cast<Target*>(env);
+              self.setAttribute(host::detail::toString(attr), host::detail::toString(val));
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "removeAttribute") {
+          out = Value::box(Value::Tag::Function, CallableObject<void(Value)>(
+            +[](void* env, Value attr) -> void {
+              const Target& self = *static_cast<Target*>(env);
+              self.removeAttribute(host::detail::toString(attr));
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "getAttribute") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void* env, Value attr) -> Value {
+              const Target& self = *static_cast<Target*>(env);
+              const char* v = self.getAttribute(host::detail::toString(attr));
+              return v ? Value::box(Value::Tag::String, std::string(v)) : Value::box(Value::Tag::Null, nullptr);
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "hasAttribute") {
+          out = Value::box(Value::Tag::Function, CallableObject<bool(Value)>(
+            +[](void* env, Value attr) -> bool {
+              const Target& self = *static_cast<Target*>(env);
+              return self.hasAttribute(host::detail::toString(attr));
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "addEventListener") {
+          out = Value::box(Value::Tag::Function, CallableObject<void(Value, Value, Value)>(
+            +[](void* env, Value typeVal, Value listener, Value options) -> void {
+              if (listener.tag() != Value::Tag::Function) return;
+              const Target& self = *static_cast<Target*>(env);
+              const std::string eventType = host::detail::toString(typeVal);
+              bool capture = false;
+              bool once = false;
+              if (options.tag() == Value::Tag::Boolean) {
+                capture = options.as<bool>();
+              } else if (options.tag() == Value::Tag::Object) {
+                capture = host::detail::toBoolean(options.getProperty(PropertyKey::string("capture")));
+                once = host::detail::toBoolean(options.getProperty(PropertyKey::string("once")));
+              }
+              const Target boundSelf = self;
+              self.addOwnedEventListener(
+                eventType.c_str(),
+                [listener, eventType, boundSelf](auto& ev) {
+                  Value jsEv = Value::object();
+                  jsEv.setProperty(PropertyKey::string("type"), Value::box(Value::Tag::String, eventType));
+                  BaseNode targetNode(ev.target);
+                  jsEv.setProperty(PropertyKey::string("target"), targetNode.valid() ? Value::box(Value::Tag::Object, targetNode) : Value::box(Value::Tag::Object, BaseNode(boundSelf)));
+                  jsEv.setProperty(PropertyKey::string("currentTarget"), Value::box(Value::Tag::Object, BaseNode(boundSelf)));
+                  jsEv.setProperty(PropertyKey::string("bubbles"), Value::box(Value::Tag::Boolean, true));
+                  jsEv.setProperty(PropertyKey::string("cancelable"), Value::box(Value::Tag::Boolean, true));
+                  jsEv.setProperty(PropertyKey::string("defaultPrevented"), Value::box(Value::Tag::Boolean, false));
+                  jsEv.setProperty(PropertyKey::string("clientX"), Value::box(Value::Tag::Number, static_cast<double>(ev.clientX)));
+                  jsEv.setProperty(PropertyKey::string("clientY"), Value::box(Value::Tag::Number, static_cast<double>(ev.clientY)));
+                  jsEv.setProperty(PropertyKey::string("button"), Value::box(Value::Tag::Number, static_cast<double>(ev.button < 0 ? 0 : ev.button)));
+                  jsEv.setProperty(PropertyKey::string("buttons"), Value::box(Value::Tag::Number, static_cast<double>(ev.buttons)));
+                  jsEv.setProperty(PropertyKey::string("key"), Value::box(Value::Tag::String, ev.key));
+                  jsEv.setProperty(PropertyKey::string("code"), Value::box(Value::Tag::String, ev.code));
+                  jsEv.setProperty(PropertyKey::string("altKey"), Value::box(Value::Tag::Boolean, ev.altKey));
+                  jsEv.setProperty(PropertyKey::string("ctrlKey"), Value::box(Value::Tag::Boolean, ev.ctrlKey));
+                  jsEv.setProperty(PropertyKey::string("metaKey"), Value::box(Value::Tag::Boolean, ev.metaKey));
+                  jsEv.setProperty(PropertyKey::string("shiftKey"), Value::box(Value::Tag::Boolean, ev.shiftKey));
+                  jsEv.setProperty(PropertyKey::string("preventDefault"), Value::box(Value::Tag::Function, CallableObject<void()>(+[](void*) {}, nullptr)));
+                  jsEv.setProperty(PropertyKey::string("stopPropagation"), Value::box(Value::Tag::Function, CallableObject<void()>(+[](void*) {}, nullptr)));
+                  jsEv.setProperty(PropertyKey::string("stopImmediatePropagation"), Value::box(Value::Tag::Function, CallableObject<void()>(+[](void*) {}, nullptr)));
+                  listener.callWithReceiver(Value::box(Value::Tag::Object, boundSelf), {jsEv});
+                },
+                listener.identity(),
+                capture,
+                once);
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "removeEventListener") {
+          out = Value::box(Value::Tag::Function, CallableObject<void(Value, Value, Value)>(
+            +[](void* env, Value typeVal, Value listener, Value options) -> void {
+              if (listener.tag() != Value::Tag::Function) return;
+              const Target& self = *static_cast<Target*>(env);
+              const std::string eventType = host::detail::toString(typeVal);
+              bool capture = false;
+              if (options.tag() == Value::Tag::Boolean) capture = options.as<bool>();
+              else if (options.tag() == Value::Tag::Object) capture = host::detail::toBoolean(options.getProperty(PropertyKey::string("capture")));
+              self.removeOwnedEventListener(eventType.c_str(), listener.identity(), capture);
+            }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "focus") {
+          out = Value::box(Value::Tag::Function, CallableObject<void()>(+[](void* env) { static_cast<Target*>(env)->focus(); }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "blur") {
+          out = Value::box(Value::Tag::Function, CallableObject<void()>(+[](void* env) { static_cast<Target*>(env)->blur(); }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "remove") {
+          out = Value::box(Value::Tag::Function, CallableObject<void()>(+[](void* env) { static_cast<Target*>(env)->remove(); }, packEnvironment(*h)));
+          return true;
+        }
+        if (name == "compareDocumentPosition") {
+          out = Value::box(Value::Tag::Function, CallableObject<double(Value)>(
+            +[](void* env, Value other) -> double {
+              const Target& self = *static_cast<Target*>(env);
+              if (other.tag() == Value::Tag::Object && other.payloadType() == payloadTypeTagFor<BaseNode>()) {
+                return static_cast<double>(self.compareDocumentPosition(other.as<BaseNode>()));
+              }
+              return 1.0;
+            }, packEnvironment(*h)));
+          return true;
+        }
+        return false;
+      },
+      [](void* payload, const PropertyKey& key, const Value& value, bool) -> bool {
+        Target* h = NativeFieldPayload<T>::writer(payload);
+        if (h == nullptr || key.isSymbol()) return false;
+        const std::string& name = key.text();
+        if (name == "textContent") { h->setDomTextContent(host::detail::toString(value).c_str()); return true; }
+        if (name == "nodeValue") { h->setCharacterData(host::detail::toString(value).c_str()); return true; }
+        if (name == "className") { h->setAttribute("class", host::detail::toString(value)); return true; }
+        if (name == "id") { h->setAttribute("id", host::detail::toString(value)); return true; }
+        if (name == "disabled") { h->setDisabled(host::detail::toBoolean(value)); return true; }
+        return false;
+      },
+      [](const void*, const PropertyKey&, PropertyDescriptor&) { return false; },
+      [](const void*, const PropertyKey&) { return false; },
+      [](void*, const PropertyKey&, const PropertyDescriptor&, bool) { return false; },
+      [](const void* payload, const PropertyKey& key, Value& out) -> bool {
+        const Target* h = NativeFieldPayload<T>::reader(payload);
+        if (h == nullptr) return false;
+        Value& exp = domExpandoOf(*h);
+        if (!exp.hasProperty(key)) return false;
+        out = exp.getProperty(key);
+        return true;
+      },
+      [](const void*, const PropertyKey&) { return true; },
+      [](void* payload, const PropertyKey& key, const Value& value, bool) -> bool {
+        Target* h = NativeFieldPayload<T>::writer(payload);
+        if (h == nullptr) return false;
+        Value& exp = domExpandoOf(*h);
+        return exp.reflectSet(key, value, exp);
+      },
+      [](const void* payload, const PropertyKey& key, PropertyDescriptor& out) -> bool {
+        const Target* h = NativeFieldPayload<T>::reader(payload);
+        if (h == nullptr) return false;
+        return domExpandoOf(*h).ownDescriptor(key, out);
+      },
+      [](void* payload, const PropertyKey& key, const PropertyDescriptor& descriptor, bool) -> bool {
+        Target* h = NativeFieldPayload<T>::writer(payload);
+        if (h == nullptr) return false;
+        return domExpandoOf(*h).defineProperty(key, descriptor);
+      },
+      [](void* payload, const PropertyKey& key) -> bool {
+        Target* h = NativeFieldPayload<T>::writer(payload);
+        if (h == nullptr) return false;
+        return domExpandoOf(*h).deleteProperty(key);
+      },
+      [](void*) {},
+      [](const void* payload, std::vector<PropertyKey>& out) {
+        const Target* h = NativeFieldPayload<T>::reader(payload);
+        if (h == nullptr) return;
+        for (const auto& k : domExpandoOf(*h).ownPropertyKeys()) out.push_back(k);
+      },
+      [](const void*) { return true; },
+      [](const void* payload) { return NativeFieldPayload<T>::owner(payload); },
+      nullptr,
+      nullptr,
+      nullptr};
+    return &ops;
+#if defined(GEA_HOST_DECLARED)
+  } else if constexpr (std::is_same_v<Target, gea::host::DocumentFacade> ||
+                       std::is_same_v<Target, gea::host::WindowFacade> ||
+                       std::is_same_v<Target, gea::host::SelectionFacade>) {
+    static auto facadeExpando = []() -> Value& {
+      static Value exp = Value::object();
+      return exp;
+    };
+    static const NativeFieldOps ops{
+      [](const void*, const PropertyKey& key, Value& out) -> bool {
+        if (key.isSymbol()) return false;
+        const std::string& name = key.text();
+        if constexpr (std::is_same_v<Target, gea::host::WindowFacade>) {
+          if (name == "document") out = Value::box(Value::Tag::Object, gea::host::documentValue);
+          else if (name == "window" || name == "self") out = Value::box(Value::Tag::Object, gea::host::window);
+          else if (name == "HTMLIFrameElement") out = Value::box(Value::Tag::Function, gea::host::htmlIFrameElementInterface);
+          else if (name == "innerWidth") out = Value::box(Value::Tag::Number, gea::host::window.innerWidth());
+          else if (name == "innerHeight") out = Value::box(Value::Tag::Number, gea::host::window.innerHeight());
+          else if (name == "scrollX") out = Value::box(Value::Tag::Number, gea::host::window.scrollX());
+          else if (name == "scrollY") out = Value::box(Value::Tag::Number, gea::host::window.scrollY());
+          else if (name == "getSelection") {
+            out = Value::box(Value::Tag::Function, CallableObject<Value()>(
+              +[](void*) -> Value { return Value::box(Value::Tag::Object, gea::host::window.getSelection()); }, nullptr));
+          } else return false;
+          return true;
+        }
+        if constexpr (std::is_same_v<Target, gea::host::SelectionFacade>) {
+          const auto selection = gea::host::window.getSelection();
+          if (name == "rangeCount") out = Value::box(Value::Tag::Number, static_cast<double>(selection.rangeCount()));
+          else if (name == "anchorNode" || name == "focusNode") {
+            const auto state = selection.state();
+            auto node = name == "anchorNode" ? state.anchorNode : state.focusNode;
+            out = node.valid() ? Value::box(Value::Tag::Object, node) : Value::box(Value::Tag::Null, nullptr);
+          } else if (name == "anchorOffset" || name == "focusOffset") {
+            const auto state = selection.state();
+            out = Value::box(Value::Tag::Number, static_cast<double>(name == "anchorOffset" ? state.anchorOffset : state.focusOffset));
+          } else return false;
+          return true;
+        }
+        if (name == "nodeType") { out = Value::box(Value::Tag::Number, 9.0); return true; }
+        if (name == "nodeName") { out = Value::box(Value::Tag::String, std::string("#document")); return true; }
+        if (name == "createElement") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void*, Value tag) -> Value {
+              return Value::box(Value::Tag::Object, gea::embedded::ui::Document::instance().createElement(host::detail::toString(tag)));
+            }, nullptr));
+          return true;
+        }
+        if (name == "createTextNode") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void*, Value text) -> Value {
+              return Value::box(Value::Tag::Object, gea::embedded::ui::Document::instance().createText(host::detail::toString(text)));
+            }, nullptr));
+          return true;
+        }
+        if (name == "createComment") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void*, Value text) -> Value {
+              return Value::box(Value::Tag::Object, gea::embedded::ui::Document::instance().createComment(host::detail::toString(text)));
+            }, nullptr));
+          return true;
+        }
+        if (name == "getElementById") {
+          out = Value::box(Value::Tag::Function, CallableObject<Value(Value)>(
+            +[](void*, Value id) -> Value {
+              auto n = gea::embedded::ui::Document::instance().getElementById(host::detail::toString(id));
+              return n.valid() ? Value::box(Value::Tag::Object, n) : Value::box(Value::Tag::Null, nullptr);
+            }, nullptr));
+          return true;
+        }
+        if (name == "activeElement") { out = Value::box(Value::Tag::Null, nullptr); return true; }
+        if (name == "body" || name == "documentElement") {
+          auto n = gea::embedded::ui::Document::instance().getElementById("app");
+          out = n.valid() ? Value::box(Value::Tag::Object, n) : Value::box(Value::Tag::Null, nullptr);
+          return true;
+        }
+        if (name == "head") { out = Value::box(Value::Tag::Null, nullptr); return true; }
+        if (name == "defaultView") { out = Value::box(Value::Tag::Object, gea::host::window); return true; }
+        if (name == "addEventListener" || name == "removeEventListener") {
+          out = Value::box(Value::Tag::Function, CallableObject<void(Value, Value, Value)>(+[](void*, Value, Value, Value) {}, nullptr));
+          return true;
+        }
+        return false;
+      },
+      [](void*, const PropertyKey&, const Value&, bool) { return false; },
+      [](const void*, const PropertyKey&, PropertyDescriptor&) { return false; },
+      [](const void*, const PropertyKey&) { return false; },
+      [](void*, const PropertyKey&, const PropertyDescriptor&, bool) { return false; },
+      [](const void*, const PropertyKey& key, Value& out) -> bool {
+        Value& exp = facadeExpando();
+        if (!exp.hasProperty(key)) return false;
+        out = exp.getProperty(key);
+        return true;
+      },
+      [](const void*, const PropertyKey&) { return true; },
+      [](void*, const PropertyKey& key, const Value& value, bool) -> bool {
+        Value& exp = facadeExpando();
+        return exp.reflectSet(key, value, exp);
+      },
+      [](const void*, const PropertyKey& key, PropertyDescriptor& out) -> bool { return facadeExpando().ownDescriptor(key, out); },
+      [](void*, const PropertyKey& key, const PropertyDescriptor& descriptor, bool) -> bool { return facadeExpando().defineProperty(key, descriptor); },
+      [](void*, const PropertyKey& key) -> bool { return facadeExpando().deleteProperty(key); },
+      [](void*) {},
+      [](const void*, std::vector<PropertyKey>& out) {
+        for (const auto& k : facadeExpando().ownPropertyKeys()) out.push_back(k);
+      },
+      [](const void*) { return true; },
+      [](const void* payload) { return NativeFieldPayload<T>::owner(payload); },
+      nullptr,
+      nullptr,
+      nullptr};
+    return &ops;
+#endif
   } else {
     return nullptr;
   }
@@ -25882,8 +26509,7 @@ inline gea::Value unboxFunctionValue(const Value& value, const char* site) {
 template <typename T>
 const T& requireIterablePresent(const gea::Optional<T>& source, const char* site) {
   if (!source.has_value()) {
-    std::fprintf(stderr, "gea: %s iterated a value that is absent; an absent value is not iterable\n", site);
-    gea::detail::abortAfterFlush();
+    gea::host::throwRuntimeError("TypeError", std::string(site) + " iterated an absent value");
   }
   return *source;
 }
@@ -28172,8 +28798,7 @@ struct DynamicConstructSignature<CallableConstructorObject<Result(Arguments...),
   template <std::size_t... Positions>
   static Value invoke(const CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>& constructor,
                       const Value* arguments, std::size_t count, std::index_sequence<Positions...>) {
-    return DynamicCallableCarrier<Constructed>::out(constructor.construct_(
-      constructor.environment,
+    return DynamicCallableCarrier<Constructed>::out(constructor.construct(
       DynamicCallableCarrier<ConstructArguments>::in(dynamicCallArgument(arguments, count, Positions), Positions)...));
   }
 };
@@ -28451,9 +29076,10 @@ struct HostIntrinsicSidecar {
     }
     overrides->set(key, value, Value{});
   }
-  void remove(const PropertyKey& key) {
-    overrides->deleteOwnProperty(key);
+  bool remove(const PropertyKey& key) {
+    if (!overrides->deleteOwnProperty(key)) return false;
     if (!isRemoved(key)) removed.push_back(key);
+    return true;
   }
   void define(const PropertyKey& key, const PropertyDescriptor& descriptor) {
     for (auto it = removed.begin(); it != removed.end(); ++it) {
@@ -28462,6 +29088,15 @@ struct HostIntrinsicSidecar {
     overrides->defineOwnProperty(key, descriptor);
   }
   bool ownDescriptor(const PropertyKey& key, PropertyDescriptor& out) const { return overrides->ownDescriptor(key, out); }
+  std::vector<std::string> enumerableStringKeys() const {
+    std::vector<std::string> keys;
+    for (const auto& key : overrides->ownKeys()) {
+      if (key.isSymbol() || isRemoved(key)) continue;
+      const auto* descriptor = overrides->ownProperty(key);
+      if (descriptor && descriptor->enumerable) keys.push_back(key.text());
+    }
+    return keys;
+  }
   // A write to a static member the intrinsic still owns (`Math.abs = f`)
   // replaces the VALUE of an existing property and keeps its attributes --
   // ECMA-262 10.1.9.2 OrdinarySetWithOwnDescriptor -- so the override is
@@ -29199,6 +29834,10 @@ inline gea::Ref<DynamicObject> expandoFor(const gea::Ref<void>& payload, bool cr
   nativeExpandoDropper = &dropNativeExpando;
 #endif
   return table;
+}
+
+inline void attachOrdinaryConstructPrototype(const Ref<void>& instance, const Ref<DynamicObject>& prototype) {
+  if (prototype) expandoFor(instance, true)->setPrototype(prototype);
 }
 
 /**
@@ -31534,10 +32173,7 @@ inline bool NativeDescriptorData::sameDynamic(const T& own, const Value& other) 
     if constexpr (std::is_same_v<typename T::element_type, FunctionObjectIdentity>) {
       return Value::strictEqualsCallableIdentity(other, own);
     } else {
-      if (other.tag() != Value::Tag::Object) return false;
-      const Ref<void> erased(own);
-      const auto origin = record::nativeViewOrigin(erased);
-      return Value::strictEqualsNativeObjectIdentity(other, origin ? origin : erased);
+      return Value::strictEqualsNativeReference(other, own);
     }
   } else if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
     if (other.tag() != Value::Tag::Number) return false;
@@ -31630,8 +32266,9 @@ inline const void* NativeDescriptorData::identityOf(const T& own) {
 
 inline std::optional<bool> DynamicObject::readNativeAccessor(
     const PropertyKey& key, const NativeCallReceiver& receiver, const NativeFieldRead& answer) const {
+  std::optional<PropertyDescriptor> native;
   for (const DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
-    const PropertyDescriptor* found = cursor->ownProperty(key);
+    const PropertyDescriptor* found = cursor->prototypeLookupDescriptor(key, native);
     if (found == nullptr) continue;
     if (!found->isAccessor()) return std::nullopt;
     if (!found->hasGet || (!found->nativeGet && !found->get)) return answer.assign(Undefined{});
@@ -31642,8 +32279,9 @@ inline std::optional<bool> DynamicObject::readNativeAccessor(
 
 inline std::optional<bool> DynamicObject::writeNativeAccessor(
     const PropertyKey& key, const NativeCallReceiver& receiver, const NativeFieldWrite& written) {
+  std::optional<PropertyDescriptor> native;
   for (DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
-    const PropertyDescriptor* found = cursor->ownProperty(key);
+    const PropertyDescriptor* found = cursor->prototypeLookupDescriptor(key, native);
     if (found == nullptr) continue;
     if (!found->isAccessor()) return std::nullopt;
     return found->hasSet && found->nativeSet && found->nativeSet.writeNative(receiver, written);
@@ -31654,10 +32292,12 @@ inline std::optional<bool> DynamicObject::writeNativeAccessor(
 inline bool DynamicObject::setNativeDescriptorWithNativeReceiver(
     const PropertyKey& key, const NativeDescriptorData& written,
     const NativeFieldWrite& sourceWrite, const NativeCallReceiver& receiver) {
+  std::optional<PropertyDescriptor> native;
   for (DynamicObject* cursor = this; cursor != nullptr; cursor = cursor->prototype_.get()) {
     Property* holder = cursor->findProperty(key);
-    if (holder == nullptr) continue;
-    auto& found = holder->descriptor;
+    const auto* descriptor = holder ? &holder->descriptor : cursor->prototypeLookupDescriptor(key, native);
+    if (!descriptor) continue;
+    const auto& found = *descriptor;
     if (found.isAccessor()) {
       if (!found.hasSet) return false;
       if (found.nativeSet) {
@@ -31672,8 +32312,9 @@ inline bool DynamicObject::setNativeDescriptorWithNativeReceiver(
     }
     if (!found.writable) return false;
     if (cursor != this) break;
-    found.nativeValue = written;
-    found.value = Value();
+    if (!holder) return false;
+    holder->descriptor.nativeValue = written;
+    holder->descriptor.value = Value();
     return true;
   }
   if (!extensible_) return false;
@@ -32196,7 +32837,7 @@ std::vector<PropertyKey> recordDocumentOwnKeys(const Ref<void>& source, const Na
 bool recordDynamicDefine(const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key,
                          const PropertyDescriptor& descriptor);
 bool recordDocumentDelete(const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key);
-bool recordDynamicHas(const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key);
+bool recordDynamicHas(const Ref<void>& source, const NativeRecordDocumentBridge& bridge, const PropertyKey& key, bool includeExpandoPrototype);
 std::vector<PropertyKey> recordEnumerableStringKeys(const Ref<void>& source, const NativeRecordDocumentBridge& bridge);
 }  // namespace detail
 
@@ -32286,6 +32927,27 @@ Optional<PropertyDescriptor> nativeOwnPropertyDescriptor(const gea::Ref<T>& obje
   const gea::Ref<DynamicObject> expando = detail::expandoFor(nativePropertyAnchor(object), false);
   const PropertyDescriptor* descriptor = expando ? expando->ownProperty(key) : nullptr;
   return descriptor ? Optional<PropertyDescriptor>(*descriptor) : Optional<PropertyDescriptor>();
+}
+
+// A prototype link retains the original native object. It consults that
+// object's current own descriptors and follows its live sidecar, so neither
+// installing the link nor constructing a child snapshots any properties.
+template <typename T>
+Ref<DynamicObject> ordinaryNativePrototypeView(const Ref<T>& object) {
+  if (!object) return {};
+  auto view = makeRef<DynamicObject>();
+  view->retainNativePrototype({
+      Ref<void>(object),
+      nativePropertyAnchor(object).get(),
+      +[](const Ref<void>& owner, const PropertyKey& key, PropertyDescriptor& result) {
+        const auto descriptor = nativeOwnPropertyDescriptor(owner.template staticCast<T>(), key);
+        if (!descriptor.has_value()) return false;
+        result = *descriptor;
+        return true;
+      },
+      +[](const Ref<void>& owner) -> Value { return Value::box(Value::Tag::Object, owner.template staticCast<T>()); }});
+  view->setPrototype(detail::expandoFor(nativePropertyAnchor(object), true));
+  return view;
 }
 
 /**
@@ -33507,8 +34169,9 @@ inline gea::Ref<void> viewOrigin(const gea::Ref<gea::Dictionary<gea::Value>>& vi
 }  // namespace record
 
 template <typename T>
-bool nativeDynamicHas(const gea::Ref<T>& object, const PropertyKey& key) {
-  if constexpr (detail::sharedRecordDelegation<T>) return detail::recordDynamicHas(Ref<void>(object), detail::recordDocumentBridgeOf<T>(), key);
+bool nativeDynamicHas(const gea::Ref<T>& object, const PropertyKey& key, bool includeExpandoPrototype = true) {
+  if constexpr (detail::sharedRecordDelegation<T>)
+    return detail::recordDynamicHas(Ref<void>(object), detail::recordDocumentBridgeOf<T>(), key, includeExpandoPrototype);
   if (!object) return false;
   if constexpr (IsArrayObjectStruct<T>::value) {
     if (!key.isSymbol() && key.text() == "length") return true;
@@ -33537,7 +34200,7 @@ bool nativeDynamicHas(const gea::Ref<T>& object, const PropertyKey& key) {
     }
   }
   const gea::Ref<DynamicObject> expando = detail::expandoFor(nativePropertyAnchor(object), false);
-  return expando ? expando->hasProperty(key) : false;
+  return expando && (includeExpandoPrototype ? expando->hasProperty(key) : expando->ownProperty(key) != nullptr);
 }
 
 /**
@@ -35781,6 +36444,7 @@ inline bool Value::strictEquals(const Value& left, const Value& right) {
     case Tag::String:
       return left.as<std::string>() == right.as<std::string>();
     case Tag::Object:
+      return left.strictObjectIdentity() == right.strictObjectIdentity();
     case Tag::Function:
       return left.expandoAnchor() == right.expandoAnchor();
     case Tag::Symbol:
@@ -35811,6 +36475,7 @@ inline bool Value::sameValue(const Value& left, const Value& right) {
     case Tag::String:
       return left.as<std::string>() == right.as<std::string>();
     case Tag::Object:
+      return left.strictObjectIdentity() == right.strictObjectIdentity();
     case Tag::Function:
       return left.expandoAnchor() == right.expandoAnchor();
     case Tag::Symbol:
@@ -40869,7 +41534,7 @@ namespace gea::host {
  * above already takes for `instanceof`'s own non-Object right-hand side.
  */
 [[noreturn]] inline void throwInPropertyNonObject() {
-  gea::host::throwRuntimeError("TypeError", "Cannot use 'in' operator on a null or undefined value");
+  gea::host::throwRuntimeError("TypeError", "Cannot use 'in' operator on a non-object value");
 }
 
 /**
@@ -44418,6 +45083,19 @@ inline double push(const gea::Ref<ArrayObject<Element>>& receiver, Values&&... v
   return receiver->length();
 }
 
+/** apply's prepared list models Get on every source index. A missing index
+ * with an intact numeric prototype yields a present undefined argument. */
+template <typename Element>
+inline double pushFromApplyArguments(const Ref<ArrayObject<Element>>& receiver, const Ref<ArrayObject<Element>>& prepared) {
+  const std::size_t count = prepared->size();
+  if (count == 0) receiver->requireMutable();
+  for (std::size_t index = 0; index < count; ++index) {
+    if (!prepared->present(index) || prepared->elementIsUndefined(index)) receiver->pushUndefined();
+    else receiver->push(prepared->readElement(index));
+  }
+  return receiver->length();
+}
+
 /**
  * `count` appends of the SAME value, which is what a counted `push` loop is.
  *
@@ -47131,16 +47809,34 @@ inline bool instanceOfClassFamily(const gea::Value& value) {
  * from construction time would not honor.
  */
 inline bool instanceOfDynamicConstructor(const gea::Value& value, const gea::Value& constructor) {
+#if defined(GEA_HOST_DECLARED)
+  if (constructor.payloadType() == gea::detail::payloadTypeTagFor<gea::host::HTMLIFrameElementInterface>())
+    return gea::host::isHtmlIFrame(value);
+#endif
   if (constructor.tag() != gea::Value::Tag::Function) {
     gea::host::throwRuntimeError("TypeError", "Right-hand side of 'instanceof' is not callable");
   }
-  const gea::Value prototypeProperty = constructor.getProperty(gea::PropertyKey::string("prototype"));
-  const gea::Ref<gea::DynamicObject> prototypeTable = prototypeProperty.asDynamicObject();
+  if (value.tag() != gea::Value::Tag::Object && value.tag() != gea::Value::Tag::Function) return false;
+  const auto key = gea::PropertyKey::string("prototype");
+  gea::Ref<gea::DynamicObject> prototypeTable;
+  const auto& identity = constructor.functionObjectIdentity();
+  const auto* own = !constructor.isProxy() && !constructor.isDynamicObject()
+      ? gea::nativeCallableOwnPrototypeDescriptor(identity) : nullptr;
+  // MakeConstructor installs a native data descriptor even when there is no
+  // dynamic property observer. The prototype walk can use that table as-is.
+  if (own != nullptr && own->isData())
+    prototypeTable = gea::ordinaryConstructPrototypeTable(*own);
+  else
+    prototypeTable = constructor.getProperty(key).asDynamicObject();
   if (!prototypeTable) {
     gea::host::throwRuntimeError("TypeError", "Function has non-object prototype in instanceof check");
   }
-  for (const gea::DynamicObject* cursor = value.asDynamicObject().get(); cursor != nullptr; cursor = cursor->prototype().get()) {
-    if (cursor == prototypeTable.get()) return true;
+  const auto object = value.asDynamicObject();
+  const auto* table = object ? object.get()
+                             : value.tag() == gea::Value::Tag::Object ? gea::detail::findNativeExpando(value.identity()) : nullptr;
+  for (const gea::DynamicObject* cursor = table ? table->prototype().get() : nullptr; cursor != nullptr;
+       cursor = cursor->prototype().get()) {
+    if (cursor->prototypeIdentity() == prototypeTable->prototypeIdentity()) return true;
   }
   return false;
 }
@@ -47478,6 +48174,14 @@ struct ResolverFactory<gea::CallableObject<void(Resolution)>, V> {
   }
 };
 
+template <typename V>
+struct ResolverFactory<gea::Value, V> {
+  static gea::Value make(const gea::Promise<V>& promise) {
+    return gea::detail::DynamicCarrier<gea::CallableObject<void(gea::Value)>>::out(
+        ResolverFactory<gea::CallableObject<void(gea::Value)>, V>::make(promise));
+  }
+};
+
 template <typename Resolver>
 struct VoidResolverFactory;
 
@@ -47489,6 +48193,14 @@ struct VoidResolverFactory<gea::CallableObject<void(Arguments...)>> {
 
   static gea::CallableObject<void(Arguments...)> make(const gea::Promise<void>& promise) {
     return {&invoke, gea::packEnvironment(promise)};
+  }
+};
+
+template <>
+struct VoidResolverFactory<gea::Value> {
+  static gea::Value make(const gea::Promise<void>& promise) {
+    return gea::detail::DynamicCarrier<gea::CallableObject<void(gea::Value)>>::out(
+        VoidResolverFactory<gea::CallableObject<void(gea::Value)>>::make(promise));
   }
 };
 
@@ -47507,6 +48219,14 @@ struct RejecterFactory<gea::CallableObject<void(Reason)>, V> {
 
   static gea::CallableObject<void(Reason)> make(const gea::Promise<V>& promise) {
     return {&invoke, gea::packEnvironment(promise)};
+  }
+};
+
+template <typename V>
+struct RejecterFactory<gea::Value, V> {
+  static gea::Value make(const gea::Promise<V>& promise) {
+    return gea::detail::DynamicCarrier<gea::CallableObject<void(gea::Value)>>::out(
+        RejecterFactory<gea::CallableObject<void(gea::Value)>, V>::make(promise));
   }
 };
 
@@ -47687,6 +48407,86 @@ inline auto all(const gea::Ref<gea::ArrayObject<Element>>& elements, Resolve res
       element.observe([fulfilled, index](const Settled& value) mutable { fulfilled(index, value); }, rejected);
     }
   }
+  return result;
+}
+
+template <typename Settled, typename Fulfilled, typename Rejected, typename Publish>
+inline void observeSettledOutcome(const gea::Promise<Settled>& element, Fulfilled fulfilled, Rejected rejected, Publish publish) {
+  auto onRejected = [publish, rejected](std::exception_ptr reason) mutable {
+    GEA_EH_TRY_VALUE(gea_eh_caught) {
+      std::rethrow_exception(reason);
+    } GEA_EH_CATCH_VALUE(gea_eh_caught, thrown) {
+      publish(rejected(thrown));
+    } GEA_EH_END
+  };
+  if constexpr (std::is_void_v<Settled>) {
+    element.observe([publish, fulfilled]() mutable { publish(fulfilled(gea::Undefined{})); }, onRejected);
+  } else {
+    element.observe([publish, fulfilled](const Settled& value) mutable { publish(fulfilled(value)); }, onRejected);
+  }
+}
+
+template <typename Stored, typename Element, typename Resolve, typename Fulfilled, typename Rejected, typename Finish>
+inline auto allSettled(const gea::Ref<gea::ArrayObject<Element>>& elements, Resolve resolve, Fulfilled fulfilled, Rejected rejected,
+                       Finish finish) {
+  using Outcomes = gea::Ref<gea::ArrayObject<Stored>>;
+  using Result = gea::Promise<std::decay_t<decltype(finish(std::declval<Outcomes>()))>>;
+  struct Pending {
+    std::vector<std::optional<Stored>> outcomes;
+    std::size_t remaining = 1;
+  };
+  Result result;
+  GEA_EH_TRY_ANY(gea_eh_failed) {
+    if (!elements) gea::host::throwRuntimeError("TypeError", "Promise.allSettled requires an iterable");
+    auto pending = std::make_shared<Pending>();
+    auto done = [pending, result, finish]() mutable {
+      if (--pending->remaining != 0) return;
+      auto outcomes = gea::makeRef<gea::ArrayObject<Stored>>();
+      outcomes->reserve(pending->outcomes.size());
+      for (auto& entry : pending->outcomes) outcomes->push(std::move(*entry));
+      result.resolve(finish(outcomes));
+    };
+    auto settle = [pending, done](std::size_t index, Stored outcome) mutable {
+      pending->outcomes[index].emplace(std::move(outcome));
+      done();
+    };
+    for (std::size_t index = 0; index < elements->size(); ++index) {
+      pending->outcomes.emplace_back();
+      ++pending->remaining;
+      observeSettledOutcome(resolve(elements->readElement(index)), fulfilled, rejected,
+                           [settle, index](Stored outcome) mutable { settle(index, std::move(outcome)); });
+    }
+    done();
+  } GEA_EH_CATCH_ANY(gea_eh_failed) {
+    result.reject(GEA_EH_CURRENT(gea_eh_failed));
+  } GEA_EH_END
+  return result;
+}
+
+// A fixed tuple's positions can each have a different settled carrier.
+template <typename Output, typename Start>
+inline gea::Promise<Output> allSettledTuple(Output initial, Start start) {
+  struct Pending {
+    Output outcomes;
+    std::size_t remaining = 1;
+  };
+  gea::Promise<Output> result;
+  GEA_EH_TRY_ANY(gea_eh_failed) {
+    auto pending = std::make_shared<Pending>(Pending{std::move(initial)});
+    auto done = [pending, result]() mutable {
+      if (--pending->remaining == 0) result.resolve(std::move(pending->outcomes));
+    };
+    start([pending, done](const auto& element, auto fulfilled, auto rejected, auto store) mutable {
+      ++pending->remaining;
+      observeSettledOutcome(element, fulfilled, rejected, [pending, done, store](auto outcome) mutable {
+        store(pending->outcomes, std::move(outcome));
+        done();
+      });
+    });
+    done();
+  } GEA_EH_CATCH_ANY(gea_eh_failed) {
+    result.reject(GEA_EH_CURRENT(gea_eh_failed));
+  } GEA_EH_END
   return result;
 }
 
@@ -50826,16 +51626,20 @@ inline void clearMicrotasks() {
 #endif
 }
 
-// extern "C" inside gea::jsx::detail: the names core's `runtime.cpp` calls are unqualified.
+}  // namespace detail
+// extern "C" inside gea::jsx: the name the host calls is unqualified.
 /**
  * Collects what an unloading program's module cells held, once the host has
  * reset them (the program's `releaseGlobals`) and before its static
  * destructors run: every object those graphs reach is still intact then, so
- * tracing them is safe, and a store tree held in a cycle is freed instead of
- * outliving the program.
+ * tracing them is safe, and a scene graph or store tree held in a cycle is
+ * freed instead of outliving the program.
  */
-extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() { gea::collectCycles(); }
-
+extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() {
+  gea::detail::cycleState().releaseGraphStorage = true;
+  gea::collectCycles();
+  gea::detail::cycleState().releaseGraphStorage = false;
+}
 /**
  * What a program loaded at runtime leaves after its static destructors ran,
  * retired without running or tracing any of it. Called by the host between a
@@ -50854,10 +51658,25 @@ extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() { gea::c
 // A host that unloads programs (an installed app's loader) answers whether
 // `address` is in memory the outgoing program is about to give back: its
 // image, or heap blocks its code allocated. Absent everywhere else.
+#if defined(__APPLE__)
+extern "C" __attribute__((weak)) inline bool gea_program_memory_retiring(const void*) { return false; }
+#else
 extern "C" bool gea_program_memory_retiring(const void* address) __attribute__((weak));
+#endif
+
 extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   using namespace gea::jsx::detail;
-  clearMicrotasks();
+  struct RetirementScope {
+    bool previous = gea::detail::microtaskRetirementInProgress();
+    RetirementScope() { gea::detail::microtaskRetirementInProgress() = true; }
+    ~RetirementScope() { gea::detail::microtaskRetirementInProgress() = previous; }
+  } scope;
+  std::vector<std::function<void()>> retiredReactive;
+  retiredReactive.swap(microtaskQueue());
+  std::vector<std::function<void()>> retiredRefreshes;
+  retiredRefreshes.swap(propsRefreshQueue());
+  std::deque<gea::detail::PromiseJob> retiredPromises;
+  retiredPromises.swap(gea::detail::promiseJobs());
   NodeSubscriptionTable retiredSubscriptions;
   std::swap(retiredSubscriptions, nodeSubscriptions());
 #if defined(GEA_RUNTIME_COMPACT_CODE) && GEA_RUNTIME_COMPACT_CODE
@@ -50898,6 +51717,8 @@ extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   auto& state = gea::detail::cycleState();
   if (state.collecting) return;
   gea::detail::flushDipCache(state);
+  // A live candidate gives up its pin; a dead one keeps its block pinned,
+  // since returning it would call into the image being unloaded.
   auto forget = [](std::vector<gea::detail::CycleReference>& list) {
     for (const auto& reference : list)
       if (reference.counts->strong > 0) reference.counts->weak &= ~gea::detail::cycleBuffered;
@@ -50907,6 +51728,7 @@ extern "C" [[gnu::used]] inline void gea_cpp_retire_finalized_program() {
   forget(state.deferred);
   state.filtered = 0;
 }
+namespace detail {
 
 /**
  * The node that HOLDS a conditional child's position while it renders nothing.
@@ -51540,7 +52362,7 @@ void subscribeSignal(
   gea::embedded::ui::Signal<T> Declaring::*member,
   Apply apply
 ) {
-  subscribeSignal(node, *owner, member, std::move(apply));
+  if (owner.has_value()) subscribeSignal(node, *owner, member, std::move(apply));
 }
 
 #endif  /* GEA_HOST_DECLARED */
@@ -51625,6 +52447,117 @@ namespace gea::host::element {
 
 using Element = gea::NativeHandle<gea_native_protocol_Element_v1>;
 
+// A copied DOM handle observes the same own properties. The engine owns
+// the attachment and drops it when the allocation is retired.
+template <typename Node>
+Ref<DynamicObject> propertyTable(const Node& node, bool create = false) {
+  auto storage = node.propertyStorage();
+  if (!storage && create && node.valid())
+    storage = node.propertyStorage(std::make_shared<Ref<DynamicObject>>(makeRef<DynamicObject>()));
+  return storage ? *std::static_pointer_cast<Ref<DynamicObject>>(storage) : Ref<DynamicObject>{};
+}
+
+template <typename Node>
+bool hasKnownNativeProperty(const Node& node) {
+  if (!node.valid()) host::throwInPropertyNonObject();
+  return true;
+}
+
+template <typename Node>
+bool hasKnownNativeProperty(const Ref<Node>& node) {
+  if (!node) host::throwInPropertyNonObject();
+  return hasKnownNativeProperty(*node);
+}
+
+template <typename Node>
+bool hasOwnNativeProperty(const Node& node, const PropertyKey& key) {
+  if (!node.valid()) host::throwInPropertyNonObject();
+  const auto table = propertyTable(node);
+  return table && table->ownProperty(key) != nullptr;
+}
+
+template <typename Node>
+bool hasOwnNativeProperty(const Ref<Node>& node, const PropertyKey& key) {
+  if (!node) host::throwInPropertyNonObject();
+  return hasOwnNativeProperty(*node, key);
+}
+
+template <typename Node>
+bool deleteOwnNativeProperty(const Node& node, const PropertyKey& key) {
+  if (!node.valid()) host::throwRuntimeError("TypeError", "Cannot delete a property on an unavailable DOM node");
+  const auto table = propertyTable(node);
+  return !table || table->deleteOwnProperty(key);
+}
+
+template <typename Node>
+bool deleteOwnNativeProperty(const Ref<Node>& node, const PropertyKey& key) {
+  if (!node) host::throwRuntimeError("TypeError", "Cannot delete a property on a nullish DOM node");
+  return deleteOwnNativeProperty(*node, key);
+}
+
+template <typename Policy, typename Node, typename T>
+bool setOwnNativeProperty(const Node& node, const PropertyKey& key, const T& value,
+                          typename NativeDescriptorData::template Materializer<T> materializer = nullptr) {
+  const auto table = propertyTable(node, true);
+  if (!table) host::throwRuntimeError("TypeError", "Cannot set a property on an unavailable DOM node");
+  const auto* own = table->ownProperty(key);
+  const auto receiver = own && own->isAccessor() ? NativeCallReceiver::primitive<Node>(node, nullptr) : NativeCallReceiver::other();
+  return table->template setNativeDataWithNativeReceiver<T, Policy>(key, value, materializer, receiver);
+}
+
+template <typename Policy, typename Node, typename T>
+bool setOwnNativeProperty(const Ref<Node>& node, const PropertyKey& key, const T& value,
+                          typename NativeDescriptorData::template Materializer<T> materializer = nullptr) {
+  if (!node) host::throwRuntimeError("TypeError", "Cannot set a property on a nullish DOM node");
+  return setOwnNativeProperty<Policy>(*node, key, value, materializer);
+}
+
+template <typename T, typename Policy, typename Node>
+std::optional<T> ownNativeProperty(const Node& node, const PropertyKey& key) {
+  if (!node.valid()) host::throwRuntimeError("TypeError", "Cannot read a property on an unavailable DOM node");
+  const auto table = propertyTable(node);
+  const auto* descriptor = table ? table->ownProperty(key) : nullptr;
+  if (!descriptor) return std::nullopt;
+  std::optional<T> value;
+  NativeFieldRead read(value, Policy{});
+  if (descriptor->isAccessor()) {
+    const auto handled = table->readNativeAccessor(key, NativeCallReceiver::primitive<Node>(node, nullptr), read);
+    if (handled && *handled && value) return value;
+  } else if (descriptor->nativeValue && descriptor->nativeValue.read(read) && value) return value;
+  host::throwRuntimeError("TypeError", "A DOM node property changed its certified carrier");
+}
+
+template <typename T, typename Policy, typename Node>
+std::optional<T> ownNativeProperty(const Ref<Node>& node, const PropertyKey& key) {
+  if (!node) host::throwRuntimeError("TypeError", "Cannot read a property on a nullish DOM node");
+  return ownNativeProperty<T, Policy>(*node, key);
+}
+
+// An absent own slot is the JavaScript undefined arm. Return the compiler's
+// native optional carrier without boxing the present descriptor payload.
+template <typename T, typename Policy, typename Node>
+Optional<T> getOwnNativeProperty(const Node& node, const PropertyKey& key) {
+  auto value = ownNativeProperty<T, Policy>(node, key);
+  if (!value) return {};
+  return Optional<T>(std::move(*value));
+}
+
+// Every live writer has a certified native data carrier and no accessor.
+// Read the descriptor once, keeping a stored null distinct from undefined.
+template <typename Result, typename Policy, typename Node>
+Result getOwnNativePropertySum(const Node& node, const PropertyKey& key) {
+  if (!node.valid()) host::throwRuntimeError("TypeError", "Cannot read a property on an unavailable DOM node");
+  const auto table = propertyTable(node);
+  const auto* descriptor = table ? table->ownProperty(key) : nullptr;
+  std::optional<Result> value;
+  const Undefined missing{};
+  if (!descriptor ? NativeFieldWrite(missing).template read<Policy>(value)
+                  : !descriptor->isAccessor() && descriptor->nativeValue &&
+                    descriptor->nativeValue.nativeWrite().template read<Policy>(value))
+    return std::move(*value);
+  host::throwRuntimeError("TypeError", "A DOM node property changed its certified carrier");
+}
+
 /**
  * Every attribute is a string on the wire, exactly as `NodeHandle::setAttribute`
  * has it on the real engine, so a number or boolean written to one stringifies
@@ -51689,6 +52622,18 @@ inline void remove(const Element& node) { gea::jsx::detail::JsxDocument::instanc
  * written to one stringifies here, in one place, rather than at each call site.
  */
 namespace gea::runtime::host {
+
+// The DOM provider accepts only an existing live element. Borrow its
+// handle for this call without granting Value a raw host conversion.
+template <typename Node>
+const Node& requireElementArgument(const gea::Value& input) {
+  if (input.tag() == gea::Value::Tag::Object &&
+      input.payloadType() == gea::detail::payloadTypeTagFor<Node>()) {
+    const auto& node = input.as<Node>();
+    if (node.valid() && static_cast<int>(node.nodeType) == 1) return node;
+  }
+  gea::host::throwRuntimeError("TypeError", "Expected a live element");
+}
 
 #if defined(GEA_HOST_DECLARED) && __has_include("event_listener_options.h")
 template <typename Node, typename Result, typename... Arguments, typename Options = bool>
@@ -51848,6 +52793,8 @@ inline bool hasProperty(const Value& receiver, const PropertyKey& key) {
 
 /** ECMA-262 `Object.prototype.hasOwnProperty` / `Object.hasOwn`: the OWN half alone, prototype chain not consulted. */
 inline bool hasOwnProperty(const Value& receiver, const PropertyKey& key) {
+  if (receiver.tag() == Value::Tag::Undefined || receiver.tag() == Value::Tag::Null)
+    gea::host::throwRuntimeError("TypeError", "Cannot convert undefined or null to object");
   PropertyDescriptor descriptor;
   return receiver.ownDescriptor(key, descriptor);
 }
@@ -52244,14 +53191,13 @@ inline bool hasOwn(const gea::Value& target, const gea::PropertyKey& key) { retu
  * instance's chain points at.
  */
 inline gea::Value getPrototypeOf(const gea::Value& target) {
-  // A native record or class instance has no modelled prototype table, the
-  // same approximation a dynamic object's root already makes (`object()`
-  // starts with none): it answers `null` rather than aborting the program.
-  if (target.isNativeFieldPayload()) return gea::Value::box(gea::Value::Tag::Null, nullptr);
-  gea::DynamicObject& table = gea::runtime::object::require(target, "Object.getPrototypeOf");
+  const auto ordinary = target.asDynamicObject();
+  const auto* native = !ordinary && target.tag() == gea::Value::Tag::Object
+      ? gea::detail::findNativeExpando(target.identity()) : nullptr;
+  const auto& table = native && native->prototype() ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
   const gea::Ref<gea::DynamicObject> proto = table.prototype();
   if (!proto) return gea::Value::box(gea::Value::Tag::Null, nullptr);
-  return gea::Value::fromDynamicObject(proto);
+  return gea::DynamicObject::observePrototype(proto);
 }
 
 /**

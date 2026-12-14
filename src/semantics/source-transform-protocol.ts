@@ -2,7 +2,15 @@
  * mandatory assumptions to discharge on the final source mutation ledger,
  * never permissions inferred from the replacement spelling. */
 export type SourceTransformProtocol =
-  | { readonly intrinsic: 'Object'; readonly member: string; readonly prototypeKeys?: never }
+  | { readonly intrinsic: 'WeakMap' | 'WeakSet'; readonly standardGlobalBinding: true }
+  | {
+      readonly intrinsic: 'Object'
+      readonly member: string
+      readonly prototypeKeys?: never
+      readonly assignCapture?: { readonly marker: string; readonly calls: number }
+      readonly ownKeyCapture?: { readonly marker: string; readonly calls: number }
+    }
+  | { readonly intrinsic: 'Reflect'; readonly member: 'construct'; readonly prototypeKeys?: never }
   | { readonly intrinsic: 'Object' | 'Function'; readonly prototypeKeys: readonly string[]; readonly member?: never }
   | { readonly intrinsic: 'Object' | 'Function'; readonly callablePrototypeMember: string; readonly ownKeys: readonly string[] }
 

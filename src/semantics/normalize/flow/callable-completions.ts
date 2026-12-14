@@ -107,7 +107,11 @@ export const callableCompletionValuesOf = (
  * and never mentions `this` is the shape admitted.
  */
 export const constructionYieldsCompletionOf = (flow: ValueFlowIndex, target: ts.FunctionDeclaration): boolean => {
-  if (flow.receiverReferencesToDeclaration(target).length > 0) return false
-  const values = callableCompletionValuesOf(flow, target)
+  const values = constructionCompletionValuesOf(flow, target)
   return values !== null && values.every((value) => ts.isObjectLiteralExpression(value) || ts.isNewExpression(value))
 }
+
+/** No receiver or implicit return participates. A caller still has to prove
+ * every normal completion is an object before discarding the allocation. */
+export const constructionCompletionValuesOf = (flow: ValueFlowIndex, target: ts.FunctionDeclaration): readonly ts.Expression[] | null =>
+  flow.receiverReferencesToDeclaration(target).length === 0 ? callableCompletionValuesOf(flow, target) : null

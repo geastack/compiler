@@ -50,10 +50,9 @@ export const toStringText = (
    * SAME abstract operation with one capability toggled: a `null`/`undefined`
    * element contributes the empty string rather than the text "null"/"undefined"
    * every other caller of this table needs (`String(undefined)`, `\`${x}\``,
-   * `"" + x` all print the text). `joinText` (`prototype/emit-prototype-array.ts`)
-   * is the only caller that sets this.
+   * `"" + x` all print the text). Nullable DOMString setters use the same empty representation.
    */
-  nullishJoinsEmpty = false,
+  nullishJoinsEmpty: boolean | 'nullable-dom-string' = false,
   /** See `toStringTextOver`'s `symbolThrows`. */
   symbolThrows = false,
   /** See `toStringTextOver`'s `inspectsNumbers`. */
@@ -160,7 +159,7 @@ export const toStringTextOver = (
   carrier: Representation,
   layouts: ToStringLayouts,
   explicit = false,
-  nullishJoinsEmpty = false,
+  nullishJoinsEmpty: boolean | 'nullable-dom-string' = false,
   /**
    * The ToString an operator performs (`\`${s}\``, `s + ''`) of a symbol is a
    * TypeError (ECMA-262 7.1.17 step 1), so a symbol arm of a carrier that
@@ -248,7 +247,12 @@ export const toStringTextOver = (
   // legitimate dynamic boundaries, not a value this emitter boxed on its own
   // initiative. `gea::host::detail::toString(const gea::Value&)`
   // tag-switches, mirroring `toBoolean(const gea::Value&)`.
-  if (carrier.kind === 'dynamic') return inspectsNumbers ? `gea::host::console::inspect(${text})` : `gea::host::detail::toString(${text})`
+  if (carrier.kind === 'dynamic') {
+    const converted = inspectsNumbers ? `gea::host::console::inspect(${text})` : `gea::host::detail::toString(${text})`
+    return nullishJoinsEmpty === 'nullable-dom-string'
+      ? `((${text}).tag() == gea::Value::Tag::Null || (${text}).tag() == gea::Value::Tag::Undefined ? std::string() : ${converted})`
+      : converted
+  }
   // An optional DOES know which absence it holds. `Representation`'s own
   // `optional` variant carries `absence: 'null' | 'undefined'` -- it has to,
   // because `x === null` and `x === undefined` are different questions over
@@ -382,7 +386,10 @@ export const toStringTextOver = (
   // exactly the element carriers that renderer accepts, so an array whose
   // elements need arbitrary user-code coercion still refuses here instead of
   // being boxed or guessed.
-  if (carrier.kind === 'array-object' && (carrier.element.kind === 'string' || carrier.element.kind === 'scalar')) {
+  if (
+    carrier.kind === 'array-object' &&
+    (carrier.element.kind === 'string' || carrier.element.kind === 'scalar' || carrier.element.kind === 'dynamic')
+  ) {
     return `gea::runtime::array::join(${text})`
   }
   // ECMA-262 23.2.3.18 gives TypedArray the same comma-joined ToString shape

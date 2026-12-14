@@ -31,6 +31,7 @@ import { packageSourceFor } from './cli-package-source.js'
  */
 
 interface GraphImport {
+  readonly kind?: string
   readonly specifier: string
   readonly resolvedId?: string | null
 }
@@ -42,6 +43,7 @@ interface GraphModule {
   readonly isEntry?: boolean
   readonly originalSource?: string | null
   readonly transformedSource?: string | null
+  readonly compileFromTransformed?: boolean
 }
 
 interface GraphManifest {
@@ -63,6 +65,8 @@ export interface ModuleGraphOverlay {
    * the build's own answer instead.
    */
   readonly imports: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** CommonJS edges can select a different export condition for the same specifier. */
+  readonly requires: ReadonlyMap<string, ReadonlyMap<string, string>>
   /** The entry the pipeline named, or the graph's own. */
   readonly entry: string
 }
@@ -113,8 +117,9 @@ export const readModuleGraph = (manifestPath: string, stage: string, statedEntry
     if (!module.file) continue
     const file = resolve(module.file)
     if (module.isEntry) graphEntry = file
-    // A module that exists on disk is compiled FROM disk, and the snapshot is
-    // used only for one that does not (`virtual:gea-compiler-runtime`, which
+    // The disk module remains authoritative unless the producer explicitly
+    // provides the transformed compiler input in hybrid mode. Virtual modules
+    // always use snapshots (`virtual:gea-compiler-runtime`, which
     // vite synthesizes and no file backs).
     //
     // This is where this compiler and v1 legitimately want different text for
@@ -140,16 +145,20 @@ export const readModuleGraph = (manifestPath: string, stage: string, statedEntry
       overlay.set(file, 'export {}\n')
       continue
     }
-    if (existsSync(file)) continue
-    const text = snapshotFor(module, stage, manifestDir)
+    const useTransformed = stage === 'hybrid' && module.compileFromTransformed === true
+    if (existsSync(file) && !useTransformed) continue
+    const text = snapshotFor(module, useTransformed ? 'transformed' : stage, manifestDir)
     if (text !== null) overlay.set(file, text)
+    else if (useTransformed) throw new Error(`module graph ${path} is missing the requested transformed source for ${file}`)
   }
   const byId = new Map<string, string>()
   for (const module of manifest.modules) if (module.file) byId.set(module.id ?? module.file, resolve(module.file))
   const imports = new Map<string, ReadonlyMap<string, string>>()
+  const requires = new Map<string, ReadonlyMap<string, string>>()
   for (const module of manifest.modules) {
     if (!module.file) continue
     const resolved = new Map<string, string>()
+    const resolvedRequires = new Map<string, string>()
     for (const one of module.imports ?? []) {
       if (!one.resolvedId) continue
       const linked = byId.get(one.resolvedId) ?? (isAbsolute(one.resolvedId) ? resolve(one.resolvedId) : null)
@@ -169,11 +178,13 @@ export const readModuleGraph = (manifestPath: string, stage: string, statedEntry
       // otherwise the build's own correct answer -- from handing the checker a
       // stylesheet to parse as TypeScript.
       if (!isScriptModule(target)) overlay.set(target, 'export {}\n')
-      resolved.set(one.specifier, target)
+      const resolutions = one.kind === 'require' ? resolvedRequires : resolved
+      resolutions.set(one.specifier, target)
     }
     imports.set(resolve(module.file), resolved)
+    if (resolvedRequires.size > 0) requires.set(resolve(module.file), resolvedRequires)
   }
   const entry = statedEntry ? resolve(statedEntry) : graphEntry
   if (!entry) throw new Error(`module graph ${path} names no entry and none was given with --entry`)
-  return { overlay, imports, entry }
+  return { overlay, imports, requires, entry }
 }

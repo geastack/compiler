@@ -36,7 +36,7 @@ const planFor = (source: string, completeParameters = true, storage = false, ver
   )
   const authority: OriginAuthority = {
     ...complete,
-    parameterValuesOf: (parameter) => (completeParameters ? complete.parameterValuesOf(parameter) : null),
+    parameterValuesOf: (...args) => (completeParameters ? complete.parameterValuesOf(...args) : null),
     protocolClosed: () => storage,
     numericKey: () => storage,
     recordSlotClosed: () => false
@@ -54,6 +54,30 @@ const planFor = (source: string, completeParameters = true, storage = false, ver
   assert.equal(query(), null, 'a cached fact cannot escape the obligations that justify it')
   return first.value
 }
+
+test('record origins inside a for loop start with the completed entry overwrite', () => {
+  const project = (initializer = 'cursor = {target: 1}', backedge = 'cursor = {target: 2}', extra = '') =>
+    planFor(`
+      declare function foreign(): any;
+      function choose(cursor: any) {
+        ${extra}
+        for (${initializer}; cursor !== null;) {
+          if (Math.random()) return cursor;
+          ${backedge};
+        }
+        throw 0;
+      }
+      const result = choose(foreign());
+      result.target = 3;
+    `)
+  assert.deepEqual(
+    project()?.roots.map((root) => root.getText()),
+    ['{target: 1}', '{target: 2}']
+  )
+  assert.equal(project(''), null)
+  assert.equal(project(undefined, 'cursor = foreign()'), null)
+  assert.equal(project(undefined, undefined, 'function reset() { cursor = foreign() } reset();'), null)
+})
 
 test('record parameter origins replay explicit invocation obligations on cache hits', () => {
   const plan = planFor(

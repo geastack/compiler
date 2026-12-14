@@ -1,7 +1,28 @@
 import ts from '#typescript'
 import { inheritedAccessorOfAssignment } from '../inherited-accessor.js'
 import type { ValueFlowIndex } from './flow/model.js'
+import { functionLocalBindingWritesAreComplete } from './flow/value-provenance.js'
 import type { ParameterBindingCensus } from './parameter-bindings.js'
+import { readsStatedDynamicValue } from './stated-dynamic-value.js'
+
+interface OriginalDataMembers {
+  readonly literal: ts.ObjectLiteralExpression
+  readonly members: ReadonlyMap<ts.Symbol, ts.Symbol>
+}
+
+const isPlainNamedLiteralDataMember = (
+  member: ts.ObjectLiteralElementLike
+): member is (ts.PropertyAssignment & { readonly name: ts.Identifier }) | ts.ShorthandPropertyAssignment =>
+  member.name !== undefined &&
+  ts.isIdentifier(member.name) &&
+  member.name.text !== '__proto__' &&
+  (ts.isPropertyAssignment(member) || (ts.isShorthandPropertyAssignment(member) && !member.objectAssignmentInitializer))
+
+export type RecordStorageFamilies = ((type: ts.Type) => ts.Type) & {
+  readonly otherInitializersOf: (member: ts.Symbol) => readonly ts.Identifier[]
+  readonly otherDataMembersOf: (member: ts.Symbol) => readonly ts.Symbol[]
+  readonly originalDataMembersOf: (type: ts.Type) => OriginalDataMembers | null
+}
 
 /**
  * Assignment-connected structural records share storage, including records
@@ -14,7 +35,7 @@ export const recordStorageFamilies = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex | undefined,
   parameters: ParameterBindingCensus
-): ((type: ts.Type) => ts.Type) => {
+): RecordStorageFamilies => {
   const parents = new Map<ts.Type, ts.Type>()
   // Fresh and widened views of a literal share its symbol, although the
   // checker gives them distinct Type objects. They still name one allocation.
@@ -58,6 +79,24 @@ export const recordStorageFamilies = (
       : checker.isArrayType(type)
         ? [checker.getIndexTypeOfType(type, ts.IndexKind.Number)!]
         : null
+  const memberStorageType = (symbol: ts.Symbol): ts.Type => {
+    const raw = checker.getTypeOfSymbol(symbol)
+    const field = symbol.valueDeclaration ?? symbol.declarations?.[0]
+    if (
+      (raw.flags & ts.TypeFlags.Any) === 0 ||
+      !field ||
+      !ts.isPropertyAssignment(field) ||
+      (field.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+      ts.getJSDocType(field) ||
+      readsStatedDynamicValue(parameters.statedTypeAt, field.initializer)
+    )
+      return raw
+    // The inferred initializer can already have a native carrier even
+    // though its checker property is Any. Use that carrier before merging
+    // aliases, or a later layout walk can hide an incompatible literal arm.
+    const inferred = parameters.typeAt(field.initializer)
+    return inferred && (inferred.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 ? inferred : raw
+  }
   const pairs = new Map<ts.Type, Set<ts.Type>>()
   const connect = (source: ts.Type, target: ts.Type, depth = 0): void => {
     source = root(source)
@@ -94,8 +133,8 @@ export const recordStorageFamilies = (
     const givesBack = (to: ts.Type, property: ts.Symbol): boolean => {
       const slot = to.getProperty(property.name)
       if (!slot) return false
-      const declared = checker.getBaseTypeOfLiteralType(checker.getTypeOfSymbol(property))
-      const held = checker.getTypeOfSymbol(slot)
+      const declared = checker.getBaseTypeOfLiteralType(memberStorageType(property))
+      const held = memberStorageType(slot)
       const arms = held.isUnion() ? held.types : [held]
       // An absent arm -- `undefined`, or the `null` a nullable slot holds -- is
       // the absence the view's read already answers, not a value to give back.
@@ -137,5 +176,196 @@ export const recordStorageFamilies = (
     }
     if (target) connect(typeAt(write.value), target)
   }
-  return root
+  let initializers: Map<ts.Symbol, Set<ts.Identifier>> | undefined
+  const dataMembers = new Map<ts.Declaration, Set<ts.Symbol>>()
+  const inferredDataContext = (literal: ts.ObjectLiteralExpression): boolean => {
+    const context = checker.getContextualType(literal)
+    if (!context) return true
+    const store = literal.parent
+    return (
+      (context.flags & ts.TypeFlags.Any) !== 0 &&
+      ts.isBinaryExpression(store) &&
+      store.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      store.right === literal &&
+      ts.isPropertyAccessExpression(store.left) &&
+      !ts.isPropertyAccessChain(store.left) &&
+      !ts.getJSDocType(literal) &&
+      !ts.getJSDocType(store.left) &&
+      !readsStatedDynamicValue(parameters.statedTypeAt, store.left)
+    )
+  }
+  const indexFamilyMembers = (): void => {
+    if (!initializers) {
+      initializers = new Map()
+      // Canonicalization retains one layout, so the member declarations of
+      // the other allocations no longer reach layout inference on their own.
+      for (const [symbol, parent] of symbolParents) {
+        const literal = symbol.valueDeclaration ?? symbol.declarations?.[0]
+        if (!literal || !ts.isObjectLiteralExpression(literal) || !(literal.flags & ts.NodeFlags.JavaScriptFile)) continue
+        const storage = root(parent)
+        const contextual = checker.getContextualType(literal)
+        if (contextual && !(contextual.flags & ts.TypeFlags.Any)) {
+          // A reassignment can receive a contextual type from the local's
+          // inferred storage. That view does not impose a declared boundary.
+          const assignment = literal.parent
+          if (
+            !flow ||
+            !ts.isBinaryExpression(assignment) ||
+            assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+            assignment.right !== literal ||
+            !ts.isIdentifier(assignment.left) ||
+            root(contextual) !== storage
+          )
+            continue
+          const local = flow.targetOf(assignment.left)?.declaration
+          if (
+            !local ||
+            !ts.isVariableDeclaration(local) ||
+            local.type ||
+            ts.getJSDocType(local) ||
+            !functionLocalBindingWritesAreComplete(flow, local)
+          )
+            continue
+        }
+        for (const property of literal.properties) {
+          if (!ts.isPropertyAssignment(property) || ts.getJSDocType(property)) continue
+          const ownMember = checker.getSymbolAtLocation(property.name)
+          const slot = ownMember && storage.getProperty(ownMember.name)
+          if (!slot || slot === ownMember) continue
+          if (ts.isIdentifier(property.initializer)) {
+            const writes = initializers.get(slot) ?? new Set<ts.Identifier>()
+            writes.add(property.initializer)
+            initializers.set(slot, writes)
+          }
+          const anchor = slot.valueDeclaration
+          if (
+            (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) &&
+            property.name.text !== '__proto__' &&
+            ownMember?.declarations?.length === 1 &&
+            ownMember.declarations[0] === property &&
+            anchor &&
+            anchor !== property &&
+            ts.isPropertyAssignment(anchor) &&
+            ts.isObjectLiteralExpression(anchor.parent) &&
+            (anchor.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+            inferredDataContext(anchor.parent) &&
+            !ts.getJSDocType(anchor)
+          ) {
+            const siblings = dataMembers.get(anchor) ?? new Set<ts.Symbol>()
+            siblings.add(ownMember)
+            dataMembers.set(anchor, siblings)
+          }
+        }
+      }
+    }
+  }
+  const otherInitializersOf = (member: ts.Symbol): readonly ts.Identifier[] => {
+    indexFamilyMembers()
+    return [...(initializers?.get(member) ?? [])]
+  }
+  const otherDataMembersOf = (member: ts.Symbol): readonly ts.Symbol[] => {
+    indexFamilyMembers()
+    const declaration = member.valueDeclaration
+    return declaration ? [...(dataMembers.get(declaration) ?? [])] : []
+  }
+  const literalLayouts = new WeakMap<ts.Type, ts.Type>()
+  const originalLiteralTypes = new WeakMap<ts.ObjectLiteralExpression, ts.Type>()
+  const originalDataMembers = new WeakMap<ts.Type, OriginalDataMembers | null>()
+  const originalDataMembersOf = (type: ts.Type): OriginalDataMembers | null => {
+    const known = originalDataMembers.get(type)
+    if (known !== undefined) return known
+    const resolve = (): OriginalDataMembers | null => {
+      if (!flow || !(type.flags & ts.TypeFlags.Object) || type.aliasSymbol || !plain(type)) return null
+      const owner = type.getSymbol()
+      const literal = owner?.valueDeclaration ?? owner?.declarations?.[0]
+      if (!literal || !ts.isObjectLiteralExpression(literal) || !(literal.flags & ts.NodeFlags.JavaScriptFile)) return null
+      if (owner?.declarations?.some((declaration) => declaration !== literal)) return null
+      const context = checker.getContextualType(literal)
+      if (context && (context.flags & ts.TypeFlags.Any) === 0) return null
+      const properties = type.getProperties()
+      if (properties.length !== literal.properties.length) return null
+      const result = new Map<ts.Symbol, ts.Symbol>()
+      for (const [index, property] of literal.properties.entries()) {
+        const view = properties[index]!
+        if (
+          !isPlainNamedLiteralDataMember(property) ||
+          ts.getJSDocType(property) ||
+          property.name.text !== view.name ||
+          view.declarations?.some((declaration) => declaration !== property)
+        )
+          return null
+        const original = checker.getSymbolAtLocation(property.name)
+        if (
+          !original ||
+          original.declarations?.length !== 1 ||
+          original.declarations[0] !== property ||
+          (view.flags & ~ts.SymbolFlags.Transient) !== (original.flags & ~ts.SymbolFlags.Transient) ||
+          checker.getTypeOfSymbol(view) !== checker.getTypeOfSymbol(original)
+        )
+          return null
+        result.set(view, original)
+      }
+      return { literal, members: result }
+    }
+    const resolved = resolve()
+    originalDataMembers.set(type, resolved)
+    return resolved
+  }
+  const sourceLiteralLayoutOf = (type: ts.Type): ts.Type => {
+    if (!flow || !(type.flags & ts.TypeFlags.Object) || type.aliasSymbol) return type
+    const known = literalLayouts.get(type)
+    if (known) return known
+    const symbol = type.getSymbol()
+    const literal = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
+    let result = type
+    if (
+      literal &&
+      ts.isObjectLiteralExpression(literal) &&
+      (literal.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      literal.properties.every(isPlainNamedLiteralDataMember) &&
+      literal.properties.some(
+        (member) => ts.isPropertyAssignment(member) && member.initializer.kind === ts.SyntaxKind.NullKeyword && !ts.getJSDocType(member)
+      )
+    ) {
+      let original = originalLiteralTypes.get(literal)
+      if (!original) {
+        original = checker.getTypeAtLocation(literal)
+        originalLiteralTypes.set(literal, original)
+      }
+      const adopted = root(original)
+      const context = checker.getContextualType(literal)
+      // The checker builds fresh and regular views of the same anonymous
+      // literal. If both describe the original own slots exactly, they
+      // must re-enter the same layout walk while a recursive slot is open.
+      // Otherwise the parallel view can freeze the slot at its initializer.
+      if (
+        original !== type &&
+        (!context || (context.flags & ts.TypeFlags.Any) !== 0) &&
+        original.getSymbol() === symbol &&
+        // The literal view cannot redirect a canonical family representative
+        // back to a child that already leads to this representative.
+        adopted === original &&
+        plain(type) &&
+        plain(original) &&
+        type.getProperties().length === original.getProperties().length &&
+        type.getProperties().every((member) => {
+          const own = original.getProperty(member.name)
+          return (
+            own !== undefined &&
+            member.flags === own.flags &&
+            member.valueDeclaration === own.valueDeclaration &&
+            checker.getTypeOfSymbol(member) === checker.getTypeOfSymbol(own)
+          )
+        })
+      )
+        result = original
+    }
+    literalLayouts.set(type, result)
+    return result
+  }
+  return Object.assign((type: ts.Type) => sourceLiteralLayoutOf(root(type)), {
+    otherInitializersOf,
+    otherDataMembersOf,
+    originalDataMembersOf
+  })
 }

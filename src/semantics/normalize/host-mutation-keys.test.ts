@@ -16,9 +16,11 @@ import {
 } from './deferred-intrinsic-protocols.js'
 import {
   HostMutationTaint,
+  everyKey,
   isArrayIndexKey,
   isCanonicalNumericKey,
   keySetTouches,
+  namedKey,
   programSymbolKeys,
   prototypeKeyQuerySignature
 } from './host-mutation-keys.js'
@@ -26,6 +28,41 @@ import { createCensusComputedKeysOf, type CensusComputedKeys, type CensusCompute
 import type { DeclarationId } from '../../identity/ids.js'
 
 type Obligation = Omit<IntrinsicProtocolRequirement, 'location'>
+
+test('argument wildcard exclusion preserves independent mutation provenance at the same call', () => {
+  const file = ts.createSourceFile('effects.ts', 'call(); argumentOnly();', ts.ScriptTarget.ESNext, true)
+  const statement = file.statements[0]!
+  const argumentOnly = file.statements[1]!
+  assert.ok(ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression))
+  assert.ok(ts.isExpressionStatement(argumentOnly) && ts.isCallExpression(argumentOnly.expression))
+  const call = statement.expression
+  const onlyArgument = 'argument' as DeclarationId
+  const overlapping = 'overlapping' as DeclarationId
+  const unlocated = 'unlocated' as DeclarationId
+  const taint = new HostMutationTaint()
+  for (const object of [onlyArgument, overlapping, unlocated]) taint.taintArgumentWildcard(object, call)
+  taint.taintObject(overlapping, everyKey, call)
+  taint.taintObject(unlocated, everyKey)
+  taint.taintObject(onlyArgument, namedKey('own'))
+  taint.taintSurface(everyKey, call)
+  taint.taintArgumentSurfaceWildcard(call)
+  taint.taintArgumentSurfaceWildcard(argumentOnly.expression)
+
+  const copied = new HostMutationTaint()
+  copied.absorb(taint)
+  assert.deepEqual([...copied.objectWildcardSitesOf(onlyArgument)!], [call])
+  const replay = new HostMutationTaint()
+  replay.absorb(copied, new Set([call]))
+  assert.equal(replay.keysOf(onlyArgument)?.every, false)
+  assert.deepEqual([...replay.keysOf(onlyArgument)!.names], ['own'])
+  assert.deepEqual([...replay.objectWildcardSitesOf(overlapping)!], [call])
+  assert.equal(replay.objectWildcardSitesOf(unlocated), null)
+  assert.deepEqual([...replay.surfaceWildcardSites!], [call, argumentOnly.expression])
+  const arrayReplay = new HostMutationTaint()
+  const excluded = new Set([call, argumentOnly.expression])
+  arrayReplay.absorb(replay, excluded, excluded)
+  assert.deepEqual([...arrayReplay.surfaceWildcardSites!], [call])
+})
 
 /**
  * One whole-program census over a script (globals stay global), plus its
@@ -111,6 +148,22 @@ const keyAnswer =
 
 const lacks = (name: string): Obligation => ({ intrinsic: 'Object', prototypeKeys: { names: [name] } })
 
+test('the mutation census follows a closed factory store before a computed write', () => {
+  const source = `
+    declare function foreign(): any
+    declare const key: string
+    function store() {
+      function local() { return {} }
+      let receiver = foreign()
+      receiver = local()
+      receiver[key] = 1
+    }
+    store()
+  `
+  assert.equal(census(source).holds(lacks('missing')), true)
+  assert.equal(census(source.replace('receiver = local()', 'if (key) receiver = local()')).holds(lacks('missing')), false)
+})
+
 test('a numeric key is exactly a ToString(Number) spelling, and an array index is a canonical one below 2^32 - 1', () => {
   for (const key of ['0', '1.5', '-1', 'NaN', 'Infinity', '-Infinity', '1e+21']) assert.ok(isCanonicalNumericKey(key), key)
   for (const key of ['01', '-0', '1.50', '+1', ' 1', '0x10', 'glslVersion', '']) assert.ok(!isCanonicalNumericKey(key), key)
@@ -131,6 +184,34 @@ test('a key set touches exactly the obligations naming one of its keys', () => {
   assert.ok(keySetTouches(named, 'all'))
   assert.ok(keySetTouches({ names: new Set(), numeric: false, every: true }, { names: ['@@iterator'] }))
   assert.ok(!keySetTouches(undefined, 'all'))
+})
+
+test('a prefixed computed store invalidates only matching names on opaque surfaces', () => {
+  const result = census(`
+    declare function opaque(): any
+    declare const suffix: unknown
+    opaque()['__resources$' + String(suffix)] = 1
+  `)
+  assert.equal(result.taint.has('*'), false)
+  assert.equal(keySetTouches(result.taint.surfaceKeys, { names: ['__resources$abc'] }), true)
+  assert.equal(keySetTouches(result.taint.surfaceKeys, { names: ['assign', 'preventDefault'] }), false)
+  assert.equal(keySetTouches(result.taint.surfaceKeys, { prefix: '__resources$cache' }), true)
+  assert.equal(keySetTouches(result.taint.surfaceKeys, { prefix: '__resource' }), true)
+  const absent = (prefix: string): Obligation => ({ intrinsic: 'Object', prototypeKeys: { prefix }, prototypeAbsentPrefix: true })
+  assert.equal(result.holds(absent('__resources$')), false)
+  assert.equal(result.holds(absent('__events$')), true)
+  assert.equal(result.holds(absent('toStr')), false)
+  const arrayAbsent = (prefix: string): Obligation => ({ ...absent(prefix), intrinsic: 'Array' })
+  assert.equal(result.holds(arrayAbsent('__resources$')), false)
+  assert.equal(result.holds(arrayAbsent('__events$')), true)
+  assert.equal(result.holds(arrayAbsent('pu')), false)
+  assert.equal(result.holds(arrayAbsent('1')), false)
+  const accessor = census(`
+    declare function opaque(): any
+    declare const suffix: string
+    opaque()['__proto' + suffix] = 1
+  `)
+  assert.equal(accessor.taint.has('*'), true)
 })
 
 test('numeric prototype obligations cover every Number spelling without claiming unrelated names', () => {
@@ -473,6 +554,41 @@ test('a key set whose intrinsic assumption the census itself disproves is refuse
   assert.ok(replaced.taint.has('*'))
 })
 
+test('rechecking a failed computed-key assumption keeps an independent key proof', () => {
+  const answer = (): CensusComputedKeysOf => (expression) => {
+    if (!ts.isIdentifier(expression)) return null
+    if (expression.text === 'failed') {
+      return {
+        keys: new Set(['stale']),
+        inheritsObjectPrototypeKeys: false,
+        requirements: [{ intrinsic: 'Object', member: 'keys', location: expression }]
+      }
+    }
+    return expression.text === 'valid' ? { keys: new Set(['retained']), inheritsObjectPrototypeKeys: false, requirements: [] } : null
+  }
+  const { taint } = census(
+    `
+      declare const failed: string, valid: string
+      declare function opaqueTarget(): any
+      const local = {}
+      local[failed] = 1
+      opaqueTarget()[valid] = 1
+      Object.keys = () => ['replacement']
+    `,
+    answer
+  )
+  assert.equal(taint.has('*'), false)
+  assert.equal(keySetTouches(taint.surfaceKeys, { names: ['retained'] }), true)
+  assert.equal(keySetTouches(taint.surfaceKeys, { names: ['unrelated'] }), false)
+})
+
+test('a computed write with no possible key leaves the intrinsic receiver intact', () => {
+  const source = `declare const key: string; (Array as any)[key] = 1`
+  const result = census(source, keyAnswer({ keys: new Set(), inheritsObjectPrototypeKeys: false, requirements: [] }))
+  assert.ok(result.holds({ intrinsic: 'Array', member: 'isArray' }))
+  assert.equal(census(source).holds({ intrinsic: 'Array', member: 'isArray' }), false)
+})
+
 test('the census authority proves a for-in key set over a closed literal', () => {
   const source = `
     declare function opaqueTarget(): any; const target = opaqueTarget()
@@ -492,4 +608,96 @@ test('the census authority proves a for-in key set over a closed literal', () =>
   )
   assert.equal(taint.has('*'), false)
   assert.deepEqual([...taint.surfaceKeys.names].sort(), ['a', 'b'])
+})
+
+test('the mutation census shares the source solver enumeration of ordinary Object allocations', () => {
+  const setup = (flow: ReturnType<typeof indexValueFlow>, checker: ts.TypeChecker) =>
+    createCensusComputedKeysOf(
+      checker,
+      flow,
+      closedCallableAuthorityOf(
+        checker,
+        flow,
+        (value) => checker.getTypeAtLocation(value),
+        () => undefined
+      )
+    )
+  const source = `
+    export {}
+    declare function opaqueTarget(): any
+    const target = opaqueTarget()
+    const values = Object()
+    values.expando = 2
+    for (const key in values) target[key] = 1`
+  const { taint } = census(source, setup)
+  assert.equal(taint.has('*'), false)
+  assert.deepEqual([...taint.surfaceKeys.names], ['expando'])
+  assert.equal(
+    census(source.replace('values.expando = 2', 'declare function alter(x: any): void; alter(values)'), setup).taint.has('*'),
+    true
+  )
+  const guarded = source.replace(
+    'for (const key in values) target[key] = 1',
+    `function custom(tag: string) {
+      if (-1 === tag.indexOf('-')) return false
+      return true
+    }
+    function write(props: any, tag: string) {
+      if (custom(tag)) for (const key in props) target[key] = 1
+    }
+    write(opaqueTarget(), 'span')
+    write(values, 'custom-element')`
+  )
+  const guardedTaint = census(guarded, setup).taint
+  assert.equal(guardedTaint.has('*'), false)
+  assert.deepEqual([...guardedTaint.surfaceKeys.names], ['expando'])
+})
+
+test('a lexical host Set bound keeps every candidate writer and falls back on open keys', () => {
+  const flag = 'GEA_HOST_COMPUTED_KEY_LEXICAL_UPPER_BOUND'
+  const previous = process.env[flag]
+  const run = (upper: boolean, member = 'expando', dead = '{ deadKey: 1 }', extra = '') => {
+    process.env[flag] = upper ? '1' : '0'
+    return census(
+      `
+      export {};
+      declare function opaqueTarget(): any;
+      declare function expose(value: unknown): void;
+      const target = opaqueTarget();
+      function custom(tag: string) { if (-1 === tag.indexOf('-')) return false; return true }
+      function set(key: string) { target[key] = 1; }
+      function write(props: object, tag: string) {
+        if (custom(tag)) for (const key in props) set(key);
+      }
+      function name() { return 'custom-element'; }
+      const props = { ${member}: 1 };
+      ${extra}
+      write(props, name());
+      write(${dead}, 'span');
+      `,
+      (flow, checker) =>
+        createCensusComputedKeysOf(
+          checker,
+          flow,
+          closedCallableAuthorityOf(
+            checker,
+            flow,
+            (value) => checker.getTypeAtLocation(value),
+            () => undefined
+          )
+        )
+    ).taint
+  }
+  try {
+    assert.deepEqual([...run(false).surfaceKeys.names], ['expando'])
+    const upper = run(true)
+    assert.equal(upper.has('*'), false)
+    assert.deepEqual([...upper.surfaceKeys.names].sort(), ['deadKey', 'expando'])
+    assert.deepEqual([...run(true, 'expando', 'opaqueTarget()').surfaceKeys.names], ['expando'])
+    assert.equal(run(true, 'textContent').has('*'), true)
+    assert.equal(run(true, 'expando', '{ deadKey: 1 }', 'expose(props);').has('*'), true)
+  } finally {
+    if (previous === undefined) delete process.env[flag]
+    else process.env[flag] = previous
+  }
 })

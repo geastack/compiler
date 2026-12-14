@@ -39,6 +39,10 @@ const askQuery = (name: FactQuery, view: ParameterBindingCensus, node: ts.Node):
       return view.callDeclarationAt?.(node as ts.CallExpression | ts.NewExpression) ?? null
     case 'typeAt':
       return view.typeAt(node)
+    case 'nativeTraversalRelayParameterAt':
+      return view.nativeTraversalRelayParameterAt?.(node as ts.ParameterDeclaration) ?? null
+    case 'guardedNativeFieldTypeAt':
+      return view.guardedNativeFieldTypeAt?.(node as ts.PropertyAccessExpression) ?? null
     case 'implicitArgumentsTupleAt':
       return view.implicitArgumentsTupleAt?.(node) ?? null
     case 'restElementTypeAt':
@@ -47,6 +51,8 @@ const askQuery = (name: FactQuery, view: ParameterBindingCensus, node: ts.Node):
       return view.statedTypeAt(node)
     case 'unionArmsAt':
       return listFact(view.unionArmsAt(node))
+    case 'ownedConstructorFieldArmsAt':
+      return listFact(view.ownedConstructorFieldArmsAt?.(node))
     case 'preferredTypeAt':
       return view.preferredTypeAt?.(node) ?? null
     case 'patternReadTypeAt':
@@ -91,8 +97,9 @@ export interface CensusSnapshot<Facts> extends RoundCensus<Facts> {
  * index from another.
  */
 export const settleBindingCensus = <Facts>(
-  compose: (upstream?: ParameterBindingCensus) => RoundCensus<Facts>,
-  limit = 64
+  compose: (upstream?: ParameterBindingCensus, phase?: 'lexical' | 'exact') => RoundCensus<Facts>,
+  limit = 64,
+  deferExactUntilStable = false
 ): CensusSnapshot<Facts> => {
   // Carry only the `ParameterBindingCensus` forward between rounds, never the
   // whole `RoundCensus`. For the real caller (`frontend.ts`) `RoundCensus.facts`
@@ -106,7 +113,8 @@ export const settleBindingCensus = <Facts>(
   // a ~2.1GB fixpoint peak. Only `.parameters` is ever read back out of
   // a settled round (to seed the next round's `observed` view and to compare
   // `boundCount`), so only `.parameters` needs to survive the boundary.
-  let previousCensus = progressed('census round 1', () => compose()).parameters
+  let phase: 'lexical' | 'exact' = deferExactUntilStable ? 'lexical' : 'exact'
+  let previousCensus = progressed('census round 1', () => compose(undefined, phase)).parameters
   if (process.env['GEA_STOP_AFTER_ROUND_ONE'] === '1') process.exit(0)
   let unsettled: string[] = []
   const identities = new Map<ts.Type, number>()
@@ -170,12 +178,20 @@ export const settleBindingCensus = <Facts>(
       },
       callDeclarationAt: (call) => read('callDeclarationAt', call, upstream.callDeclarationAt?.(call) ?? null),
       typeAt: (node) => read('typeAt', node, upstream.typeAt(node)),
+      nativeTraversalRelayParameterAt: (parameter) =>
+        read('nativeTraversalRelayParameterAt', parameter, upstream.nativeTraversalRelayParameterAt?.(parameter) ?? null),
+      guardedNativeFieldTypeAt: (access) => read('guardedNativeFieldTypeAt', access, upstream.guardedNativeFieldTypeAt?.(access) ?? null),
       implicitArgumentsTupleAt: (owner) => read('implicitArgumentsTupleAt', owner, upstream.implicitArgumentsTupleAt?.(owner) ?? null),
       restElementTypeAt: (parameter) => read('restElementTypeAt', parameter, upstream.restElementTypeAt?.(parameter) ?? null),
       statedTypeAt: (node) => read('statedTypeAt', node, upstream.statedTypeAt(node)),
       unionArmsAt: (node) => {
         const answer = upstream.unionArmsAt(node)
         read('unionArmsAt', node, listFact(answer))
+        return answer
+      },
+      ownedConstructorFieldArmsAt: (node) => {
+        const answer = upstream.ownedConstructorFieldArmsAt?.(node) ?? null
+        read('ownedConstructorFieldArmsAt', node, listFact(answer))
         return answer
       },
       preferredTypeAt: (node) => read('preferredTypeAt', node, upstream.preferredTypeAt?.(node) ?? null),
@@ -185,7 +201,7 @@ export const settleBindingCensus = <Facts>(
     // `compose` is called with nothing in this function's own scope naming the
     // previous round's `facts` -- `observed` closes over `previousCensus`
     // (a `ParameterBindingCensus`), never over the `RoundCensus` it came from.
-    const next = progressed(`census round ${rounds}`, () => compose(observed))
+    const next = progressed(`census round ${rounds}`, () => compose(observed, phase))
     let changed = next.parameters.boundCount !== previousBoundCount
     unsettled = changed ? [`boundCount ${previousBoundCount} -> ${next.parameters.boundCount}`] : []
     // Reads may lazily consult earlier views. Snapshot before querying `next`
@@ -230,7 +246,11 @@ export const settleBindingCensus = <Facts>(
     progress(
       `census round ${rounds} ${changed ? 'changed' : 'settled'}: boundCount ${next.parameters.boundCount}${unsettled.length ? ` -- ${unsettled[0]?.slice(0, 200)}` : ''}`
     )
-    if (!changed) return { ...next, round: rounds }
+    if (!changed) {
+      if (phase === 'exact') return { ...next, round: rounds }
+      progress(`census round ${rounds} lexical phase settled; opening exact entry recovery`)
+      phase = 'exact'
+    }
     previousCensus = next.parameters
   }
   throw new Error(

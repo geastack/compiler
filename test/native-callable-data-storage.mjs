@@ -27,6 +27,29 @@ gea::Value materialize(const Function& value) {
 }
 
 int main() {
+  {
+    const Function entry{&original, nullptr};
+    gea::installCallableNativePrototype(entry);
+    const auto key = gea::PropertyKey::string("prototype");
+    const auto prototype = entry.functionObjectIdentity()->properties->readNativeData<gea::Ref<gea::DynamicObject>>(key);
+    assert(prototype);
+    const auto object = gea::Value::object();
+    assert(object.asDynamicObject()->setPrototype(*prototype));
+    assert(gea::host::instanceOfDynamicConstructor(object, gea::Value::box(gea::Value::Tag::Function, entry)));
+  }
+  {
+    const Function entry{&original, nullptr};
+    auto constructor = gea::Value::box(gea::Value::Tag::Function, entry);
+    const auto prototypeKey = gea::PropertyKey::string("prototype");
+    const auto prototype = gea::Value::object();
+    const auto object = gea::Value::object();
+    constructor.setProperty(prototypeKey, prototype);
+    assert(object.asDynamicObject()->setPrototype(prototype.asDynamicObject()));
+    assert(gea::host::instanceOfDynamicConstructor(object, constructor));
+    assert(!gea::host::instanceOfDynamicConstructor(prototype, constructor));
+    constructor.setProperty(prototypeKey, gea::Value());
+    assert(!gea::host::instanceOfDynamicConstructor(gea::Value::box(gea::Value::Tag::Number, 1.0), constructor));
+  }
   const Function target{&original, nullptr};
   const Function installed{&replacement, nullptr};
   const auto& identity = target.functionObjectIdentity();
