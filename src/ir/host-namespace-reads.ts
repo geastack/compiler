@@ -19,7 +19,12 @@ export interface HostNamespaceCensus {
   readonly values: ReadonlyMap<IrValueId, string>
   /** See `EmitContext.hostFunctionReads`. */
   readonly functionReads: ReadonlyMap<IrValueId, HostCallSpelling>
-  /** Installed paths guaranteed present on every normal incoming value; path identity alone does not prove presence. */
+  /**
+   * Installed paths guaranteed present on every normal incoming value; path
+   * identity alone does not prove presence. A host constant's read joins too,
+   * path or not: the host defines it before the program runs, so it is never
+   * absent and `typeof` answers from its carrier (`typeof self` is "object").
+   */
   readonly definitelyPresent: ReadonlySet<IrValueId>
 }
 
@@ -76,8 +81,8 @@ export const hostNamespaceReadsOf = (
           definitelyPresent.add(operation.result.id)
         } else if (storage?.kind === 'host-function') {
           functionReads.set(operation.result.id, { kind: 'path', text: storage.emit })
-        } else if (storage?.kind === 'host-constant' && isHostNamespacePath(hosts.namespaces, storage.linkageName)) {
-          values.set(operation.result.id, storage.linkageName)
+        } else if (storage?.kind === 'host-constant') {
+          if (isHostNamespacePath(hosts.namespaces, storage.linkageName)) values.set(operation.result.id, storage.linkageName)
           definitelyPresent.add(operation.result.id)
         }
       } else if (operation.kind === 'convert') {
