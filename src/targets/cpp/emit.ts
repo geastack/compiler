@@ -909,9 +909,12 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
       return
     }
     const namespacePath = ctx.hostNamespaceReads.get(first.value) ?? ctx.hostNamespaceValues.get(first.value)
+    // A host constant that is no path (`self`, the host's worker scope) is
+    // still the host's and still present: its carrier answers, and the read
+    // itself -- a host value with no absent state -- is never asked.
     const namespaceTypeof =
       namespacePath === undefined
-        ? undefined
+        ? ((ctx.hostNamespaceDefinitelyPresent.has(first.value) ? typeofPresentTextFor(first.representation) : null) ?? undefined)
         : (ctx.hosts.namespaces.typeofs.get(namespacePath) ??
           (ctx.hostNamespaceDefinitelyPresent.has(first.value) ? typeofPresentTextFor(first.representation) : null) ??
           undefined)

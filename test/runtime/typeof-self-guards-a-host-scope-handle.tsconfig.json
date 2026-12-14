@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noImplicitAny": false },
+  "files": ["typeof-self-guards-a-host-scope-handle.runtime.js"]
+}
