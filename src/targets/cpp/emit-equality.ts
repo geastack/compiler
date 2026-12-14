@@ -70,12 +70,15 @@ const armComparesByValue = (representation: Representation): boolean => {
 const isAbsentArm = (representation: Representation): boolean => representation.kind === 'null' || representation.kind === 'undefined'
 
 /** These certified native carriers use Ref's allocation/origin identity protocol across layouts. */
+// A typed array held by `Ref` is an object like the others: a box equals it
+// only when it holds that same object, so no arm is boxed to meet the box.
 const nativeRefIdentityCarrier = (value: Representation): boolean =>
   (value.kind === 'class-ref' ||
     value.kind === 'record' ||
     value.kind === 'record-with-index' ||
     value.kind === 'native-record-ref' ||
-    value.kind === 'array-object') &&
+    value.kind === 'array-object' ||
+    value.kind === 'typed-array') &&
   value.ownership === 'shared-refcount'
 
 const callableIdentityCarrier = (representation: Representation): boolean =>

@@ -396,7 +396,7 @@ export const createRepresentationDeriver = (
     if (implementorShapes === null) {
       implementorShapes = new Map()
       for (const [candidate, entry] of types) {
-        if (entry.shape.kind !== 'class-instance') continue
+        if (entry.shape.kind !== 'class-instance' || entry.withdrawn) continue
         const known = implementorShapes.get(entry.shape.declaration)
         if (known) known.push(candidate)
         else implementorShapes.set(entry.shape.declaration, [candidate])
@@ -440,7 +440,11 @@ export const createRepresentationDeriver = (
     if (declaredInstantiations === null) {
       declaredInstantiations = new Map()
       for (const [candidate, entry] of types) {
-        if (entry.shape.kind !== 'declared' || entry.shape.typeArguments.length === 0 || entry.shape.body === null) continue
+        // A withdrawn instantiation is a dead copy left by an unwound walk
+        // (`StructuralType.withdrawn`): first in table order, so without this
+        // every live copy would take its layout from it.
+        if (entry.withdrawn || entry.shape.kind !== 'declared' || entry.shape.typeArguments.length === 0 || entry.shape.body === null)
+          continue
         const known = declaredInstantiations.get(entry.shape.declaration)
         if (known) known.push(candidate)
         else declaredInstantiations.set(entry.shape.declaration, [candidate])
