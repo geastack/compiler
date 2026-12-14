@@ -567,6 +567,42 @@ const emitComputedNativeHandleStore = (
   return true
 }
 
+/** A receiver whose only object arm is one native handle, the shapes `sharedNativeReceiverText` can open. */
+const nativeHandleReceiverOf = (representation: Representation): boolean =>
+  representation.kind === 'optional'
+    ? nativeHandleReceiverOf(representation.payload)
+    : representation.kind === 'native-handle' && representation.native !== undefined && representation.native !== null
+
+/**
+ * Whether a method read's value is consumed by exactly one call, as that call's
+ * callee with the read's own receiver as `this`. Optional chaining's narrowing
+ * views and presence tests travel with the read and do not count as uses.
+ */
+const readIsOnlyCalledOn = (body: IrBody, read: IrValueId, receiver: IrValueId): boolean => {
+  const pending = new Set<IrValueId>([read])
+  let calls = 0
+  for (const value of pending)
+    for (const block of body.blocks.values())
+      for (const operation of allOperationsOf(block)) {
+        const uses = operandsOfIrOperation(operation).filter((operand) => operand.value === value)
+        if (uses.length === 0) continue
+        if (operation.kind === 'convert' && operation.source.value === value) {
+          pending.add(operation.result.id)
+          continue
+        }
+        if (operation.kind === 'test' && operation.value.value === value) continue
+        if (
+          operation.kind !== 'call' ||
+          operation.callee.value !== value ||
+          uses.length !== 1 ||
+          operation.thisArgument?.value !== receiver
+        )
+          return false
+        calls++
+      }
+  return calls === 1
+}
+
 /**
  * Every deferred host member read of one body, decided from settled facts
  * alone -- the census half of `nativeHostMemberText` and `declaredHostMethodRead`.
@@ -683,9 +719,29 @@ export const hostMemberReadsOf = (
         // prototype channel before ever asking `hostMemberOf`.
         if (nativeHostReflectionMemberOf(hosts.members, hosts.intrinsicMembers, memberProtocol, staticKey)) continue
         const host = hostMemberOf(hosts.members, memberProtocol, staticKey)
-        // A shared backing alone does not install a conditionally present
-        // method. Only the authenticated host binding above can claim it.
-        if (host?.kind === 'method' && typeof host.arity === 'number' && host.receiverPresenceTest !== undefined) continue
+        // A shared backing alone does not prove a conditionally present
+        // method is installed: a `NodeHandle` typed `Element` may hold a text
+        // node at runtime. When the flow could not trace the receiver to its
+        // host producer (a JSX ref, a field, a module binding), the one use a
+        // source call makes of the read is still exact -- `el.setAttribute(..)`
+        // with `el` as `this` -- so the row's own presence test runs on the
+        // native receiver at the call, and a missing method throws the same
+        // TypeError the language does. Any other use needs a real function
+        // value and stays refused at `nativeHostMemberText`.
+        if (host?.kind === 'method' && typeof host.arity === 'number' && host.receiverPresenceTest !== undefined) {
+          if (
+            nativeHandleReceiverOf(operation.receiver.representation) &&
+            readIsOnlyCalledOn(body, operation.result.id, operation.receiver.value)
+          )
+            reads.set(operation.result.id, {
+              protocol: memberProtocol,
+              member: staticKey,
+              receiver: operation.receiver,
+              sharedNativeReceiver: true,
+              presenceValue: operation.result.id
+            })
+          continue
+        }
         const numericRest = host?.kind === 'property' && host.numericRestCall !== undefined && numericRestCallees.has(operation.result.id)
         const numericArities = numericCallArities.get(operation.result.id)
         const numericDirect =
