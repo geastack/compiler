@@ -463,6 +463,37 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     return { id, shape }
   }
 
+  /**
+   * Every id that cites an abandoned anchor, the anchors included. An unwound
+   * walk withdraws what it can name (`releaseCitingAbandonedSince`, the
+   * journal), but a shape completed inside the failed attempt -- a declared
+   * instantiation like `MessageEvent<any>` whose `source` member read a
+   * sibling anchor while that sibling was still open -- keeps its id after
+   * its key is released. The retry builds a live copy under a new id; this
+   * set is how the sealed table tells the two apart.
+   */
+  const withdrawnIds = (): ReadonlySet<StructuralTypeId> => {
+    const withdrawn = new Set<StructuralTypeId>(abandoned.keys())
+    if (withdrawn.size === 0) return withdrawn
+    const citedBy = new Map<StructuralTypeId, StructuralTypeId[]>()
+    for (const [id, shape] of byId)
+      forEachCitedId(shape, (cited) => {
+        const citers = citedBy.get(cited)
+        if (citers) citers.push(id)
+        else citedBy.set(cited, [id])
+      })
+    const pending = [...withdrawn]
+    while (pending.length > 0) {
+      const next = pending.pop()!
+      for (const citer of citedBy.get(next) ?? []) {
+        if (withdrawn.has(citer)) continue
+        withdrawn.add(citer)
+        pending.push(citer)
+      }
+    }
+    return withdrawn
+  }
+
   const seal = (): ReadonlyMap<StructuralTypeId, StructuralType> => {
     if (openAnchors.size > 0) {
       throw new Error(
@@ -470,8 +501,10 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
       )
     }
     sealed = true
+    const withdrawn = withdrawnIds()
     const result = new Map<StructuralTypeId, StructuralType>()
-    for (const [id, shape] of byId) result.set(id, Object.freeze({ id, shape }))
+    for (const [id, shape] of byId)
+      result.set(id, Object.freeze(withdrawn.has(id) ? { id, shape, withdrawn: true as const } : { id, shape }))
     return result
   }
 

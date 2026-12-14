@@ -401,6 +401,15 @@ export const runtimeSymbolMemberIndexOf = (
 export interface StructuralType {
   readonly id: StructuralTypeId
   readonly shape: StructuralShape
+  /**
+   * Set when the shape cites, directly or through other shapes, an anchor
+   * whose walk was unwound (`abandon`). The id stays in the table, because a
+   * shape built before the unwind may still name it, but nothing the program
+   * reaches resolves to it any more: its walk was retried under fresh ids. A
+   * pass that scans the table for "the first shape of this declaration"
+   * must skip it, or it hands out the dead copy instead of the live one.
+   */
+  readonly withdrawn?: true
 }
 
 /**
