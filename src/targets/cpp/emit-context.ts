@@ -765,6 +765,7 @@ export interface GemvFillLoop {
 /** A typed-array run copied element by element, answered by `gea::denseCopyGuarded` (`ir/copy-loops.ts`). */
 export interface CopyFillLoop {
   readonly kind: 'copy'
+  readonly scale: { readonly gain: string; readonly shift: number } | null
   readonly exit: IrBlockId
   /** As `GemvFillLoop.preheader`: a short run is copied once per outer turn. */
   readonly preheader: IrBlockId | null

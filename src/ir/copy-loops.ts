@@ -25,6 +25,7 @@ import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
  * read after it.
  */
 export interface TypedCopyLoop {
+  readonly scale?: { readonly gain: IrOperand | null; readonly shift: number }
   readonly bound: IrOperand
   readonly to: IrOperand
   readonly toOffset: IrOperand | null
@@ -36,6 +37,8 @@ type Symbolic =
   | number
   | { readonly kind: 'invariant'; readonly operand: IrOperand }
   | { readonly kind: 'index'; readonly base: IrOperand | null; readonly advance: number }
+  | { readonly kind: 'product'; readonly gain: IrOperand }
+  | { readonly kind: 'shifted'; readonly gain: IrOperand | null; readonly shift: number }
   | { readonly kind: 'element'; readonly array: IrOperand; readonly base: IrOperand | null }
 
 const elementOf = (operand: IrOperand): string | null =>
@@ -154,6 +157,21 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
           if (op.form !== 'binary' && op.form !== 'update') return null
           const args = op.operands.map(read)
           value = args.some((arg) => arg === null) ? null : compute(op.operator, args as Symbolic[])
+          // A single read transformed on the way to its store. Preserve the
+          // typed window proof, including alias order and the original fallback.
+          const [a, b] = args
+          if (source && args.length === 2 && op.form === 'binary') {
+            if (op.operator === '*' && a === source && elementOf(source.array) === 'uint16') {
+              // The arithmetic widens an i32 binding to Number each turn.
+              // Use the invariant binding, never that loop-local conversion.
+              const gain = typeof b === 'object' && b?.kind === 'invariant' ? b.operand : op.operands[1]!
+              if (isNumber(gain) && invariant(gain)) value = { kind: 'product', gain }
+            }
+            if (op.operator === '>>' && typeof b === 'number' && Number.isInteger(b) && b > 0 && b < 32) {
+              if (a === source && elementOf(source.array) === 'int32') value = { kind: 'shifted', gain: null, shift: b }
+              if (typeof a === 'object' && a?.kind === 'product' && b <= 15) value = { kind: 'shifted', gain: a.gain, shift: b }
+            }
+          }
           // `from[i + 3]`: a literal offset other than the counter's own step
           // is a base like any invariant, named by its constant operand.
           if (value === null && op.form === 'binary' && op.operator === '+' && args.length === 2) {
@@ -176,9 +194,11 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
           const index = read(op.key)
           const stored = read(op.value)
           if (typeof index !== 'object' || index?.kind !== 'index' || index.advance !== 0) return null
-          if (typeof stored !== 'object' || stored?.kind !== 'element' || stored !== source) return null
-          if (elementOf(stored.array) !== elementOf(op.receiver)) return null
-          found = { bound, to: op.receiver, toOffset: index.base, from: stored.array, fromOffset: stored.base }
+          if (!source || elementOf(source.array) !== elementOf(op.receiver)) return null
+          if (stored === source) found = { bound, to: op.receiver, toOffset: index.base, from: source.array, fromOffset: source.base }
+          else if (typeof stored === 'object' && stored?.kind === 'shifted') {
+            found = { bound, to: op.receiver, toOffset: index.base, from: source.array, fromOffset: source.base, scale: stored }
+          } else return null
           continue
         }
         default:
