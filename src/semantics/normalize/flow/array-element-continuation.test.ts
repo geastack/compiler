@@ -12,6 +12,7 @@ import type { NativeCollectionProtocolPlan } from './native-collection-protocol.
 import type { ComputedKeySetAuthority } from './computed-key-set.js'
 import type { ValueFlowIndex } from './model.js'
 import type { OriginAuthority } from './origin-authority.js'
+import { bindingStoreCompletesAfterRead } from './value-provenance.js'
 
 /** Deferred mode is production's: the intrinsic protocols become ledger
  * requirements discharged by the sealed census. Closed mode proves them
@@ -105,6 +106,111 @@ const stored = (
   return value
 }
 
+test('callback cleanup cannot change the queue received before the cleanup', () => {
+  const queue = `
+    function accumulate(queue) {
+      queue.push({event: "change", listeners: []});
+    }
+    function alternate(queue) {
+      consumeUnknown(queue);
+    }
+    function distribute(callback, queue) {
+      try { return callback(queue); } finally { callback = []; }
+    }
+    const items = [];
+    distribute(accumulate, items);
+    items[0];
+  `
+  assert.deepEqual(stored(queue, { js: true }), ['{event: "change", listeners: []}'])
+  const cleanup = 'try { return callback(queue); } finally { callback = []; }'
+  const reusable = queue.replace(
+    cleanup,
+    'for (let index = 0; index < 2; index++) { try { callback(queue); } finally { callback = alternate; } }'
+  )
+  assert.equal(stored(reusable, { js: true }), null)
+  assert.equal(stored(queue.replace(cleanup, 'if (getChoice()) callback = alternate; return callback(queue);'), { js: true }), null)
+})
+
+test('try-arm binding order accounts for catch, finally, loops and nested writers', () => {
+  const ordered = (body: string): boolean => {
+    const { file } = setup(`function run(cell) { ${body} }`, false, true)
+    let read: ts.Identifier | undefined
+    let store: ts.BinaryExpression | undefined
+    let owner: ts.FunctionDeclaration | undefined
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'run') owner = node
+      if (ts.isCallExpression(node) && node.expression.getText() === 'read' && ts.isIdentifier(node.arguments[0]!)) read = node.arguments[0]
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) store = node
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
+    assert.ok(read && store && owner)
+    return bindingStoreCompletesAfterRead(store, read, owner)
+  }
+  assert.equal(ordered('try { read(cell); } catch { cell = 1; }'), true)
+  assert.equal(ordered('try { read(cell); } finally { cell = 1; }'), true)
+  assert.equal(ordered('try { throw 0; } catch { read(cell); } finally { cell = 1; }'), true)
+  assert.equal(ordered('while (repeat()) { try { read(cell); } finally { cell = 1; } }'), false)
+  assert.equal(ordered('try { read(cell); } finally { defer(() => { cell = 1; }); }'), false)
+})
+
+test('a rebound parameter can relay its incoming array without merging its cleanup values', () => {
+  const queue = `
+    function accumulate(queue) {
+      queue.push({event: "change", listeners: []});
+    }
+    function distribute(callback, value, extra) {
+      if (alreadyDistributing) return callback(value, extra);
+      try { return callback(value); } finally {
+        value = { restored: true };
+        consumeUnknown(value);
+        callback = [];
+      }
+    }
+    const items = [];
+    distribute(accumulate, items);
+    distribute(() => 0);
+    items[0];
+  `
+  const copied = '{event: "change", listeners: []}'
+  const replacement = 'value = { restored: true };'
+  assert.deepEqual(stored(queue, { js: true }), [copied])
+  assert.deepEqual(stored(queue.replace(replacement, 'value = supplyRestoreTarget();'), { js: true }), [copied])
+  const direct = setup(queue, true, true)
+  const directAuthority = authorityOf(direct.checker, direct.flow, direct.closed)
+  assert.ok(direct.ledger)
+  const directResult = direct.ledger.capture(() =>
+    arrayStoredValuesOf(direct.checker, direct.flow, receiverOf(direct.file, 'items'), {
+      ...directAuthority,
+      graphValuesOf: (reference) => {
+        assert.notEqual(reference.getText(), 'value', 'a closed direct relay must not solve its whole reaching-value graph')
+        return directAuthority.graphValuesOf?.(reference) ?? null
+      }
+    })
+  )
+  assert.deepEqual(
+    directResult.value?.map((node) => node.getText(direct.file)),
+    [copied]
+  )
+  assert.equal(stored(queue.replace(replacement, 'value = items;'), { js: true }), null)
+  const returnedAlias = queue
+    .replace(replacement, 'value = restoredQueue();')
+    .replace('const items = [];', 'const items = []; function restoredQueue() { return items; }')
+  assert.equal(stored(returnedAlias, { js: true }), null)
+  assert.equal(
+    stored(queue.replace('if (alreadyDistributing)', 'consumeUnknown(() => value); if (alreadyDistributing)'), { js: true }),
+    null
+  )
+  const reused = queue
+    .replace(
+      'try { return callback(value); } finally {',
+      'for (let index = 0; index < 2; index++) { try { callback(value); } catch {} finally {'
+    )
+    .replace(replacement, 'value = items;')
+    .replace('callback = [];', 'callback = consumeUnknown; }')
+  assert.equal(stored(reused, { js: true }), null)
+})
+
 test('the emptiness goal rejects a direct store before expanding the forwarded parameter', () => {
   const { file, checker, flow, ledger, closed } = setup(
     'function fill(xs: any[]) { xs.push(1) } const items = []; fill(items); items[0];',
@@ -128,6 +234,65 @@ test('the emptiness goal rejects a direct store before expanding the forwarded p
     ['1']
   )
   assert.ok(parameterQueries > 0)
+})
+
+test('the emptiness goal finds the store in the callback supplied to a shared source frame', () => {
+  const { file, checker, flow, ledger, closed } = setup(
+    `function forward(fn, xs) { fn(xs) }
+     function fill(xs) { xs.push(1) }
+     function read(xs) { void xs.length }
+     const items = []; forward(fill, items); items[0];
+     const other = []; forward(read, other);`,
+    true
+  )
+  const array = receiverOf(file, 'items')
+  const base = authorityOf(checker, flow, closed)
+  const authority: OriginAuthority = {
+    ...base,
+    parameterValuesOf: () => assert.fail('the shared parameter frame should not be expanded')
+  }
+  assert.equal(ledger!.capture(() => arrayStoredValuesOf(checker, flow, array, authority, 'empty')).value, null)
+})
+
+test('the emptiness goal rejects a store before expanding a directly queried formal', () => {
+  const { file, checker, flow, ledger, closed } = setup(
+    'function push(heap: any[], item: number) { heap[0]; heap.push(item) } push([], 1);',
+    true
+  )
+  const authority: OriginAuthority = {
+    ...authorityOf(checker, flow, closed),
+    parameterValuesOf: () => assert.fail('the directly queried formal should not be expanded')
+  }
+  const array = receiverOf(file, 'heap')
+  assert.equal(ledger!.capture(() => arrayStoredValuesOf(checker, flow, array, authority, 'empty')).value, null)
+})
+
+test('an emptiness proof stops at a stored value when checking the source of a copy', () => {
+  const { file, checker, flow, ledger, closed } = setup(
+    'function observe(xs: number[]) { void xs.length } const source: number[] = []; source.splice(0, 0, 1); observe(source); const items = source.slice(0); items[0];',
+    true
+  )
+  const array = receiverOf(file, 'items')
+  const base = authorityOf(checker, flow, closed)
+  const authority: OriginAuthority = {
+    ...base,
+    invocationFactOf: () => assert.fail('the store already refutes emptiness before the call needs a frame')
+  }
+  assert.equal(ledger!.capture(() => arrayStoredValuesOf(checker, flow, array, authority, 'empty')).value, null)
+  assert.deepEqual(
+    ledger!.capture(() => arrayStoredValuesOf(checker, flow, array, base)).value?.map((value) => value.getText(file)),
+    ['1']
+  )
+})
+
+test('an emptiness proof refuses a callable cell before asking for its other origins', () => {
+  const { file, checker, flow, ledger, closed } = setup('function run(items: any) { (items)(); items[0] } run([]);', true)
+  const authority: OriginAuthority = {
+    ...authorityOf(checker, flow, closed),
+    parameterValuesOf: () => assert.fail('a callable use already refuses this storage proof')
+  }
+  const array = receiverOf(file, 'items')
+  assert.equal(ledger!.capture(() => arrayStoredValuesOf(checker, flow, array, authority, 'empty')).value, null)
 })
 
 test('a local array enumerates literal elements, index stores and every storing method', () => {
@@ -377,6 +542,40 @@ test('provenance decides what an untyped or loosely typed receiver may hold', ()
   assert.equal(stored(`${TEXTURE} ${upload} declare const loose: any; upload(loose, 0); ${READ}`, { receiver: 't.mipmaps' }), null)
 })
 
+test('a typed-disjoint computed receiver does not open the key formal', () => {
+  const check = (type: string, operation: string) => {
+    const { file, checker, flow, ledger, closed } = setup(
+      `${TEXTURE}
+      declare const openKey: string;
+      declare function consume(value: unknown): void;
+      class Foreign { value = 0; }
+      function use(receiver: ${type}, key: string) { ${operation} }
+      use(${type === 'Foreign' ? 'new Foreign()' : 'texture'}, openKey);
+      ${READ}`,
+      true,
+      false
+    )
+    const base = authorityOf(checker, flow, closed)
+    let keyQueries = 0
+    const authority: OriginAuthority = {
+      ...base,
+      parameterValuesOf: (parameter, use, purpose) => {
+        if (ts.isIdentifier(parameter.name) && parameter.name.text === 'key') keyQueries++
+        return base.parameterValuesOf(parameter, use, purpose)
+      }
+    }
+    const root = receiverOf(file, 't.mipmaps')
+    const result = ledger!.capture(() => arrayStoredValuesOf(checker, flow, root, authority)).value
+    return { values: result?.map((node) => node.getText(file)).sort() ?? null, keyQueries }
+  }
+  for (const operation of ['receiver[key] = [second];', 'consume(receiver[key]);', 'const { [key]: ignored } = receiver;']) {
+    assert.deepEqual(check('Foreign', operation), { values: ['mipmap', 'second'], keyQueries: 0 }, operation)
+    const overlapping = check('Texture', operation)
+    assert.equal(overlapping.values, null, operation)
+    assert.ok(overlapping.keyQueries > 0, operation)
+  }
+})
+
 test('field stores, reads and family members no authority can account for refuse', () => {
   for (const extra of [
     // A store through a receiver no authority attributes to a family or away from one.
@@ -564,6 +763,63 @@ test('a parameter inventory joins empty and nonempty caller arrays and replays o
       `round ${round}`
     )
   }
+})
+
+test('a same-family Array length read seeds the numeric key of an erased heap', () => {
+  const source = `function put(heap, value) {
+    var index = heap.length;
+    heap.push(value);
+    for (; index > 0;) {
+      var parent = (index - 1) >>> 1;
+      var moved = heap[parent];
+      heap[index] = moved;
+      heap[parent] = value;
+      index = parent;
+    }
+  }
+  function peek(heap) { return heap[0]; }
+  const items = [];
+  put(items, 7); peek(items);`
+  const { file, checker, flow, ledger, closed } = setup(source, true, true)
+  const array = receiverOf(file, 'heap')
+  const run = () => arrayStoredValuesOf(checker, flow, array, authorityOf(checker, flow, closed))
+  const proof = ledger!.capture(run)
+  assert.deepEqual(proof.value?.map((value) => value.getText()).sort(), ['moved', 'value', 'value'])
+  assert.ok(proof.requirements.some((requirement) => requirement.intrinsic === 'Array'))
+  const rejected = createDeferredIntrinsicProtocolLedger((requirement) => requirement.intrinsic !== 'Array')
+  attachDeferredIntrinsicProtocolLedger(flow, rejected)
+  const rejectArray = authorityOf(checker, flow, (plan) => rejected.require(plan.intrinsic, plan.location))
+  assert.ok(rejected.capture(() => arrayStoredValuesOf(checker, flow, array, rejectArray)).value === null)
+  assert.equal(stored(source + 'put({length: 0}, 9);', { js: true, receiver: 'heap' }), null)
+  assert.equal(stored(source.replace('index = parent;', 'index = unknownKey();'), { js: true, receiver: 'heap' }), null)
+})
+
+test('a stock push.apply copies the closed dense donor inventory', () => {
+  const snippet = (action = '', donor = '[{ id: 2 }]') => `
+    declare function expose(value: unknown): void;
+    const items = [{ id: 1 }];
+    const donor = ${donor};
+    const alias = donor;
+    ${action}
+    items.push.apply(items, alias);
+    items[0];`
+  assert.deepEqual(stored(snippet()), ['{ id: 1 }', '{ id: 2 }'])
+  assert.equal(stored(snippet('expose(alias)')), null)
+  assert.equal(stored(snippet('alias[3] = { id: 3 }')), null)
+  assert.equal(stored(snippet('delete alias[0]')), null)
+  assert.equal(stored(snippet('', '[{ id: 2 }, ,]')), null)
+  assert.equal(stored(snippet('items.push = () => 0')), null)
+  const { file, checker, flow, ledger, closed } = setup(snippet(), true)
+  const array = receiverOf(file, 'items')
+  const authority = authorityOf(checker, flow, closed)
+  const query = () => arrayStoredValuesOf(checker, flow, array, authority)
+  const proof = ledger!.capture(query)
+  const isApply = (requirement: (typeof proof.requirements)[number]) =>
+    requirement.intrinsic === 'Function' && requirement.prototypeKeys?.names?.includes('apply') === true
+  assert.ok(proof.requirements.some(isApply))
+  const rejected = createDeferredIntrinsicProtocolLedger((requirement) => !isApply(requirement))
+  attachDeferredIntrinsicProtocolLedger(flow, rejected)
+  assert.ok(rejected.capture(query).value === null)
 })
 
 test('a cached inventory replays every deferred intrinsic obligation, including Function', () => {

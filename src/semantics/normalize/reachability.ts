@@ -230,6 +230,8 @@ export interface ReachabilityInput {
   ) => { readonly kind: 'binding'; readonly symbol: ts.Symbol } | { readonly kind: 'missing' | 'refused' }
   /** Closed source construction selections; null retains conservative type-compatible alternatives. */
   readonly constructorTargetsOf?: (expression: ts.Expression) => readonly ts.ClassDeclaration[] | null
+  /** Source-proven inert statements removed before dependency traversal. */
+  readonly excludedStatements?: Pick<ReadonlySet<ts.Statement>, 'has'>
 }
 
 /**
@@ -925,6 +927,7 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
   }
 
   const openStatement = (statement: ts.Statement, layoutOnly = false): void => {
+    if (input.excludedStatements?.has(statement)) return
     if (liveStatements.has(statement)) {
       if (!layoutOnly && ts.isClassDeclaration(statement) && layoutClasses.delete(statement)) statementQueue.push(statement)
       return

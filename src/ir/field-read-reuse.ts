@@ -728,6 +728,7 @@ const renamedConvert = (operation: ConvertOperation, resolve: ValueResolver): Co
 const renamedTerminator = (operation: IrTerminatorOperation, resolve: ValueResolver): IrTerminatorOperation => {
   switch (operation.kind) {
     case 'jump':
+    case 'unreachable':
       return operation
     case 'branch': {
       const condition = renamedOperand(operation.condition, resolve)

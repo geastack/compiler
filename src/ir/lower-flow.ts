@@ -57,8 +57,9 @@ interface RegionBlocks {
   /** Where the finally clause's own normal completion goes; the emitter renders reaching it as falling off the end of the guard body. See `IrTryRegion.finallyExit`. */
   finallyExit: IrBlockId | null
   join: IrBlockId | null
-  /** The loops whose frames were open when the try statement was entered -- see `IrTryRegion.enclosingLoopBlocks`. */
+  /** The loops whose frames were open when the try statement was entered -- see `IrTryRegion.externalTransferTargets`. */
   readonly enclosingLoops: readonly OperationId[]
+  readonly externalStatementExits: Set<IrBlockId>
 }
 
 interface LoopBlocks {
@@ -117,7 +118,7 @@ export interface RegionBlockInfo {
   readonly finallyEntry: IrBlockId | null
   readonly finallyExit: IrBlockId | null
   readonly join: IrBlockId | null
-  readonly enclosingLoopBlocks: readonly IrBlockId[]
+  readonly externalTransferTargets: readonly IrBlockId[]
 }
 
 export interface FlowController {
@@ -137,6 +138,9 @@ export interface FlowController {
    * branch, so its own scope never contains this guard.
    */
   readonly requireMergeSources: (guard: SemanticResultId) => GuardMergeSources
+  readonly provenMergeSource: (
+    guard: SemanticResultId
+  ) => { readonly takenWhen: 'truthy' | 'falsy'; readonly predecessor: IrBlockId; readonly join: IrBlockId } | null
   /**
    * Whether one of this guard's arms is still an open frame, which is exactly
    * when `requireMergeSources` would refuse it.
@@ -156,7 +160,7 @@ export interface FlowController {
   readonly loopHeaderOf: (loop: OperationId) => IrBlockId | null
   readonly loopExitOf: (loop: OperationId) => IrBlockId | null
   /**
-   * Where `break` out of a switch lands: the statement's own exit block,
+   * Where `break` out of a switch or a non-iteration label lands: the statement's own exit block,
    * reserved the first time a break asks for it, exactly as a testless
    * loop's exit is. A switch lowers as a guard chain, and while no clause
    * could fall through and no statement followed a `break` in its clause,
@@ -167,14 +171,12 @@ export interface FlowController {
    * itself ends. Reserved lazily so a switch nothing breaks out of grows no
    * empty block.
    */
-  readonly switchExitOf: (switchOp: OperationId) => IrBlockId
+  readonly statementExitOf: (statement: OperationId) => IrBlockId
   /**
-   * The switch statement's own close, at its marker: control that fell out
-   * of the last clause joins whatever the breaks reserved, and lowering
-   * continues in that block. A switch whose exit was never reserved closes
-   * as it always did -- in the chain's own join.
+   * At the statement's closing marker, join normal fallthrough with any
+   * breaks that reserved an exit block.
    */
-  readonly closeSwitch: (switchOp: OperationId, lineage: SemanticResultId | null) => void
+  readonly closeStatementExit: (statement: OperationId, lineage: SemanticResultId | null) => void
   /**
    * Where `continue` re-enters a `for` loop that has an incrementor: the
    * latch block reserved for it, run before the header re-tests the
@@ -246,6 +248,7 @@ export interface FlowControllerDeps {
   readonly membership: ConditionalMembership
   /** Resolves a guard's own published result to the operand its branch tests. Throws to block when the guard cannot supply one. */
   readonly resolveGuardOperand: (guard: SemanticResultId) => IrOperand
+  readonly provenBooleanGuards: ReadonlyMap<SemanticResultId, boolean>
   /**
    * Appends the loop's per-iteration renewals (`BindingRenewOperation`) to
    * `block`. Called where CreatePerIterationEnvironment runs: once after the
@@ -256,13 +259,13 @@ export interface FlowControllerDeps {
 }
 
 export const createFlowController = (deps: FlowControllerDeps): FlowController => {
-  const { builder, membership, resolveGuardOperand, renewPerIterationBindings } = deps
+  const { builder, membership, resolveGuardOperand, renewPerIterationBindings, provenBooleanGuards } = deps
   const guardCache = new Map<SemanticResultId, GuardBlocks>()
   const loopCache = new Map<OperationId, LoopBlocks>()
   const renewedLatches = new Set<IrBlockId>()
   const regionCache = new Map<OperationId, RegionBlocks>()
-  /** A switch statement's own exit block, reserved by the first `break` that names the switch -- see `switchExitOf`. */
-  const switchCache = new Map<OperationId, IrBlockId>()
+  /** A statement's exit block, reserved by the first break targeting it. */
+  const statementExitCache = new Map<OperationId, IrBlockId>()
   let stack: OpenFrame[] = []
   let currentBlock: IrBlockId = builder.openBlock()
   /**
@@ -324,6 +327,13 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
     // it is the guard's own evaluation, so it belongs where the guard is, not
     // in an arm it decides between.
     const condition = requireBooleanGuardOperand(guard, currentBlock, predicate)
+    if (provenBooleanGuards.has(guard)) {
+      const live = builder.openBlock()
+      builder.branch(currentBlock, guard, condition, live, live)
+      const info: GuardBlocks = { armTrue: live, armFalse: live, joinBlock: null, truthySource: null, falsySource: null }
+      guardCache.set(guard, info)
+      return info
+    }
     const armTrue = builder.openBlock()
     const armFalse = builder.openBlock()
     builder.branch(currentBlock, guard, condition, armTrue, armFalse)
@@ -455,7 +465,8 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
         finallyEntry: null,
         finallyExit: null,
         join: null,
-        enclosingLoops: stack.flatMap((frame) => (frame.kind === 'loop' ? [frame.loop] : []))
+        enclosingLoops: stack.flatMap((frame) => (frame.kind === 'loop' ? [frame.loop] : [])),
+        externalStatementExits: new Set()
       }
       if (!cached) regionCache.set(ref.region, info)
       if (ref.part === 'try') {
@@ -790,6 +801,24 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
 
   const isGuardOpen = (guard: SemanticResultId): boolean => stack.some((frame) => frame.kind === 'guard' && frame.guard === guard)
 
+  const provenMergeSource: FlowController['provenMergeSource'] = (guard) => {
+    const proven = provenBooleanGuards.get(guard)
+    if (proven === undefined) return null
+    if (isGuardOpen(guard)) throw new IrLoweringBlockedError('a merge requested a proven guard before its live arm closed')
+    const info = ensureGuardBlocks(guard)
+    const takenWhen = proven ? 'truthy' : 'falsy'
+    let predecessor = proven ? info.truthySource : info.falsySource
+    if (predecessor === null) {
+      const arm = armBlockOf(info, takenWhen)
+      predecessor = builder.isTerminated(arm) ? builder.openBlock() : arm
+      sendArmToJoin(guard, info, predecessor, takenWhen)
+    }
+    const join = info.joinBlock
+    if (join === null) throw new IrLoweringBlockedError('a proven guard reached no merge block')
+    currentBlock = join
+    return { takenWhen, predecessor, join }
+  }
+
   const requireMergeSources = (guard: SemanticResultId): GuardMergeSources => {
     if (isGuardOpen(guard)) {
       throw new IrLoweringBlockedError("a merge over a guard was requested while one of that guard's arms was still open")
@@ -825,16 +854,23 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
     return info.exit
   }
 
-  const switchExitOf = (switchOp: OperationId): IrBlockId => {
-    const cached = switchCache.get(switchOp)
-    if (cached !== undefined) return cached
-    const exit = builder.openBlock()
-    switchCache.set(switchOp, exit)
+  const statementExitOf = (statement: OperationId): IrBlockId => {
+    let exit = statementExitCache.get(statement)
+    if (exit === undefined) {
+      exit = builder.openBlock()
+      statementExitCache.set(statement, exit)
+    }
+    const targetScope = membership.requiredScopeOf(statement)
+    for (const frame of stack) {
+      if (frame.kind !== 'region' || targetScope.some((scope) => scope.kind === 'region' && scope.region === frame.region)) continue
+      if (frame.part === 'finally') throw new IrLoweringBlockedError('a break originating in finally cannot leave its scope guard')
+      frame.info.externalStatementExits.add(exit)
+    }
     return exit
   }
 
-  const closeSwitch = (switchOp: OperationId, lineage: SemanticResultId | null): void => {
-    const exit = switchCache.get(switchOp)
+  const closeStatementExit = (statement: OperationId, lineage: SemanticResultId | null): void => {
+    const exit = statementExitCache.get(statement)
     if (exit === undefined) return
     if (!isTerminated()) builder.jump(currentBlock, lineage, exit)
     currentBlock = exit
@@ -861,12 +897,15 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
       // Read at the end rather than when the region opened: an exit is
       // reserved by the first `break` that asks for it, which may be one
       // written inside this very statement.
-      enclosingLoopBlocks: info.enclosingLoops.flatMap((loop) => {
-        const blocks = loopCache.get(loop)
-        const guard = membership.guardOfLoop(loop)
-        const exit = guard === null ? (blocks?.exit ?? null) : (guardCache.get(guard)?.joinBlock ?? null)
-        return [blocks?.header ?? null, blocks?.latch ?? null, exit].filter((block): block is IrBlockId => block !== null)
-      })
+      externalTransferTargets: [
+        ...info.externalStatementExits,
+        ...info.enclosingLoops.flatMap((loop) => {
+          const blocks = loopCache.get(loop)
+          const guard = membership.guardOfLoop(loop)
+          const exit = guard === null ? (blocks?.exit ?? null) : (guardCache.get(guard)?.joinBlock ?? null)
+          return [blocks?.header ?? null, blocks?.latch ?? null, exit].filter((block): block is IrBlockId => block !== null)
+        })
+      ]
     }))
 
   const splitCurrentBlock = (lineage: SemanticResultId | null): IrBlockId => {
@@ -880,6 +919,7 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
   return {
     currentBlock: () => currentBlock,
     requireMergeSources,
+    provenMergeSource,
     isGuardOpen,
     loopHeaderOf: (loop) => loopCache.get(loop)?.header ?? null,
     loopLatchOf: (loop) => loopCache.get(loop)?.latch ?? null,
@@ -892,8 +932,8 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
       return guard === null ? null : (guardCache.get(guard)?.armTrue ?? null)
     },
     loopExitOf,
-    switchExitOf,
-    closeSwitch,
+    statementExitOf,
+    closeStatementExit,
     splitCurrentBlock,
     splitOn,
     regionsOpened,

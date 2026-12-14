@@ -1,9 +1,15 @@
-import { hostNumericIndexReadOf } from '../../targets/cpp/host/host-members.js'
-import type { DeclarationId, SemanticResultId, StructuralTypeId } from '../../identity/ids.js'
+import type { DeclarationId, OperationId, SemanticResultId, StructuralTypeId } from '../../identity/ids.js'
+import { domSidecarReceiverCarriersOf } from '../../representation/native-data-properties.js'
+import { physicalCarrierKey } from '../../representation/physical-carrier.js'
 import { disjointNativeRecordIndexOf } from '../native-record-index.js'
+import { nativeAbsentPropertyReadOf } from '../native-absent-property.js'
+import { hostComputedCallbackGettersOf, hostUnionGettersOf } from '../host-template-conversions.js'
+import { hostReceiverProtocolOf } from '../../representation/host-templates.js'
+import { checkedHostMethodArgumentCarrier, hostMemberOf, hostNumericIndexReadOf } from '../../targets/cpp/host/host-members.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import { recordIndexForKeyCarrier, representationKey, type RecordField, type Representation } from '../../representation/model.js'
-import { hasNativeNumericIndexArms } from '../../representation/numeric-index.js'
+import { hasNativeNumericIndexArms, isNullableStringIndexRead } from '../../representation/numeric-index.js'
+import { nativeIntrinsicMemberOf } from '../../representation/prototype-domains.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
 import type { RepresentationEvidence, SealedRepresentationPlan } from '../../representation/plan.js'
 import { classPrototypeMemberIsPresent, symbolKeyedMemberIsDeclared } from '../../projection/class-property-presence.js'
@@ -34,7 +40,8 @@ import {
   recordAnswerFor,
   resolvedLayoutOf
 } from './has-property-key.js'
-import { definitelyPrimitive, mapTestable } from './instanceof-key.js'
+import { mapTestable } from './instanceof-key.js'
+import { definitelyPrimitive } from '../../representation/model.js'
 import { atomicsCallSupport } from '../../targets/cpp/host/atomics.js'
 import { regexpRoleOf } from '../../targets/cpp/prototype/emit-prototype-regexp.js'
 import { isNativeError } from '../../targets/cpp/error-types.js'
@@ -42,6 +49,7 @@ import { nativeRecordIndexHasPropertyOf } from '../native-record-index-transport
 import { constantPropertyKeyTextOf } from '../native-property-key-texts.js'
 import { instanceReparentVerdictOf, isObjectSetPrototypeOfCall, reparentReadsOfDefinitions } from '../instance-reparenting.js'
 import type { CapabilityDemand, CertifyContext } from '../certify.js'
+import { bodyOperationIndexOf } from '../body-operation-index.js'
 import type {
   CallOperation,
   DefineOwnPropertyOperation,
@@ -423,6 +431,202 @@ const receiverKeyOf = (
   return access.receiver
 }
 
+const domSidecarStoresByProgram = new WeakMap<object, ReadonlyMap<OperationId, readonly SetOperation[]>>()
+const nativeSidecarLeavesOf = (value: Representation): readonly Representation[] => {
+  if (value.kind === 'tagged-union') return value.arms.flatMap(({ value: arm }) => nativeSidecarLeavesOf(arm))
+  if (value.kind === 'optional') return [...nativeSidecarLeavesOf(value.payload), { kind: value.absence }]
+  return [value]
+}
+const nativeSidecarLeafKeysOf = (value: Representation): ReadonlySet<string> | null => {
+  const physical = new Set<string>()
+  const logical = new Set<string>()
+  for (const leaf of nativeSidecarLeavesOf(value)) {
+    const key = physicalCarrierKey(leaf)
+    // The native data table stores an existing Value arm by its own
+    // payload token. It is not a conversion from any of the typed arms.
+    if (
+      key === null ||
+      physical.has(key) ||
+      leaf.kind === 'borrowed-ref' ||
+      (leaf.kind === 'dynamic' && leaf.reason !== 'declared-any-never-narrowed')
+    )
+      return null
+    physical.add(key)
+    logical.add(representationKey(leaf))
+  }
+  return logical
+}
+const domSidecarReadIsAuthenticated = (operation: GetOperation, ctx: CertifyContext): boolean => {
+  const receipt = operation.nativeDomExtensionRead
+  const source = ctx.semanticOperationOf(operation.lineage)
+  const proof = source?.family === 'property' && source.internalMethod === 'get' ? source.nativeDomExtensionRead : undefined
+  const exact = proof?.exactKey
+  const exactKeyOf = (candidate: SemanticOperation | undefined) => {
+    const key = candidate?.operands.find(({ role }) => role === 'key')?.source
+    return key?.kind === 'constant' && key.literal === 'string' ? key.text : null
+  }
+  const hasNamedHostMember = (carrier: Representation, key: string): boolean =>
+    nativeSidecarLeavesOf(carrier).some((leaf) => {
+      const protocol = hostReceiverProtocolOf(leaf)?.protocol
+      return protocol !== undefined && (ctx.hosts === undefined || hostMemberOf(ctx.hosts.members, protocol, key) !== undefined)
+    })
+  const receiver = operation.receiver.representation
+  const result = operation.result.representation
+  const receiverType = source?.operands.find((operand) => operand.role === 'receiver')?.type
+  const expectedReceiver = receiverType === undefined ? null : ctx.deriver.derive(receiverType)
+  const absent = new Set(proof?.absentReceiverTypes?.map((type) => representationKey(ctx.deriver.derive(type))))
+  const absentAllocations = new Set(proof?.absentAllocationTypes?.map((type) => representationKey(ctx.deriver.derive(type))))
+  const readCarriersOf = (carrier: Representation): ReadonlySet<string> | null => {
+    if (absent.size === 0 && absentAllocations.size === 0) return domSidecarReceiverCarriersOf(carrier)
+    const owners = new Set<string>()
+    const seenAbsent = new Set<string>()
+    for (const leaf of nativeSidecarLeavesOf(carrier)) {
+      if (leaf.kind === 'undefined' || leaf.kind === 'null') continue
+      const key = representationKey(leaf)
+      const native = domSidecarReceiverCarriersOf(leaf)
+      if (absent.has(key)) {
+        if (native !== null || (leaf.kind !== 'native-handle' && (leaf.kind !== 'native-record-ref' || leaf.native === null))) return null
+        seenAbsent.add(key)
+      } else if (absentAllocations.has(key)) {
+        if (
+          exact !== undefined ||
+          native !== null ||
+          (leaf.kind !== 'record' && leaf.kind !== 'class-ref' && (leaf.kind !== 'native-record-ref' || leaf.native !== null))
+        )
+          return null
+        seenAbsent.add(key)
+      } else {
+        if (native === null) return null
+        for (const owner of native) owners.add(owner)
+      }
+    }
+    return owners.size !== 0 && seenAbsent.size === absent.size + absentAllocations.size ? owners : null
+  }
+  const carriers = readCarriersOf(receiver)
+  const expectedCarriers = expectedReceiver === null ? null : readCarriersOf(expectedReceiver)
+  const debugSidecar = process.env['GEA_DEBUG_NATIVE_DOM_EXTENSION']
+  const decline = (reason: string): false => {
+    if (debugSidecar && (debugSidecar === proof?.prefix || debugSidecar === source?.id)) {
+      console.error('[NATIVE-DOM-EXTENSION]', source?.id, reason, {
+        receiver: nativeSidecarLeavesOf(receiver).map(representationKey),
+        expected: expectedReceiver && nativeSidecarLeavesOf(expectedReceiver).map(representationKey),
+        absent: [...absent, ...absentAllocations],
+        result: nativeSidecarLeavesOf(result).map(representationKey),
+        writers: proof?.writers,
+        abruptWriters: proof?.abruptWriters
+      })
+    }
+    return false
+  }
+  if (
+    !receipt ||
+    !proof ||
+    receipt.exactKey !== exact ||
+    (exact === undefined
+      ? source?.family !== 'property' || !source.keyIsComputed
+      : source?.family !== 'property' ||
+        source.keyIsComputed ||
+        exact !== proof.prefix ||
+        exactKeyOf(source) !== exact ||
+        constantKeyTextOf(ctx, operation.key) !== exact ||
+        hasNamedHostMember(receiver, exact)) ||
+    receipt.prefix !== proof.prefix ||
+    receipt.payload !== proof.payload ||
+    receipt.writers.length !== proof.writers.length ||
+    proof.writers.some((writer, index) => writer !== receipt.writers[index]) ||
+    receipt.mixedWriterTypes !== proof.mixedWriterTypes ||
+    receipt.absentReceiverTypes !== proof.absentReceiverTypes ||
+    receipt.absentAllocationTypes !== proof.absentAllocationTypes ||
+    receipt.abruptWriters !== proof.abruptWriters ||
+    carriers === null ||
+    expectedCarriers === null ||
+    carriers.size !== expectedCarriers.size ||
+    [...carriers].some((carrier) => !expectedCarriers.has(carrier))
+  )
+    return decline('receiver or receipt mismatch')
+  const mixed = proof.mixedWriterTypes
+  const resultType = source?.results.find(({ role }) => role === 'value')?.type
+  const resultKeys = mixed && nativeSidecarLeafKeysOf(result)
+  if (proof.writers.length === 0) {
+    if (
+      exact === undefined ||
+      mixed !== undefined ||
+      !proof.abruptWriters?.length ||
+      result.kind !== 'undefined' ||
+      resultType === undefined ||
+      ctx.deriver.derive(resultType).kind !== 'undefined' ||
+      ctx.deriver.derive(proof.payload).kind !== 'undefined'
+    )
+      return decline('empty read result mismatch')
+  } else if (mixed) {
+    if (
+      mixed.length !== proof.writers.length ||
+      !resultKeys?.has('undefined') ||
+      resultType === undefined ||
+      representationKey(result) !== representationKey(ctx.deriver.derive(resultType))
+    )
+      return decline('mixed write payload mismatch')
+  } else if (
+    result.kind !== 'optional' ||
+    result.absence !== 'undefined' ||
+    representationKey(result.payload) !== representationKey(ctx.deriver.derive(proof.payload))
+  )
+    return decline('single write payload mismatch')
+  const programOperations = bodyOperationIndexOf(ctx.bodies)
+  let writers = domSidecarStoresByProgram.get(ctx.bodies)
+  if (!writers) {
+    const inventory = new Map<OperationId, SetOperation[]>()
+    for (const operation of programOperations.operations) {
+      if (operation.kind !== 'set') continue
+      const id = ctx.graph.results.get(operation.lineage)
+      if (!id) continue
+      const operations = inventory.get(id)
+      if (operations) operations.push(operation)
+      else inventory.set(id, [operation])
+    }
+    domSidecarStoresByProgram.set(ctx.bodies, (writers = inventory))
+  }
+  if (proof.abruptWriters?.some((id) => writers.get(id)?.some((store) => !ctx.isDead(store.lineage)))) {
+    return decline('abrupt write survives')
+  }
+  const payload = representationKey(ctx.deriver.derive(proof.payload))
+  const authenticated = proof.writers.every((id, index) => {
+    const writer = ctx.graph.operations.get(id)
+    const writeDomain = exact === undefined ? proof.prefix : true
+    if (
+      writer?.family !== 'property' ||
+      writer.internalMethod !== 'set' ||
+      writer.nativeDomExtensionWrite !== writeDomain ||
+      (exact !== undefined && (writer.keyIsComputed || exactKeyOf(writer) !== exact))
+    )
+      return false
+    const stores = writers.get(id)
+    const writerType = mixed?.[index]
+    const expected = writerType === undefined ? null : nativeSidecarLeafKeysOf(ctx.deriver.derive(writerType))
+    return (
+      !!stores?.length &&
+      stores.every((store) => {
+        const owner = domSidecarReceiverCarriersOf(store.receiver.representation)
+        // A writer may live in another body. Resolve its key in the program
+        // index instead of looking in the reader's SSA definitions.
+        const key = constantPropertyKeyTextOf(programOperations.definitions.get(store.key.value))
+        if (
+          store.nativeDomExtensionWrite !== writeDomain ||
+          (exact !== undefined && (key !== exact || hasNamedHostMember(store.receiver.representation, exact))) ||
+          store.ordinaryObjectDataWriteAbsent !== true ||
+          owner === null ||
+          ![...owner].every((carrier) => carriers.has(carrier))
+        )
+          return false
+        if (!mixed) return representationKey(store.value.representation) === payload
+        const actual = nativeSidecarLeafKeysOf(store.value.representation)
+        return expected !== null && actual !== null && [...actual].every((key) => expected.has(key) && resultKeys?.has(key))
+      })
+    )
+  })
+  return authenticated || decline('live writer mismatch')
+}
+
 const accessDemandOf = (operation: AccessOperation, ctx: CertifyContext): readonly CapabilityDemand[] => {
   // A receiver inside a proven-dead `typeof` guard's consequent, or one whose
   // semantic type is `never`, is never actually accessed on this host --
@@ -433,32 +637,207 @@ const accessDemandOf = (operation: AccessOperation, ctx: CertifyContext): readon
   if (semanticOp && receiverIsUnreachable(ctx.graph, semanticOp, ctx.deriver)) return []
   const { receiver, key } = receiverAndKeyOf(operation)
   const representation = receiver.representation
+  if (
+    operation.kind === 'get' &&
+    (operation.nativeCallbackComputedKeys !== undefined ||
+      (semanticOp?.family === 'property' && semanticOp.nativeCallbackComputedKeys !== undefined))
+  ) {
+    const key = 'property-access:native-handle:get:true' as const
+    const getters = ctx.hosts && hostComputedCallbackGettersOf(ctx.hosts, operation)
+    if (!getters || semanticOp?.family !== 'property' || operation.nativeCallbackComputedKeys !== semanticOp.nativeCallbackComputedKeys)
+      return [{ key, verdict: 'missing', detail: 'computed native callback access lost its exact source keys or provider getter carriers' }]
+    return [
+      { key },
+      ...getters.flatMap((getter): CapabilityDemand[] =>
+        getter.emit === null ? [] : [{ key: `host-invocation:${getter.protocol}.${getter.key}` }]
+      )
+    ]
+  }
+  if (
+    operation.kind === 'get' &&
+    (operation.nativeReflectedStringRead || (semanticOp?.family === 'property' && semanticOp.nativeReflectedStringRead))
+  ) {
+    const carried = operation.nativeReflectedStringRead
+    const result = operation.result.representation
+    const liveReceivers = nativeSidecarLeavesOf(representation).filter(({ kind }) => kind !== 'null' && kind !== 'undefined')
+    return carried &&
+      semanticOp?.family === 'property' &&
+      semanticOp.nativeReflectedStringRead === carried &&
+      liveReceivers.length > 0 &&
+      liveReceivers.every((receiver) => receiver.kind === 'native-handle' && receiver.native === carried.property.native) &&
+      (carried.optional
+        ? result.kind === 'optional' && result.absence === 'undefined' && result.payload.kind === 'string'
+        : result.kind === 'string')
+      ? [{ key: 'property-access:native-handle:get:false' }]
+      : [
+          {
+            key: 'property-access:native-handle:get:reflected-string',
+            verdict: 'missing',
+            detail: 'the reflected property read lost its exact native receiver or string carrier'
+          }
+        ]
+  }
   // A definition sealed with a closed literal key set renders as one
   // constant-key definition per key (`emitTypedComputedWrite`), so it claims
   // what a constant-key definition claims; certify.ts validates the recipe.
   const sealedDefinition = operation.kind === 'define-own-property' && operation.typedComputedWrite !== undefined
   const computed = key !== null && isComputedKey(ctx, key) && !sealedDefinition
-  const keyText = key !== null ? constantKeyTextOf(ctx, key) : null
-  if (operation.kind === 'get' && ctx.hosts && representation.kind === 'native-handle') {
-    const index = hostNumericIndexReadOf(
-      ctx.hosts.members,
-      representation,
-      operation.key.representation,
-      operation.result.representation,
-      keyText
+  if (
+    operation.kind === 'get' &&
+    (operation.exactAbsentMemberArms || (semanticOp?.family === 'property' && semanticOp.exactAbsentMemberArms))
+  ) {
+    const arms = operation.exactAbsentMemberArms
+    const name = key !== null ? constantKeyTextOf(ctx, key) : null
+    let dispatch = representation
+    while (dispatch.kind === 'optional') dispatch = dispatch.payload
+    const leaves = nativeSidecarLeavesOf(dispatch).filter((leaf) => leaf.kind !== 'null' && leaf.kind !== 'undefined')
+    const carriers = new Set(leaves.map(representationKey))
+    const absent = new Set(arms?.map((arm) => representationKey(ctx.deriver.derive(arm))))
+    if (
+      computed ||
+      name === null ||
+      dispatch.kind !== 'tagged-union' ||
+      semanticOp?.family !== 'property' ||
+      semanticOp.exactAbsentMemberArms !== arms ||
+      absent.size === 0 ||
+      absent.size >= carriers.size ||
+      carriers.size !== leaves.length ||
+      ![...absent].every((arm) =>
+        leaves.some((leaf) => {
+          if (representationKey(leaf) !== arm) return false
+          if (leaf.kind === 'native-handle' || (leaf.kind === 'native-record-ref' && leaf.native !== null)) return true
+          // The producer names this arm only after the own descriptor
+          // and the relevant intrinsic prototypes pass source replay.
+          if (leaf.kind === 'scalar' || leaf.kind === 'string' || leaf.kind === 'symbol') return true
+          if (leaf.kind === 'array-object')
+            return leaf.extension === null && !nativeIntrinsicMemberOf(leaf, name) && !objectPrototypeMemberNames.has(name)
+          if (leaf.kind !== 'record' && leaf.kind !== 'native-record-ref') return false
+          const { layout } = resolvedLayoutOf(leaf, ctx.deriver)
+          return (
+            layout.kind === 'record' &&
+            !layout.fields.some((field) => field.key === name) &&
+            !layout.accessors?.some((accessor) => accessor.key === name)
+          )
+        })
+      ) ||
+      (!nativeSidecarLeavesOf(operation.result.representation).some((leaf) => leaf.kind === 'undefined') &&
+        !(
+          operation.result.representation.kind === 'dynamic' &&
+          (semanticOp.nativeOwnSlot?.sealedOrdinaryRead === true ||
+            leaves.every(
+              (leaf) => !absent.has(representationKey(leaf)) || leaf.kind === 'scalar' || leaf.kind === 'string' || leaf.kind === 'symbol'
+            ))
+        ))
     )
-    if (index)
       return [
-        { key: computed ? 'property-access:native-handle:get:true' : 'property-access:native-handle:get:false' },
-        { key: `host-invocation:${index.member}` }
+        {
+          key: 'property-access:tagged-union:get:false',
+          verdict: 'missing',
+          detail: 'member absence lost its exact receiver arm or result carrier'
+        }
       ]
   }
+  if (
+    operation.kind === 'get' &&
+    (operation.nativeDomExtensionRead || (semanticOp?.family === 'property' && semanticOp.nativeDomExtensionRead))
+  ) {
+    const demand: CapabilityDemand = { key: `property-access:native-handle(dom-sidecar):get:${String(computed)}` }
+    return domSidecarReadIsAuthenticated(operation, ctx)
+      ? [demand]
+      : [{ ...demand, verdict: 'missing', detail: 'computed DOM sidecar read lacks its exact typed native writer inventory' }]
+  }
+  if (operation.kind === 'set' && typeof operation.nativeDomExtensionWrite === 'string') {
+    const demand: CapabilityDemand = { key: 'property-access:native-handle(dom-sidecar):set:true' }
+    return computed &&
+      operation.ordinaryObjectDataWriteAbsent === true &&
+      domSidecarReceiverCarriersOf(representation) !== null &&
+      semanticOp?.family === 'property' &&
+      semanticOp.internalMethod === 'set' &&
+      semanticOp.nativeDomExtensionWrite === operation.nativeDomExtensionWrite
+      ? [demand]
+      : [{ ...demand, verdict: 'missing', detail: 'computed DOM sidecar store lacks its exact key or native owner receipt' }]
+  }
+  if (
+    operation.kind === 'delete' &&
+    (operation.nativeDomExtensionDelete !== undefined ||
+      (semanticOp?.family === 'property' && semanticOp.nativeDomExtensionDelete !== undefined))
+  ) {
+    const demand: CapabilityDemand = { key: 'property-access:native-handle(dom-sidecar):delete:true' }
+    return computed &&
+      operation.nativeDomExtensionDelete !== undefined &&
+      domSidecarReceiverCarriersOf(representation) !== null &&
+      semanticOp?.family === 'property' &&
+      semanticOp.internalMethod === 'delete' &&
+      semanticOp.nativeDomExtensionDelete === operation.nativeDomExtensionDelete
+      ? [demand]
+      : [{ ...demand, verdict: 'missing', detail: 'computed DOM sidecar deletion lacks its exact key or native owner receipt' }]
+  }
+  if (
+    operation.kind === 'set' &&
+    operation.nativeDomExtensionWrite === true &&
+    (representation.kind === 'optional' || representation.kind === 'tagged-union')
+  ) {
+    const name = key !== null ? constantKeyTextOf(ctx, key) : null
+    const semanticName = semanticOp?.operands.find(({ role }) => role === 'key')?.source
+    const demand: CapabilityDemand = { key: 'property-access:native-handle(dom-sidecar):set:false' }
+    return !computed &&
+      name !== null &&
+      semanticName?.kind === 'constant' &&
+      semanticName.literal === 'string' &&
+      semanticName.text === name &&
+      operation.ordinaryObjectDataWriteAbsent === true &&
+      domSidecarReceiverCarriersOf(representation) !== null &&
+      semanticOp?.family === 'property' &&
+      semanticOp.internalMethod === 'set' &&
+      semanticOp.nativeDomExtensionWrite === true
+      ? [demand]
+      : [{ ...demand, verdict: 'missing', detail: 'named DOM sidecar store lacks its exact key or native owner receipt' }]
+  }
+  const keyText = key !== null ? constantKeyTextOf(ctx, key) : null
+  if (
+    operation.kind === 'get' &&
+    (operation.nativeHostNumericIndexRead || (semanticOp?.family === 'property' && semanticOp.nativeHostNumericIndexRead))
+  ) {
+    const demand: CapabilityDemand = { key: `property-access:native-handle:get:${computed}` }
+    const index =
+      operation.nativeHostNumericIndexRead &&
+      semanticOp?.family === 'property' &&
+      semanticOp.internalMethod === 'get' &&
+      semanticOp.nativeHostNumericIndexRead &&
+      ctx.hosts &&
+      hostNumericIndexReadOf(ctx.hosts.members, representation, operation.key.representation, operation.result.representation, keyText)
+    return index
+      ? [demand, { key: `host-invocation:${index.member}` }]
+      : [{ ...demand, verdict: 'missing', detail: 'host numeric index read lost its exact source receipt or native optional carrier' }]
+  }
+  if (
+    operation.kind === 'get' &&
+    computed &&
+    isNullableStringIndexRead(representation, operation.key.representation, operation.result.representation)
+  )
+    return [
+      {
+        key:
+          representation.kind === 'optional'
+            ? 'property-access:optional:get:true'
+            : 'property-access:tagged-union(numeric-index-arms):get:true'
+      }
+    ]
   const access: Access = { receiver: representation.kind, method: operation.kind, computed }
   const receiverKey = receiverKeyOf(ctx, access, representation, key, keyText, semanticOp)
-  return [
-    { key: `property-access:${receiverKey}:${access.method}:${access.computed}` },
-    ...(operation.kind === 'get' && !computed && keyText !== null ? hostMemberReadDemandOf(representation, keyText) : [])
-  ]
+  const normalAbsence =
+    nativeAbsentPropertyReadOf(operation) === 'host-singleton' &&
+    semanticOp?.family === 'property' &&
+    semanticOp.internalMethod === 'get' &&
+    semanticOp.normalResult === 'undefined' &&
+    semanticOp.operands.some((operand) => operand.role === 'key' && operand.source.kind === 'constant' && operand.source.text === keyText)
+  const demand: CapabilityDemand = { key: `property-access:${receiverKey}:${access.method}:${access.computed}` }
+  if (operation.kind !== 'get' || computed || keyText === null || normalAbsence) return [demand]
+  const unionGetters: CapabilityDemand[] =
+    ctx.hosts === undefined
+      ? []
+      : hostUnionGettersOf(ctx.hosts, operation, keyText).map(({ protocol }) => ({ key: `host-invocation:${protocol}.${keyText}` }))
+  return [demand, ...hostMemberReadDemandOf(representation, keyText), ...unionGetters]
 }
 
 /**
@@ -530,11 +909,59 @@ const dynamicInKeyFormOf = (key: IrOperand): string => {
 }
 
 const hasPropertyRuntimeHelperKey = (operation: HasPropertyOperation, ctx: CertifyContext): string => {
+  if (definitelyPrimitive(operation.receiver.representation)) return 'computation:in:primitive-receiver'
   const key = staticInKeyOf(ctx, operation.key)
   const keyForm = key?.form ?? dynamicInKeyFormOf(operation.key)
   const carrier = operation.receiver.representation
   const payload = carrier.kind === 'optional' ? carrier.payload : carrier
   const optionalPrefix = (suffix: string): string => (carrier.kind === 'optional' ? `optional(${suffix})` : suffix)
+  const hostStringKey = operation.key.representation.kind === 'string' && (keyForm === 'string' || keyForm === 'static-string')
+  const namedHostOwnOf = (value: Representation): string | null =>
+    operation.ordinaryObjectPrototypeKeyAbsent === true &&
+    key?.form === 'static-string' &&
+    (value.kind === 'native-handle' || value.kind === 'native-record-ref') &&
+    value.native !== null
+      ? `host-own(${JSON.stringify([value.native, key.text])})`
+      : null
+  if (
+    key?.form === 'static-string' &&
+    (carrier.kind === 'native-handle' || carrier.kind === 'native-record-ref') &&
+    carrier.native !== null
+  ) {
+    const hostPresence = `computation:in:static-string:host(${JSON.stringify([carrier.native, key.text])})`
+    // A host name does not say whether the plugin owns this key's presence.
+    // The emitter also falls through to the carrier when no entry exists.
+    if (ctx.manifest.runtimeHelpers.has(hostPresence)) return hostPresence
+  }
+  if (hostStringKey && (payload.kind === 'native-handle' || payload.kind === 'native-record-ref') && payload.native !== null) {
+    const own = namedHostOwnOf(payload)
+    if (own !== null) {
+      const helper = `computation:in:${keyForm}:${optionalPrefix(own)}`
+      if (ctx.manifest.runtimeHelpers.has(helper)) return helper
+    }
+    const helper = `computation:in:${keyForm}:${optionalPrefix(`host-string(${payload.native})`)}`
+    if (ctx.manifest.runtimeHelpers.has(helper)) return helper
+  }
+  if (
+    hostStringKey &&
+    payload.kind === 'tagged-union' &&
+    payload.arms.some(({ value }) => {
+      const own = namedHostOwnOf(value)
+      return (
+        (own !== null && ctx.manifest.runtimeHelpers.has(`computation:in:${keyForm}:${own}`)) ||
+        ((value.kind === 'native-handle' || value.kind === 'native-record-ref') &&
+          value.native !== null &&
+          ctx.manifest.runtimeHelpers.has(`computation:in:${keyForm}:host-string(${value.native})`))
+      )
+    })
+  ) {
+    const allArmsAdmitted = payload.arms.every(({ value }) =>
+      ctx.manifest.runtimeHelpers.has(
+        hasPropertyRuntimeHelperKey({ ...operation, receiver: { ...operation.receiver, representation: value } }, ctx)
+      )
+    )
+    return `computation:in:${keyForm}:${optionalPrefix(allArmsAdmitted ? 'tagged-union(host)' : 'tagged-union(unproven-host-arm)')}`
+  }
   // Pattern is a `native-record-ref` whose own name is not `null`
   // (`generatedSharedObjectCarrier`/`generatedSharedRecordCarrier` both
   // exclude that on purpose: an arbitrary host struct's C++ members are not
@@ -711,6 +1138,22 @@ const atomicsDemandOf = (operation: CallOperation, ctx: CertifyContext): readonl
  */
 const hostArgumentDemandOf = (operation: CallOperation, ctx: CertifyContext): readonly CapabilityDemand[] => {
   const member = hostMemberOfCall(ctx, operation)
+  const row = member === null ? undefined : ctx.hosts?.members.get(member)
+  if (row?.kind === 'method' && typeof row.arity === 'number' && row.checkedNativeArguments) {
+    return operation.arguments.flatMap((argument, ordinal) => {
+      const native = row.checkedNativeArguments?.[ordinal]
+      const brandCheckClasses = row.nativeArgumentBrandChecks?.includes(ordinal) ? ctx.classes : undefined
+      return native === undefined || checkedHostMethodArgumentCarrier(argument.representation, native, brandCheckClasses)
+        ? []
+        : [
+            {
+              key: `host-member-call:${member}`,
+              verdict: 'unsupported',
+              detail: `argument ${ordinal + 1} has no checked native ${native} carrier`
+            } satisfies CapabilityDemand
+          ]
+    })
+  }
   if (member !== 'ObjectConstructor.defineProperty') return []
   const waivers = ctx.manifest.dynamicArgumentHostParameters
   return operation.arguments.flatMap((argument, ordinal) => {

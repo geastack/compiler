@@ -17,6 +17,7 @@ import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.
 import type { ParameterBindingCensus } from './parameter-bindings.js'
 import { argumentsObjectUsesAt } from './arguments-objects.js'
 import { nativeArrayReadBranchOf, nonCallableDictionaryMemberReadOf, primitiveIndexedReadKeyOf } from './flow/source-read-protocol.js'
+import { sourceValueSessionOf } from './flow/source-value-session.js'
 
 type Key = 'string' | 'number'
 type Component = FreshIndexedStorageComponent<ts.Node, ts.Type>
@@ -50,6 +51,127 @@ export const dictionaryArmIndexOf = (checker: ts.TypeChecker, type: ts.Type): { 
   if (!index || index.isReadonly) return null
   const key = index.keyType.flags & ts.TypeFlags.String ? 'string' : index.keyType.flags & ts.TypeFlags.Number ? 'number' : null
   return key === null ? null : { key, value: index.type }
+}
+
+/** Close the original allocations behind a computed named Set before choosing their table carrier.
+ * @semanticCategory generic-primitive
+ */
+export const computedDictionaryAllocationPlacementOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex | undefined
+): ((type: ts.Type) => ts.Type | null) => {
+  const ledger = flow && deferredIntrinsicProtocolLedgerOf(flow)
+  if (!flow || !ledger) return () => null
+  const source = sourceValueSessionOf(checker, flow)
+  const placements = new Map<ts.ObjectLiteralExpression, ts.Type>()
+  const statedTargets = new Map<ts.ObjectLiteralExpression, Set<ts.Type>>()
+  const proposals: {
+    readonly types: ReadonlyMap<ts.ObjectLiteralExpression, ts.Type>
+    readonly proof: readonly IntrinsicProtocolRequirement[]
+  }[] = []
+  const requirements = new Set<IntrinsicProtocolRequirement>()
+  const acceptsValue = (value: ts.Expression, target: ts.Type): boolean => {
+    const type = checker.getTypeAtLocation(value)
+    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 && checker.isTypeAssignableTo(type, target)
+  }
+  for (const write of flow.allWrites) {
+    const store = write.site
+    const access = write.propertyAccess
+    if (
+      !access ||
+      !ts.isElementAccessExpression(access) ||
+      ts.isElementAccessChain(access) ||
+      access.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+      !ts.isBinaryExpression(store) ||
+      store.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      unwrapErasedExpression(store.left) !== access ||
+      (access.flags & ts.NodeFlags.JavaScriptFile) === 0
+    )
+      continue
+    const owner = flow.receiverOwnerOf(access.expression)
+    if (!owner || !ts.isMethodDeclaration(owner) || !ts.isClassDeclaration(owner.parent) || owner.parent.heritageClauses?.length) continue
+    const receiver = checker.getTypeAtLocation(access.expression)
+    if (!receiver.getProperties().some((member) => dictionaryArmIndexOf(checker, checker.getTypeOfSymbol(member))?.key === 'string'))
+      continue
+    const proof = ledger.capture(() => {
+      const keys = source.valuesOf(access.argumentExpression)
+      const selected = keys?.length === 1 ? keys[0] : undefined
+      if (!selected || !ts.isStringLiteralLike(selected) || selected.text === '__proto__') return null
+      const member = checker.getPropertyOfType(receiver, selected.text)
+      const field = member?.declarations?.length === 1 ? member.declarations[0] : undefined
+      if (!member || !field || !ts.getJSDocType(field)) return null
+      const destination = checker.getTypeOfSymbol(member)
+      const index = dictionaryArmIndexOf(checker, destination)
+      if (
+        index?.key !== 'string' ||
+        (index.value.flags & ts.TypeFlags.Object) === 0 ||
+        index.value.isClass() ||
+        index.value.getCallSignatures().length ||
+        index.value.getConstructSignatures().length ||
+        checker.getIndexInfosOfType(index.value).length
+      )
+        return null
+      const roots = source.closedValuesOf(store.right)
+      const outer = roots?.length === 1 ? roots[0] : undefined
+      if (!outer || !ts.isObjectLiteralExpression(outer)) return null
+      // An independently discovered conflicting destination must still veto
+      // placement if some later check declines that proposal.
+      const targets = statedTargets.get(outer) ?? new Set<ts.Type>()
+      targets.add(destination)
+      statedTargets.set(outer, targets)
+      if (!outer.properties.length || !acceptsValue(outer, destination)) return null
+      const writes = source.ordinaryLiteralStorageWritesOf(outer)
+      if (!writes || [...writes.values()].some((values) => values.length)) return null
+      const receivers = source.valuesOf(access.expression)
+      if (
+        !receivers?.length ||
+        !receivers.every((root) => {
+          if (!ts.isNewExpression(root)) return false
+          const instance = checker.getTypeAtLocation(root)
+          return (
+            instance.isClassOrInterface() &&
+            classConstructorKeepsInstanceOf(checker, flow, instance) &&
+            checker.getPropertyOfType(instance, selected.text)?.valueDeclaration === field &&
+            source.memberStorageValuesOf(root, selected.text)?.includes(outer) === true
+          )
+        })
+      )
+        return null
+      const projected = new Map<ts.ObjectLiteralExpression, ts.Type>([[outer, destination]])
+      for (const property of outer.properties) {
+        if (!ts.isPropertyAssignment(property)) return null
+        const entry = unwrapErasedExpression(property.initializer)
+        if (!ts.isObjectLiteralExpression(entry) || !acceptsValue(entry, index.value)) return null
+        const storage = source.ordinaryLiteralStorageWritesOf(entry)
+        if (!storage) return null
+        for (const [name, values] of storage) {
+          const entryField = checker.getPropertyOfType(index.value, name)
+          if (!entryField || !values.every((value) => acceptsValue(value, checker.getTypeOfSymbol(entryField)))) return null
+        }
+        projected.set(entry, index.value)
+      }
+      return projected
+    })
+    if (proof.value !== null) proposals.push({ types: proof.value, proof: proof.requirements })
+  }
+  for (const { types } of proposals) {
+    for (const [literal, type] of types) {
+      const targets = statedTargets.get(literal) ?? new Set<ts.Type>()
+      targets.add(type)
+      statedTargets.set(literal, targets)
+    }
+  }
+  for (const proposal of proposals) {
+    if ([...proposal.types.keys()].some((literal) => statedTargets.get(literal)?.size !== 1)) continue
+    for (const [literal, type] of proposal.types) placements.set(literal, type)
+    for (const receipt of proposal.proof) requirements.add(receipt)
+  }
+  ledger.replace('computed-dictionary-allocation', [...requirements])
+  return (type) => {
+    const symbol = type.getSymbol()
+    const root = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined
+    return root && ts.isObjectLiteralExpression(root) ? (placements.get(root) ?? null) : null
+  }
 }
 
 /**

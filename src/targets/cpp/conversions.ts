@@ -85,7 +85,13 @@ import {
   CHECKED_ARM_NARROWING,
   checkedArmNarrowingText
 } from './emit-narrowing.js'
-import { NATIVE_SUM_CLASSIFIER, NATIVE_SUM_MATERIALIZER, nativeSumPlan, nativeSumPreservesPayload } from '../../conversion/native-sum.js'
+import {
+  NATIVE_SUM_CLASSIFIER,
+  NATIVE_SUM_MATERIALIZER,
+  nativeSumLeavesOf,
+  nativeSumPlan,
+  nativeSumPreservesPayload
+} from '../../conversion/native-sum.js'
 import { NATIVE_REFERENCE_ABSENCE, nativeReferenceAbsenceOf } from '../../conversion/native-absence.js'
 import {
   nativeSelectionGuardContractOf,
@@ -1389,6 +1395,24 @@ const cppConversionTables = (
       const union = source.kind === 'optional' ? source.payload : source
       const selected = source.kind === 'optional' && target.kind === 'optional' ? target.payload : target
       if (union.kind !== 'tagged-union') return null
+      if (
+        source.kind === 'tagged-union' &&
+        target.kind === 'optional' &&
+        target.payload.kind === 'tagged-union' &&
+        source.arms.some(({ value }) => value.kind === target.absence) &&
+        nativeSumLeavesOf(target.payload).every(
+          (leaf) => (leaf.kind === 'record' || leaf.kind === 'native-record-ref') && leaf.ownership === 'shared-refcount'
+        ) &&
+        nativeSumLeavesOf(source).every(
+          (leaf) =>
+            leaf.kind === 'null' ||
+            leaf.kind === 'undefined' ||
+            ((leaf.kind === 'record' || leaf.kind === 'native-record-ref') && leaf.ownership === 'shared-refcount')
+        )
+      ) {
+        const selection = nativeSubsetSelectionRecipeOf(source, target)
+        if (selection) return nativeSelectionConversion(source, target, selection)
+      }
       // A record-shaped target some OTHER arm reaches only through the
       // structural view is not a selection: that arm is live at a store, and a
       // selection would read it as the exact arm. The view's `dispatch` plan

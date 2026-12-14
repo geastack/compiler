@@ -12,28 +12,13 @@ import type { IdentityTable } from './identities.js'
  * this host. The two are not the same fact and must not share a mechanism --
  * see the doc comment on `isDeadOperation` below for why.
  *
- * Scope, deliberately narrow, matching exactly what a real corpus program
- * does and nothing more:
- *
- *   if ( typeof X !== 'undefined' && x instanceof X ) { ... }
- *
- * Both conjuncts must independently resolve, BY SYMBOL through
- * `AbsentGlobalCensus.typeAt` (never by spelling), to a host-declared-absent
- * ambient value. `X` cannot exist on this host, so `typeof X !== 'undefined'`
- * is provably `false`; `&&` short-circuits; the consequent never executes.
- * That is a proof from the host's own statement, not an inference this
- * compiler drew -- the one warrant this rule is allowed to rest on. Either
- * conjunct may be individually wrapped in its own `( ... )` --
- * `unwrapParens` strips that before the shape checks, since
- * it is a syntactic artifact of how the source was written, not a different
- * logical shape. Only the `!==` polarity is handled. The `else`/`else if`
- * chain is never touched: it
- * is the code that actually runs on this host. A `typeof` guard that is not
- * this exact `&&`-of-two-conjuncts shape -- nested inside a longer `&&`/`||`
- * chain, written as a ternary, or checked with `===` and an early return --
- * is out of scope and left alone rather than guessed at.
+ * A strict comparison of `typeof` against a string can prove a guard false
+ * when the operand is a host-declared absent global. A conjunction needs
+ * one false operand and a disjunction needs all operands to be false.
+ * The condition remains evaluated and the else branch remains reachable.
  */
 export interface DeadTypeofGuardCensus {
+  readonly isDeadNode: (node: ts.Node) => boolean
   /**
    * Whether an operation's own source position falls inside a proven-dead
    * guard consequent.
@@ -55,27 +40,34 @@ export interface DeadTypeofGuardCensus {
 }
 
 export const emptyDeadTypeofGuardCensus: DeadTypeofGuardCensus = {
+  isDeadNode: () => false,
   isDeadOperation: () => false,
   guardCount: 0
 }
 
-/** Whether `expr` is the string literal `'undefined'`. */
-const isUndefinedStringLiteral = (expr: ts.Expression): boolean => ts.isStringLiteralLike(expr) && expr.text === 'undefined'
+/** A false comparison of a proven absent operand is sufficient to
+ * falsify an && guard. The condition still runs, including its other operands. */
+const absenceGuardIsFalse = (expression: ts.Expression, absentOperand: (node: ts.Expression) => boolean): boolean => {
+  const node = unwrapParens(expression)
+  if (!ts.isBinaryExpression(node)) return false
+  const kind = node.operatorToken.kind
+  if (kind === ts.SyntaxKind.AmpersandAmpersandToken)
+    return absenceGuardIsFalse(node.left, absentOperand) || absenceGuardIsFalse(node.right, absentOperand)
+  if (kind === ts.SyntaxKind.BarBarToken)
+    return absenceGuardIsFalse(node.left, absentOperand) && absenceGuardIsFalse(node.right, absentOperand)
+  if (kind !== ts.SyntaxKind.EqualsEqualsEqualsToken && kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) return false
+  const left = unwrapParens(node.left)
+  const right = unwrapParens(node.right)
+  const [probe, literal] = ts.isTypeOfExpression(left) ? [left, right] : [right, left]
+  return (
+    ts.isTypeOfExpression(probe) &&
+    ts.isStringLiteralLike(literal) &&
+    (literal.text === 'undefined') !== (kind === ts.SyntaxKind.EqualsEqualsEqualsToken) &&
+    absentOperand(unwrapParens(probe.expression))
+  )
+}
 
-/**
- * Strips a wrapping `( ... )`, repeatedly.
- *
- * `( typeof HTMLVideoElement !== 'undefined' ) && ( data instanceof
- * HTMLVideoElement )` is the identical `&&`-of-two-
- * conjuncts shape this module matches, with each conjunct individually
- * parenthesized -- a purely syntactic wrapper TypeScript's parser leaves in
- * the tree as a `ParenthesizedExpression` node around an otherwise identical
- * `BinaryExpression`. Unwrapping it before the shape checks below admits no
- * new logical shape -- the `&&`, the `typeof`, the `instanceof`, and the
- * symbol-resolved host-absence proof are all still required exactly as
- * before -- it only stops a wrapper the parser inserts from hiding a shape
- * this module already handles.
- */
+/** Whether `expr` is the string literal `'undefined'`. */
 const unwrapParens = (expr: ts.Expression): ts.Expression => {
   let current = expr
   while (ts.isParenthesizedExpression(current)) current = current.expression
@@ -100,7 +92,7 @@ const absentTypeofOperand = (expr: ts.Expression, absent: AbsentGlobalCensus): t
   const typeofExpr = ts.isTypeOfExpression(left) ? left : ts.isTypeOfExpression(right) ? right : null
   const literal = typeofExpr === null ? null : typeofExpr === left ? right : left
   if (!typeofExpr || !literal) return null
-  if (!isUndefinedStringLiteral(literal)) return null
+  if (!ts.isStringLiteralLike(literal) || literal.text !== 'undefined') return null
   return absent.typeAt(typeofExpr.expression) !== null ? typeofExpr.expression : null
 }
 
@@ -180,21 +172,25 @@ const isProvablyFalseGuard = (expr: ts.Expression, absent: AbsentGlobalCensus): 
 export const censusDeadTypeofGuards = (
   files: readonly ts.SourceFile[],
   absent: AbsentGlobalCensus,
-  identities: IdentityTable
+  identities: IdentityTable,
+  absentOperand?: (node: ts.Expression) => boolean
 ): DeadTypeofGuardCensus => {
-  if (absent.absentCount === 0) return emptyDeadTypeofGuardCensus
+  if (absent.absentCount === 0 && absentOperand === undefined) return emptyDeadTypeofGuardCensus
 
   const deadSitePrefixes: string[] = []
+  const deadNodes = new WeakSet<ts.Node>()
   let guardCount = 0
 
   const markDead = (node: ts.Node): void => {
+    deadNodes.add(node)
     deadSitePrefixes.push(`op|${identities.nodeIdOf(node)}|`)
     ts.forEachChild(node, markDead)
   }
 
+  const operandIsAbsent = (operand: ts.Expression): boolean => absent.typeAt(operand) !== null || absentOperand?.(operand) === true
   for (const file of files) {
     const visit = (node: ts.Node): void => {
-      if (ts.isIfStatement(node) && isProvablyFalseGuard(node.expression, absent)) {
+      if (ts.isIfStatement(node) && absenceGuardIsFalse(node.expression, operandIsAbsent)) {
         markDead(node.thenStatement)
         guardCount += 1
       }
@@ -212,5 +208,5 @@ export const censusDeadTypeofGuards = (
   // matches an operation to one of them without parsing anything.
   const isDeadOperation = (id: OperationId): boolean => deadSitePrefixes.some((prefix) => (id as string).startsWith(prefix))
 
-  return { isDeadOperation, guardCount }
+  return { isDeadOperation, isDeadNode: (node) => deadNodes.has(node), guardCount }
 }

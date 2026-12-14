@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { closedRecordCallablesOf } from './callable-records.js'
+import { exactReachingBindingWritesOf } from './callable-class-flow.js'
 import { fillCallDispatchTargets } from './call-dispatch.js'
-import type { IrBody, IrNonTerminatorOperation, IrOperand, IrOperation } from './model.js'
+import type { IrBlockId, IrBody, IrNonTerminatorOperation, IrOperand, IrOperation } from './model.js'
 import type { Representation, CallableAbi } from '../representation/model.js'
 import { createConversionNodes } from '../conversion/nodes.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
@@ -93,6 +94,60 @@ const facts = (operations: readonly IrNonTerminatorOperation[]) =>
   closedRecordCallablesOf([bodyOf(operations)], placements, new Map(), null)
 const exact = { kind: 'exact', functionId: 'implementation' }
 const initial = () => [key, allocateFunction(), allocate()]
+
+test('a loop read sees the preheader and backedge stores until a new write replaces them', () => {
+  const loop = 'header' as IrBlockId
+  const latch = 'latch' as IrBlockId
+  const exit = 'exit' as IrBlockId
+  const lineage = 'loop-reaching-test' as never
+  const body = bodyOf([])
+  const writes = (initialized: boolean) =>
+    exactReachingBindingWritesOf(
+      [
+        {
+          ...body,
+          blockOrder: [body.entry, loop, latch, exit],
+          blocks: new Map([
+            [
+              body.entry,
+              {
+                id: body.entry,
+                operations: initialized ? [write('alias', operand('initial'))] : [],
+                terminator: { kind: 'jump', target: loop, lineage }
+              }
+            ],
+            [
+              loop,
+              {
+                id: loop,
+                operations: [bindingRead('alias', 'header-read')],
+                terminator: {
+                  kind: 'branch',
+                  condition: operand('continue', { kind: 'scalar', domain: 'boolean' }),
+                  whenTrue: latch,
+                  whenFalse: exit,
+                  lineage
+                }
+              }
+            ],
+            [latch, { id: latch, operations: [write('alias', operand('updated'))], terminator: { kind: 'jump', target: loop, lineage } }],
+            [
+              exit,
+              {
+                id: exit,
+                operations: [write('alias', operand('final')), bindingRead('alias', 'exit-read')],
+                terminator: { kind: 'return', value: null, lineage }
+              }
+            ]
+          ])
+        }
+      ],
+      placements
+    )
+  assert.deepEqual(writes(true).get('header-read' as never), ['initial', 'updated'])
+  assert.deepEqual(writes(false).get('header-read' as never), undefined)
+  assert.deepEqual(writes(false).get('exit-read' as never), ['final'])
+})
 
 test('an immutable own field carries implementation identity without direct dispatch', () => {
   const body = bodyOf([...initial(), read(), call()])

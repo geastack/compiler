@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { DeclarationId, FunctionId, PhysicalBodyId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
+import type { DeclarationId, FunctionId, OperationId, PhysicalBodyId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
 import type { Representation } from '../representation/model.js'
 import type { ConversionNode } from '../conversion/algebra.js'
 import type { BindingOperation, ComputationOperation } from '../semantics/model/operations.js'
@@ -52,14 +52,17 @@ const semantic: ComputationOperation = {
   results: [{ id: lineage, role: 'value', type: 'number' as StructuralTypeId }],
   logicalLeftObjectTruthy: true
 }
-const fixture = (deadOnTruthy = false, transport?: 'preserved' | 'discarded') => {
+const fixture = (deadOnTruthy = false, transport?: 'preserved' | 'discarded', caught?: 'continuation' | 'external-entry') => {
   const builder = createIrBodyBuilder('gap-body' as PhysicalBodyId, owner, {
     receiver: null,
     restFrom: null,
     result: number,
     parameters: [reference, reference].map((value) => ({ value, passing: 'by-value' as const, ownership: 'shared-refcount' as const }))
   })
-  const entry = builder.openBlock(),
+  const start = builder.openBlock()
+  const tryEntry = caught ? builder.openBlock() : start
+  const catchEntry = caught ? builder.openBlock() : start
+  const entry = caught ? builder.openBlock() : start,
     yes = builder.openBlock(),
     no = builder.openBlock(),
     join = builder.openBlock()
@@ -88,6 +91,12 @@ const fixture = (deadOnTruthy = false, transport?: 'preserved' | 'discarded') =>
   builder.branch(entry, left, { value: condition, representation: { kind: 'scalar', domain: 'boolean' } }, yes, no)
   const deadBlock = deadOnTruthy ? yes : no
   const evaluatedBlock = deadOnTruthy ? no : yes
+  if (caught) {
+    const thrown = builder.constant(tryEntry, lineage, '1', 'number', number)
+    builder.jump(start, null, tryEntry)
+    builder.throw(tryEntry, lineage, { value: thrown, representation: number })
+    builder.jump(catchEntry, null, entry)
+  }
   const dead = builder.deadLogicalMergeValue(deadBlock, lineage, incoming, number)
   const evaluated = builder.constant(evaluatedBlock, lineage, '4', 'number', number)
   builder.jump(yes, lineage, join)
@@ -102,13 +111,34 @@ const fixture = (deadOnTruthy = false, transport?: 'preserved' | 'discarded') =>
     number
   )
   builder.return(join, lineage, { value: result, representation: number })
-  const body = builder.seal()
+  const body = builder.seal(
+    caught
+      ? [
+          {
+            region: 'caught' as OperationId,
+            tryEntry,
+            catchEntry,
+            finallyEntry: null,
+            finallyExit: null,
+            join: entry,
+            externalTransferTargets: caught === 'external-entry' ? [deadBlock] : []
+          }
+        ]
+      : []
+  )
   const operation = [...body.blocks.values()]
     .flatMap(allOperationsOf)
     .find((value): value is DeadLogicalMergeValueOperation => value.kind === 'dead-logical-merge-value')!
   assert.deepEqual(verifyIrBody(body), [])
   return { body, operation, other, node }
 }
+
+test('only the exact direct falsy edge licenses a marker after a caught throw', () => {
+  const matching = fixture(false, undefined, 'continuation')
+  assert.equal(deadLogicalMergeValueMatches(matching.operation, semantic, matching.body, semanticOperationOf), true)
+  for (const candidate of [fixture(true, undefined, 'continuation'), fixture(false, undefined, 'external-entry')])
+    assert.equal(deadLogicalMergeValueMatches(candidate.operation, semantic, candidate.body, semanticOperationOf), false)
+})
 const replace = (body: IrBody, original: DeadLogicalMergeValueOperation, operation: DeadLogicalMergeValueOperation): IrBody => ({
   ...body,
   blocks: new Map(
@@ -138,6 +168,54 @@ test('missing source facts, another operator or another logical lineage cannot b
     false
   )
 })
+test('plain assignment and comma guards authenticate the exact forwarded SSA', () => {
+  const { body, operation, other } = fixture()
+  const assignmentResult = 'assignment-value' as SemanticResultId
+  const commaResult = 'comma-value' as SemanticResultId
+  const operand = semantic.operands[0]!
+  const assignment: ComputationOperation = {
+    ...semantic,
+    form: 'assignment',
+    operator: '=',
+    operands: [{ ...operand, role: 'value' }],
+    results: [{ ...source.results[0]!, id: assignmentResult }]
+  }
+  const comma: ComputationOperation = {
+    ...assignment,
+    form: 'comma',
+    operator: ',',
+    operands: [
+      { ...operand, role: 'value', source: { kind: 'result', result: 'discarded' as SemanticResultId } },
+      { ...operand, role: 'value', ordinal: 1, source: { kind: 'result', result: assignmentResult } }
+    ],
+    results: [{ ...source.results[0]!, id: commaResult }]
+  }
+  const logical: ComputationOperation = {
+    ...semantic,
+    operands: [{ ...operand, source: { kind: 'result', result: commaResult } }]
+  }
+  const resolve = (id: SemanticResultId) => (id === assignmentResult ? assignment : id === commaResult ? comma : semanticOperationOf(id))
+  assert.equal(deadLogicalMergeValueMatches(operation, logical, body, resolve), true)
+  const forged = { ...operation, source: { ...operation.source, value: other } }
+  assert.equal(deadLogicalMergeValueMatches(forged, logical, replace(body, operation, forged), resolve), false)
+  assert.equal(
+    deadLogicalMergeValueMatches(operation, logical, body, (id) =>
+      id === assignmentResult ? { ...assignment, caller: { kind: 'function', functionId: 'other' as FunctionId } } : resolve(id)
+    ),
+    false
+  )
+})
+
+test('coincident branch targets do not authenticate a falsy-only contribution', () => {
+  const { body, operation } = fixture()
+  const blocks = new Map(body.blocks)
+  const entry = blocks.get(body.entry)!
+  assert.equal(entry.terminator.kind, 'branch')
+  if (entry.terminator.kind !== 'branch') return
+  blocks.set(body.entry, { ...entry, terminator: { ...entry.terminator, whenTrue: entry.terminator.whenFalse } })
+  assert.equal(deadLogicalMergeValueMatches(operation, semantic, { ...body, blocks }, semanticOperationOf), false)
+})
+
 test('an unrelated equal-shaped SSA cannot borrow the left object fact', () => {
   const { body, operation, other } = fixture()
   const forged = { ...operation, source: { ...operation.source, value: other } }

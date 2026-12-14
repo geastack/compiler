@@ -26,31 +26,34 @@ export const sourceCallableObjectOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   expression: ts.Expression,
-  seen: ReadonlySet<ts.Node> = new Set<ts.Node>()
+  seen?: ReadonlySet<ts.Node>
 ): SourceCallableObject | null => {
-  const value = unwrapErasedExpression(expression)
-  if (seen.has(value)) return null
-  const next = new Set(seen).add(value)
-  if (isSourceCallableObject(value))
-    return value.body && !value.getSourceFile().isDeclarationFile && flow.callableBodyIsIndexed(value) ? value : null
-  if (!ts.isIdentifier(value)) return null
-  const declaration = flow.targetOf(value)?.declaration
-  if (!declaration || seen.has(declaration)) return null
-  if (isSourceCallableObject(declaration)) {
-    if (
-      !declaration.body ||
-      declaration.getSourceFile().isDeclarationFile ||
-      !flow.callableBodyIsIndexed(declaration) ||
-      !sourceGlobalCallableBindingIsClosed(checker, flow, declaration) ||
-      flow.writesToDeclaration(declaration).some((write) => write.slot === 'whole' && write.edge !== 'return' && write.edge !== 'yield')
-    )
-      return null
-    return declaration
+  let value = unwrapErasedExpression(expression)
+  let aliases: Set<ts.VariableDeclaration> | undefined
+  for (;;) {
+    if (seen?.has(value)) return null
+    if (isSourceCallableObject(value))
+      return value.body && !value.getSourceFile().isDeclarationFile && flow.callableBodyIsIndexed(value) ? value : null
+    if (!ts.isIdentifier(value)) return null
+    const declaration = flow.targetOf(value)?.declaration
+    if (!declaration || seen?.has(declaration)) return null
+    if (isSourceCallableObject(declaration)) {
+      if (
+        !declaration.body ||
+        declaration.getSourceFile().isDeclarationFile ||
+        !flow.callableBodyIsIndexed(declaration) ||
+        !sourceGlobalCallableBindingIsClosed(checker, flow, declaration) ||
+        flow.writesToDeclaration(declaration).some((write) => write.slot === 'whole' && write.edge !== 'return' && write.edge !== 'yield')
+      )
+        return null
+      return declaration
+    }
+    if (!ts.isVariableDeclaration(declaration) || aliases?.has(declaration)) return null
+    const incoming = localBindingValuesOf(flow, declaration)
+    if (!incoming || incoming.length !== 1) return null
+    value = unwrapErasedExpression(incoming[0]!)
+    if (ts.isIdentifier(value)) (aliases ??= new Set()).add(declaration)
   }
-  if (!ts.isVariableDeclaration(declaration)) return null
-  const incoming = localBindingValuesOf(flow, declaration)
-  if (!incoming || incoming.length !== 1) return null
-  return sourceCallableObjectOf(checker, flow, incoming[0]!, new Set(next).add(declaration))
 }
 
 const keyOf = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null =>

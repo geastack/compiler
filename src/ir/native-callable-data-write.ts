@@ -201,6 +201,7 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
     }
   }
   const receipts = new Map<IrOperation, NativeCallableDataWrite>()
+  const tracedMember = process.env.GEA_DEBUG_NATIVE_CALLABLE_MEMBER
   for (const operation of operations) {
     if (operation.kind !== 'set' && operation.kind !== 'call') continue
     if (operation.kind === 'set' && operation.privateNativeCallableSlot !== undefined) continue
@@ -235,6 +236,21 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
       if (definition !== null) receipts.set(operation, definition)
       continue
     }
+    const traced =
+      tracedMember === undefined || !semantic
+        ? null
+        : (() => {
+            const receiver = operandOf(semantic, semantic.family === 'property' ? 'receiver' : 'argument', 0)
+            if (receiver?.source.kind !== 'result') return null
+            const id = input.graph.results.get(receiver.source.result)
+            const get = id === undefined ? undefined : input.graph.operations.get(id)
+            const key = get?.family === 'property' ? operandOf(get, 'key') : undefined
+            return get?.family === 'property' && key?.source.kind === 'constant' && key.source.text === tracedMember ? get : null
+          })()
+    if (traced !== null)
+      process.stderr.write(
+        `[NATIVE-CALLABLE-MEMBER] ${semantic?.id} actual receiver=${actual?.receiver.representation.kind} value=${actual?.value.representation.kind} citation=${traced.ordinaryLiteralCallableMember ?? 'none'}\n`
+      )
     if (
       !actual ||
       !semantic ||
@@ -245,6 +261,7 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
     const proved = owners.protocolAt(operation, semantic, actual.receiver, actual.key)
     const ownTable = proved === null && owners.ownTableAt(operation, semantic, actual.receiver, actual.key)
     const prototypeProtocol = ownTable ? 'own-table' : proved
+    if (traced !== null) process.stderr.write(`[NATIVE-CALLABLE-MEMBER] ${semantic.id} prototype protocol=${prototypeProtocol ?? 'open'}\n`)
     if (prototypeProtocol === null || (!ownTable && !supportedPayload(actual.value.representation))) continue
     if (
       ![actual.receiver, actual.key, actual.value].every((operand, index) =>

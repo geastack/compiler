@@ -40,3 +40,14 @@ const unit = localStorage.getItem('unit')
 localStorage.setItem('unit', unit === null ? 'C' : unit)
 localStorage.removeItem('stale')
 console.log(BLE.enabled())
+
+const qualified = document.createElementNS('urn:example', 'ext:item')
+const unqualified = document.createElementNS(null, 'item')
+console.log(qualified.namespaceURI, unqualified.prefix)
+console.log(document.nodeType, document.ownerDocument)
+console.log(qualified.nodeName, qualified.tagName, qualified.localName, document.nodeName)
+const comment = document.createComment('marker')
+comment.nodeValue = 'updated'
+console.log(comment.nodeValue, qualified.nodeValue === null)
+comment.nodeValue = null
+console.log(comment.nodeValue)

@@ -20,14 +20,6 @@ import type { Representation } from '../../representation/model.js'
  * `gea::host::instanceOfError` (gea_runtime.h) is written for the seven error
  * constructors and for nothing else.
  */
-/** A carrier that cannot possibly hold an ECMAScript object. */
-export const definitelyPrimitive = (representation: Representation): boolean =>
-  representation.kind === 'scalar' ||
-  representation.kind === 'string' ||
-  representation.kind === 'symbol' ||
-  representation.kind === 'null' ||
-  representation.kind === 'undefined'
-
 export const mapTestable = (representation: Representation): boolean => {
   if (representation.kind === 'unresolved' || representation.kind === 'borrowed-ref') return false
   if (representation.kind === 'optional') return mapTestable(representation.payload)

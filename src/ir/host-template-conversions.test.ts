@@ -11,10 +11,12 @@ import {
   hostObjectRouteKey,
   hostObjectWalkPlanMatches,
   hostObjectWalkPlanOf,
+  hostUnionGetterOf,
+  hostUnionGettersOf,
   nativeArrayDescriptorSnapshotRequired,
   hostTemplateConversionInputsOf
 } from './host-template-conversions.js'
-import type { CallOperation, IrOperation } from './model.js'
+import type { CallOperation, GetOperation, IrOperation } from './model.js'
 
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const string: Representation = { kind: 'string' }
@@ -66,6 +68,58 @@ const definitionFor = (protocol: string, member: string, receiver?: Representati
 }
 const deriver = { isTupleShape: () => false } as unknown as RepresentationDeriver
 const classes = new Map()
+
+test('a provider-backed native record getter joins its exact optional result', () => {
+  const carrier: Representation = { kind: 'native-record-ref', shapeId: 'native', ownership: 'owned', native: 'provider::Identity' }
+  const neighbor: Representation = { kind: 'native-record-ref', shapeId: 'other', ownership: 'owned', native: 'provider::Other' }
+  const hosts = {
+    members: new Map([
+      [
+        'provider::Identity.self',
+        { kind: 'property' as const, emit: '({receiver}).self()', store: null, unionResultBacking: 'provider::Identity' }
+      ]
+    ])
+  }
+  assert.deepEqual(hostUnionGetterOf(hosts, carrier, 'self', { kind: 'optional', payload: carrier, absence: 'undefined' }), {
+    protocol: 'provider::Identity',
+    emit: '({receiver}).self()',
+    result: carrier
+  })
+  assert.equal(hostUnionGetterOf(hosts, carrier, 'self', { kind: 'optional', payload: neighbor, absence: 'undefined' }), null)
+  assert.equal(hostUnionGetterOf(hosts, neighbor, 'self', { kind: 'optional', payload: carrier, absence: 'undefined' }), null)
+})
+
+test('a tagged native Get under optional receiver layers still certifies its getter leaves', () => {
+  const carrier: Representation = { kind: 'native-record-ref', shapeId: 'native', ownership: 'owned', native: 'provider::Identity' }
+  const receiver: Representation = {
+    kind: 'optional',
+    absence: 'null',
+    payload: {
+      kind: 'tagged-union',
+      arms: [
+        { tag: 'native', semanticType: 'native' as never, runtimeDiscriminator: { kind: 'carrier' }, value: carrier },
+        { tag: 'absent', semanticType: 'absent' as never, runtimeDiscriminator: { kind: 'carrier' }, value: { kind: 'undefined' } }
+      ]
+    }
+  }
+  const hosts = {
+    members: new Map([
+      [
+        'provider::Identity.size',
+        { kind: 'property' as const, emit: '({receiver}).size()', store: null, unionResultRepresentation: number }
+      ]
+    ])
+  }
+  const operation = {
+    kind: 'get',
+    receiver: operand(receiver, 'receiver'),
+    key: operand(string, 'key'),
+    result: { id: 'value' as IrValueId, representation: { kind: 'optional', payload: number, absence: 'undefined' } }
+  } as GetOperation
+  assert.deepEqual(hostUnionGettersOf(hosts, operation, 'size'), [
+    { protocol: 'provider::Identity', emit: '({receiver}).size()', result: number }
+  ])
+})
 
 test('Object.assign cites the native target field rather than its ambient any argument', () => {
   const target = record(optional)

@@ -66,8 +66,8 @@ const lexicalOwnerOf = (flow: ValueFlowIndex, body: ts.ArrowFunction): ts.Node |
   return null
 }
 
-/** Frame construction does not admit a target. An own-slot source proof may
- * replace a checker wrapper only with this call's exact ordinary operands.
+/** Frame construction does not admit a target. A source proof may replace
+ * the checker's reading only with operands spelled by this call.
  */
 export const ordinaryOwnInvocationOperandsMatch = (
   call: ts.CallExpression | ts.NewExpression,
@@ -76,6 +76,20 @@ export const ordinaryOwnInvocationOperandsMatch = (
   if (!ts.isCallExpression(call)) return false
   const callee = unwrapped(call.expression)
   if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return false
+  if (operands.explicitThis)
+    return (
+      !ts.isCallChain(call) &&
+      ts.isPropertyAccessExpression(callee) &&
+      !ts.isPropertyAccessChain(callee) &&
+      callee.name.text === 'call' &&
+      operands.kind === 'call' &&
+      operands.dispatch.kind === 'direct' &&
+      operands.callee === callee.expression &&
+      operands.receiver === (call.arguments[0] ?? null) &&
+      !call.arguments.some(ts.isSpreadElement) &&
+      operands.args.length === Math.max(0, call.arguments.length - 1) &&
+      operands.args.every((argument, ordinal) => argument === call.arguments[ordinal + 1])
+    )
   const key = ts.isPropertyAccessExpression(callee)
     ? ts.isPrivateIdentifier(callee.name)
       ? null
@@ -84,7 +98,6 @@ export const ordinaryOwnInvocationOperandsMatch = (
   return (
     key !== null &&
     operands.kind === 'call' &&
-    !operands.explicitThis &&
     operands.callee === callee &&
     operands.receiver === callee.expression &&
     operands.dispatch.kind === 'member' &&

@@ -1,6 +1,6 @@
 import ts from '#typescript'
 import type { DeclarationId } from '../../../identity/ids.js'
-import { normalCompletion, pureEffects, type SemanticOperand } from '../../model/operands.js'
+import { normalCompletion, pureEffects, type OperandSource, type SemanticOperand } from '../../model/operands.js'
 import type { ControlOperation } from '../../model/operations.js'
 import type { CensusCandidate } from '../census.js'
 import type { CandidateContribution } from '../contribution.js'
@@ -81,6 +81,22 @@ export const contributePlainLoop = (
   return { kind: 'operations', operations: [operation], edges: [] }
 }
 
+const isTruthyConstant = (source: OperandSource): boolean => {
+  if (source.kind !== 'constant') return false
+  switch (source.literal) {
+    case 'boolean':
+      return source.text === 'true'
+    case 'string':
+      return source.text.length > 0
+    case 'number':
+      return Boolean(Number(source.text))
+    case 'bigint':
+      return BigInt(source.text) !== 0n
+    default:
+      return false
+  }
+}
+
 /**
  * `do { body } while (cond)` -- the one tail-tested loop the language spells.
  *
@@ -94,12 +110,9 @@ export const contributePlainLoop = (
  * whether to repeat.
  *
  * A condition that is a compile-time constant publishes no result to cite, so
- * there is nothing for the back edge's branch to test. `while (true)` is the
- * one such loop with a correct shape anyway -- an unconditional back edge --
- * and it reaches this producer with no operand at all, exactly as a head-tested
- * `while (true)` does. Every other constant (`while (false)` most of all) would
- * need a folded exit this loop shape does not build, and is refused by name
- * rather than compiled into a loop that never ends.
+ * there is nothing for the back edge's branch to test. A truthy literal has
+ * an unconditional back edge, exactly as `while (true)` does. A falsy
+ * literal needs a folded exit, which this loop shape does not yet build.
  */
 export const contributeTailTestedLoop = (
   context: ProducerContext,
@@ -109,12 +122,8 @@ export const contributeTailTestedLoop = (
   const resolvedCondition = contributeLoopCondition(context, candidate, condition)
   if ('kind' in resolvedCondition) return resolvedCondition
   const conditionOperand = resolvedCondition.operand
-  const alwaysTrue = condition.kind === ts.SyntaxKind.TrueKeyword
-  if (conditionOperand && conditionOperand.source.kind !== 'result' && !alwaysTrue) {
-    return blockedContribution(
-      candidate,
-      'a do-while whose condition is a compile-time constant other than `true` needs a folded exit the tail-tested loop shape does not build'
-    )
+  if (conditionOperand && conditionOperand.source.kind !== 'result' && !isTruthyConstant(conditionOperand.source)) {
+    return blockedContribution(candidate, 'a do-while test needs a citable value or a truthy constant for its back edge')
   }
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
   const operation: ControlOperation = {
@@ -122,7 +131,7 @@ export const contributeTailTestedLoop = (
     id,
     form: 'loop-tail',
     caller: candidate.caller,
-    // A constant `true` carries no operand, so the back edge stays
+    // A truthy constant carries no operand, so the back edge stays
     // unconditional -- the same shape `while (true)` already lowers to.
     operands: conditionOperand && conditionOperand.source.kind === 'result' ? [conditionOperand] : [],
     results: [],

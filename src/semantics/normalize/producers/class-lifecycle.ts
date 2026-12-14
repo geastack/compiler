@@ -1,3 +1,4 @@
+import { hasReflectedConstructorDemand } from '../../new-callee-class-tag-source-transform.js'
 import ts from '#typescript'
 import type { DeclarationId, OperationId } from '../../../identity/ids.js'
 import { operationId, operationOfResult, semanticResultId } from '../../../identity/ids.js'
@@ -271,6 +272,7 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
             generatorFunction: hasAsteriskToken(callable),
             ...(isAsyncCallableNode(callable) ? { asyncFunction: true as const } : {}),
             ...(declaresExactArms(callable) ? { exactArms: true } : {}),
+            ...(hasReflectedConstructorDemand(callable) ? { reflectedConstructorDemand: true as const } : {}),
             ...(ownPrototypePropertyOf(callable) === null ? {} : { ownPrototypeProperty: ownPrototypePropertyOf(callable) === true }),
             ...(isNamedCallableMember(callable)
               ? { functionName: staticFunctionNameOf(callable), functionLength: expectedParameterCountOf(callable) }
@@ -378,6 +380,7 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
         generatorFunction: hasAsteriskToken(written),
         ...(isAsyncCallableNode(written) ? { asyncFunction: true as const } : {}),
         ...(declaresExactArms(written) ? { exactArms: true } : {}),
+        ...(hasReflectedConstructorDemand(written) ? { reflectedConstructorDemand: true as const } : {}),
         ...(ownPrototypePropertyOf(written) === null ? {} : { ownPrototypeProperty: ownPrototypePropertyOf(written) === true }),
         caller: candidate.caller,
         operands: [],
@@ -834,14 +837,18 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
     const isPrivate = ts.isPrivateIdentifier(node.name)
     const placement = isStaticMember(node) ? 'static' : 'prototype'
     const event = ts.isMethodDeclaration(node) ? 'define-method' : ts.isGetAccessorDeclaration(node) ? 'define-getter' : 'define-setter'
+    const deferredPrototypeInstall =
+      event === 'define-method' &&
+      placement === 'prototype' &&
+      !isPrivate &&
+      ts.getJSDocTags(node).some((tag) => tag.tagName.text === 'geaDeferredPrototypeInstall')
     // Private methods/accessors become PrivateElement records, not ordinary
     // properties: no [[DefineOwnProperty]] happens, so there is no descriptor.
     // An accessor descriptor has no [[Writable]] slot at all; `false` is the
     // closest the fixed `PropertyDescriptorShape` (data-descriptor shaped) can
     // state, since it cannot distinguish get/set descriptors from data ones.
-    const descriptor: PropertyDescriptorShape | null = isPrivate
-      ? null
-      : { writable: event === 'define-method', enumerable: false, configurable: true }
+    const descriptor: PropertyDescriptorShape | null =
+      isPrivate || deferredPrototypeInstall ? null : { writable: event === 'define-method', enumerable: false, configurable: true }
 
     const operations: (AllocationOperation | ClassLifecycleOperation)[] = []
     const edges: SemanticEdge[] = []
@@ -894,7 +901,13 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
     )
     const abstractMember =
       node.body === undefined && (ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.AbstractKeyword) ?? false)
-    operations.push(abstractMember ? { ...defineOperation, abstractMember: true } : defineOperation)
+    operations.push(
+      deferredPrototypeInstall
+        ? { ...defineOperation, deferredPrototypeInstall: true }
+        : abstractMember
+          ? { ...defineOperation, abstractMember: true }
+          : defineOperation
+    )
     if (methodValue) edges.push({ kind: 'value', result: methodValue.id, to: defineId, role: 'method', ordinal: 0 })
     if (keySource) {
       const keyEdge = resultEdge(keySource, defineId, 'key', 0)

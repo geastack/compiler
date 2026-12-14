@@ -7,6 +7,45 @@ const compileText = (text: string) => {
   const file = resolve('test/runtime/reflect-native-boundary.ts')
   return compile({ rootFileNames: [file], projectFileName: null, sourceOverlay: new Map([[file, text]]), includeIr: true })
 }
+
+test('a saved sidecar value remains private through restoration and a later local overwrite', () => {
+  const file = resolve('test/fixtures/binding-composition.js')
+  const descriptorIsIntrinsic = (readBeforeRestore: string): boolean => {
+    const text = `// @ts-nocheck
+      export {}
+      function log(value) { console.log(value) }
+      function run(input) {
+        var saved = Error.prepareStackTrace
+        Error.prepareStackTrace = undefined
+        try {
+          input.split('marker')
+          ${readBeforeRestore}
+        } finally {
+          (0, Error.prepareStackTrace = saved)
+        }
+        const holder = { action: function () { return 7 } }
+        holder.action.displayName = 'action'
+        const own = Object.getOwnPropertyDescriptor(holder.action, 'name')
+        if (own && own.configurable) Object.defineProperty(holder.action, 'name', { value: 'action' })
+        return (saved = 'ready') ? log(saved) : ''
+      }
+      run(JSON.parse(process.argv[2]))
+    `
+    const result = compile({
+      rootFileNames: [file],
+      projectFileName: null,
+      javaScriptSources: true,
+      closedScriptScope: true,
+      sourceOverlay: new Map([[file, text]])
+    })
+    return [...result.graph.operations.values()].some(
+      (operation) => operation.family === 'invocation' && operation.intrinsicReflection === 'getOwnPropertyDescriptor'
+    )
+  }
+  assert.equal(descriptorIsIntrinsic(''), true)
+  assert.equal(descriptorIsIntrinsic('if (saved) saved(new Error(), [])'), false)
+})
+
 test('Reflect field effects survive their exact native ABI', () => {
   const result = compileText(`const record = { value: 42 };
     console.log(Reflect.has(record, 'value'), Reflect.get(record, 'value'),

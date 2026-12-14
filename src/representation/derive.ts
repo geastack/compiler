@@ -2742,7 +2742,14 @@ export const createRepresentationDeriver = (
     // reading of "an external owner" -- spells `T&`, and the host's object is
     // `constexpr`, so a non-const reference to it would not bind.
     const namespaceRoot = namespaceRoots.forType(id)
-    if (namespaceRoot !== null) return { kind: 'native-record-ref', shapeId: id, ownership: 'owned', native: namespaceRoot }
+    if (namespaceRoot !== null)
+      return {
+        kind: 'native-record-ref',
+        shapeId: id,
+        ownership: 'owned',
+        native: namespaceRoot,
+        ...(binding.referenceIdentityOf?.(namespaceRoot) === true ? { referenceIdentity: true as const } : {})
+      }
     switch (shape.kind) {
       case 'primitive': {
         const carrier = primitiveCarrier(shape.primitive)
@@ -3049,7 +3056,13 @@ export const createRepresentationDeriver = (
         // rejects any the C++ type lacks; `owned` because the host returns by
         // value (`isDataOnlyObjectShape`, object-shape.ts, states the rule).
         if (bound?.native && !bound.opaque && shape.body && isDataOnlyBody(shape.body)) {
-          return { kind: 'native-record-ref', shapeId: shape.body, ownership: 'owned', native: bound.native }
+          return {
+            kind: 'native-record-ref',
+            shapeId: shape.body,
+            ownership: 'owned',
+            native: bound.native,
+            ...(binding.referenceIdentityOf?.(bound.native) === true ? { referenceIdentity: true as const } : {})
+          }
         }
         // A binding that names NO C++ type, over a data-only body, is not a
         // claim -- it is a gap, and a handle is the one carrier that cannot
@@ -3086,6 +3099,7 @@ export const createRepresentationDeriver = (
             version: bound.version,
             native: bound.native,
             referenceIdentity: binding.referenceIdentityOf?.(bound.native) === true,
+            ...(binding.nonNullableCarrierOf?.(bound.native) === true ? { nonNullableCarrier: true as const } : {}),
             bases: binding.basesOf(bound.native),
             viewsFrom: binding.viewsInto?.(bound.native) ?? new Map<string, string>(),
             call,

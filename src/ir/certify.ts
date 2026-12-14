@@ -1,3 +1,9 @@
+import {
+  discardedReflectConstructMatches,
+  nativeExplicitNewTargetSupported,
+  reflectedConstructorReceiverSupported,
+  reflectedNewTargetPrototypeMatches
+} from './construct-entry.js'
 import { finiteIteratorCloseRegionMatches } from './finite-iterator-close.js'
 import { nativeIterableReceiptMatches, type NativeIterableCertificationInput } from './native-iterable.js'
 import { classConstructionStatusMatches } from './class-construction-status.js'
@@ -77,15 +83,16 @@ import { parallelRegionRefusalsOf } from './certify/parallel-region.js'
 import type { IrLoweringBlocker } from './lower.js'
 import type { SlotDrift } from './lower-operands.js'
 import { allOperationsOf, type CallOperation, type GetOperation, type IrBody, type IrOperation, type SetOperation } from './model.js'
-import { resultOfIrOperation } from './queries.js'
+import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 import type { PhysicalBodyId } from '../identity/ids.js'
+import type { RetiredRecordAllocations } from './shake.js'
 import type { Refusal } from './refusal.js'
 import { nativeMergeTransportMatches } from './native-merge-transport.js'
 import { nativeOrdinaryAllocationMatches } from './native-property-presence-effects.js'
 import { mergeConversionPlanMatches } from './merge-conversions.js'
 import { convertCarriersOf } from './convert-carriers.js'
 import { bufferReadNeedsLogicalReceiver, hostReadIgnoresLogicalReceiver, nativeLogicalReceiverAdmitted } from './logical-receivers.js'
-import { authenticatedTemplateCallEntry } from './call-entry.js'
+import { authenticatedSharedNativeHostMethodCall, authenticatedTemplateCallEntry, sharedNativeHostMethodReadMatches } from './call-entry.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
 import { nativeFieldOwnerReadMatches } from './native-field-owner.js'
 import { absentClassArmsHold, requiredAbsentClassArmsStamped } from './absent-class-arm.js'
@@ -101,6 +108,8 @@ import { spreadCopyConversionPlanMatches } from './spread-conversions.js'
 import { hostObjectWalkPlanMatches, nativeArrayDescriptorSnapshotRequired } from './host-template-conversions.js'
 import { nativeCallableSourceMatches } from './native-callable-argument.js'
 import {
+  actualHostAliasTemplateOf,
+  authenticatedCapturedBulkAssignmentCall,
   authenticatedNativeHostMethodReadOf,
   intrinsicCallFlagsMatch,
   nativeHostMethodReadMatches,
@@ -124,12 +133,17 @@ import {
   nativeFieldViewOpenWriteOf,
   nativeFieldViewCarrierNeedsReceipt,
   nativeFieldViewOperationNeedsReceipt,
+  isNativeOwnMembershipViewRead,
   nativeFieldViewReadOf,
+  nativeOriginalFieldReadAuthorityOf,
+  nativeOriginalFieldWriteAuthorityOf,
+  nativeFieldViewReadConversionIds,
   nativeFieldViewWriteOf,
   nativeFieldViewReadSelectionOf,
   nativeFieldViewWriteSelectionOf,
   nativeFieldViewReceiptMatches
 } from './native-field-view-facts.js'
+import { pairedPropertyStoreRoutesOf } from './paired-property-store.js'
 import { computedPropertyKeyTextsOf } from './typed-property-access.js'
 import { nativeObjectDataSlotAuthorityOf, nativeObjectDataSlotMatches, type NativeObjectDataSlot } from './native-object-data-slots.js'
 import { nativeIteratorFieldReadOf, nativeIteratorFieldReadMatches, type NativeIteratorFieldRead } from './native-iterator-field-views.js'
@@ -195,6 +209,7 @@ export interface CapabilityDemand {
 }
 
 export interface CertifyInput {
+  readonly retiredRecordAllocations?: RetiredRecordAllocations
   readonly nativeIterableAuthorities?: NativeIterableCertificationInput['nativeIterableAuthorities']
   readonly nativeIterableProviders?: NativeIterableCertificationInput['nativeIterableProviders']
   readonly programConversionRecipes?: readonly ProgramConversionRecipe[]
@@ -268,6 +283,8 @@ export interface CertifyContext extends CertifyInput {
   readonly fixedDataDefinitionAttributes?: ReadonlyMap<CallOperation, FixedDataDefinitionRecipe>
   readonly nativeHostMethodReads?: ReadonlyMap<IrOperation, AuthenticatedNativeHostMethodRead>
   readonly nativeFieldViews?: ReturnType<typeof nativeCallableFlowOf>
+  readonly nativeOriginalFieldRead?: ReturnType<typeof nativeOriginalFieldReadAuthorityOf>
+  readonly nativeOriginalFieldWrite?: ReturnType<typeof nativeOriginalFieldWriteAuthorityOf>
   readonly nativeFieldViewTargets?: ReadonlySet<string>
   /** `nativeFieldViewDocumentTargetSetOf`: targets reached only through installed Document views. */
   readonly nativeFieldViewDocumentTargets?: ReadonlySet<string>
@@ -653,6 +670,115 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
     case 'call':
     case 'construct': {
       const demands: CapabilityDemand[] = [{ key: 'call-abi:generic' }]
+      const source = operation.kind === 'call' ? ctx.semanticOperationOf(operation.lineage) : null
+      const stockArrayPushApply = source?.family === 'invocation' ? source.stockArrayPushApply : undefined
+      if (operation.kind === 'call' && operation.stockArrayPushApply) {
+        const method = ctx.definitionOf(operation.callee.value)
+        const key = method?.kind === 'get' ? ctx.definitionOf(method.key.value) : null
+        if (
+          !stockArrayPushApply ||
+          key?.kind !== 'constant' ||
+          key.literal !== 'string' ||
+          key.text !== 'push' ||
+          !operation.thisArgument ||
+          operation.argumentsAreSpread ||
+          operation.arguments.length !== 1 ||
+          operation.arguments[0]?.representation.kind !== 'array-object'
+        )
+          demands.push({
+            key: 'call-abi:generic',
+            verdict: 'missing',
+            detail: 'stock array apply requires its exact source method selection, receiver and prepared argument list'
+          })
+      }
+      const borrowedOwnKeyCall = source?.family === 'invocation' ? source.borrowedOwnKeyCall : undefined
+      if (operation.kind === 'call' && (borrowedOwnKeyCall || operation.borrowedOwnKeyCall)) {
+        if (
+          borrowedOwnKeyCall !== operation.borrowedOwnKeyCall ||
+          !operation.intrinsicOwnKeys ||
+          operation.argumentsAreSpread ||
+          operation.arguments.length !== 2
+        )
+          demands.push({
+            key: 'call-abi:generic',
+            verdict: 'missing',
+            detail: 'borrowed own membership requires the exact source capture and two evaluated operands'
+          })
+      }
+      const checked = source?.family === 'invocation' ? source.checkedNativeArguments : undefined
+      if (operation.kind === 'call' && (checked || operation.checkedNativeArguments)) {
+        const carried = operation.checkedNativeArguments
+        const callee = ctx.definitionOf(operation.callee.value)
+        const supports = (representation: Representation, native: string): boolean =>
+          representation.kind === 'native-handle'
+            ? representation.native === native
+            : representation.kind === 'optional'
+              ? supports(representation.payload, native)
+              : representation.kind === 'tagged-union'
+                ? representation.arms.length > 0 && representation.arms.every(({ value }) => supports(value, native))
+                : representation.kind === 'null' || representation.kind === 'undefined'
+        if (
+          !checked ||
+          carried !== checked ||
+          callee?.kind !== 'binding-read' ||
+          callee.declaration !== checked.declaration ||
+          ctx.placements.get(checked.declaration)?.storage.kind !== 'host-function' ||
+          operation.argumentsAreSpread ||
+          !checked.carriers.every(({ ordinal, native, validator }) => {
+            const argument = operation.arguments[ordinal]
+            if (validator) return argument?.representation.kind === 'dynamic' && !boxesNativeArgument(ctx, argument.value, native)
+            return argument !== undefined && supports(argument.representation, native)
+          })
+        )
+          demands.push({
+            key: 'call-abi:checked-native-arguments',
+            verdict: 'missing',
+            detail:
+              'the evaluated arguments do not match the direct provider-checked native overload for ' +
+              (checked?.carriers.map((c) => c.native).join(', ') ?? 'unknown carrier')
+          })
+      }
+      if (operation.kind === 'construct' && operation.entry?.kind === 'discarded-ordinary-reflect') {
+        const resultIsUsed = [...ctx.body.blocks.values()].some((block) =>
+          [...block.operations, block.terminator].some((user) =>
+            operandsOfIrOperation(user).some((operand) => operand.value === operation.result.id)
+          )
+        )
+        if (
+          resultIsUsed ||
+          !discardedReflectConstructMatches(
+            operation,
+            ctx.graph,
+            ctx.semanticOperationOf(operation.lineage),
+            ctx.definitionOf,
+            ctx.bodies.values()
+          )
+        )
+          demands.push({
+            key: 'call-abi:construct',
+            verdict: 'missing',
+            detail: 'discarded reflected construction needs its exact source operands and receiver-independent native body'
+          })
+      } else if (
+        operation.kind === 'construct' &&
+        operation.newTarget.value !== operation.callee.value &&
+        (!nativeExplicitNewTargetSupported(
+          operation.callee.representation,
+          operation.newTarget.representation,
+          reflectedNewTargetPrototypeMatches(operation, ctx.graph, ctx.semanticOperationOf(operation.lineage), ctx.definitionOf)
+        ) ||
+          !reflectedConstructorReceiverSupported(
+            operation.callee.representation,
+            operation.newTarget.representation,
+            ctx.graph,
+            ctx.semanticOperationOf(operation.lineage)
+          ))
+      )
+        demands.push({
+          key: 'call-abi:construct',
+          verdict: 'missing',
+          detail: 'distinct newTarget requires a native ordinary construction that retains its prototype table'
+        })
       const noNormal =
         operation.kind === 'call' &&
         operation.nonNormalReceiverProof !== undefined &&
@@ -682,7 +808,13 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
         // installed free-function spelling. Its namespace owner is a path,
         // so this entry never consumes an erased JavaScript this-argument.
         !ctx.authenticatedHosts?.functionReads.has(operation.callee.value) &&
-        !authenticatedTemplateCallEntry(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf)
+        !authenticatedTemplateCallEntry(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf) &&
+        !authenticatedSharedNativeHostMethodCall(
+          operation,
+          ctx.semanticOperationOf(operation.lineage),
+          ctx.calleeRendering,
+          ctx.definitionOf
+        )
       ) {
         demands.push({
           key: 'call-abi:logical-receiver',
@@ -1064,6 +1196,18 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
     case 'binding-read':
       return ctx.externalBindings.has(operation.declaration) ? [{ key: 'native-boundary:external-binding' }] : []
     case 'get': {
+      if (
+        operation.hostMethod?.sharedNativeReceiver === true &&
+        (!sharedNativeHostMethodReadMatches(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf) ||
+          (operation.hostMethod.receiverPresence === true && !conditionalHostMethodUseIsDirect(operation, ctx)))
+      )
+        return [
+          {
+            key: `host-invocation:${operation.hostMethod.protocol}.${operation.hostMethod.member}`,
+            verdict: 'missing',
+            detail: 'the shared native receiver method lost its exact source Get or provider carrier'
+          }
+        ]
       const validHostMethodRead =
         operation.nativeHostMethodRead === undefined ||
         nativeHostMethodReadMatches(operation, ctx.nativeHostMethodReads?.get(operation) ?? null)
@@ -1267,14 +1411,18 @@ const nativeOwnAssignmentDemandsOf = (operation: IrOperation, ctx: CertifyContex
     ctx.calleeRendering && semantic?.family === 'invocation'
       ? plannedHostTemplateOf(ctx.calleeRendering, semantic, operation.callee.representation)
       : null
-  const stockAssignment = operation.hostTemplate === 'object-assign' || planned === 'object-assign'
+  const stockAssignment =
+    operation.hostTemplate === 'object-assign' ||
+    planned === 'object-assign' ||
+    actualHostAliasTemplateOf(ctx.definitionOf(operation.callee.value), ctx.hostMethodAliases) === 'object-assign'
   // Removing an intrinsic fact or the lowered frame marker cannot restore
-  // the carrier-based host dispatch. Recompute its actual Get/key/ambient
-  // owner and the normalized stock source before considering native copies.
+  // the carrier-based host dispatch. Replay the direct Get or the captured
+  // member's actual binding read before considering native copies.
   if (
     stockAssignment &&
     authenticatedNativeHostMethodReadOf(operation, semantic, ctx.calleeRendering, ctx.definitionOf, ctx.hosts?.members, 'object-assign') ===
-      null
+      null &&
+    !authenticatedCapturedBulkAssignmentCall(operation, semantic, ctx.calleeRendering, ctx.definitionOf, ctx.hostMethodAliases)
   )
     return [
       {
@@ -1326,7 +1474,9 @@ const nativeOwnAssignmentDemandsOf = (operation: IrOperation, ctx: CertifyContex
           selected: ctx.calleeRendering.plan.selected,
           calleeRendering: ctx.calleeRendering,
           definitionOf: ctx.definitionOf,
-          bodyOf: () => ctx.body
+          bodyOf: () => ctx.body,
+          bodies: ctx.bodies,
+          ...(ctx.retiredRecordAllocations ? { retiredRecordAllocations: ctx.retiredRecordAllocations } : {})
         })
   if (!nativeOwnAssignmentRecipesMatch(expected, operation.nativeOwnAssignment))
     return [
@@ -1341,8 +1491,12 @@ const nativeOwnAssignmentDemandsOf = (operation: IrOperation, ctx: CertifyContex
     ...source.roots.flatMap((root) =>
       root.readers.flatMap((reader) => (reader.conversion === null ? [] : [{ key: `conversion:${reader.conversion}` as CapabilityKey }]))
     ),
+    ...(source.retiredReaders ?? []).flatMap(({ conversion }) =>
+      conversion === null ? [] : [{ key: `conversion:${conversion}` as CapabilityKey }]
+    ),
     ...source.fields.flatMap((field) => [
       { key: `conversion:${field.conversion}` as CapabilityKey },
+      ...(field.donorReads ?? []).map(({ conversion }) => ({ key: `conversion:${conversion}` as CapabilityKey })),
       ...(field.materialization === undefined ? [] : [{ key: `conversion:${field.materialization}` as CapabilityKey }]),
       ...(field.documentRead === undefined ? [] : [{ key: `conversion:${field.documentRead}` as CapabilityKey }]),
       ...field.storageFits.map((fit) => ({ key: `conversion:${fit.conversion}` as CapabilityKey }))
@@ -1512,7 +1666,28 @@ const nativeObjectDataSlotDemandsOf = (operation: IrOperation, ctx: CertifyConte
   const required = ctx.nativeObjectDataSlotCandidates?.has(operation) === true
   if (!required && operation.nativeObjectDataSlot === undefined) return []
   const receipt = operation.nativeObjectDataSlot
-  if (!nativeObjectDataSlotMatches(ctx.nativeObjectDataSlots?.get(operation), receipt))
+  const expected = ctx.nativeObjectDataSlots?.get(operation)
+  if (!nativeObjectDataSlotMatches(expected, receipt)) {
+    const watch = process.env['GEA_NATIVE_OBJECT_DATA_DEBUG']
+    if (watch && operation.lineage.includes(watch)) {
+      const source = ctx.semanticOperationOf(operation.lineage)
+      console.error(
+        '[NATIVE-OBJECT-DATA-CERT]',
+        JSON.stringify({
+          at: operation.lineage,
+          keys: operation.provenKeyTexts,
+          value: representationKey(operation.kind === 'set' ? operation.value.representation : operation.result.representation),
+          expected,
+          receipt,
+          ...(source?.family === 'property'
+            ? {
+                slots: source.nativeOwnSlots?.map(({ key, roots }) => ({ key, allocations: roots.map(({ allocation }) => allocation) })),
+                copy: source.nativeSameKeyDataCopy
+              }
+            : {})
+        })
+      )
+    }
     return [
       {
         key: `property-access:${operation.receiver.representation.kind}:${operation.kind}:native-data-slot`,
@@ -1520,8 +1695,13 @@ const nativeObjectDataSlotDemandsOf = (operation: IrOperation, ctx: CertifyConte
         detail: 'a native object extension lacks its complete source allocation, writer, absence and physical storage receipt'
       }
     ]
+  }
   return [
     ...receipt!.read.map((entry) => ({ key: `conversion:${entry.conversion}` as CapabilityKey })),
+    ...(receipt!.writesByKey ?? []).flatMap((entry) => [
+      { key: `conversion:${entry.conversion}` as CapabilityKey },
+      ...(entry.materialization === undefined ? [] : [{ key: `conversion:${entry.materialization}` as CapabilityKey }])
+    ]),
     ...(receipt!.write === null ? [] : [{ key: `conversion:${receipt!.write.conversion}` as CapabilityKey }]),
     ...(receipt!.materialization === undefined ? [] : [{ key: `conversion:${receipt!.materialization}` as CapabilityKey }])
   ]
@@ -1581,8 +1761,34 @@ const nativeIteratorFieldDemandsOf = (
 const constantKeyTextOf = (operation: GetOperation | SetOperation, ctx: CertifyContext): string | null =>
   constantPropertyKeyTextOf(ctx.definitionOf(operation.key.value))
 
+const watchedFieldReads = process.env['GEA_NATIVE_FIELD_READ_DEBUG']?.split(',').filter(Boolean)
+
 const nativeFieldViewDemandsOf = (operation: IrOperation, ctx: CertifyContext): readonly CapabilityDemand[] => {
   if (operation.kind !== 'get' && operation.kind !== 'set') return []
+  const key = constantKeyTextOf(operation, ctx)
+  const membershipView =
+    operation.kind === 'get' &&
+    isNativeOwnMembershipViewRead(operation, key, ctx.nativeFieldViewTargets ?? new Set(), ctx.classes, ctx.deriver)
+  // The checked Document-entry path alone cannot authenticate a call to the
+  // inherited method: it may read a shadow, or find no own entry at all.
+  if (operation.kind === 'get' && (membershipView || operation.nativeInheritedOwnMembership === true)) {
+    const source = ctx.semanticOperationOf(operation.lineage)
+    if (
+      membershipView &&
+      operation.nativeInheritedOwnMembership === true &&
+      source?.family === 'property' &&
+      source.internalMethod === 'get' &&
+      source.inheritedOwnMembership === true
+    )
+      return []
+    return [
+      {
+        key: 'property-access:record:get:inherited-own-membership',
+        verdict: 'missing',
+        detail: 'the inherited membership read has no exact live-view source receipt'
+      }
+    ]
+  }
   if (
     ctx.nativeFieldViews &&
     nativeDocumentEntryMatches(
@@ -1593,7 +1799,8 @@ const nativeFieldViewDemandsOf = (operation: IrOperation, ctx: CertifyContext): 
     return []
   if (nativeObjectDataSlotMatches(ctx.nativeObjectDataSlots?.get(operation), operation.nativeObjectDataSlot)) return []
   const receipt = operation.kind === 'get' ? operation.nativeFieldViewRead : operation.nativeFieldViewWrite
-  const key = constantKeyTextOf(operation, ctx)
+  const paired =
+    operation.kind === 'set' && key !== null && ctx.deriver ? pairedPropertyStoreRoutesOf(ctx.graph, operation, key, ctx.deriver) : null
   const required = nativeFieldViewOperationNeedsReceipt(
     operation,
     ctx.nativeFieldViewTargets ?? new Set(),
@@ -1623,26 +1830,47 @@ const nativeFieldViewDemandsOf = (operation: IrOperation, ctx: CertifyContext): 
     copiedDomain !== undefined &&
     keyDomain.length === copiedDomain.length &&
     keyDomain.every((text, index) => text === copiedDomain[index])
+  const readsOriginal = receipt !== undefined && 'sources' in receipt && receipt.originalAllocationRead === true
   const expected =
-    required && ctx.nativeFieldViews
+    (operation.kind === 'get' && (key !== null || readsOriginal)
+      ? (ctx.nativeOriginalFieldRead?.(operation, key ?? undefined, ctx.definitionOf, !readsOriginal) ?? null)
+      : null) ??
+    (!readsOriginal && (required || paired) && ctx.nativeFieldViews
       ? operation.kind === 'get'
         ? key !== null
-          ? nativeFieldViewReadOf(operation, key, ctx.nativeFieldViews, ctx.conversions)
+          ? (nativeFieldViewReadOf(operation, key, ctx.nativeFieldViews, ctx.conversions) ??
+            ctx.nativeOriginalFieldRead?.(operation, key, ctx.definitionOf) ??
+            null)
           : authenticDomain
             ? nativeFieldViewReadSelectionOf(operation, keyDomain!, ctx.nativeFieldViews, ctx.conversions)
             : copiedDomain === undefined
               ? nativeFieldViewOpenReadOf(operation, ctx.nativeFieldViews, ctx.conversions)
               : null
         : key !== null
-          ? nativeFieldViewWriteOf(operation, key, ctx.nativeFieldViews, ctx.conversions)
+          ? (ctx.nativeOriginalFieldWrite?.(operation, key, ctx.definitionOf) ??
+            nativeFieldViewWriteOf(operation, key, ctx.nativeFieldViews, ctx.conversions, paired))
           : authenticDomain
             ? (nativeFieldViewWriteSelectionOf(operation, keyDomain!, ctx.nativeFieldViews, ctx.conversions) ??
               nativeFieldViewOpenWriteOf(operation, ctx.nativeFieldViews, ctx.conversions, keyDomain))
             : copiedDomain === undefined
               ? nativeFieldViewOpenWriteOf(operation, ctx.nativeFieldViews, ctx.conversions)
               : null
-      : null
+      : null)
   if (!nativeFieldViewReceiptMatches(expected, receipt)) {
+    if (operation.kind === 'get' && watchedFieldReads?.some((pattern) => operation.lineage.includes(pattern))) {
+      console.error(
+        '[NATIVE-FIELD-READ-CERT]',
+        JSON.stringify({
+          at: operation.lineage,
+          key,
+          required,
+          available: ctx.nativeFieldViews !== undefined,
+          sealedOriginal: semantic?.family === 'property' && semantic.nativeOwnSlot?.sealedOrdinaryRead === true,
+          expected,
+          actual: receipt ?? null
+        })
+      )
+    }
     return [
       {
         key: `property-access:${operation.receiver.representation.kind}:${operation.kind}:native-field-view`,
@@ -1654,7 +1882,7 @@ const nativeFieldViewDemandsOf = (operation: IrOperation, ctx: CertifyContext): 
   const admitted = receipt!
   const ids =
     'sources' in admitted
-      ? admitted.sources.map((entry) => entry.conversion)
+      ? nativeFieldViewReadConversionIds(admitted)
       : admitted.targets.flatMap((entry) => (entry.conversion === null ? [] : [entry.conversion]))
   return ids.map((id) => ({ key: `conversion:${id}` }))
 }
@@ -1677,6 +1905,49 @@ const nativeDocumentEntryDemandsOf = (operation: IrOperation, ctx: CertifyContex
     ...(operation.nativeDocumentEntry.arrayEntry?.readers.map((reader) => reader.array) ?? []),
     operation.nativeDocumentEntry.conversion
   ].map((id) => ({ key: `conversion:${id}` }))
+}
+
+// A provider can validate an already erased value. It cannot authorize
+// erasing a native arm en route to that validator, including a direct
+// caller's conversion before a parameter or a local snapshot.
+const boxesNativeArgument = (ctx: CertifyContext, value: IrValueId, native: string): boolean => {
+  const hasNative = (r: Representation): boolean =>
+    r.kind === 'native-handle'
+      ? r.native === native
+      : r.kind === 'optional'
+        ? hasNative(r.payload)
+        : r.kind === 'tagged-union' && r.arms.some((arm) => hasNative(arm.value))
+  const pending = new Map<IrValueId, IrBody>([[value, ctx.body]])
+  for (const [id, body] of pending) {
+    const ops = [...body.blocks.values()].flatMap((block) => block.operations)
+    const source = ops.find((op) => resultOfIrOperation(op)?.id === id)
+    if (source?.kind === 'convert') {
+      if (hasNative(source.source.representation)) return true
+      pending.set(source.source.value, body)
+    } else if (source?.kind === 'binding-read') {
+      for (const op of ops)
+        if (op.kind === 'binding-write' && op.declaration === source.declaration) {
+          if (hasNative(op.value.representation)) return true
+          pending.set(op.value.value, body)
+        }
+    } else if (source?.kind === 'parameter') {
+      for (const caller of ctx.bodies.values())
+        for (const block of caller.blocks.values())
+          for (const op of block.operations) {
+            if (op.kind !== 'call' || op.target?.kind !== 'direct' || op.target.functionId !== body.sourceOwner) continue
+            const arg = op.arguments[source.ordinal]
+            if (arg) pending.set(arg.value, caller)
+          }
+    } else if (source?.kind === 'call' && source.target?.kind === 'direct') {
+      for (const callee of ctx.bodies.values())
+        if (callee.sourceOwner === source.target.functionId)
+          for (const { terminator } of callee.blocks.values())
+            if (terminator.kind === 'return' && terminator.value) pending.set(terminator.value.value, callee)
+    } else if (source?.kind === 'phi') {
+      for (const operand of operandsOfIrOperation(source)) pending.set(operand.value, body)
+    }
+  }
+  return false
 }
 
 /** The value is a constructor's `prototype` read, seen through payload conversions only. */
@@ -1931,6 +2202,34 @@ const verdictOf = (demand: CapabilityDemand, ctx: Pick<CertifyContext, 'manifest
     case 'parallel-region':
       return { verdict: 'unsupported', reason: `${demand.key} was demanded without a verdict` }
   }
+}
+
+const conditionalHostMethodUseIsDirect = (read: Extract<IrOperation, { kind: 'get' }>, ctx: CertifyContext): boolean => {
+  const pending = new Set<IrValueId>([read.result.id])
+  const calls = new Set<IrOperation>()
+  for (const value of pending)
+    for (const block of ctx.body.blocks.values())
+      for (const operation of allOperationsOf(block)) {
+        const uses = operandsOfIrOperation(operation).filter((operand) => operand.value === value)
+        if (uses.length === 0) continue
+        if (operation.kind === 'convert' && operation.source.value === value) {
+          pending.add(operation.result.id)
+          continue
+        }
+        if (operation.kind === 'test' && operation.value.value === value) continue
+        if (
+          operation.kind !== 'call' ||
+          operation.callee.value !== value ||
+          uses.length !== 1 ||
+          operation.thisArgument?.value !== read.receiver.value
+        )
+          return false
+        const semantic = ctx.semanticOperationOf(operation.lineage)
+        const callee = semantic?.family === 'invocation' ? semantic.operands.find((operand) => operand.role === 'callee')?.source : null
+        if (callee?.kind !== 'result' || callee.result !== read.lineage) return false
+        calls.add(operation)
+      }
+  return calls.size === 1
 }
 
 const contextFor = (
@@ -2217,6 +2516,16 @@ export const certifyIr = (input: CertifyInput): IrCertification => {
   )
   const nativeFieldViewTargets = nativeFieldViewTargetSetOf(nativeFieldViewPlans)
   const nativeFieldViewDocumentTargets = nativeFieldViewDocumentTargetSetOf(nativeFieldViewPlans)
+  const nativeOriginalFieldRead = nativeOriginalFieldReadAuthorityOf({
+    bodies: input.bodies.values(),
+    graph: input.graph,
+    deriver: input.deriver,
+    conversions: input.conversions,
+    plans: nativeFieldViewPlans,
+    flow: callableFlow,
+    ...(input.retiredRecordAllocations ? { retiredRecordAllocations: input.retiredRecordAllocations } : {})
+  })
+  const nativeOriginalFieldWrite = nativeOriginalFieldWriteAuthorityOf({ ...input, bodies: input.bodies.values() })
   const privateNativeCallableSlots = [...input.bodies.values()].some((body) =>
     [...body.blocks.values()].some((block) =>
       block.operations.some(
@@ -2242,6 +2551,8 @@ export const certifyIr = (input: CertifyInput): IrCertification => {
       nativeObjectDataSlotCandidates: nativeObjectData.required,
       nativeFieldViews: callableFlow,
       nativeFieldViewTargets,
+      nativeOriginalFieldRead,
+      nativeOriginalFieldWrite,
       nativeFieldViewDocumentTargets,
       nativeFieldViewPlans
     }

@@ -4,6 +4,15 @@ import { closedScriptScopeOf } from './targets.js'
 import { deferredIntrinsicProtocolLedgerOf, sourceGlobalBindingSymbolOf } from '../deferred-intrinsic-protocols.js'
 import { sourceCommonJsScopeIsClosed } from './source-commonjs-exports.js'
 
+export const sourceCallableBindingIsScriptGlobal = (
+  flow: ValueFlowIndex,
+  declaration: ts.SignatureDeclaration
+): declaration is ts.FunctionDeclaration & { readonly parent: ts.SourceFile } =>
+  ts.isFunctionDeclaration(declaration) &&
+  ts.isSourceFile(declaration.parent) &&
+  !ts.isExternalModule(declaration.parent) &&
+  !sourceCommonJsScopeIsClosed(flow, declaration.parent)
+
 /** A global-owned callable needs both a complete Script realm and an exact
  * binding-integrity obligation. Its consumers still prove every actual use
  * and caller; neither the realm boundary nor mutation integrity proves those.
@@ -13,13 +22,7 @@ export const sourceGlobalCallableBindingIsClosed = (
   flow: ValueFlowIndex,
   declaration: ts.SignatureDeclaration
 ): boolean => {
-  if (
-    !ts.isFunctionDeclaration(declaration) ||
-    !ts.isSourceFile(declaration.parent) ||
-    ts.isExternalModule(declaration.parent) ||
-    sourceCommonJsScopeIsClosed(flow, declaration.parent)
-  )
-    return true
+  if (!sourceCallableBindingIsScriptGlobal(flow, declaration)) return true
   const file = declaration.parent
   if (
     declaration.name === undefined ||

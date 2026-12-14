@@ -16,6 +16,7 @@ import { isUncheckedGuardCopyArtifact, uncheckedGuardArgumentCopies } from './un
 import { knownCallerPredicateParameters } from './known-caller-predicate-parameters.js'
 import { uncheckedWriteMemberDeclarations } from './unchecked-write-member-declarations.js'
 import type { SourceTransform, SourceTransformProtocol, SourceTransformModule } from './source-transform-protocol.js'
+import { linkTransformedCapture } from './source-transform-capture.js'
 import { resolveSourceTransformExport, sourceTransformExportStatus } from './source-transform-exports.js'
 import type { HostMethodBinding } from './host-methods.js'
 
@@ -54,6 +55,8 @@ export interface ProgramInput {
    * is the only authority on where they point.
    */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** Explicit targets for CommonJS calls when they differ from import resolution. */
+  readonly requireModuleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   /**
    * Packages the build installs for their TYPES only: the checker reads their
    * declarations, but the binary carries none of their code. An application's
@@ -128,6 +131,7 @@ export interface ProgramInput {
    * case and costs nothing.
    */
   readonly sourceTransforms?: readonly SourceTransform[]
+  readonly acceptSourceTransform?: (file: ts.SourceFile, protocols: readonly SourceTransformProtocol[]) => boolean
 }
 
 export interface CompiledProgram {
@@ -753,7 +757,9 @@ const transformingHost = (
   host.getModuleResolutionCache = () => programCache
   const declarations = new Map<string, string>()
   host.resolveModuleNameLiterals = (literals, containingFile, _redirected, compilerOptions, containingSource) => {
-    const answers = stated?.get(resolve(containingFile))
+    const importer = resolve(containingFile)
+    const answers = stated?.get(importer)
+    const requireAnswers = input.requireModuleResolution?.get(importer)
     // TypeScript keeps ONE resolution per (specifier, mode) in a file and the
     // last literal's answer wins, so `import { Client } from 'pkg'`
     // followed by `import type { Document } from 'pkg'` bound the VALUE
@@ -767,11 +773,16 @@ const transformingHost = (
     )
     return literals.map((literal) => {
       const mode = modeOf(literal)
-      const result = resolver.resolve(literal.text, containingFile, mode, answers?.get(literal.text))
+      const parent = literal.parent
+      const isRequire =
+        ts.isExternalModuleReference(parent) ||
+        (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === 'require')
+      const target = (isRequire ? requireAnswers?.get(literal.text) : undefined) ?? answers?.get(literal.text)
+      const result = resolver.resolve(literal.text, containingFile, mode, target)
       const typeOnly = typeOnlyModuleUse(literal) && !valueUses.has(`${mode}\0${literal.text}`)
-      if (typeOnly && result.declaration && !answers?.has(literal.text)) return { resolvedModule: result.declaration }
+      if (typeOnly && result.declaration && target === undefined) return { resolvedModule: result.declaration }
       let implementation = result.implementation
-      if (implementation && !answers?.has(literal.text)) {
+      if (implementation && target === undefined) {
         const source = mappedTypeScriptSource(implementation.resolvedFileName, host)
         if (source) implementation = { ...implementation, resolvedFileName: source, extension: moduleExtension(source) }
       }
@@ -822,6 +833,7 @@ const transformingHost = (
         if (typeof output === 'string') text = output
         else if (output !== null) {
           if (output.protocolVersion !== 1) throw new Error('source transform returned an unsupported intrinsic protocol version')
+          if (input.acceptSourceTransform?.(file, output.protocols) === false) continue
           text = output.text
           protocols.push(...output.protocols)
         }
@@ -869,21 +881,44 @@ const staticCommonJsTargetsOf = (
   program: ts.Program,
   globals: ReadonlyMap<string, CommonJsWrapperDeclaration>,
   targetOf: CompiledProgram['runtimeModuleTargetOf'],
-  requireCensus: CommonJsRequireCensus | null = null
+  requireCensus: CommonJsRequireCensus | null = null,
+  runtimeRoots?: readonly ts.SourceFile[]
 ): readonly string[] => {
   if (globals.size === 0) return []
   const checker = program.getTypeChecker()
   requireCensus ??= createCommonJsRequireCensus(checker, program.getSourceFiles(), globals)
   const targets = new Set<string>()
+  const runtimeFiles = runtimeRoots ? new Set(runtimeRoots) : null
+  const include = (literal: ts.StringLiteralLike, sourceFile: ts.SourceFile, mode: 'import' | 'require'): void => {
+    const target = targetOf(literal.text, sourceFile.fileName, mode)
+    if (target === null) return
+    if (mode === 'require') targets.add(target)
+    if (runtimeFiles !== null) {
+      const source = program.getSourceFile(target)
+      if (source && !source.isDeclarationFile) runtimeFiles.add(source)
+    }
+  }
+  const verbatim = program.getCompilerOptions().verbatimModuleSyntax
   const visit = (node: ts.Node, sourceFile: ts.SourceFile): void => {
     const argument = ts.isCallExpression(node) && node.arguments.length === 1 ? node.arguments[0] : undefined
     if (ts.isCallExpression(node) && argument && ts.isStringLiteralLike(argument) && requireCensus.statusOf(node.expression) === 'static') {
-      const target = targetOf(argument.text, sourceFile.fileName, 'require')
-      if (target !== null) targets.add(target)
+      include(argument, sourceFile, 'require')
+    } else if (runtimeFiles !== null) {
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+        const literal = node.moduleSpecifier
+        if (literal && ts.isStringLiteralLike(literal) && !typeOnlyModuleUse(literal, checker, verbatim))
+          include(literal, sourceFile, 'import')
+      } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+        const literal = node.moduleReference.expression
+        if (ts.isStringLiteralLike(literal) && !typeOnlyModuleUse(literal, checker, verbatim)) include(literal, sourceFile, 'require')
+      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const literal = node.arguments[0]
+        if (literal && ts.isStringLiteralLike(literal)) include(literal, sourceFile, 'import')
+      }
     }
     ts.forEachChild(node, (child) => visit(child, sourceFile))
   }
-  for (const sourceFile of program.getSourceFiles()) if (!sourceFile.isDeclarationFile) visit(sourceFile, sourceFile)
+  for (const sourceFile of runtimeFiles ?? program.getSourceFiles()) if (!sourceFile.isDeclarationFile) visit(sourceFile, sourceFile)
   return [...targets]
 }
 
@@ -937,7 +972,10 @@ const configuredProgram = (
   const runtimeModuleTargetOf = (host: ts.CompilerHost, options: ts.CompilerOptions): CompiledProgram['runtimeModuleTargetOf'] => {
     const resolver = createModuleResolver(host, options, input.declarationModules, input.packageSources)
     return (specifier, containingFile, mode) => {
-      const statedTarget = input.moduleResolution?.get(resolve(containingFile))?.get(specifier)
+      const importer = resolve(containingFile)
+      const statedTarget =
+        (mode === 'require' ? input.requireModuleResolution?.get(importer)?.get(specifier) : undefined) ??
+        input.moduleResolution?.get(importer)?.get(specifier)
       if (mode === 'require' && statedTarget === undefined && typesOnlyPackageOf(specifier)) return null
       const result = resolver.resolve(specifier, containingFile, mode === 'require' ? ts.ModuleKind.CommonJS : undefined, statedTarget)
       let implementation = result.implementation
@@ -975,7 +1013,9 @@ const configuredProgram = (
       if (isBuiltin(specifier)) return false
       const packageName = packageNameOf(specifier)
       if (packageName === null) return false
-      if (input.moduleResolution?.get(resolve(containingFile))?.get(specifier) !== undefined) return false
+      const importer = resolve(containingFile)
+      if (input.requireModuleResolution?.get(importer)?.has(specifier) || input.moduleResolution?.get(importer)?.has(specifier))
+        return false
       if (input.typesOnlyPackages?.has(packageName)) return true
       if (targetOf(specifier, containingFile, 'require') !== null) return false
       for (let directory = dirname(resolve(containingFile)); ; directory = dirname(directory)) {
@@ -992,6 +1032,7 @@ const configuredProgram = (
     const targetOf = runtimeModuleTargetOf(host, options)
     const roots = new Set(rootNames)
     const commonJsTargetPaths = new Set<string>()
+    const builtinTargetPaths = new Set<string>()
     let program = timing.measure('create-program', () => ts.createProgram({ rootNames: [...roots], options, host }))
     const globals = input.commonJsGlobals ?? new Map<string, CommonJsWrapperDeclaration>()
     for (;;) {
@@ -1003,14 +1044,16 @@ const configuredProgram = (
       const rebuildFollows = (found: readonly string[]): boolean =>
         found.some((target) => !roots.has(target) && program.getSourceFile(target) === undefined) ||
         found.some((target) => target.endsWith('.json') && !requiredJsonFiles.has(target) && program.getSourceFile(target) !== undefined)
+      const builtinTargets = staticBuiltinModuleTargetsOf(
+        program,
+        input.hostMethodBindings ?? new Map<string, ReadonlyMap<string, HostMethodBinding>>(),
+        input.commonJsBuiltinModules ?? new Map<string, string>(),
+        input.commonJsBuiltinModuleSources ?? new Map<string, string>()
+      )
+      for (const target of builtinTargets) builtinTargetPaths.add(target)
       const targets = [
         ...(leanTargets !== null && rebuildFollows(leanTargets) ? leanTargets : staticCommonJsTargetsOf(program, globals, targetOf)),
-        ...staticBuiltinModuleTargetsOf(
-          program,
-          input.hostMethodBindings ?? new Map<string, ReadonlyMap<string, HostMethodBinding>>(),
-          input.commonJsBuiltinModules ?? new Map<string, string>(),
-          input.commonJsBuiltinModuleSources ?? new Map<string, string>()
-        )
+        ...builtinTargets
       ]
       for (const target of targets) commonJsTargetPaths.add(target)
       // A JSON target already parsed in its ES spelling (an `import` reached it
@@ -1029,11 +1072,23 @@ const configuredProgram = (
       }
       program = timing.measure('rebuild-program', () => ts.createProgram({ rootNames: [...roots], options, host }))
     }
+    const runtimeEntries = input.statedModuleSet && !input.dynamicFallback ? entryFilesOf(program, input.rootFileNames) : []
+    // Keep the entire checker's dependency graph, but only treat a require as
+    // a runtime root if its importer can evaluate in the stated program.
+    const runtimeTargets = runtimeEntries.length
+      ? new Set([
+          ...staticCommonJsTargetsOf(program, globals, targetOf, null, [
+            ...runtimeEntries,
+            ...entryFilesOf(program, [...builtinTargetPaths])
+          ]),
+          ...builtinTargetPaths
+        ])
+      : commonJsTargetPaths
     return {
       program,
       runtimeModuleTargetOf: targetOf,
       absentRequirePackageOf: absentRequirePackageOf(host, targetOf),
-      commonJsTargetPaths: [...commonJsTargetPaths]
+      commonJsTargetPaths: [...runtimeTargets]
     }
   }
   if (!projectFileName) {
@@ -1079,6 +1134,9 @@ const configuredProgram = (
   const options: ts.CompilerOptions = {
     ...parsed.options,
     ...javaScriptAdmission(input.options),
+    // A project's explicit choice controls reporting for JavaScript. The
+    // module graph still needs allowJs and depth to read the source itself.
+    ...(parsed.options.checkJs === undefined ? {} : { checkJs: parsed.options.checkJs }),
     ...fixedOptions,
     ...(input.dynamicFallback ? { noImplicitAny: false, checkJs: false } : {})
   }
@@ -1188,6 +1246,7 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
       return protocols?.length ? [[file, protocols] as const] : []
     })
   )
+  for (const [file, protocols] of sourceTransformProtocols) for (const protocol of protocols) linkTransformedCapture(file, protocol)
   // Read above for the last time. Every file's original and transformed text
   // was otherwise held to the end of the compile by this scope, which the
   // program's own lookups below keep alive; a host asked for a file again

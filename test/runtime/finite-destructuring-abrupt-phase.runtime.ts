@@ -58,3 +58,18 @@ for (const mode of ['next', 'done', 'value', 'primitive', 'default', 'default-re
 //! expect: default 1 true
 //! expect: default-return 1 true
 //! expect: assignment 1 true
+
+function nativeArrayCase(present: boolean) {
+  const source = present ? [5] : undefined
+  try {
+    // @ts-expect-error An absent array reaches GetIterator and throws.
+    const [value] = source
+    console.log(value)
+  } catch (error) {
+    console.log(error instanceof TypeError)
+  }
+}
+nativeArrayCase(true)
+nativeArrayCase(false)
+//! expect: 5
+//! expect: true

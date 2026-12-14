@@ -208,7 +208,7 @@ form. It takes the same options.
 | `architecture`    | Run the architecture gate and the refusal-key check                                                             |
 | `typecheck`       | `tsc -p tsconfig.json --noEmit`                                                                                 |
 | `build`           | Architecture gate, compile to `dist/`, mark the bins executable, then run the post-build checks against `dist/` |
-| `gate`            | Emitted-set gate: emit the corpus and runtime programs and diff them against the tracked baselines              |
+| `gate`            | Report changes in corpus and runtime output. Add `-- --strict` to fail on any difference                        |
 | `test`            | Build, then run the test suite (`test/run.mjs`)                                                                 |
 | `test:release`    | Release-mode suite (`scripts/release-suite.mjs`)                                                                |
 | `release:check`   | `check`, `build`, `gate` and `test:release`, in that order                                                      |

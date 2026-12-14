@@ -177,24 +177,28 @@ const thisAliasesIn = (klass: ts.ClassLikeDeclaration): readonly { readonly name
 }
 
 export const aliasThisFieldDeclarationTransform = (input: { readonly fileName: string; readonly text: string }): string | null => {
+  if (!input.text.includes('class') || !input.text.includes('const') || !input.text.includes('this')) return null
   const file = ts.createSourceFile(input.fileName, input.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
 
   const edits: { readonly at: number; readonly text: string }[] = []
 
   const visitTopLevel = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) && node.name) {
-      const already = alreadyDeclaredIn(node)
-      const direct = directThisFieldWritesIn(node)
-      const candidates = new Set<string>()
-      for (const alias of thisAliasesIn(node)) {
-        for (const name of aliasFieldWritesUnder(alias.scope, alias.name)) {
-          if (already.has(name) || direct.has(name)) continue
-          candidates.add(name)
+      const aliases = thisAliasesIn(node)
+      if (aliases.length > 0) {
+        const already = alreadyDeclaredIn(node)
+        const direct = directThisFieldWritesIn(node)
+        const candidates = new Set<string>()
+        for (const alias of aliases) {
+          for (const name of aliasFieldWritesUnder(alias.scope, alias.name)) {
+            if (already.has(name) || direct.has(name)) continue
+            candidates.add(name)
+          }
         }
-      }
-      if (candidates.size > 0) {
-        const fieldTexts = [...candidates].sort().map((name) => `\t${name};\n`)
-        edits.push({ at: node.members.pos, text: fieldTexts.join('') })
+        if (candidates.size > 0) {
+          const fieldTexts = [...candidates].sort().map((name) => `\t${name};\n`)
+          edits.push({ at: node.members.pos, text: fieldTexts.join('') })
+        }
       }
     }
     ts.forEachChild(node, visitTopLevel)

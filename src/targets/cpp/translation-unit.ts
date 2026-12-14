@@ -1433,7 +1433,15 @@ const constructThunkOf = (
   const construct = body.construct
   if (!construct) return null
   const instance = construct.result
-  const formals = [hasEnvironment ? `void* ${cppEnvironmentParamName}` : 'void*', ...formalsOf(construct)]
+  const buildable = nativeOrdinaryConstructInstanceMatches(abi, instance)
+  const record =
+    instance.kind === 'record' || instance.kind === 'record-with-index' || instance.kind === 'native-record-ref' ? instance : null
+  const prototype = buildable && record && record.ownership !== 'owned' ? ' gea_prototype' : ''
+  const formals = [
+    hasEnvironment ? `void* ${cppEnvironmentParamName}` : 'void*',
+    `[[maybe_unused]] const gea::Ref<gea::DynamicObject>&${prototype}`,
+    ...formalsOf(construct)
+  ]
   const signature = `${linkagePrefix(linkage)}${cppResultTypeOf(instance)} ${cppConstructedThunkName(body.sourceOwner)}(${formals.join(', ')})`
   // A body that never reads `this` declares no receiver (`structural-
   // receiver.ts` gates the JS-constructor receiver on `bodyReadsThis`), and
@@ -1447,10 +1455,7 @@ const constructThunkOf = (
     ...(abi.receiver !== null ? [cppReceiverName] : []),
     ...construct.parameters.map((_, ordinal) => cppFormalName(ordinal))
   ]
-  if (
-    (instance.kind !== 'record' && instance.kind !== 'record-with-index' && instance.kind !== 'native-record-ref') ||
-    !nativeOrdinaryConstructInstanceMatches(abi, instance)
-  ) {
+  if (!buildable || record === null) {
     const why =
       abi.receiver === null
         ? `its construction evaluates to ${representationKey(instance)}, which is not an allocatable record`
@@ -1461,9 +1466,9 @@ const constructThunkOf = (
     }
   }
   const allocation =
-    instance.ownership === 'owned'
+    record.ownership === 'owned'
       ? `${cppTypeOf(instance)} ${cppReceiverName}{};`
-      : `${cppTypeOf(instance)} ${cppReceiverName} = gea::makeRef<${cppRecordStructName(instance.shapeId)}>();`
+      : `${cppTypeOf(instance)} ${cppReceiverName} = gea::makeRef<${cppRecordStructName(record.shapeId)}>(); gea::detail::attachOrdinaryConstructPrototype(${cppReceiverName}, gea_prototype);`
   // Through the INVOKE thunk, not the body: the thunk is the one place that
   // knows how this body's captured state is packed, and rebuilding that
   // unpacking here would be a second answer to `gea::packEnvironment`'s own
@@ -1657,6 +1662,7 @@ interface CommonJsDefinitions {
 interface NativeCommonJsRecord {
   readonly record: Extract<Representation, { readonly kind: 'record' }>
   readonly exports: Representation
+  readonly original: boolean
 }
 
 const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): CommonJsDefinitions => {
@@ -1666,6 +1672,18 @@ const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): Common
   const builtinTargets = new Map<string, RegionId>()
   const nativeRecords = new Map<RegionId, NativeCommonJsRecord>()
   const refused: CppEmissionRefusal[] = []
+  const addNativeRecord = (owner: RegionId, native: NativeCommonJsRecord): void => {
+    const prior = nativeRecords.get(owner)
+    if (prior && (prior.original !== native.original || representationKey(prior.record) !== representationKey(native.record))) {
+      refused.push({
+        owner,
+        reason: 'one CommonJS module lowered to multiple native record carriers',
+        key: 'print:refused'
+      })
+      return
+    }
+    nativeRecords.set(owner, native)
+  }
   const addBuiltinTarget = (owner: RegionId, name: string, target: RegionId): void => {
     const prior = builtinTargets.get(name)
     if (prior !== undefined && prior !== target) {
@@ -1701,11 +1719,19 @@ const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): Common
         // bindings are forced to `dynamic`, so this carrier distinction is
         // exact evidence at IR rather than ambient-shape inference.
         if (operation.kind === 'commonjs-binding' && operation.result.representation.kind !== 'dynamic') {
-          if (operation.global !== 'module' || operation.result.representation.kind !== 'record') {
+          if ((operation.global !== 'module' && operation.global !== 'exports') || operation.result.representation.kind !== 'record') {
             refused.push({
               owner: operation.owner,
               reason: `native CommonJS module proof lowered through ${operation.global}:${operation.result.representation.kind}, not one native record`,
               key: 'print:refused'
+            })
+            continue
+          }
+          if (operation.global === 'exports') {
+            addNativeRecord(operation.owner, {
+              record: operation.result.representation,
+              exports: operation.result.representation,
+              original: true
             })
             continue
           }
@@ -1733,16 +1759,7 @@ const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): Common
             })
             continue
           }
-          const prior = nativeRecords.get(operation.owner)
-          if (prior && representationKey(prior.record) !== representationKey(operation.result.representation)) {
-            refused.push({
-              owner: operation.owner,
-              reason: 'one CommonJS module lowered to multiple native record carriers',
-              key: 'print:refused'
-            })
-            continue
-          }
-          nativeRecords.set(operation.owner, { record: operation.result.representation, exports: field.value })
+          addNativeRecord(operation.owner, { record: operation.result.representation, exports: field.value, original: false })
         }
       }
   for (const body of bodies)
@@ -1826,6 +1843,7 @@ const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): Common
     const recordType = cppTypeOf(native.record)
     const exportType = cppTypeOf(native.exports)
     const exportField = cppRecordFieldName('exports')
+    const currentExports = native.original ? 'state.module' : `state.module->${exportField}`
     const recordInit = `gea::makeRef<${cppRecordStructName(native.record.shapeId)}>()`
     definitions.push(
       [
@@ -1838,9 +1856,9 @@ const commonJsDefinitionsOf = (bodies: readonly IrBody[], realm = false): Common
         `inline ${recordType} ${cppCommonJsRecordName(target)}() { return ${stateAccessor}().module; }`,
         `inline ${exportType} ${cppCommonJsModuleName(target)}() {`,
         `  auto& state = ${stateAccessor}();`,
-        `  if (state.phase != ${stateName}::Phase::fresh) return state.module->${exportField};`,
+        `  if (state.phase != ${stateName}::Phase::fresh) return ${currentExports};`,
         `  state.phase = ${stateName}::Phase::loading;`,
-        `  GEA_EH_TRY_ANY(gea_eh_failed) { ${cppBodyName(target)}(); state.phase = ${stateName}::Phase::loaded; return state.module->${exportField}; }`,
+        `  GEA_EH_TRY_ANY(gea_eh_failed) { ${cppBodyName(target)}(); state.phase = ${stateName}::Phase::loaded; return ${currentExports}; }`,
         `  GEA_EH_CATCH_ANY(gea_eh_failed) { state.phase = ${stateName}::Phase::fresh; state.module = ${recordInit}; GEA_EH_RETHROW_ANY(gea_eh_failed); } GEA_EH_END`,
         `  GEA_EH_UNREACHABLE`,
         '}'

@@ -51,6 +51,8 @@ const nativeReceiverProtocolText = (
         throw createCppEmitBlockedError('call-abi:logical-receiver', 'a native Function receiver has no certified ABI materializer')
       return `gea::NativeCallReceiver::primitive(${text}, +[](const ${cppTypeOf(protocol.representation)}& gea_receiver_source) -> gea::Value { return ${value}; })`
     }
+    case 'boxed-object':
+      return `gea::NativeCallReceiver::primitive(${text}, +[](const ${cppTypeOf(protocol.representation)}& gea_receiver_source) -> gea::Value { return gea::Value::box(gea::Value::Tag::Object, gea_receiver_source); })`
     case 'optional':
       return `(${text}.has_value() ? ${nativeReceiverProtocolText(protocol.payload, `(*${text})`, materialize)} : gea::NativeCallReceiver::${protocol.absence}())`
     case 'union': {

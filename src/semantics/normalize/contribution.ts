@@ -3,6 +3,7 @@ import type { CensusBlocker, FamilyCoverage, FamilyReport } from '../model/cover
 import { compactStatedEdges, type SemanticEdge, type StatedEdge } from '../model/edges.js'
 import type { SemanticOperation } from '../model/operations.js'
 import { internedText } from '../model/sealed-facts.js'
+import { progress } from '../frontend-timing.js'
 import type { CensusCandidate } from './census.js'
 
 /**
@@ -285,6 +286,7 @@ export const publishProgram = (
   // Keyed by the candidate's place in `prepared`, in the order blockers arise.
   const blockers = new Map<number, CensusBlocker>()
   const candidateCount = new Map<OperationFamily, number>()
+  const trace = process.env['GEA_PROGRESS'] === '1'
   const prepare = (familyIndex: number, candidate: CensusCandidate, live: boolean): void => {
     const index = prepared.count++
     prepared.families[index] = familyIndex
@@ -299,7 +301,9 @@ export const publishProgram = (
     const candidates = census.get(family) ?? []
     census.delete(family)
     candidateCount.set(family, candidates.length)
-    for (const candidate of candidates) {
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      if (trace && candidateIndex % 1000 === 0) progress(`normalization ${family}: ${candidateIndex}/${candidates.length} candidates`)
+      const candidate = candidates[candidateIndex]!
       const producer = producersFor(candidate).get(family)
       if (!producer) {
         blockers.set(prepared.count, {

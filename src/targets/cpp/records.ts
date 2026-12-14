@@ -1270,12 +1270,13 @@ export const cppRecordIndexAttributesNameFor = (index: RecordIndexSidecar, index
  * the `box` call site), so a read is always type-correct. For a PRIMITIVE it
  * does not: `Tag::Number` is boxed from whatever numeric C++ type the source
  * carrier had, and this header's own `toBoolean` already reads every such box
- * back as `double`. So the three primitive tags are addressable only when the
+ * back as `double`. Primitive tags are addressable only when the
  * field's own C++ type is the canonical one -- an `int32_t` field would box a
  * payload no reader could name, and that field refuses instead.
  */
 const canonicalDynamicPayloads: ReadonlyMap<string, string> = new Map([
   ['Boolean', 'bool'],
+  ['Null', 'std::nullptr_t'],
   ['Number', 'double'],
   ['String', 'std::string']
 ])

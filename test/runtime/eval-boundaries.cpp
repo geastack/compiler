@@ -9,7 +9,7 @@ using NativeCallable = gea::CallableObject<double(double)>;
 using NativeCallableConstructor = gea::CallableConstructorObject<double(double), double(double)>;
 
 static double nativeCallableInvoke(void*, double value) { return value; }
-static double nativeCallableConstruct(void*, double value) { return value + 1; }
+static double nativeCallableConstruct(void*, const gea::Ref<gea::DynamicObject>&, double value) { return value + 1; }
 static double nativeBoundInvoke(void*, double receiver, double left, double right) { return receiver + left + right; }
 
 template <class F>

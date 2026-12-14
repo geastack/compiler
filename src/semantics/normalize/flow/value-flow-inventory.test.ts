@@ -726,6 +726,10 @@ test('two indices agree on their content exactly when every census-moved write a
   assert.notEqual(first, rebuilt)
   assert.ok(sameValueFlowContent(first, rebuilt), 'the same inputs build the same content')
   assert.ok(sameValueFlowContent(first, first))
+  const confirmed = indexValueFlow(checker, [file], wholeProgram, undefined, (call) =>
+    ts.isCallExpression(call) && call.expression.getText() === 'fill' ? (checker.getResolvedSignature(call)?.declaration ?? null) : null
+  )
+  assert.ok(sameValueFlowContent(first, confirmed), 'reconfirming a checker call target leaves the source index unchanged')
   // A census answer for the `any` receiver `list` records the push the
   // checker alone could not see: a write the first index does not hold.
   const sample = (file.statements[2] as ts.VariableStatement).declarationList.declarations[0]!
@@ -742,4 +746,25 @@ test('two indices agree on their content exactly when every census-moved write a
   )
   assert.ok(attributed.calls.some((site) => site.targets.includes(other)))
   assert.ok(!sameValueFlowContent(first, attributed))
+})
+
+test('array writes are inventoried when every present receiver arm is an array', () => {
+  const entry = resolve('test/fixtures/array-union-write-inventory.ts')
+  const source = `
+    declare const arrays: number[] | [string] | null;
+    declare const mixed: number[] | { push(value: number): void };
+    arrays?.push(7);
+    mixed.push(8);
+  `
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, strict: true, types: [] }
+  const host = ts.createCompilerHost(options)
+  const original = host.getSourceFile.bind(host)
+  host.getSourceFile = (name, version, ...rest) =>
+    resolve(name) === entry ? ts.createSourceFile(name, source, version, true) : original(name, version, ...rest)
+  const program = ts.createProgram([entry], options, host)
+  const flow = indexValueFlow(program.getTypeChecker(), [program.getSourceFile(entry)!], wholeProgram)
+  assert.deepEqual(
+    flow.allWrites.filter((write) => write.edge === 'array-append').map((write) => write.value?.getText()),
+    ['7']
+  )
 })

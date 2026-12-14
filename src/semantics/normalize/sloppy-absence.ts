@@ -20,11 +20,10 @@ import type { ValueFlowIndex } from './flow/model.js'
  * cell, and every mention of the cell (its declaration, its reads, its write
  * targets) is typed with it, so the declare-site and the reads keep agreeing.
  *
- * Fields, locals and parameters. A parameter's ARGUMENTS are its callers'
- * question, but its default initializer is a writer of the cell itself: it
- * runs whenever a call omits the argument, so `constructor(data = null)` holds
- * `null` beside the arrays its callers pass, and a carrier taken from those
- * callers alone has no arm to receive the default. A record member's absence
+ * Fields, locals and parameters. The parameter census records omitted
+ * arguments that reach the body as `undefined`. A default initializer runs
+ * in place of that write, so `constructor(data = null)` holds `null` beside
+ * the arrays its callers pass. A record member's absence
  * is its literal's, and a function result's is the return census's. A cell whose carrier is already `any`/`unknown` is left alone:
  * the box holds both absent values itself.
  */
@@ -83,7 +82,11 @@ const isLocal = (declaration: ts.Node): declaration is ts.VariableDeclaration =>
 const isParameterCell = (declaration: ts.Node): declaration is ts.ParameterDeclaration =>
   ts.isParameter(declaration) && ts.isIdentifier(declaration.name)
 
-export const createSloppyAbsenceCensus = (checker: ts.TypeChecker, flow: ValueFlowIndex | undefined): SloppyAbsenceCensus => {
+export const createSloppyAbsenceCensus = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex | undefined,
+  omissionWritesUndefinedAt?: (parameter: ts.ParameterDeclaration) => boolean
+): SloppyAbsenceCensus => {
   const memo = new Map<ts.Symbol, readonly SloppyAbsence[]>()
   const inProgress = new Set<ts.Symbol>()
 
@@ -181,8 +184,8 @@ export const createSloppyAbsenceCensus = (checker: ts.TypeChecker, flow: ValueFl
         if (declaration.initializer) expressionAbsences(declaration.initializer, found)
         else if (!isIterationBinding(declaration) && !hasAmbientModifier(declaration)) found.add('undefined')
       } else if (ts.isPropertyDeclaration(declaration) || isParameterCell(declaration)) {
-        // A parameter with no default holds only what its callers pass.
         if (declaration.initializer) expressionAbsences(declaration.initializer, found)
+        else if (ts.isParameter(declaration) && omissionWritesUndefinedAt?.(declaration)) found.add('undefined')
       } else if (ts.isBinaryExpression(declaration)) {
         expressionAbsences(declaration.right, found)
       }

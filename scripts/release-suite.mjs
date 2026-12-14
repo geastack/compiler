@@ -565,7 +565,12 @@ if (wanted('core') || wanted('examples') || (wanted('windows') && process.platfo
 // core's own tests also run the compiler core installs (its module-graph and
 // app-pipeline tests spawn node_modules/@geastack/compiler directly), so the
 // candidate replaces that one too: otherwise they test the last release.
-if (wanted('core')) consumers.push([join(workspace, 'core/packages/core'), []])
+if (wanted('core')) {
+  consumers.push([join(workspace, 'core/packages/core'), []])
+  // A staged app's type reference can resolve from the compiler package.
+  // Its Core declaration must have the same identity as the native provider.
+  consumers.push([compiler, []])
+}
 for (const [lane, path] of packageLanes) if (wanted(lane)) consumers.push([join(workspace, path), []])
 if (wanted('apple')) consumers.push([join(workspace, 'apple'), []])
 if (wanted('node-compat')) consumers.push([join(workspace, 'node-compat'), []])

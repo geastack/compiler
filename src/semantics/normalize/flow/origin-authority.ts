@@ -13,8 +13,9 @@ export interface SharedProvenanceAnswer<T> {
 // Shared provenance authorities for record, array, and callable walks.
 /** @semanticCategory generic-primitive */
 export interface SourceRecordOriginAuthority {
+  readonly fieldSnapshotValuesOf?: (use: ts.Identifier) => readonly ts.Expression[] | null
   /** Complete inbound frame, including defaults and writes; partial callers are not evidence. */
-  readonly parameterValuesOf: (parameter: ts.ParameterDeclaration) => readonly ts.Expression[] | null
+  readonly parameterValuesOf: (parameter: ts.ParameterDeclaration, use?: ts.Identifier) => readonly ts.Expression[] | null
   readonly checker: ts.TypeChecker
   readonly protocolClosed: (plan: NativeCollectionProtocolPlan) => boolean
   /** Index keys the checker cannot type as numbers; see `arrayStoredValuesOf`. */
@@ -38,12 +39,24 @@ export interface HeldAnswer {
 // One caller frame shared by every traversal that can continue a value.
 /** @semanticCategory generic-primitive */
 export interface OriginAuthority extends SourceRecordOriginAuthority, ClosedCallableAuthority {
+  /** Record descriptor checks may accept a complete upper bound on the reaching allocations. */
+  readonly parameterValuesOf: (
+    parameter: ts.ParameterDeclaration,
+    use?: ts.Identifier,
+    purpose?: 'record-descriptor'
+  ) => readonly ts.Expression[] | null
   readonly receiverValuesOf: NonNullable<ClosedCallableAuthority['receiverValuesOf']>
   readonly closedCallerSitesOf: NonNullable<ClosedCallableAuthority['closedCallerSitesOf']>
   readonly arrayElementTargetsOf: NonNullable<ClosedCallableAuthority['arrayElementTargetsOf']>
   readonly explicitInvocationIsIntact: NonNullable<ClosedCallableAuthority['explicitInvocationIsIntact']>
   readonly invocationFactOf: (call: ts.CallExpression) => SourceInvocationFact | null
   readonly bindingValuesOf: (declaration: ts.VariableDeclaration) => readonly ts.Expression[] | null
+  /** Initial payloads of a proven intrinsic fresh array allocation. */
+  readonly initialArrayElementsOf?: (call: ts.CallExpression) => readonly ts.Expression[] | null
+  /** The stock Array append and Function apply, with intact own descriptors. */
+  readonly stockArrayPushApplyOf?: (call: ts.CallExpression) => boolean
+  /** Complete payload continuations of a computed ordinary record store. */
+  readonly recordStoreReadsOf?: (access: ts.ElementAccessExpression | ts.PropertyAccessExpression) => readonly ts.Expression[] | null
   /** Direct integrity check when available; otherwise obligations enter the deferred ledger. */
   readonly intrinsicIntact?: (intrinsic: 'Object' | 'Array', member: string | undefined, location: ts.Node) => boolean
   /**

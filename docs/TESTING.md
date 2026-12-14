@@ -44,7 +44,13 @@ alias; no connected device or credentials are required. Missing demos or the
 S31 toolchain fail the release. Run only this lane with
 `GEASTACK_ROOT=<dir> node scripts/release-suite.mjs --only=mosaico`.
 
-The emitted-set comparison remains a separate check (`npm run gate`). Before any
+`npm run gate` reports changed C++ hashes, added and removed fixtures, and
+diagnostic report changes. The same comparison runs during `release:check`.
+Compiler exceptions, failed shards and previously emitted programs that now
+fail to emit still fail the check. For a refactor that must preserve output,
+use `npm run gate -- --strict`. Neither mode rewrites the baselines.
+
+Before any
 release or publish, run `GEASTACK_ROOT=<dir> npm run release:check` (checks, build, gate,
 release suite) on the build machine; a release does not go out until it passes. Pebble's
 SDK-dependent size check is documented in [PEBBLE-SIZE.md](PEBBLE-SIZE.md).

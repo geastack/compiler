@@ -42,10 +42,7 @@ export { thrownValueCarrier }
  * `try`/`catch` and the `await`/`yield` resume points: the boundary forms this
  * backend lowers.
  *
- * `label-target` is not reached here yet: `switch`/`label` both refuse by name
- * in `lower.ts`'s `lowerControl`, before any operation gated on one of those
- * boundaries could ever be scheduled. `generator-resume` IS reached, and is a
- * no-op for the reason its own case states, as is `finally-region`.
+ * Label exits are handled by the flow controller before this function.
  */
 export const lowerBoundary = (ctx: LoweringContext, block: IrBlockId, operation: BoundaryOperation): void => {
   switch (operation.boundary) {
@@ -74,9 +71,6 @@ export const lowerBoundary = (ctx: LoweringContext, block: IrBlockId, operation:
       // it binds nothing either -- the caught value belongs to `catch`.
       return
     case 'label-target':
-      // A labelled iteration resolves directly to its loop's exit/header;
-      // this boundary remains only for a non-iteration labelled statement,
-      // whose transfer lowering will refuse if a program actually targets it.
       return
     case 'exception-region': {
       // A bindingless `catch {}` publishes no result: nothing in this body

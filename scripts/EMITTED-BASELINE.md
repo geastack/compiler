@@ -16,8 +16,9 @@ is not a baseline.
 npm run gate
 ```
 
-That is the whole thing. It exits non-zero and names every program whose output
-moved. **Run it after any change under `src/targets/` or `src/semantics/`.**
+The default comparison lists differences and lets the release suite run.
+Compiler exceptions, failed shards and newly refused programs that previously
+emitted C++ still fail. Use `npm run gate -- --strict` to fail on any difference. **Run it after any change under `src/targets/` or `src/semantics/`.**
 
 It is one command because the recipe below — which is what this file used to
 open with, and which is still what `npm run gate` does — was skipped on

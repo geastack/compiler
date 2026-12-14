@@ -1,10 +1,11 @@
 import ts from '#typescript'
 import { isClassSpelledSourceClass, type SourceClass, type ValueFlowIndex } from './model.js'
 import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
+import { isStrictContext } from '../producers/shared.js'
 import { deferredIntrinsicProtocolLedgerOf } from '../deferred-intrinsic-protocols.js'
 import type { PrototypeKeyQuery } from '../host-mutation-keys.js'
 import { isVacuousOrigin } from './seeded-origins.js'
-import { sourceRecordDataWritePlanOf } from './source-record-data.js'
+import { sourceForInRecordOriginsOf, sourceRecordDataWritePlanOf } from './source-record-data.js'
 import type { OriginAuthority } from './origin-authority.js'
 import {
   calleeDeclarationOf,
@@ -60,6 +61,10 @@ import { sourceClassFamilyOf } from './owned-class-receivers.js'
 
 /** @semanticCategory generic-primitive */
 export interface ComputedKeySetAuthority extends OriginAuthority {
+  /** Raw direct operands at one formal use, before expanding their key syntax. */
+  readonly directParameterSourcesAt?: (parameter: ts.ParameterDeclaration, use: ts.Identifier) => readonly ts.Expression[] | null
+  /** Upper bound on the loop's source keys before adding Object.prototype keys. */
+  readonly forInKeysOf?: (source: ts.Expression) => readonly string[] | null
   /**
    * The intrinsic an enumeration depends on is intact: `('Object', undefined)`
    * -- `Object.prototype` carries no enumerable string key a `for-in` would
@@ -231,6 +236,20 @@ const checkerKeysOf = (type: ts.Type): ReadonlySet<string> | 'open' | 'symbol' =
 }
 
 type Loop = ts.ForInStatement | ts.ForOfStatement
+const keySetIntrinsicIntact = (
+  flow: ValueFlowIndex,
+  authority: ComputedKeySetAuthority,
+  intrinsic: 'Object' | 'Array',
+  member: string | undefined,
+  location: ts.Node
+): boolean => {
+  if (authority.intrinsicIntact) return authority.intrinsicIntact(intrinsic, member, location)
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  if (!ledger) return false
+  if (member !== undefined) return intrinsic === 'Object' && ledger.requireMember('Object', member, location)
+  // The Array request needs iterator keys, rather than the whole prototype.
+  return intrinsic === 'Array' ? ledger.requirePrototypeKeys('Array', arrayIterationKeys, location) : ledger.require('Object', location)
+}
 
 /**
  * The complete set of property keys `keyExpression` can evaluate to, with the
@@ -248,31 +267,15 @@ export const computedKeySetVerdictOf = (
   let openParameter: ts.ParameterDeclaration | null = null
   const frames: ComputedKeySetAuthority = {
     ...authority,
-    parameterValuesOf: (parameter) => {
-      const values = authority.parameterValuesOf(parameter)
+    parameterValuesOf: (parameter, use, purpose) => {
+      const values = authority.parameterValuesOf(parameter, use, purpose)
       if (values === null || values.length === 0) openParameter = parameter
       return values
     }
   }
   const requireIntrinsic = (intrinsic: 'Object' | 'Array', member: string | undefined, location: ts.Node): void => {
-    let intact: boolean
-    if (authority.intrinsicIntact) intact = authority.intrinsicIntact(intrinsic, member, location)
-    else {
-      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
-      // The `Array` ask is only ever the key-iteration one, and the census's
-      // own authority (`host-mutation-computed-keys.ts`) already files it as
-      // `arrayIterationKeys`; filing the whole prototype here made the same
-      // fact fail under any unattributed prototype-key write on one path and
-      // pass on the other.
-      intact =
-        ledger !== null &&
-        (member === undefined
-          ? intrinsic === 'Array'
-            ? ledger.requirePrototypeKeys('Array', arrayIterationKeys, location)
-            : ledger.require(intrinsic, location)
-          : intrinsic === 'Object' && ledger.requireMember('Object', member, location))
-    }
-    if (!intact) refuse(`intrinsic-${intrinsic}${member === undefined ? '-prototype' : `.${member}`}-unproven`, location)
+    if (!keySetIntrinsicIntact(flow, authority, intrinsic, member, location))
+      refuse(`intrinsic-${intrinsic}${member === undefined ? '-prototype' : `.${member}`}-unproven`, location)
   }
   const isObjectStatic = (call: ts.CallExpression, names: readonly string[]): boolean => {
     const callee = unwrapErasedExpression(call.expression)
@@ -308,9 +311,10 @@ export const computedKeySetVerdictOf = (
     // What the flow index records through the cell: the completeness backstop
     // for every write the reference walk below classifies syntactically.
     for (const write of flow.writesToDeclaration(declaration)) {
+      // This set bounds keys that can be present, so deleting a key contributes nothing.
+      if (write.edge === 'delete') continue
       if (write.slot === 'member') {
         if (write.edge === 'destructuring' || write.edge === 'destructuring-default') continue
-        if (write.edge === 'delete') return refuse('origin-delete', write.site)
         if (write.member === '__proto__') return refuse('origin-proto-write', write.site)
         if (write.member !== null) keys.add(write.member)
         continue
@@ -326,10 +330,10 @@ export const computedKeySetVerdictOf = (
     }
   }
   const memberUse = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression, key: string | null): void => {
-    if (key === '__proto__') return refuse('origin-proto-member', access)
     const positioned = outermostErasureOf(access)
     const parent = positioned.parent
-    if (ts.isDeleteExpression(parent)) return refuse('origin-delete', parent)
+    if (ts.isDeleteExpression(parent)) return
+    if (key === '__proto__') return refuse('origin-proto-member', access)
     if (isWriteTarget(positioned)) {
       if (key === null) return refuse('origin-computed-write', access)
       keys.add(key)
@@ -523,14 +527,20 @@ export const computedKeySetVerdictOf = (
     openParameter = null
     // The probe key is never checked against anything: `literalKeys` reads
     // every property of every root itself. Only the roots are taken.
-    const plan = sourceRecordDataWritePlanOf(flow, value, '', frames)
-    if (!plan) return refuse(openParameter ? 'object-origin-open-parameter' : 'object-origin-open', openParameter ?? value)
+    const plan = inherited ? sourceForInRecordOriginsOf(flow, value, frames) : sourceRecordDataWritePlanOf(flow, value, '', frames)
+    if (!plan) {
+      const enumerated = inherited ? authority.forInKeysOf?.(object) : null
+      if (!enumerated) return refuse(openParameter ? 'object-origin-open-parameter' : 'object-origin-open', openParameter ?? value)
+      requireIntrinsic('Object', undefined, object)
+      for (const key of enumerated) keys.add(key)
+      return
+    }
     for (const root of plan.roots) {
+      if (inherited) requireIntrinsic('Object', undefined, root)
       if (closedRoots.has(root)) continue
       closedRoots.add(root)
       literalKeys(root)
       valueUse(root)
-      if (inherited) requireIntrinsic('Object', undefined, root)
     }
   }
 
@@ -610,7 +620,7 @@ export const computedKeySetVerdictOf = (
     const receiver = unwrapErasedExpression(callee.expression)
     return ts.isCallExpression(receiver) && isObjectStatic(receiver, ['keys']) ? receiver : null
   }
-  const parameterKeys = (parameter: ts.ParameterDeclaration): void => {
+  const parameterKeys = (parameter: ts.ParameterDeclaration, use: ts.Identifier): void => {
     const keysCall = keysCallbackSource(parameter)
     if (keysCall) {
       const object = soleArgumentOf(keysCall)
@@ -621,7 +631,7 @@ export const computedKeySetVerdictOf = (
       requireIntrinsic('Array', undefined, keysCall)
       return objectKeys(object, false)
     }
-    const values = authority.parameterValuesOf(parameter)
+    const values = authority.parameterValuesOf(parameter, use)
     if (values === null) return refuse('key-parameter-open', parameter)
     if (values.length === 0) {
       const owner = parameter.parent
@@ -630,10 +640,51 @@ export const computedKeySetVerdictOf = (
     }
     for (const value of values) keyValues(value)
   }
-  const bindingKeys = (declaration: ts.VariableDeclaration): void => {
+  const bindingKeys = (declaration: ts.VariableDeclaration, reference: ts.Identifier): void => {
     const list = declaration.parent
     const statement = list.parent
     const loop = (ts.isForInStatement(statement) || ts.isForOfStatement(statement)) && statement.initializer === list ? statement : null
+    const writes = flow.writesToDeclaration(declaration).filter((write) => write.slot === 'whole')
+    if ((list.flags & ts.NodeFlags.BlockScoped) === 0 && writes.some((write) => write.edge === 'iteration-binding')) {
+      const owner = ts.findAncestor(declaration, ts.isFunctionLike)
+      const localIteration = ts.findAncestor(reference, (node) => {
+        if (ts.isFunctionLike(node)) return 'quit'
+        if (!ts.isForInStatement(node)) return false
+        const head = node.initializer
+        return ts.isVariableDeclarationList(head)
+          ? head.declarations.includes(declaration)
+          : ts.isIdentifier(head) && flow.targetOf(head)?.declaration === declaration
+      })
+      const insideBody =
+        localIteration &&
+        ts.isForInStatement(localIteration) &&
+        ts.findAncestor(reference, (node) => node === localIteration.statement) !== undefined
+      const exposesLocal = (node: ts.Node): boolean =>
+        (ts.isIdentifier(node) && node.text === 'eval') || ts.forEachChild(node, exposesLocal) === true
+      // The loop has assigned this activation's var before the body reads
+      // it. Keep the pre-loop undefined/rebound value in every other view.
+      if (
+        owner &&
+        insideBody &&
+        ts.findAncestor(reference, ts.isFunctionLike) === owner &&
+        isStrictContext(reference, flow.buildIsStrict) &&
+        !exposesLocal(owner)
+      ) {
+        const isHeadWrite = (write: (typeof writes)[number]): boolean =>
+          write.edge === 'iteration-binding' &&
+          (write.site === localIteration || (write.site === declaration && list === localIteration.initializer))
+        if (
+          writes.some(isHeadWrite) &&
+          writes.every(
+            (write) =>
+              isHeadWrite(write) ||
+              (ts.findAncestor(write.site, ts.isFunctionLike) === owner &&
+                !ts.findAncestor(write.site, (node) => node === localIteration.statement))
+          )
+        )
+          return loopKeys(localIteration)
+      }
+    }
     if (loop && (list.flags & ts.NodeFlags.BlockScoped) === 0) return refuse('key-binding-var', declaration)
     if (!loop && !declaration.initializer) return refuse('key-binding-uninitialized', declaration)
     if (
@@ -641,7 +692,6 @@ export const computedKeySetVerdictOf = (
       isModuleExportedDeclaration(checker, declaration, checker.getSymbolAtLocation(declaration.name) ?? null)
     )
       return refuse('key-binding-exported', declaration)
-    const writes = flow.writesToDeclaration(declaration).filter((write) => write.slot === 'whole')
     if (loop && !writes.some((write) => write.edge === 'iteration-binding')) return refuse('key-iteration-unattributed', declaration)
     for (const write of writes) {
       if (write.edge === 'iteration-binding') {
@@ -677,10 +727,10 @@ export const computedKeySetVerdictOf = (
     if (!declaration) return refuse('key-unresolved', value)
     // A cycle adds nothing its members do not already contribute: the answer
     // is the union of the leaves reachable from the root.
-    if (visiting.has(declaration)) return
-    visiting.add(declaration)
-    if (ts.isParameter(declaration)) return parameterKeys(declaration)
-    if (ts.isVariableDeclaration(declaration)) return bindingKeys(declaration)
+    if (visiting.has(value)) return
+    visiting.add(value)
+    if (ts.isParameter(declaration)) return parameterKeys(declaration, value)
+    if (ts.isVariableDeclaration(declaration)) return bindingKeys(declaration, value)
     return refuse('key-binding-unsupported', declaration)
   }
 
@@ -723,12 +773,68 @@ export const arrayIterationKeys: PrototypeKeyQuery = { names: ['@@iterator', 'ne
  * capture, exactly as it does for `sourceRecordDataWritePlanOf`'s prototype
  * obligation.
  */
+export const lexicalComputedKeySetOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  keyExpression: ts.Expression,
+  authority: ComputedKeySetAuthority
+): ReadonlySet<string> | null => {
+  const expression = unwrapErasedExpression(keyExpression)
+  const parameter = ts.isIdentifier(expression) ? flow.targetOf(expression)?.declaration : undefined
+  const direct = authority.directParameterSourcesAt
+  if (direct && parameter && ts.isParameter(parameter) && ts.isIdentifier(expression)) {
+    const rootSources = direct(parameter, expression)
+    if (rootSources?.length) {
+      const requirements: [intrinsic: 'Object' | 'Array', member: string | undefined, location: ts.Node][] = []
+      let remaining = 24
+      // This separate attempt consumes only lexical evidence. In particular,
+      // an unresolved record slot or loop source must not open a second
+      // whole-program graph before the ordinary verdict below.
+      const probe: ComputedKeySetAuthority = {
+        checker,
+        numericKey: () => false,
+        protocolClosed: () => false,
+        recordSlotClosed: () => false,
+        parameterValuesOf: (formal, use) => {
+          if (!use || --remaining < 0) return null
+          return use === expression ? rootSources : direct(formal, use)
+        },
+        receiverValuesOf: () => null,
+        closedCallerSitesOf: () => null,
+        arrayElementTargetsOf: () => null,
+        explicitInvocationIsIntact: () => false,
+        invocationFactOf: () => null,
+        bindingValuesOf: () => null,
+        whenSettled: () => undefined,
+        intrinsicIntact: (intrinsic, member, location) => {
+          requirements.push([intrinsic, member, location])
+          return true
+        }
+      }
+      const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+      const compute = (): ComputedKeySetVerdict | null => {
+        const answer = computedKeySetVerdictOf(checker, flow, keyExpression, probe)
+        if (answer.kind !== 'keys') return null
+        const intact = requirements.every(([intrinsic, member, location]) =>
+          keySetIntrinsicIntact(flow, authority, intrinsic, member, location)
+        )
+        return intact ? answer : null
+      }
+      const projected = ledger ? ledger.guard(compute, (answer) => answer !== null) : compute()
+      if (projected?.kind === 'keys') return projected.keys
+    }
+  }
+  return null
+}
+
 export const computedKeySetOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
   keyExpression: ts.Expression,
   authority: ComputedKeySetAuthority
 ): ReadonlySet<string> | null => {
+  const lexical = lexicalComputedKeySetOf(checker, flow, keyExpression, authority)
+  if (lexical !== null) return lexical
   const verdict = computedKeySetVerdictOf(checker, flow, keyExpression, authority)
   return verdict.kind === 'keys' ? verdict.keys : null
 }

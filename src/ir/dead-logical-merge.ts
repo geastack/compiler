@@ -2,9 +2,9 @@ import type { DeclarationId, IrValueId } from '../identity/ids.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
 import { representationKey, type Representation } from '../representation/model.js'
-import { operandOf, resultOf } from '../semantics/model/operands.js'
+import { identityOperandOf, operandOf, resultOf, type OperandSource } from '../semantics/model/operands.js'
 import type { SemanticOperation } from '../semantics/model/operations.js'
-import { dominatorTreeOf } from './dominance.js'
+import { controlFlowGraphOf, dominatorTreeOf } from './dominance.js'
 import { allOperationsOf, type DeadLogicalMergeValueOperation, type IrBody, type IrOperation } from './model.js'
 
 /** A source-object fact licenses only the exact && left's falsy control edge,
@@ -77,19 +77,40 @@ export const deadLogicalMergeValueMatches = (
     return values
   }
   const aliases = chain(operation.source.value)
+  const citesLeft = (producer: IrOperation): boolean => {
+    let candidate: OperandSource = left
+    const seen = new Set<typeof operation.lineage>()
+    while (candidate.kind === 'result') {
+      const result = candidate.result
+      if (seen.has(result)) return false
+      seen.add(result)
+      const source = semanticOperationOf?.(result)
+      if (
+        !source ||
+        resultOf(source, 'value')?.id !== result ||
+        body.sourceOwner !== (source.caller.kind === 'function' ? source.caller.functionId : source.caller.regionId)
+      )
+        return false
+      if (producer.lineage === result && producer.kind !== 'convert') {
+        return (
+          source.family !== 'binding' ||
+          (source.action === 'read' && producer.kind === 'binding-read' && producer.declaration === source.declaration)
+        )
+      }
+      // Plain assignment and comma reuse the RHS SSA itself when the
+      // carrier agrees. Their semantic result is still the exact guard.
+      if (source.family !== 'computation' || (source.form !== 'assignment' && source.form !== 'comma')) return false
+      const forwarded = identityOperandOf(source)
+      if (!forwarded) return false
+      candidate = forwarded.source
+    }
+    if (candidate.kind === 'parameter') return producer.kind === 'parameter' && producer.ordinal === candidate.ordinal
+    return candidate.kind === 'receiver' && producer.kind === 'receiver'
+  }
   if (
     !aliases.some((value) => {
       const producer = definitions.get(value)
-      if (producer === undefined) return false
-      if (left.kind === 'result') {
-        if (producer.lineage !== left.result || producer.kind === 'convert') return false
-        const source = semanticOperationOf?.(left.result)
-        if (source?.family === 'binding')
-          return source.action === 'read' && producer.kind === 'binding-read' && producer.declaration === source.declaration
-        return source !== null && source !== undefined && resultOf(source, 'value')?.id === left.result
-      }
-      if (left.kind === 'parameter') return producer.kind === 'parameter' && producer.ordinal === left.ordinal
-      return left.kind === 'receiver' && producer.kind === 'receiver'
+      return producer !== undefined && citesLeft(producer)
     })
   )
     return false
@@ -150,9 +171,30 @@ export const deadLogicalMergeValueMatches = (
         return false
     }
   }
+  // Catch continuations can execute without being reachable through ordinary
+  // terminators. A direct, sole incoming edge still identifies how the marker
+  // was entered, provided no protected transfer can enter that block itself.
+  const directFalsityPredecessor =
+    body.tryRegions.length > 0 &&
+    blockOf !== body.entry &&
+    !body.generator &&
+    !body.generatorPrologueBoundary &&
+    !body.iteratorCloseRegions?.length &&
+    body.tryRegions.every(
+      (region) =>
+        ![region.tryEntry, region.catchEntry, region.finallyEntry, region.finallyExit, region.join].includes(blockOf) &&
+        !region.externalTransferTargets?.includes(blockOf)
+    )
+      ? controlFlowGraphOf(body).predecessors.get(blockOf)
+      : undefined
   for (const block of body.blocks.values()) {
     const branch = block.terminator
-    if (branch.kind !== 'branch' || !dominance.dominates(branch.whenFalse, blockOf)) continue
+    if (branch.kind !== 'branch' || branch.whenTrue === branch.whenFalse) continue
+    if (
+      !dominance.dominates(branch.whenFalse, blockOf) &&
+      !(branch.whenFalse === blockOf && directFalsityPredecessor?.length === 1 && directFalsityPredecessor[0] === block.id)
+    )
+      continue
     const test = definitions.get(branch.condition.value)
     if (test?.kind === 'test' && test.predicate === 'to-boolean' && chain(test.value.value).some((value) => aliases.includes(value)))
       return semantic.logicalLeftObjectTruthy === true || objectValued(operation.source.value)

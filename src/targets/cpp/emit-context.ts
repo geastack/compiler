@@ -521,6 +521,8 @@ export interface UnionMemberTypeofRead {
  * spells it.
  */
 export interface PrototypeMethodRead {
+  /** Read own membership through the live view's physical owner. */
+  readonly nativeOwnMembership?: true
   readonly receiverKind:
     | 'string'
     | 'number'
@@ -660,6 +662,7 @@ export interface PrototypeMethodRead {
    */
   readonly objectShapeFields?: readonly RecordField[]
   readonly objectShapeAccessor?: string
+  readonly objectShapeOwnExtension?: true
   /**
    * The protocol name a `'native-handle-shape'` read answers
    * `hasOwnProperty`/`propertyIsEnumerable` from -- `Math.hasOwnProperty`
@@ -676,6 +679,9 @@ export interface HostMemberRead {
   readonly protocol: string
   readonly member: string
   readonly receiver: IrOperand | null
+  readonly sharedNativeReceiver?: true
+  readonly perNativeReceiver?: true
+  readonly presenceValue?: IrValueId
 }
 
 export type CapacitySource =

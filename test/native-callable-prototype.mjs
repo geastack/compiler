@@ -19,6 +19,16 @@ double body(void*, gea::Value receiver, Argument first, Pack actual) {
   return (receiver.tag() == gea::Value::Tag::Number ? receiver.as<double>() : 0.0) +
       (first.is<1>() ? first.get<1>() : 0.0) + actual->length();
 }
+struct Instance {
+  double inherited = 0;
+};
+using Constructor = gea::CallableConstructorObject<double(gea::Value, Argument, Pack), gea::Ref<Instance>()>;
+gea::Ref<Instance> construct(void*, const gea::Ref<gea::DynamicObject>& prototype) {
+  auto receiver = gea::makeRef<Instance>();
+  gea::detail::attachOrdinaryConstructPrototype(receiver, prototype);
+  receiver->inherited = gea::nativeDynamicGet(receiver, gea::PropertyKey::string("inherited")).as<double>();
+  return receiver;
+}
 gea::Value observeFunction(const Function& function) {
   ++functionObservations;
   return gea::Value::boxMethod<2, true>(function);
@@ -71,6 +81,20 @@ int main() {
   assert(identity->properties->hasFrozenIntegrity());
   assert(!identity->properties->setNativeDataWithReceiver<gea::Ref<gea::DynamicObject>>(gea::PropertyKey::string("prototype"), gea::makeRef<gea::DynamicObject>(), nullptr, [] { return gea::Value(); }));
   assert(table->readNativeData<Function>(gea::PropertyKey::string("constructor"))->functionObjectIdentity() == identity);
+  Constructor nativeConstructor(&body, &construct, nullptr);
+  gea::installCallableNativePrototype(nativeConstructor);
+  auto constructorPrototype = gea::callableDynamicGet(nativeConstructor, gea::PropertyKey::string("prototype"));
+  const auto inherited = gea::PropertyKey::string("inherited");
+  constructorPrototype.setProperty(inherited, gea::Value::box(gea::Value::Tag::Number, 2.0));
+  const auto instance = nativeConstructor.construct();
+  assert(instance->inherited == 2.0);
+  constructorPrototype.setProperty(inherited, gea::Value::box(gea::Value::Tag::Number, 3.0));
+  assert(gea::nativeDynamicGet(instance, inherited).as<double>() == 3.0);
+  auto replacement = gea::Value::object();
+  replacement.setProperty(inherited, gea::Value::box(gea::Value::Tag::Number, 4.0));
+  assert(nativeConstructor.functionObjectIdentity()->properties->set(gea::PropertyKey::string("prototype"), replacement, gea::Value()));
+  assert(nativeConstructor.construct()->inherited == 4.0);
+  assert(gea::nativeDynamicGet(instance, inherited).as<double>() == 3.0);
   std::cout << "NATIVE_CALLABLE_PROTOTYPE_OK\\n";
 }
 `

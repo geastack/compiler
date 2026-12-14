@@ -5,23 +5,18 @@ import type { CandidateContribution } from '../contribution.js'
 import type { ProducerContext } from '../producer-context.js'
 import type { ComputationOperation } from '../../model/operations.js'
 import { throwingCompletion } from '../../model/operands.js'
-import { isGlobalObjectConstructor } from '../derived-expression-type.js'
+import { sourceObjectTagCallOf } from '../intrinsic-property-call.js'
 import { mintOperationId, mintResult, operand } from './mint.js'
-import { sourceForValue, unwrapErased, valueEdgesInto } from './shared.js'
+import { sourceForValue, valueEdgesInto } from './shared.js'
 import { intactIntrinsicPrototypeKeysType } from '../intrinsic-prototype.js'
 import { intrinsicObjectKeysIntact } from '../host-mutation-keys.js'
 
 /** Authenticate the borrowed algorithm while declarations and mutation facts exist. */
 export const isAuthenticatedObjectTag = (context: ProducerContext, node: ts.Node): node is ts.CallExpression => {
-  if (!ts.isCallExpression(node) || ts.isOptionalChain(node) || node.arguments.some(ts.isSpreadElement)) return false
-  const call = unwrapErased(node.expression)
-  if (!ts.isPropertyAccessExpression(call) || call.name.text !== 'call') return false
-  const method = unwrapErased(call.expression)
-  if (!ts.isPropertyAccessExpression(method) || method.name.text !== 'toString') return false
-  const prototype = unwrapErased(method.expression)
-  if (!ts.isPropertyAccessExpression(prototype) || prototype.name.text !== 'prototype') return false
-  const owner = prototype.expression
-  if (!isGlobalObjectConstructor(context.checker, owner, context.checker.getTypeAtLocation(owner))) return false
+  if (!ts.isCallExpression(node)) return false
+  const source = sourceObjectTagCallOf(context.checker, node)
+  if (!source) return false
+  const { owner, prototype, method, call } = source
   const taint = context.globalHostMutationTaint
   if (taint.hasEntry('*')) return false
   // Function.call and CallableFunction.call have distinct checker declarations

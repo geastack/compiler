@@ -1,7 +1,14 @@
 import { isObjectTagCalleePart } from './object-tag.js'
+import { isRecordOrNullish, logicalMergeTypeOf } from './logical-merge-type.js'
+import { returnedObjectTestsMemberSnapshotAbsence } from '../flow/value-provenance.js'
+import { isDomSidecarNativeCarrier } from '../../../representation/native-data-properties.js'
 import { contributeIntrinsicAccessorGetter } from './intrinsic-accessor-getter.js'
 import { isIntrinsicAccessorGetterPart } from '../intrinsic-accessor-getter.js'
 import ts from '#typescript'
+import { prototypeOnlyMemberDeclarationOf } from '../structural-members.js'
+import { intrinsicStaticMemberIsIntact } from '../intrinsic-static-member.js'
+import { standardIntrinsicNamespaceOf } from '../derived-expression-type.js'
+import { explainIntrinsicProtocolFailure, intactIntrinsicPrototypeKeysType, objectPrototypePrefixIsAbsent } from '../intrinsic-prototype.js'
 import { operationId, semanticResultId, type DeclarationId, type StructuralTypeId } from '../../../identity/ids.js'
 import type { PrimitiveFamily } from '../../model/coverage.js'
 import type { SemanticEdge } from '../../model/edges.js'
@@ -23,17 +30,21 @@ import { guardedReceiverTypeOf } from './logical-merge-type.js'
 import { calleeAwareTypeAt, isStrictContext, logicalAssignmentOperators, sourceForValue, symbolMemberKeyOf } from './shared.js'
 import type { ProducerContext } from '../producer-context.js'
 import { citeExpressionResult } from './references.js'
+import { plainAssignmentValueTypeAt } from './cited-value-type.js'
 import { moduleNamespaceOf, namespaceMembersUnderClosedKeyOf } from '../flow/targets.js'
+import { isSameNamedDataInitializer, linkedNamedPropertyStoreOf } from '../flow/source-property-key.js'
 import {
   isGlobalFunctionConstructor,
   isHostMethodPresenceTest,
+  isTruthinessOnlyPosition,
   literalMemberNameOf,
   objectAssignedValueTypeOf
 } from '../derived-expression-type.js'
 import { assertsType, enclosingCallIfCallee, outermostErasureOf, unwrapErasedExpression } from './erasure.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
 import { primitivePropertyIsAbsent } from '../primitive-property-absence.js'
-import { nativeOwnSlotOf } from './native-own-assignment.js'
+import { nativeOwnSlotOf, nativePairedStoreOf } from './native-own-assignment.js'
+import { sameKeyComputedStoreDonorOf } from '../flow/source-value-session.js'
 import { isUnsharedFreshTableStore } from '../fresh-table-last-use.js'
 import { nativeCallableReadonlySetSourceOf } from './native-callable-readonly-set.js'
 import { assertedReceiverArmMayLackMember } from '../asserted-arm-absence.js'
@@ -49,6 +60,83 @@ import {
 } from '../callable-data-write.js'
 
 type AccessNode = ts.PropertyAccessExpression | ts.ElementAccessExpression
+
+const hasCallableSlotLayout = (context: ProducerContext, type: StructuralTypeId, seen = new Set<StructuralTypeId>()): boolean => {
+  if (seen.has(type) || context.table.isOpen(type) || !context.table.reusable(type)) return false
+  seen.add(type)
+  const shape = context.table.get(type).shape
+  if (shape.kind === 'signature') return shape.call.length > 0
+  if (shape.kind === 'union') return shape.members.some((part) => hasCallableSlotLayout(context, part, seen))
+  if (shape.kind === 'declared' || shape.kind === 'object-anchor')
+    return shape.body !== null && hasCallableSlotLayout(context, shape.body, seen)
+  return false
+}
+
+const isAbsenceOnly = (context: ProducerContext, id: StructuralTypeId): boolean => {
+  if (!context.table.reusable(id) || context.table.isOpen(id)) return false
+  const shape = context.table.get(id).shape
+  return shape.kind === 'union'
+    ? shape.members.every((member) => isAbsenceOnly(context, member))
+    : shape.kind === 'primitive' && ['null', 'undefined', 'void'].includes(shape.primitive)
+}
+
+const isClosedPropertyValue = (context: ProducerContext, id: StructuralTypeId): boolean => {
+  if (!context.table.reusable(id) || context.table.isOpen(id)) return false
+  const shape = context.table.get(id).shape
+  if (shape.kind === 'union') return shape.members.every((member) => isClosedPropertyValue(context, member))
+  return (
+    shape.kind !== 'unresolved' &&
+    shape.kind !== 'type-parameter' &&
+    (shape.kind !== 'primitive' || (shape.primitive !== 'any' && shape.primitive !== 'unknown'))
+  )
+}
+
+const inferredAbsenceOnlyProperty = (
+  context: ProducerContext,
+  node: AccessNode,
+  type: StructuralTypeId
+): node is ts.PropertyAccessExpression => {
+  if (
+    !ts.isPropertyAccessExpression(node) ||
+    ts.isPropertyAccessChain(node) ||
+    (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+    assertsType(node.expression, context.checker) ||
+    !isAbsenceOnly(context, type)
+  )
+    return false
+  const receiver = context.checker.getNonNullableType(context.checker.getTypeAtLocation(node.expression))
+  return (receiver.isUnion() ? receiver.types : [receiver]).every((arm) => {
+    const member = context.checker.getPropertyOfType(arm, node.name.text)
+    if (!member) return true
+    const declared = context.checker.getTypeOfSymbol(member)
+    const absent = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown
+    return (
+      (declared.isUnion() ? declared.types : [declared]).every((part) => (part.flags & absent) !== 0) &&
+      member.declarations?.every(
+        (declaration) =>
+          !declaration.getSourceFile().isDeclarationFile &&
+          !ts.isPropertySignature(declaration) &&
+          (!ts.isPropertyDeclaration(declaration) || declaration.type === undefined) &&
+          ts.getJSDocType(declaration) === undefined
+      ) === true
+    )
+  })
+}
+
+const originalDataReadOf = (context: ProducerContext, node: AccessNode, baseline: StructuralTypeId) => {
+  if (!inferredAbsenceOnlyProperty(context, node, baseline) || intentOf(node).kind !== 'get' || enclosingCallIfCallee(node)) return null
+  const slot = nativeOwnSlotOf(context, node.expression, node.name.text, node, true)
+  if (!slot?.sealedOrdinaryRead) return null
+  const undefinedType = context.table.intern({ kind: 'primitive', primitive: 'undefined' })
+  const values = slot.roots.flatMap(({ values }) => (values.length ? values.map((value) => value.type) : [undefinedType]))
+  if (!values.every((value) => isClosedPropertyValue(context, value)) || values.every((value) => isAbsenceOnly(context, value))) return null
+  // The initializer can explain the checker result; the complete original
+  // descriptors supply the present values. Keep the existing absence arms,
+  // including missing receiver arms handled outside the native slot inventory.
+  const absence = context.table.get(baseline).shape
+  const members = [...new Set([...(absence.kind === 'union' ? absence.members : [baseline]), ...values])]
+  return { slot, type: members.length === 1 ? members[0]! : context.table.intern({ kind: 'union', members }) }
+}
 
 /** Whichever internal method (or pair of methods) a property access's syntactic position calls for. */
 type PropertyIntent =
@@ -336,7 +424,8 @@ const provenNumericReadIsAbsent = (context: ProducerContext, node: AccessNode): 
 
 /**
  * A named read (`x.name` or its bracket spelling `x[ 'name' ]`) proven absent
- * from every instance of a closed object-literal record -- a `getParameters()`
+ * from every instance of a closed object-literal record or CommonJS exports
+ * object -- a `getParameters()`
  * that builds its result as one literal, read back as `parameters.optionalCount`
  * for a key no allocation writes, is the motivating case: `closedLiteralMemberAbsenceProvenAt` (wired from
  * `closedLiteralMemberAbsenceProven`) is the ONLY thing that licenses treating
@@ -345,14 +434,178 @@ const provenNumericReadIsAbsent = (context: ProducerContext, node: AccessNode): 
  * identity), so the generic dynamic-property-sidecar path this function's
  * caller falls back to for an unmatched key cannot run for it at all.
  */
-const provenClosedLiteralMemberReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean => {
+const provenClosedMemberReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean => {
   if (intentOf(node).kind !== 'get') return false
+  const published = context.parameters.preferredTypeAt?.(node)
+  // A source-proven snapshot read can observe writes through a record view
+  // that the checker's literal-family inventory does not associate with it.
+  if (published && (published.flags & ts.TypeFlags.Undefined) === 0) return false
   const name = ts.isPropertyAccessExpression(node) ? node.name.text : ts.isElementAccessExpression(node) ? literalMemberNameOf(node) : null
-  return name !== null && context.closedLiteralMemberAbsenceProvenAt?.(node.expression, name) === true
+  return (
+    name !== null &&
+    (context.commonJsMemberAbsenceProvenAt?.(node.expression, name) === true ||
+      context.closedLiteralMemberAbsenceProvenAt?.(node.expression, name) === true)
+  )
 }
 
+const testsAssignedMemberForUndefined = (context: ProducerContext, access: ts.PropertyAccessExpression): boolean => {
+  const receiver = unwrapErasedExpression(access.expression)
+  if (!ts.isPropertyAccessExpression(receiver) || ts.isPropertyAccessChain(receiver) || !ts.isIdentifier(receiver.expression)) return false
+  const read = outermostErasureOf(access)
+  const store = read.parent
+  if (
+    !ts.isBinaryExpression(store) ||
+    store.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+    store.right !== read ||
+    !ts.isIdentifier(store.left)
+  )
+    return false
+  const symbol = context.checker.getSymbolAtLocation(store.left)
+  if (!symbol || context.checker.getSymbolAtLocation(receiver.expression) !== symbol) return false
+  const statement = outermostErasureOf(store).parent
+  if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent)) return false
+  const statements = statement.parent.statements
+  const following = statements[statements.indexOf(statement) + 1]
+  if (!following || !ts.isExpressionStatement(following)) return false
+  const effect = unwrapErasedExpression(following.expression)
+  if (!ts.isBinaryExpression(effect) || effect.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false
+  const selected = unwrapErasedExpression(effect.right)
+  if (!ts.isConditionalExpression(selected)) return false
+  const condition = unwrapErasedExpression(selected.condition)
+  if (
+    !ts.isBinaryExpression(condition) ||
+    (condition.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+      condition.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken)
+  )
+    return false
+  const isBinding = (value: ts.Expression): boolean => ts.isIdentifier(value) && context.checker.getSymbolAtLocation(value) === symbol
+  const left = unwrapErasedExpression(condition.left)
+  const right = unwrapErasedExpression(condition.right)
+  const absent = isBinding(left) ? right : isBinding(right) ? left : null
+  return absent !== null && ts.isVoidExpression(absent) && ts.isNumericLiteral(unwrapErasedExpression(absent.expression))
+}
+
+const exactLiteralMemberReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean => {
+  if (!ts.isPropertyAccessExpression(node) || ts.isPropertyAccessChain(node) || intentOf(node).kind !== 'get') return false
+  // This is a query nomination only. The source must still prove that every
+  // actual ordinary receiver at the Get lacks the property, including via its prototype.
+  if (ts.isIdentifier(node.expression) && context.types.nativeSidecarPayloadMemberReadCandidateAt?.(node.expression))
+    return context.exactLiteralMemberAbsenceAt?.(node) === true
+  if (ts.isIdentifier(node.expression) && nativeSidecarLogicalLocalTypeAt(context, node.expression) !== null)
+    return context.exactLiteralMemberAbsenceAt?.(node) === true
+  if (comparesWithUndefined(context, node)) {
+    const receiver = unwrapErasedExpression(node.expression)
+    if (
+      ts.isPropertyAccessExpression(receiver) ||
+      (ts.isIdentifier(receiver) && ts.isParameter(context.checker.getSymbolAtLocation(receiver)?.valueDeclaration ?? receiver))
+    )
+      return context.exactLiteralMemberAbsenceAt?.(node) === true
+  }
+  if ((context.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) === 0) return false
+  const access = outermostErasureOf(node)
+  if (ts.isTypeOfExpression(access.parent) && access.parent.expression === access)
+    return context.exactLiteralMemberAbsenceAt?.(node) === true
+  if (!ts.isIdentifier(node.expression))
+    return testsAssignedMemberForUndefined(context, node) && context.exactLiteralMemberAbsenceAt?.(node) === true
+  // Only test an erased member used immediately as a value comparison.
+  // The actual source descriptor proof, rather than the comparison, decides
+  // whether the own property and its inherited lookup are both absent.
+  const compare = access.parent
+  if (returnedObjectTestsMemberSnapshotAbsence(node, context.checker)) return context.exactLiteralMemberAbsenceAt?.(node) === true
+  if (
+    !ts.isBinaryExpression(compare) ||
+    compare.operatorToken.kind < ts.SyntaxKind.EqualsEqualsToken ||
+    compare.operatorToken.kind > ts.SyntaxKind.ExclamationEqualsEqualsToken
+  )
+    return false
+  const other = unwrapErasedExpression(compare.left === access ? compare.right : compare.left)
+  if (other.kind !== ts.SyntaxKind.NullKeyword && !ts.isStringLiteralLike(other) && !ts.isNumericLiteral(other)) return false
+  return context.exactLiteralMemberAbsenceAt?.(node) === true
+}
+
+/** The untyped member is the truth test on the right of a guarded statement. */
+const logicalConditionMemberRead = (node: ts.PropertyAccessExpression): boolean => {
+  const access = outermostErasureOf(node)
+  const logical = access.parent
+  if (!ts.isBinaryExpression(logical) || logical.right !== access || logical.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken)
+    return false
+  const evaluated = outermostErasureOf(logical)
+  const branch = evaluated.parent
+  return ts.isIfStatement(branch) && branch.expression === evaluated
+}
+
+const inertMemberReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean =>
+  exactLiteralMemberReadIsAbsent(context, node) ||
+  (ts.isPropertyAccessExpression(node) &&
+    intentOf(node).kind === 'get' &&
+    (context.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) !== 0 &&
+    (context.absentNativeMemberAt?.(node) === true ||
+      (logicalConditionMemberRead(node) && context.callableOrPrimitiveMemberAbsenceAt?.(node) === true)))
+
 const normalReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean =>
-  primitiveReadIsAbsent(context, node) || provenNumericReadIsAbsent(context, node) || provenClosedLiteralMemberReadIsAbsent(context, node)
+  inertMemberReadIsAbsent(context, node) ||
+  primitiveReadIsAbsent(context, node) ||
+  provenNumericReadIsAbsent(context, node) ||
+  provenClosedMemberReadIsAbsent(context, node) ||
+  (ts.isPropertyAccessExpression(node) && enclosingCallIfCallee(node) !== null && context.absentNativeCalleeAt?.(node) === true)
+
+/** A required Get in a leading strict comparison must complete before its branch. */
+export const leadingComparisonGetOwnerOf = (access: ts.PropertyAccessExpression): ts.FunctionDeclaration | null => {
+  const read = outermostErasureOf(access)
+  const comparison = read.parent
+  if (
+    !ts.isBinaryExpression(comparison) ||
+    (comparison.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+      comparison.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) ||
+    (comparison.left !== read && (comparison.right !== read || unwrapErasedExpression(comparison.left).kind !== ts.SyntaxKind.NullKeyword))
+  )
+    return null
+  const tested = outermostErasureOf(comparison)
+  const parent = tested.parent
+  const statement =
+    ts.isIfStatement(parent) && parent.expression === tested
+      ? parent
+      : ts.isBinaryExpression(parent) && parent.left === tested && parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        ? outermostErasureOf(parent).parent
+        : null
+  if (
+    !statement ||
+    (!ts.isIfStatement(statement) && !ts.isExpressionStatement(statement)) ||
+    !ts.isBlock(statement.parent) ||
+    statement.parent.statements[0] !== statement ||
+    !ts.isFunctionDeclaration(statement.parent.parent)
+  )
+    return null
+  return statement.parent.parent
+}
+
+/** Nominate loop-head or leading local-initializer Gets for abrupt completion. */
+const abruptSourceGetReceiverOf = (
+  context: ProducerContext,
+  access: AccessNode
+): NonNullable<PropertyOperation['abruptGetReceiver']> | null => {
+  if (!ts.isPropertyAccessExpression(access) || ts.isPropertyAccessChain(access) || !ts.isIdentifier(access.expression)) return null
+  const outer = outermostErasureOf(access)
+  const declaration = outer.parent
+  if (
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer === outer &&
+    ts.isVariableDeclarationList(declaration.parent) &&
+    declaration.parent.declarations[0] === declaration &&
+    ts.isVariableStatement(declaration.parent.parent)
+  ) {
+    const statement = declaration.parent.parent
+    const body = statement.parent
+    if (ts.isBlock(body) && ts.isFunctionDeclaration(body.parent) && body.statements[0] === statement)
+      return context.abruptGetReceiverAt?.(access) ?? null
+  }
+  if (leadingComparisonGetOwnerOf(access)) return context.abruptGetReceiverAt?.(access) ?? null
+  let tested: ts.Node = access
+  while (ts.isParenthesizedExpression(tested.parent) || ts.isBinaryExpression(tested.parent)) tested = tested.parent
+  const loop = tested.parent
+  if (!((ts.isForStatement(loop) && loop.condition === tested) || (ts.isWhileStatement(loop) && loop.expression === tested))) return null
+  return context.abruptGetReceiverAt?.(access) ?? null
+}
 
 /** Whether `expression`'s outermost assertion names a `Map`, `Set` or Array -- a native collection a boxed arm can be checked into. */
 const assertsNativeCollection = (checker: ts.TypeChecker, expression: ts.Expression): boolean => {
@@ -449,13 +702,26 @@ const classConstructorCalleeTypeOf = (context: ProducerContext, node: AccessNode
  * surface.
  */
 const isHostMethodPresenceRead = (context: ProducerContext, node: AccessNode): boolean => {
-  if (!isHostMethodPresenceTest(context.checker, node, context.types.rawTypeAt(node.expression))) return false
-  const taint = context.globalHostMutationTaint
-  return !taint.hasEntry('*') && !keySetTouches(taint.surfaceKeys, { names: [(node as ts.PropertyAccessExpression).name.text] })
+  if (!ts.isPropertyAccessExpression(node) || ts.isPropertyAccessChain(node)) return false
+  const { checker } = context
+  if (isHostMethodPresenceTest(checker, node, context.types.rawTypeAt(node.expression))) {
+    const taint = context.globalHostMutationTaint
+    return !taint.has('*') && !keySetTouches(taint.surfaceKeys, { names: [node.name.text] })
+  }
+  // The actual standard Function also answers a presence test without
+  // exporting its callable ABI. Mutation and binding identity still apply.
+  if (!isTruthinessOnlyPosition(node) || standardIntrinsicNamespaceOf(checker, node.expression) === null) return false
+  const member = checker.getSymbolAtLocation(node.name)
+  return (
+    member !== undefined &&
+    (member.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Method)) !== 0 &&
+    intrinsicStaticMemberIsIntact(context, checker.getSymbolAtLocation(node.expression), member, node.expression)
+  )
 }
 
 /** Host getters retain their declared result even when this read is flow-narrowed. */
 const hostReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  if (ts.isPropertyAccessExpression(node) && context.nativeFixedScalarGetterTypeAt?.(node)) return null
   const receiver = context.checker.getNonNullableType(context.types.rawTypeAt(node.expression))
   const shape = context.table.get(context.types.typeOf(receiver)).shape
   if (shape.kind !== 'declared' || !context.hostProtocols.has(shape.declaration)) return null
@@ -478,11 +744,323 @@ const hostReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralT
   return context.types.typeOf(declared)
 }
 
-const propertyValueTypeAt = (context: ProducerContext, node: AccessNode): StructuralTypeId => {
+const projectedNamedReadOf = (context: ProducerContext, node: AccessNode) => {
+  if (!ts.isPropertyAccessExpression(node) || intentOf(node).kind !== 'get') return null
+  const receiver = context.types.rawTypeAt(node.expression)
+  return receiver.isUnion() &&
+    receiver.types.some((arm) => {
+      const shape = context.table.get(context.types.typeOf(arm)).shape
+      return shape.kind === 'declared' && context.hostProtocols.has(shape.declaration)
+    })
+    ? (context.mixedScalarPropertyReadAt?.(node) ?? null)
+    : null
+}
+
+/** Inferred native receivers can carry a host field even when the checker
+ * has no type for the read. Use the actual Get contract of every live arm. */
+export const declaredHostGetterResultOf = (
+  context: Pick<
+    ProducerContext,
+    'table' | 'hostProtocols' | 'hostScalarGetterResults' | 'hostOptionalStringGetterAbsences' | 'hostHandleGetterResults'
+  >,
+  arm: StructuralTypeId,
+  key: string
+): readonly StructuralTypeId[] | null => {
+  const { table } = context
+  if (!table.reusable(arm) || table.isOpen(arm)) return null
+  const shape = table.get(arm).shape
+  if (shape.kind !== 'declared') return null
+  const protocol = context.hostProtocols.get(shape.declaration)
+  if (!protocol) return null
+  const row = `${protocol.native ?? protocol.protocol}.${key}`
+  const scalar = context.hostScalarGetterResults?.get(row)
+  if (scalar) return [table.intern({ kind: 'primitive', primitive: scalar })]
+  const absence = context.hostOptionalStringGetterAbsences?.get(row)
+  if (absence) return [table.intern({ kind: 'primitive', primitive: 'string' }), table.intern({ kind: 'primitive', primitive: absence })]
+  const handle = context.hostHandleGetterResults?.get(row)
+  if (!handle || !shape.body || !table.reusable(shape.body) || table.isOpen(shape.body)) return null
+  const body = table.get(shape.body).shape
+  if (body.kind !== 'object') return null
+  const field = body.members.find((member) => member.key.kind === 'string' && member.key.value === key)
+  if (!field || !table.reusable(field.type) || table.isOpen(field.type)) return null
+  const fieldShape = table.get(field.type).shape
+  const leaves = fieldShape.kind === 'union' ? fieldShape.members : [field.type]
+  let hasHandle = false
+  for (const leaf of leaves) {
+    if (!table.reusable(leaf) || table.isOpen(leaf)) return null
+    const shape = table.get(leaf).shape
+    if (shape.kind === 'declared' && context.hostProtocols.get(shape.declaration)?.protocol === handle) hasHandle = true
+    else if (shape.kind !== 'primitive' || shape.primitive !== 'null') return null
+  }
+  return hasHandle ? leaves : null
+}
+
+const hostProjectedReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  const getters = context.hostScalarGetterResults
+  const optionalStrings = context.hostOptionalStringGetterAbsences
+  if (
+    (!getters && !optionalStrings && !context.hostHandleGetterResults) ||
+    !ts.isPropertyAccessExpression(node) ||
+    ts.isPropertyAccessChain(node) ||
+    (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+    intentOf(node).kind !== 'get' ||
+    enclosingCallIfCallee(node)
+  )
+    return null
+  const checkerType = context.checker.getTypeAtLocation(node)
+  if ((checkerType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+  const root = context.types.typeAt(node.expression)
+  const receiver = context.table.get(root).shape
+  if (receiver.kind !== 'union' && receiver.kind !== 'declared') return null
+  const key = node.name.text
+  if (receiver.kind === 'declared') {
+    const protocol = context.hostProtocols.get(receiver.declaration)
+    if (!protocol) return null
+    const row = `${protocol.native ?? protocol.protocol}.${key}`
+    if (!getters?.has(row) && !optionalStrings?.has(row) && !context.hostHandleGetterResults?.has(row)) return null
+  }
+  const taint = context.globalHostMutationTaint
+  const project = (exactAbsentArms?: ReadonlySet<StructuralTypeId>): StructuralTypeId | null => {
+    const members = new Set<StructuralTypeId>()
+    let native = false
+    const add = (arm: StructuralTypeId): boolean => {
+      const shape = context.table.get(arm).shape
+      if (shape.kind === 'union') return shape.members.every(add)
+      if (shape.kind === 'primitive' && (shape.primitive === 'null' || shape.primitive === 'undefined')) return true
+      if (exactAbsentArms?.has(arm)) {
+        members.add(context.table.intern({ kind: 'primitive', primitive: 'undefined' }))
+        return true
+      }
+      if (shape.kind === 'declared') {
+        const protocol = context.hostProtocols.get(shape.declaration)
+        if (!protocol) return false
+        const row = `${protocol.native ?? protocol.protocol}.${key}`
+        if (exactAbsentArms && getters?.get(row) !== 'string' && !optionalStrings?.has(row)) return false
+        const results = declaredHostGetterResultOf(context, arm, key)
+        if (!results) return false
+        native = true
+        for (const result of results) members.add(result)
+        return true
+      }
+      if (exactAbsentArms || !primitivePropertyIsAbsent(node.expression, arm, key, context)) return false
+      members.add(context.table.intern({ kind: 'primitive', primitive: 'undefined' }))
+      return true
+    }
+    if (!add(root) || !native) return null
+    const types = [...members]
+    return types.length === 1 ? types[0]! : context.table.intern({ kind: 'union', members: types })
+  }
+  if (!taint.hasEntry('*') && !keySetTouches(taint.surfaceKeys, { names: [key] }) && !taint.unresolvedMemberWrites?.has(key)) {
+    const projected = project()
+    if (projected !== null) return projected
+  }
+  // A complete source Get can account for competing writes by exact origin.
+  // First identify the mixed host layout, then require its provider results
+  // and authenticated absent arms to agree with the source result.
+  const absent = context.absentNativeChoiceMemberArmsAt?.(node)
+  if (!absent?.length) return null
+  const projected = project(new Set(absent.map((arm) => context.types.typeOf(arm))))
+  if (projected === null) return null
+  const source = context.nativeStringReadAt?.(node)
+  return source && projected === context.types.typeOf(source) ? projected : null
+}
+
+const nativeCallbackScalarReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  const getters = context.hostScalarGetterResults
+  if (
+    !getters ||
+    !ts.isPropertyAccessExpression(node) ||
+    ts.isPropertyAccessChain(node) ||
+    (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+    intentOf(node).kind !== 'get' ||
+    enclosingCallIfCallee(node)
+  )
+    return null
+  const read = context.checker.getTypeAtLocation(node)
+  if ((read.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+  const receivers = context.nativeCallbackScalarReceiverTypesOf?.(node)
+  if (!receivers?.length) return null
+  let domain: 'number' | 'boolean' | 'string' | undefined
+  for (const receiver of receivers) {
+    const shape = context.table.get(context.types.typeOf(receiver)).shape
+    const host = shape.kind === 'declared' ? context.hostProtocols.get(shape.declaration) : undefined
+    const result = host && getters.get(`${host.native ?? host.protocol}.${node.name.text}`)
+    if (!result || (domain !== undefined && domain !== result)) return null
+    domain = result
+  }
+  return domain ? context.table.intern({ kind: 'primitive', primitive: domain }) : null
+}
+
+const nativeCallbackObjectReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  const getters = context.hostNullableHandleGetterBackings
+  if (
+    !getters?.size ||
+    !ts.isPropertyAccessExpression(node) ||
+    ts.isPropertyAccessChain(node) ||
+    (node.flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+    intentOf(node).kind !== 'get'
+  )
+    return null
+  const raw = context.checker.getTypeAtLocation(node)
+  if ((raw.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null
+  const owner = context.table.get(context.types.typeAt(node.expression)).shape
+  const protocol = owner.kind === 'declared' ? context.hostProtocols.get(owner.declaration) : undefined
+  const backing = protocol && getters.get(`${protocol.native ?? protocol.protocol}.${node.name.text}`)
+  if (!backing) return null
+  const read = context.nativeCallbackObjectReadTypeAt?.(node)
+  if (!read?.isUnion() || read.types.length !== 2 || !read.types.some((arm) => (arm.flags & ts.TypeFlags.Null) !== 0)) return null
+  const present = context.table.get(context.types.typeOf(context.checker.getNonNullableType(read))).shape
+  return present.kind === 'declared' && context.hostProtocols.get(present.declaration)?.native === backing
+    ? context.types.typeOf(read)
+    : null
+}
+
+const nullableStringCarrierOf = (context: ProducerContext, node: ts.Expression, allowArray = false): boolean => {
+  const receiver = context.types.typeAt(node)
+  let present = false
+  const supported = (id: StructuralTypeId): boolean => {
+    if (!context.table.reusable(id) || context.table.isOpen(id)) return false
+    const shape = context.table.get(id).shape
+    if (shape.kind === 'union') return shape.members.every(supported)
+    if (
+      (allowArray && shape.kind === 'array') ||
+      ((shape.kind === 'primitive' || shape.kind === 'literal') && shape.primitive === 'string')
+    ) {
+      present = true
+      return true
+    }
+    return shape.kind === 'primitive' && (shape.primitive === 'null' || shape.primitive === 'undefined')
+  }
+  return supported(receiver) && present
+}
+
+const nullableStringReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  if (publishesShortCircuit(node) || intentOf(node).kind !== 'get') return null
+  if (ts.isPropertyAccessExpression(node)) {
+    return node.name.text === 'length' &&
+      (context.checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+      nullableStringCarrierOf(context, node.expression, true)
+      ? context.table.intern({ kind: 'primitive', primitive: 'number' })
+      : null
+  }
+  if (literalMemberNameOf(node) !== null) return null
+  const numeric = (id: StructuralTypeId): boolean => {
+    if (!context.table.reusable(id) || context.table.isOpen(id)) return false
+    const shape = context.table.get(id).shape
+    return shape.kind === 'union'
+      ? shape.members.every(numeric)
+      : (shape.kind === 'primitive' || shape.kind === 'literal') && shape.primitive === 'number'
+  }
+  const receiver = context.types.typeAt(node.expression)
+  if (
+    !numeric(context.types.typeAt(node.argumentExpression)) ||
+    !context.table.reusable(receiver) ||
+    context.table.isOpen(receiver) ||
+    context.table.get(receiver).shape.kind !== 'union' ||
+    !nullableStringCarrierOf(context, node.expression)
+  )
+    return null
+  const string = context.table.intern({ kind: 'primitive', primitive: 'string' })
   const undefinedType = context.table.intern({ kind: 'primitive', primitive: 'undefined' })
+  return context.table.intern({ kind: 'union', members: [string, undefinedType] })
+}
+
+const propertyValueTypeAt = (
+  context: ProducerContext,
+  node: AccessNode,
+  nativeSidecar = nativeDomExtensionReadOf(context, node),
+  projected = projectedNamedReadOf(context, node)
+): StructuralTypeId => {
+  const undefinedType = context.table.intern({ kind: 'primitive', primitive: 'undefined' })
+  if (nativeSidecar)
+    return nativeSidecar.writers.length === 0
+      ? undefinedType
+      : context.table.intern({ kind: 'union', members: [nativeSidecar.payload, undefinedType] })
   if (normalReadIsAbsent(context, node)) return undefinedType
+  const stringRead = nullableStringReadTypeOf(context, node)
+  if (stringRead !== null) return stringRead
   if (isHostMethodPresenceRead(context, node)) return context.table.intern({ kind: 'primitive', primitive: 'boolean' })
+  if (projected) return context.types.typeOf(projected.result)
+  if (ts.isPropertyAccessExpression(node) && intentOf(node).kind === 'get') {
+    const fixed = context.nativeFixedScalarGetterTypeAt?.(node)
+    if (fixed) return context.types.typeOf(fixed)
+  }
+  const scalar =
+    hostProjectedReadTypeOf(context, node) ?? nativeCallbackScalarReadTypeOf(context, node) ?? nativeCallbackObjectReadTypeOf(context, node)
+  if (scalar !== null) return scalar
+  if (ts.isPropertyAccessExpression(node) && intentOf(node).kind === 'get') {
+    const relay = context.types.nativeSidecarRelayPropertyTypeAt?.(node)
+    if (relay != null) return relay
+    const payload = context.nativePayloadInitializerTypeAt?.(node) ?? context.nativePayloadIdentityReadTypeAt?.(node)
+    if (payload) return context.types.typeOf(payload)
+    const argument = context.guardedNativeHostArgumentTypeAt?.(node)
+    if (argument) return context.types.typeOf(argument)
+    const snapshot = context.types.propertySnapshotTypeAt(node)
+    if (snapshot !== null) return snapshot
+    if ((context.checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+      const alias = context.nativeSingletonAliasReadTypeAt?.(node)
+      if (alias) return context.types.typeOf(alias)
+      const read = outermostErasureOf(node)
+      const store = read.parent
+      if (
+        context.guardedNativeFieldTypeAt &&
+        ts.isBinaryExpression(store) &&
+        store.right === read &&
+        store.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(store.left)
+      ) {
+        const destination = context.table.get(context.types.typeAt(store.left)).shape
+        const storesNative =
+          destination.kind === 'declared'
+            ? [destination]
+            : destination.kind === 'union'
+              ? destination.members.map((arm) => context.table.get(arm).shape)
+              : []
+        if (storesNative.some((arm) => arm.kind === 'declared' && !!context.hostProtocols.get(arm.declaration)?.native)) {
+          const field = context.guardedNativeFieldTypeAt(node)
+          if (field) return context.types.typeOf(field)
+        }
+      }
+    }
+  }
   const own = declaredMemberTypeOf(context, node) ?? classConstructorCalleeTypeOf(context, node) ?? calleeAwareTypeAt(context, node)
+  const shape = context.table.get(own).shape
+  if (
+    shape.kind === 'primitive' &&
+    shape.primitive === 'never' &&
+    (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+    intentOf(node).kind === 'get'
+  ) {
+    // A checker-bottom path may have real completions after source writes
+    // widen its receiver. Cite those exact values without folding the Get.
+    const completion = context.nullishMemberCompletionTypeAt?.(node)
+    if (completion) return completion
+  }
+  if (shape.kind === 'primitive' && shape.primitive === 'any' && (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0) {
+    const receiver = context.checker.getTypeAtLocation(node.expression)
+    const key = ts.isPropertyAccessExpression(node) ? node.name.text : literalMemberNameOf(node)
+    if (
+      key !== null &&
+      (receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
+      context.checker.getPropertyOfType(receiver, key) === undefined &&
+      context.checker.getIndexTypeOfType(receiver, ts.IndexKind.String) === undefined &&
+      ordinaryObjectDataWriteIsAbsent(key, node, context)
+    ) {
+      const slot = nativeOwnSlotOf(context, node.expression, key)
+      const stored = slot?.roots.flatMap((root) => root.values.map((value) => value.type)) ?? []
+      if (
+        stored.length > 0 &&
+        stored.every((type) => {
+          const value = context.table.get(type).shape
+          return value.kind !== 'primitive' || (value.primitive !== 'any' && value.primitive !== 'unknown')
+        })
+      ) {
+        // A missing checker member can still be a closed native own slot.
+        // Keep the absent alternative until the IR proves the store dominates.
+        return context.table.intern({ kind: 'union', members: [...new Set([...stored, undefinedType])] })
+      }
+    }
+  }
   return assertedReadMayLackMember(context, node) ? context.table.intern({ kind: 'union', members: [own, undefinedType] }) : own
 }
 
@@ -640,6 +1218,12 @@ const assignsAnUntypedLocal = (context: ProducerContext, node: AccessNode): bool
 }
 
 const observablyAbsentElementTypeOf = (context: ProducerContext, node: AccessNode, valueType: StructuralTypeId): StructuralTypeId => {
+  if (ts.isElementAccessExpression(node) && intentOf(node).kind === 'get') {
+    // An authenticated original position supplies the normal Get result.
+    // The local-binding absence census assumes an open indexed position.
+    const positional = context.types.freshReturnedArrayIndexAt(node)
+    if (positional !== null) return positional
+  }
   // The local-binding census connects `const value = array[index]` to a later
   // direct `value === undefined` observation. Structural array reads normally
   // derive their bare element from the receiver before layout overrides run,
@@ -707,11 +1291,422 @@ const observablyAbsentElementTypeOf = (context: ProducerContext, node: AccessNod
  * Optional chains cite their whole-expression result, including the synthetic
  * `undefined` branch, rather than the present-only internal `[[Get]]` result.
  */
+export const nativeDomExtensionWriteOf = (
+  context: Pick<
+    ProducerContext,
+    'types' | 'checker' | 'identities' | 'hostProtocols' | 'globalHostMutationTaint' | 'isStandardLibraryDeclaration'
+  >,
+  node: ts.PropertyAccessExpression
+): boolean => {
+  const receiver = context.types.rawTypeAt(node.expression)
+  const symbol = receiver.getSymbol()
+  const declaration = symbol && context.identities.symbolDeclarationId(symbol, node.expression)
+  const carrier = declaration ? context.hostProtocols.get(declaration)?.native : undefined
+  const native = carrier === 'gea::embedded::ui::NodeHandle'
+  const declaredMember = native && receiver.getProperty(node.name.text)
+  const inheritedAbsent = native && !declaredMember && ordinaryObjectDataWriteIsAbsent(node.name.text, node, context)
+  if (process.env['GEA_DEBUG_NATIVE_DOM_EXTENSION'] === node.name.text && !inheritedAbsent) {
+    const file = node.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+    const reason = !native
+      ? `carrier ${carrier ?? 'unresolved'}`
+      : declaredMember
+        ? 'declared member'
+        : `inherited absence unproven (${explainIntrinsicProtocolFailure(context, 'Object', node, { names: [node.name.text] })})`
+    console.error(`[NATIVE-DOM-EXTENSION] ${file.fileName}:${line} ${node.getText(file)}: ${reason}`)
+  }
+  return inheritedAbsent
+}
+
+export const nativeDomExtensionPrefixOf = (
+  context: Pick<
+    ProducerContext,
+    | 'checker'
+    | 'identities'
+    | 'hostProtocols'
+    | 'globalHostMutationTaint'
+    | 'isStandardLibraryDeclaration'
+    | 'sourcePrefixedPropertyKeyAt'
+    | 'nativeSidecarWriterOwnerTypesOf'
+  > & { readonly types: Pick<ProducerContext['types'], 'rawTypeAt'> },
+  node: ts.ElementAccessExpression,
+  requireReadReceipt = false
+): string | null => {
+  const receiver = context.types.rawTypeAt(node.expression)
+  const rawArms = (receiver.isUnion() ? receiver.types : [receiver]).filter(
+    (arm) => (arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0
+  )
+  const isNativeOwner = (arm: ts.Type): boolean => {
+    const symbol = arm.getSymbol()
+    const declaration = symbol && context.identities.symbolDeclarationId(symbol, node.expression)
+    return isDomSidecarNativeCarrier(declaration ? context.hostProtocols.get(declaration)?.native : undefined)
+  }
+  const rawOwners = rawArms.length !== 0 && rawArms.every(isNativeOwner)
+  // An inferred cursor can retain its nullish initializer type while its
+  // executed Set follows a native rebinding. Both cases still require the
+  // same complete native owner proof, and an actually nullish base declines.
+  const intent = intentOf(node).kind
+  const erasedWriter =
+    (rawArms.length === 0 || (receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) &&
+    (intent === 'set' || intent === 'delete')
+  // Mixed reads require a separate receipt for every non-DOM arm. This
+  // nomination lets those candidates reach that proof without admitting a Set.
+  const mixedReader = requireReadReceipt && receiver.isUnion() && rawArms.some(isNativeOwner) && intent === 'get'
+  if (!rawOwners && !erasedWriter && !mixedReader) return null
+  const key = context.sourcePrefixedPropertyKeyAt?.(node.argumentExpression)
+  if (!key) return null
+  const arms = rawOwners || mixedReader ? rawArms : context.nativeSidecarWriterOwnerTypesOf?.(node)
+  if (!arms?.length || (erasedWriter && !arms.every(isNativeOwner))) return null
+  if (
+    arms.some(
+      (arm) =>
+        context.checker.getIndexInfosOfType(arm).length > 0 ||
+        context.checker
+          .getPropertiesOfType(arm)
+          .some((member) => member.name.startsWith(key.prefix) || (key.possiblyUndefined && member.name === 'undefined'))
+    )
+  )
+    return null
+  const prototype = intactIntrinsicPrototypeKeysType(context, 'Object', { prefix: key.prefix }, node)
+  if (
+    !prototype ||
+    !objectPrototypePrefixIsAbsent(context.checker, prototype, key.prefix) ||
+    (key.possiblyUndefined && !ordinaryObjectDataWriteIsAbsent('undefined', node, context))
+  )
+    return null
+  return key.prefix
+}
+
+const namedDomSidecarOf = (context: ProducerContext, node: ts.PropertyAccessExpression, writing: boolean): boolean => {
+  if (nativeDomExtensionWriteOf(context, node)) return true
+  if (ts.isOptionalChain(node) || !ordinaryObjectDataWriteIsAbsent(node.name.text, node, context)) return false
+  const receiver = context.types.typeAt(node.expression)
+  let native = false
+  const admits = (id: StructuralTypeId): boolean => {
+    if (context.table.isOpen(id)) return false
+    const shape = context.table.get(id).shape
+    if (shape.kind === 'union') return shape.members.every(admits)
+    if (shape.kind === 'primitive') return shape.primitive === 'null' || shape.primitive === 'undefined'
+    if (shape.kind !== 'declared') return false
+    const binding = context.hostProtocols.get(shape.declaration)
+    if (!isDomSidecarNativeCarrier(binding?.native)) return false
+    if (binding && context.hostScalarGetterResults?.has(`${binding.native ?? binding.protocol}.${node.name.text}`)) return false
+    native = true
+    return true
+  }
+  if (!admits(receiver) || !native) return false
+  if (!writing) return true
+  const origins = context.nativeSidecarWriterOwnerTypesOf?.(node)
+  return (
+    !!origins?.length &&
+    origins.every((type) => {
+      const symbol = type.getSymbol()
+      const declaration = symbol && context.identities.symbolDeclarationId(symbol, node.expression)
+      return (
+        isDomSidecarNativeCarrier(declaration ? context.hostProtocols.get(declaration)?.native : undefined) &&
+        !context.checker.getPropertyOfType(type, node.name.text) &&
+        !context.checker.getIndexInfosOfType(type).length
+      )
+    })
+  )
+}
+
+const mixedDomSidecarReceiver = (context: ProducerContext, receiver: StructuralTypeId): boolean => {
+  if (context.table.isOpen(receiver)) return false
+  const root = context.table.get(receiver).shape
+  if (root.kind !== 'union') return false
+  const seen = new Set<StructuralTypeId>()
+  const hasNativeArm = (id: StructuralTypeId): boolean => {
+    if (seen.has(id) || context.table.isOpen(id)) return false
+    seen.add(id)
+    const shape = context.table.get(id).shape
+    if (shape.kind === 'union') return shape.members.some(hasNativeArm)
+    return shape.kind === 'declared' && isDomSidecarNativeCarrier(context.hostProtocols.get(shape.declaration)?.native)
+  }
+  return root.members.some(hasNativeArm)
+}
+
+const inactiveSidecarReceiverProjection = (
+  context: ProducerContext,
+  held: StructuralTypeId,
+  proven: StructuralTypeId,
+  allocationTypes: ReadonlySet<StructuralTypeId> = new Set()
+): StructuralTypeId | null => {
+  const carrierOf = (id: StructuralTypeId): string | null => {
+    if (context.table.isOpen(id) || !context.table.reusable(id)) return null
+    const shape = context.table.get(id).shape
+    if (shape.kind === 'primitive' && (shape.primitive === 'null' || shape.primitive === 'undefined')) return shape.primitive
+    if (allocationTypes.has(id)) return id
+    if (shape.kind !== 'declared') return null
+    const native = context.hostProtocols.get(shape.declaration)?.native
+    return native && isDomSidecarNativeCarrier(native) ? native : null
+  }
+  const collect = (id: StructuralTypeId, leaf: (id: StructuralTypeId) => boolean): boolean => {
+    if (context.table.isOpen(id) || !context.table.reusable(id)) return false
+    const shape = context.table.get(id).shape
+    return shape.kind === 'union' ? shape.members.every((member) => collect(member, leaf)) : leaf(id)
+  }
+  const provenCarriers = new Set<string>()
+  const mapped = collect(proven, (id) => {
+    const carrier = carrierOf(id)
+    if (carrier === null) return false
+    provenCarriers.add(carrier)
+    return true
+  })
+  if (!mapped) return null
+  const retainedCarriers = new Set<string>()
+  const select = (id: StructuralTypeId): StructuralTypeId | null => {
+    if (context.table.isOpen(id) || !context.table.reusable(id)) return null
+    const shape = context.table.get(id).shape
+    if (shape.kind === 'union') {
+      const members = shape.members.map(select).filter((member) => member !== null)
+      if (members.length === 0) return null
+      if (members.length === shape.members.length && members.every((member, index) => member === shape.members[index])) return id
+      return members.length === 1 ? members[0]! : context.table.intern({ kind: 'union', members })
+    }
+    const carrier = carrierOf(id)
+    if (carrier === null || !provenCarriers.has(carrier)) return null
+    retainedCarriers.add(carrier)
+    return id
+  }
+  const selected = select(held)
+  return selected !== null && retainedCarriers.size === provenCarriers.size ? selected : null
+}
+
+const namedDomSidecarWriteReceiverProjection = (context: ProducerContext, node: ts.PropertyAccessExpression): StructuralTypeId | null => {
+  const held = context.types.typeAt(node.expression)
+  if (!mixedDomSidecarReceiver(context, held) || !ordinaryObjectDataWriteIsAbsent(node.name.text, node, context)) return null
+  const owners = context.nativeSidecarWriterOwnerTypesOf?.(node, true)
+  if (!owners?.length) return null
+  for (const owner of owners) {
+    if (owner.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) continue
+    const symbol = owner.getSymbol()
+    const declaration = symbol && context.identities.symbolDeclarationId(symbol, node.expression)
+    const binding = declaration ? context.hostProtocols.get(declaration) : undefined
+    if (
+      !isDomSidecarNativeCarrier(binding?.native) ||
+      (binding && context.hostScalarGetterResults?.has(`${binding.native ?? binding.protocol}.${node.name.text}`)) ||
+      context.checker.getPropertyOfType(owner, node.name.text) ||
+      context.checker.getIndexInfosOfType(owner).length
+    )
+      return null
+  }
+  const arms = [...new Set(owners.map((owner) => context.types.typeOf(owner)))]
+  const proven = arms.length === 1 ? arms[0]! : context.table.intern({ kind: 'union', members: arms })
+  // Narrow the live union to its proven owner arms. This path cannot
+  // manufacture a native carrier for scalar or erased receiver storage.
+  const selected = inactiveSidecarReceiverProjection(context, held, proven)
+  return selected === held ? null : selected
+}
+
+const nativeDomExtensionReadOf = (context: ProducerContext, node: AccessNode): PropertyOperation['nativeDomExtensionRead'] => {
+  if (ts.isOptionalChain(node) || intentOf(node).kind !== 'get') return undefined
+  const exactKey = ts.isPropertyAccessExpression(node) ? node.name.text : undefined
+  const decline = (reason: string): undefined => {
+    if (exactKey && process.env['GEA_DEBUG_NATIVE_DOM_EXTENSION'] === exactKey) {
+      const file = node.getSourceFile()
+      const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+      console.error(`[NATIVE-DOM-EXTENSION] ${file.fileName}:${line} ${node.getText(file)}: ${reason}`)
+    }
+    return undefined
+  }
+  const prefix = ts.isPropertyAccessExpression(node)
+    ? namedDomSidecarOf(context, node, false)
+      ? (exactKey ?? null)
+      : null
+    : nativeDomExtensionPrefixOf(context, node, true)
+  if (
+    prefix === null &&
+    (!exactKey ||
+      !ordinaryObjectDataWriteIsAbsent(exactKey, node, context) ||
+      !mixedDomSidecarReceiver(context, context.types.typeAt(node.expression)))
+  )
+    return decline('read receiver not admitted')
+  const stores = context.nativeSidecarReadWritersOf?.(node)
+  if (!stores) return decline('writer inventory open')
+  const projected =
+    prefix === null &&
+    stores.writers.length === 0 &&
+    stores.abruptWriters.length > 0 &&
+    stores.absentReceiverTypes.length === 0 &&
+    ts.isPropertyAccessExpression(node)
+      ? context.nativeSidecarReadOwnerTypeOf?.(node)
+      : undefined
+  let receiverProjection =
+    projected && inactiveSidecarReceiverProjection(context, context.types.typeAt(node.expression), context.types.typeOf(projected))
+  if (prefix === null && !receiverProjection) return decline('read has no exact owner projection')
+  const absentReceiverTypes = stores.absentReceiverTypes.map((type) => context.types.typeOf(type))
+  const absentAllocationTypes = [...new Set(stores.absentAllocations?.map((node) => context.types.typeAt(node)))]
+  if (stores.receiverTypes && absentAllocationTypes.length && absentReceiverTypes.length === 0) {
+    const members = [...new Set([...stores.receiverTypes.map((type) => context.types.typeOf(type)), ...absentAllocationTypes])]
+    const original = context.types.typeAt(node.expression)
+    const proven = context.table.intern({ kind: 'union', members })
+    const projected = inactiveSidecarReceiverProjection(context, original, proven, new Set(absentAllocationTypes))
+    if (projected !== null && projected !== original) receiverProjection = projected
+  }
+  const writerTypes: StructuralTypeId[] = []
+  const writers = []
+  const abruptWriters = stores.abruptWriters.map((access) => operationId(context.identities.nodeIdOf(access), 'property', 0))
+  let mixed = false
+  for (const access of stores.writers) {
+    const position = outermostErasureOf(access)
+    const assignment = position.parent
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || assignment.left !== position)
+      return undefined
+    const raw = context.types.rawTypeAt(assignment.right)
+    const type = raw.isLiteral()
+      ? context.types.typeOf(context.checker.getBaseTypeOfLiteralType(raw))
+      : context.types.typeAt(assignment.right)
+    const shape = context.table.get(type).shape
+    const writerId = operationId(context.identities.nodeIdOf(access), 'property', 0)
+    if (shape.kind === 'primitive' && ['any', 'unknown', 'never', 'void'].includes(shape.primitive)) {
+      if (!context.nativeSidecarWriterNeverCompletes?.(assignment.right)) return decline(`writer payload has ${shape.primitive} carrier`)
+      abruptWriters.push(writerId)
+      continue
+    }
+    if (ts.isPropertyAccessExpression(access)) {
+      if (
+        exactKey !== access.name.text ||
+        (!namedDomSidecarOf(context, access, true) && namedDomSidecarWriteReceiverProjection(context, access) === null)
+      )
+        return decline('writer receiver not admitted')
+    } else if (exactKey !== undefined || nativeDomExtensionPrefixOf(context, access) !== prefix) return undefined
+    mixed ||=
+      (writerTypes.length > 0 && writerTypes[0] !== type) ||
+      shape.kind === 'union' ||
+      (shape.kind === 'primitive' && (shape.primitive === 'null' || shape.primitive === 'undefined'))
+    writerTypes.push(type)
+    writers.push(writerId)
+  }
+  if (!writerTypes.length) {
+    if (exactKey === undefined || !abruptWriters.length) return undefined
+    return {
+      prefix: exactKey,
+      exactKey,
+      ...(receiverProjection ? { receiverProjection } : {}),
+      payload: context.table.intern({ kind: 'primitive', primitive: 'undefined' }),
+      writers,
+      abruptWriters,
+      ...(absentReceiverTypes.length ? { absentReceiverTypes } : {})
+    }
+  }
+  if (prefix === null) return undefined
+  const distinct = [...new Set(writerTypes)]
+  const payload = distinct.length === 1 ? distinct[0]! : context.table.intern({ kind: 'union', members: distinct })
+  return {
+    prefix,
+    ...(exactKey === undefined ? {} : { exactKey }),
+    payload,
+    writers,
+    ...(absentReceiverTypes.length ? { absentReceiverTypes } : {}),
+    ...(absentAllocationTypes.length ? { absentAllocationTypes } : {}),
+    ...(receiverProjection ? { receiverProjection } : {}),
+    ...(mixed ? { mixedWriterTypes: writerTypes } : {}),
+    ...(abruptWriters.length ? { abruptWriters } : {})
+  }
+}
+
+const reflectedStringTypeOf = (context: ProducerContext, optional: boolean): StructuralTypeId => {
+  const string = context.table.intern({ kind: 'primitive', primitive: 'string' })
+  return optional
+    ? context.table.intern({ kind: 'union', members: [string, context.table.intern({ kind: 'primitive', primitive: 'undefined' })] })
+    : string
+}
+
+const nativeCallbackComputedReadOf = (context: ProducerContext, node: AccessNode) => {
+  if (
+    !ts.isElementAccessExpression(node) ||
+    ts.isOptionalChain(node) ||
+    intentOf(node).kind !== 'get' ||
+    literalMemberNameOf(node) !== null ||
+    !context.nativeCallbackComputedReadKindOf
+  )
+    return null
+  const receiver = context.types.typeAt(node.expression)
+  const shape = context.table.get(receiver).shape
+  if (shape.kind !== 'declared' || !context.hostProtocols.has(shape.declaration)) return null
+  const keys = context.computedKeyTextsOf?.(node.argumentExpression)
+  if (!keys?.length) return null
+  const arms: NonNullable<PropertyOperation['nativeCallbackComputedKeys']>[number][] = []
+  const types = new Set<StructuralTypeId>()
+  for (const key of keys) {
+    const kind = context.nativeCallbackComputedReadKindOf(node, key)
+    if (kind === null) return null
+    arms.push({ key, kind: typeof kind === 'string' ? kind : 'array' })
+    if (kind === 'absent') {
+      types.add(context.table.intern({ kind: 'primitive', primitive: 'undefined' }))
+    } else if (kind === 'scalar') {
+      const offered = declaredHostGetterResultOf(context, receiver, key)
+      if (!offered || offered.length !== 1) return null
+      types.add(offered[0]!)
+    } else {
+      types.add(context.types.typeOf(kind))
+    }
+  }
+  const [first, ...others] = types
+  return first === undefined
+    ? null
+    : {
+        arms,
+        type: others.length ? context.table.intern({ kind: 'union', members: [first, ...others] }) : first
+      }
+}
+
+const ordinaryNamedGetOf = (context: ProducerContext, node: AccessNode) =>
+  ts.isPropertyAccessExpression(node) && intentOf(node).kind === 'get' && enclosingCallIfCallee(node) === null
+    ? context.types.ordinaryNamedDataReadAt?.(node)
+    : null
+
 export const propertyExpressionValueTypeAt = (context: ProducerContext, node: AccessNode): StructuralTypeId => {
-  const valueType = observablyAbsentElementTypeOf(context, node, propertyValueTypeAt(context, node))
+  const computed = nativeCallbackComputedReadOf(context, node)
+  if (computed) return computed.type
+  const reflected =
+    ts.isPropertyAccessExpression(node) && intentOf(node).kind === 'get' ? context.nativeReflectedStringReadOf?.(node) : null
+  if (reflected) return reflectedStringTypeOf(context, reflected.optional)
+  const nativeDomExtensionRead = nativeDomExtensionReadOf(context, node)
+  const baseline = observablyAbsentElementTypeOf(
+    context,
+    node,
+    ordinaryNamedGetOf(context, node)?.type ??
+      propertyValueTypeAt(context, node, nativeDomExtensionRead, projectedNamedReadOf(context, node))
+  )
+  const valueType = originalDataReadOf(context, node, baseline)?.type ?? baseline
   return publishesShortCircuit(node) && !isAlwaysPresentHostExpression(node.expression, context)
     ? chainValueTypeOf(context, node)
     : valueType
+}
+
+/** Reuse the certified descriptor result for an inferred local with one writer. */
+export const nativeSidecarLogicalLocalTypeAt = (
+  context: ProducerContext,
+  node: ts.Identifier | ts.VariableDeclaration
+): StructuralTypeId | null => {
+  const known = ts.isVariableDeclaration(node) ? node : context.checker.getSymbolAtLocation(node)?.valueDeclaration
+  if (!known || !ts.isVariableDeclaration(known) || (known.flags & ts.NodeFlags.JavaScriptFile) === 0 || !known.initializer) return null
+  const merge = unwrapErasedExpression(known.initializer)
+  if (
+    !ts.isBinaryExpression(merge) ||
+    (merge.operatorToken.kind !== ts.SyntaxKind.BarBarToken && merge.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) ||
+    unwrapErasedExpression(merge.right).kind !== ts.SyntaxKind.NullKeyword
+  )
+    return null
+  const left = unwrapErasedExpression(merge.left)
+  if (
+    (!ts.isElementAccessExpression(left) && !ts.isPropertyAccessExpression(left)) ||
+    ts.isOptionalChain(left) ||
+    context.singleAssignmentLocalOf?.(node) !== known
+  )
+    return null
+  const receipt = nativeDomExtensionReadOf(context, left)
+  if (!receipt || !receipt.writers.length || !isRecordOrNullish(context, receipt.payload)) return null
+  const leftType = propertyValueTypeAt(context, left, receipt)
+  return logicalMergeTypeOf(
+    context,
+    merge.operatorToken.kind === ts.SyntaxKind.BarBarToken ? '||' : '??',
+    merge,
+    leftType,
+    context.types.typeAt(merge.right)
+  )
 }
 
 const buildOperations = (
@@ -730,7 +1725,57 @@ const buildOperations = (
   // type off that call's own resolved signature rather than off the property
   // in isolation -- see `calleeAwareTypeAt`'s own comment for why that is
   // exact, not an approximation, for this one occurrence of the access.
-  const valueType = observablyAbsentElementTypeOf(context, node, propertyValueTypeAt(context, node))
+  const domExtensionPrefix =
+    (intent.kind === 'set' || intent.kind === 'delete') && ts.isElementAccessExpression(node)
+      ? nativeDomExtensionPrefixOf(context, node)
+      : null
+  // The key/prototype receipt already proves that this is a native [[Set]].
+  // Keep the exact point owners on its operand even when an aliased source
+  // binding is stored in a wider carrier. Nullish receivers still throw.
+  const sidecarWriteOwners = domExtensionPrefix === null ? null : context.nativeSidecarWriterOwnerTypesOf?.(node, true)
+  const sidecarWriteArms = sidecarWriteOwners ? [...new Set(sidecarWriteOwners.map((type) => context.types.typeOf(type)))] : []
+  const sidecarWriteReceiver =
+    sidecarWriteArms.length > 1
+      ? context.table.intern({ kind: 'union', members: sidecarWriteArms })
+      : (sidecarWriteArms[0] ??
+        (intent.kind === 'set' && ts.isPropertyAccessExpression(node) ? namedDomSidecarWriteReceiverProjection(context, node) : null) ??
+        undefined)
+  const nativeDomExtensionRead = nativeDomExtensionReadOf(context, node)
+  const mixedScalarRead = projectedNamedReadOf(context, node)
+  const ordinaryDataRead = ordinaryNamedGetOf(context, node)
+  const ordinaryDataWriteReceiver =
+    ts.isPropertyAccessExpression(node) && intent.kind === 'set' ? (context.types.ordinaryNamedDataWriteAt?.(node) ?? null) : null
+  const reflectedStringReadProof =
+    ts.isPropertyAccessExpression(node) && intent.kind === 'get' ? context.nativeReflectedStringReadOf?.(node) : null
+  const nativeReflectedStringRead = reflectedStringReadProof
+    ? { property: reflectedStringReadProof.property, optional: reflectedStringReadProof.optional }
+    : null
+  const nativeHostNumericIndexRead =
+    ts.isElementAccessExpression(node) && intent.kind === 'get' && context.nativeHostNumericIndexReadAt?.(node) === true
+  const nativeUnchangedHostMethod =
+    ts.isPropertyAccessExpression(node) &&
+    intent.kind === 'get' &&
+    ts.isCallExpression(outermostErasureOf(node).parent) &&
+    (context.types.rawTypeAt(node.expression).isUnion() ||
+      context.table.get(context.types.typeAt(node.expression)).shape.kind === 'union') &&
+    context.nativeUnchangedMethodReadOf?.(node) === true
+  const nativeConditionalHostMethod =
+    !nativeUnchangedHostMethod &&
+    ts.isPropertyAccessExpression(node) &&
+    intent.kind === 'get' &&
+    context.nativeConditionalMethodReadOf?.(node) === true
+  const nativeCallbackComputedRead = nativeCallbackComputedReadOf(context, node)
+  const baselineValueType = nativeCallbackComputedRead
+    ? nativeCallbackComputedRead.type
+    : nativeReflectedStringRead
+      ? reflectedStringTypeOf(context, nativeReflectedStringRead.optional)
+      : observablyAbsentElementTypeOf(
+          context,
+          node,
+          ordinaryDataRead?.type ?? propertyValueTypeAt(context, node, nativeDomExtensionRead, mixedScalarRead)
+        )
+  const originalDataRead = originalDataReadOf(context, node, baselineValueType)
+  const valueType = originalDataRead?.type ?? baselineValueType
   // `a?.b` is typed `T | undefined` by the checker, and both halves are needed:
   // the whole expression really is that union, while the `[[Get]]` inside it
   // produces a `T` and never an `undefined` -- it does not run at all on the
@@ -747,6 +1792,10 @@ const buildOperations = (
   // never weaken.
   const provenKeyTexts: readonly string[] | undefined =
     key.computed && ts.isElementAccessExpression(node) ? (context.computedKeyTextsOf?.(node.argumentExpression) ?? undefined) : undefined
+  const exactComputedPrototypeMethods =
+    intent.kind === 'get' && provenKeyTexts?.length && ts.isElementAccessExpression(node)
+      ? (context.exactComputedPrototypeMethodsOf?.(node, provenKeyTexts) ?? null)
+      : null
   const guardExpression = optionalChainGuardOf(node)
   const guardSource = guardExpression === null ? null : sourceForValue(context, guardExpression)
   const presentValueType = shortCircuits ? presentValueTypeOf(node, key, valueType, context) : valueType
@@ -842,8 +1891,126 @@ const buildOperations = (
     }
   }
   const guardsReceiver = node.questionDotToken !== undefined
-  const receiverType = guardsReceiver ? guardedReceiverTypeOf(context, receiverExpression) : context.types.typeAt(receiverExpression)
+  const originalReceiverType = guardsReceiver
+    ? guardedReceiverTypeOf(context, receiverExpression)
+    : (nativeDomExtensionRead?.receiverProjection ??
+      sidecarWriteReceiver ??
+      ordinaryDataWriteReceiver ??
+      ordinaryDataRead?.receiverProjection ??
+      (ts.isIdentifier(receiverExpression) ? nativeSidecarLogicalLocalTypeAt(context, receiverExpression) : null) ??
+      context.types.typeAt(receiverExpression))
+  const reflectedReceiverType = (() => {
+    if (!reflectedStringReadProof?.excludedReceiverTypes?.length) return null
+    const excluded = new Set(reflectedStringReadProof.excludedReceiverTypes.map((type) => context.types.typeOf(type)))
+    const project = (id: StructuralTypeId): StructuralTypeId | null => {
+      const shape = context.table.get(id).shape
+      if (shape.kind === 'union') {
+        const members = shape.members.map(project).filter((part) => part !== null)
+        if (members.length === 0) return null
+        if (members.length === 1) return members[0]!
+        return members.every((part, index) => part === shape.members[index]) && members.length === shape.members.length
+          ? id
+          : context.table.intern({ kind: 'union', members })
+      }
+      if (!excluded.has(id) || shape.kind !== 'declared') return id
+      const host = context.hostProtocols.get(shape.declaration)
+      return host && host.native !== reflectedStringReadProof.property.native ? null : id
+    }
+    const projected = project(originalReceiverType)
+    return projected === originalReceiverType ? null : projected
+  })()
+  const nonNullObjectGuard =
+    ts.isPropertyAccessExpression(node) &&
+    intent.kind === 'get' &&
+    context.table.reusable(originalReceiverType) &&
+    !context.table.isOpen(originalReceiverType) &&
+    context.table.get(originalReceiverType).shape.kind === 'union' &&
+    context.hasNonNullObjectReceiverGuardAt?.(node) === true
+  const guardedObjectReceiverType = (() => {
+    if (!nonNullObjectGuard || reflectedReceiverType !== null) return null
+    let records = 0
+    let unsupported = false
+    const project = (id: StructuralTypeId): StructuralTypeId | null => {
+      if (!context.table.reusable(id) || context.table.isOpen(id)) {
+        unsupported = true
+        return id
+      }
+      const shape = context.table.get(id).shape
+      if (shape.kind === 'union') {
+        const members = shape.members.map(project).filter((member) => member !== null)
+        if (members.length === 0) return null
+        if (members.length === 1) return members[0]!
+        return members.length === shape.members.length && members.every((member, index) => member === shape.members[index])
+          ? id
+          : context.table.intern({ kind: 'union', members })
+      }
+      if (
+        shape.kind === 'literal' ||
+        (shape.kind === 'primitive' && ['string', 'number', 'boolean', 'bigint', 'symbol'].includes(shape.primitive))
+      )
+        return null
+      if (shape.kind === 'object' || shape.kind === 'object-anchor' || shape.kind === 'array') records++
+      else if (shape.kind !== 'primitive' || (shape.primitive !== 'null' && shape.primitive !== 'undefined')) unsupported = true
+      return id
+    }
+    // Narrow this evaluated receiver, never the binding's wider storage.
+    // Retain every original record as well as the existing nullish behavior.
+    const projected = project(originalReceiverType)
+    return records > 0 && !unsupported && projected !== originalReceiverType ? projected : null
+  })()
+  const receiverType = reflectedReceiverType ?? guardedObjectReceiverType ?? originalReceiverType
+  const receiverShape = context.table.get(receiverType).shape
+  const exactAbsentMemberArms =
+    ts.isPropertyAccessExpression(node) && intent.kind === 'get' && receiverShape.kind === 'union'
+      ? (() => {
+          const unionLeaves = (type: StructuralTypeId, seen: Set<StructuralTypeId>): readonly StructuralTypeId[] => {
+            if (seen.has(type)) return []
+            seen.add(type)
+            const shape = context.table.get(type).shape
+            return shape.kind === 'union' ? shape.members.flatMap((member) => unionLeaves(member, seen)) : [type]
+          }
+          const arms = new Set(unionLeaves(receiverType, new Set()))
+          const yieldsUndefined = unionLeaves(valueType, new Set()).some((type) => {
+            const shape = context.table.get(type).shape
+            return shape.kind === 'primitive' && shape.primitive === 'undefined'
+          })
+          const resultShape = context.table.get(valueType).shape
+          // A genuinely dynamic present slot can still return undefined on
+          // a primitive receiver. The wrapper's own absence proof is exact
+          // and independent of the present allocation's field type.
+          const carriesDynamicUndefined = resultShape.kind === 'primitive' && resultShape.primitive === 'any'
+          const mayHaveMember = new Set(mixedScalarRead?.ordinaryPresentOrOpenArms.map((arm) => context.types.typeOf(arm)))
+          const absent = new Set([
+            ...(ordinaryDataRead?.absent ?? []),
+            ...(context.absentNativeChoiceMemberArmsAt?.(node) ?? []).map((arm) => context.types.typeOf(arm)),
+            ...(mixedScalarRead?.ordinaryAbsentArms ?? []).map((arm) => context.types.typeOf(arm)).filter((arm) => !mayHaveMember.has(arm))
+          ])
+          for (const arm of yieldsUndefined || carriesDynamicUndefined ? arms : []) {
+            if (primitivePropertyIsAbsent(receiverExpression, arm, node.name.text, context)) absent.add(arm)
+          }
+          return [...absent].filter((arm) => arms.has(arm))
+        })()
+      : undefined
   const canThrow = !guardsReceiver && !excludesNullish(context.types.rawTypeAt(receiverExpression))
+  if (ts.isPropertyAccessExpression(node) && process.env['GEA_DEBUG_SEALED_ROOT']?.split('|').includes(node.name.text)) {
+    const file = node.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+    const parent = outermostErasureOf(node).parent
+    const value =
+      (intent.kind === 'set' || intent.kind === 'logical-set') && ts.isBinaryExpression(parent)
+        ? context.table.get(context.types.typeAt(parent.right)).shape
+        : undefined
+    console.error(
+      `[HOST-OP] ${file.fileName}:${line} ${intent.kind} ${node.getText().replace(/\s+/g, ' ')}: ` +
+        JSON.stringify({
+          receiver: receiverShape,
+          value,
+          result: context.table.get(valueType).shape,
+          nativeUnchangedHostMethod,
+          exactAbsentMemberArms
+        })
+    )
+  }
   const completion = canThrow ? throwingCompletion : normalCompletion
   const booleanResultType = context.table.intern({ kind: 'primitive', primitive: 'boolean' })
   const reads: EffectBehavior = { ...pureEffects, readsMutableState: true }
@@ -879,6 +2046,16 @@ const buildOperations = (
     return { kind: 'result', result: semanticResultId(operationId(context.identities.nodeIdOf(parent), 'computation', 0), 'value') }
   }
 
+  const storedValueType = (): StructuralTypeId => {
+    if (!inferredAbsenceOnlyProperty(context, node, valueType)) return valueType
+    const assignment = outermostErasureOf(node).parent
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return valueType
+    const evaluated = plainAssignmentValueTypeAt(context, assignment.right)
+    // Enter the value the plain assignment computed. The selected native
+    // descriptor independently certifies that it can store that value.
+    return isClosedPropertyValue(context, evaluated) && !isAbsenceOnly(context, evaluated) ? evaluated : valueType
+  }
+
   // See `SemanticOperand.unsharedFreshTable`: only a plain `=` whose
   // right-hand side is the local itself.
   const unsharedFreshTableStore = (): boolean => {
@@ -898,8 +2075,8 @@ const buildOperations = (
     // A local, so each kind test narrows the reads that follow it.
     const keySource = key.source
     const stored = internalMethod === 'set' ? storedValue() : null
-    const hostMethod = internalMethod === 'get' ? context.hostMethodOf?.(node) : null
-    const hostReadType = internalMethod === 'get' ? hostReadTypeOf(context, node) : null
+    const hostMethod = internalMethod === 'get' && !nativeReflectedStringRead ? context.hostMethodOf?.(node) : null
+    const hostReadType = internalMethod === 'get' && !nativeReflectedStringRead ? hostReadTypeOf(context, node) : null
     const intrinsicValue =
       internalMethod === 'get' &&
       !key.computed &&
@@ -917,14 +2094,73 @@ const buildOperations = (
           : null
     const readonlyCallableSet =
       internalMethod === 'set' ? nativeCallableReadonlySetSourceOf(context, node, receiverSource, keySource) : null
+    const sealedOrdinaryRead =
+      internalMethod === 'get' &&
+      ts.isPropertyAccessExpression(node) &&
+      (ordinaryDataRead ||
+        exactAbsentMemberArms?.some((arm) => context.table.get(arm).shape.kind === 'array') ||
+        (isSameNamedDataInitializer(node) && (receiverShape.kind === 'union' || hasCallableSlotLayout(context, valueType))) ||
+        (nonNullObjectGuard && (receiverShape.kind === 'union' || guardedObjectReceiverType !== null)))
+        ? node
+        : undefined
+    const sealedOrdinaryWrite =
+      internalMethod === 'set' &&
+      ts.isPropertyAccessExpression(node) &&
+      (ordinaryDataWriteReceiver !== null ||
+        linkedNamedPropertyStoreOf(node) !== null ||
+        context.hasSiblingNullStoreSnapshotAt?.(node) ||
+        (ts.isIdentifier(node.expression) &&
+          (context.checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0))
+        ? node
+        : undefined
     const nativeOwnSlot =
-      (internalMethod === 'get' || internalMethod === 'set') && keySource.kind === 'constant' && keySource.literal === 'string'
-        ? nativeOwnSlotOf(context, node.expression, keySource.text)
+      originalDataRead?.slot ??
+      ((internalMethod === 'get' || internalMethod === 'set') && keySource.kind === 'constant' && keySource.literal === 'string'
+        ? nativeOwnSlotOf(context, node.expression, keySource.text, sealedOrdinaryWrite ?? sealedOrdinaryRead)
+        : null)
+    const nativePairedStore =
+      internalMethod === 'set' && key.source.kind === 'constant' && key.source.literal === 'string'
+        ? nativePairedStoreOf(context, node, key.source.text)
         : null
+    const ordinaryDirectBindTarget =
+      internalMethod === 'get' && ts.isPropertyAccessExpression(node) && node.name.text === 'bind'
+        ? context.ordinaryDirectBindTargetOf?.(node)
+        : null
+    const erasedLookup = outermostErasureOf(node)
+    const observer = erasedLookup.parent
+    const ordinaryLiteralCallableMember =
+      internalMethod === 'get' &&
+      observer &&
+      (ts.isPropertyAccessExpression(observer) || ts.isElementAccessExpression(observer)) &&
+      observer.expression === erasedLookup
+        ? context.ordinaryLiteralCallableMemberOf?.(node)
+        : null
+    const freshLiteralCallableWriteOwner =
+      internalMethod === 'set' && keySource.kind === 'constant' && keySource.literal === 'string'
+        ? context.freshLiteralCallableWriteOwnerOf?.(node)
+        : null
+    if (
+      process.env.GEA_DEBUG_NATIVE_CALLABLE_MEMBER !== undefined &&
+      keySource.kind === 'constant' &&
+      keySource.text === process.env.GEA_DEBUG_NATIVE_CALLABLE_MEMBER
+    )
+      process.stderr.write(
+        `[NATIVE-CALLABLE-MEMBER] ${context.identities.nodeIdOf(node)} ${internalMethod} published ${ordinaryLiteralCallableMember ? context.identities.functionIdOf(ordinaryLiteralCallableMember) : 'none'}\n`
+      )
+    // A guard reading a finite key domain needs the same per-key proof as
+    // the copy it controls. Authenticate each read at its own source site.
+    const computedRead = internalMethod === 'get' && ts.isElementAccessExpression(node) ? node : undefined
     const nativeOwnSlots =
       (internalMethod === 'get' || internalMethod === 'set') && nativeOwnSlot === null && provenKeyTexts?.length
-        ? provenKeyTexts.map((text) => nativeOwnSlotOf(context, node.expression, text))
+        ? provenKeyTexts.map((text) => nativeOwnSlotOf(context, node.expression, text, computedRead))
         : []
+    const sameKeyCopySource = (() => {
+      if (internalMethod !== 'set' || !ts.isElementAccessExpression(node)) return null
+      const rhs = sameKeyComputedStoreDonorOf(context.checker, node)
+      if (rhs === null) return null
+      const source = sourceForValue(context, rhs)
+      return source.kind === 'result' ? source.result : null
+    })()
     const assertedType = receiverWasAsserted ? context.checker.getTypeAtLocation(node.expression) : null
     // An assertion to a document whose string index is any/unknown and which
     // declares no member of this name reads the key as the source's own any.
@@ -941,20 +2177,33 @@ const buildOperations = (
     const assignedAnyRead =
       !receiverWasAsserted &&
       (context.checker.getTypeAtLocation(receiverExpression).flags & ts.TypeFlags.Any) !== 0 &&
-      objectAssignedValueTypeOf(context.checker, receiverExpression) !== null
+      objectAssignedValueTypeOf(context.checker, receiverExpression, context.capturedStaticMemberAt) !== null
     const assertedAnyRead = assertedType !== null && ((assertedType.flags & ts.TypeFlags.Any) !== 0 || assertedDynamicIndex)
+    const abruptGetReceiver = internalMethod === 'get' ? abruptSourceGetReceiverOf(context, node) : null
     return {
+      ...(abruptGetReceiver === null ? {} : { abruptGetReceiver }),
       ...(internalMethod === 'get' && (assertedAnyRead || assignedAnyRead) ? { sourceAnyRead: true as const } : {}),
       ...(readonlyCallableSet === null ? {} : { nativeCallableReadonlySet: readonlyCallableSet }),
       ...(nativeOwnSlot === null ? {} : { nativeOwnSlot }),
+      ...(nativePairedStore === null ? {} : { nativePairedStore }),
+      ...(ordinaryDirectBindTarget ? { ordinaryDirectBindTarget: context.identities.functionIdOf(ordinaryDirectBindTarget) } : {}),
+      ...(ordinaryLiteralCallableMember
+        ? { ordinaryLiteralCallableMember: context.identities.functionIdOf(ordinaryLiteralCallableMember) }
+        : {}),
+      ...(freshLiteralCallableWriteOwner
+        ? { freshLiteralCallableWriteOwner: context.identities.functionIdOf(freshLiteralCallableWriteOwner) }
+        : {}),
       ...(nativeOwnSlots.length > 0 && nativeOwnSlots.every((slot) => slot !== null)
         ? { nativeOwnSlots: nativeOwnSlots.filter((slot) => slot !== null) }
         : {}),
+      ...(sameKeyCopySource !== null && nativeOwnSlots.length > 1 ? { nativeSameKeyDataCopy: sameKeyCopySource } : {}),
       ...(callableBuiltinDataWrite === null ? {} : { ordinaryCallableBuiltinDataWrite: callableBuiltinDataWrite }),
       ...(internalMethod === 'get' &&
-      keySource.kind === 'constant' &&
-      keySource.literal === 'string' &&
-      ordinaryObjectDataWriteIsAbsent(keySource.text, node, context)
+      ((keySource.kind === 'constant' &&
+        keySource.literal === 'string' &&
+        ordinaryObjectDataWriteIsAbsent(keySource.text, node, context)) ||
+        (nativeOwnSlots.length > 0 &&
+          nativeOwnSlots.every((slot) => slot?.sealedOrdinaryRead && ordinaryObjectDataWriteIsAbsent(slot.key, node, context))))
         ? { ordinaryObjectPrototypeKeyAbsent: true as const }
         : {}),
       ...(internalMethod === 'set' &&
@@ -978,14 +2227,33 @@ const buildOperations = (
         ? { ordinaryCallableProgramSymbolDataWriteAbsent: true as const }
         : {}),
       ...(internalMethod === 'set' &&
-      (keySource.kind === 'constant' && keySource.literal === 'string'
-        ? ordinaryObjectDataWriteIsAbsent(keySource.text, node, context)
-        : provenKeyTexts !== undefined &&
-          provenKeyTexts.length > 0 &&
-          provenKeyTexts.every((text) => ordinaryObjectDataWriteIsAbsent(text, node, context)))
+      (domExtensionPrefix !== null ||
+        (key.source.kind === 'constant' && key.source.literal === 'string'
+          ? ordinaryObjectDataWriteIsAbsent(key.source.text, node, context)
+          : provenKeyTexts !== undefined &&
+            provenKeyTexts.length > 0 &&
+            provenKeyTexts.every((text) => ordinaryObjectDataWriteIsAbsent(text, node, context))))
         ? { ordinaryObjectDataWriteAbsent: true as const }
         : {}),
       ...(hostMethod ? { hostMethod } : {}),
+      ...(internalMethod === 'get' &&
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === 'hasOwnProperty' &&
+      context.inheritedOwnMembershipAt?.(node)
+        ? { inheritedOwnMembership: true as const }
+        : {}),
+      ...(internalMethod === 'set' && domExtensionPrefix !== null ? { nativeDomExtensionWrite: domExtensionPrefix } : {}),
+      ...(internalMethod === 'delete' && domExtensionPrefix !== null ? { nativeDomExtensionDelete: domExtensionPrefix } : {}),
+      ...(internalMethod === 'get' && nativeDomExtensionRead ? { nativeDomExtensionRead } : {}),
+      ...(internalMethod === 'get' && nativeReflectedStringRead ? { nativeReflectedStringRead } : {}),
+      ...(internalMethod === 'get' && nativeHostNumericIndexRead ? { nativeHostNumericIndexRead: true as const } : {}),
+      ...(internalMethod === 'get' && nativeUnchangedHostMethod ? { nativeUnchangedHostMethod: true as const } : {}),
+      ...(internalMethod === 'get' && nativeConditionalHostMethod ? { nativeConditionalHostMethod: true as const } : {}),
+      ...(internalMethod === 'set' &&
+      ts.isPropertyAccessExpression(node) &&
+      (sidecarWriteReceiver !== undefined || namedDomSidecarOf(context, node, true))
+        ? { nativeDomExtensionWrite: true as const }
+        : {}),
       ...(hostReadType !== null ? { hostReadType } : {}),
       ...((internalMethod === 'get' || internalMethod === 'set') && resolvedBinding !== null ? { resolvedBinding } : {}),
       ...(internalMethod === 'get' && resolvedBindingsByKey !== null ? { resolvedBindingsByKey } : {}),
@@ -998,11 +2266,27 @@ const buildOperations = (
       ordinaryFunctionDataWriteIsUnintercepted(context.types.rawTypeAt(node.expression), keySource.text, node, context)
         ? { ordinaryFunctionDataWrite: true as const }
         : {}),
-      ...(internalMethod === 'get' && normalReadIsAbsent(context, node) ? { normalResult: 'undefined' as const } : {}),
+      ...(internalMethod === 'get' && originalDataRead === null && normalReadIsAbsent(context, node)
+        ? { normalResult: 'undefined' as const }
+        : {}),
+      ...(internalMethod === 'get' && originalDataRead === null && inertMemberReadIsAbsent(context, node)
+        ? { exactLiteralMemberAbsent: true as const }
+        : {}),
+      ...(internalMethod === 'get' && exactAbsentMemberArms?.length ? { exactAbsentMemberArms } : {}),
       ...(internalMethod === 'get' && !normalReadIsAbsent(context, node) && isHostMethodPresenceRead(context, node)
         ? { methodPresenceTest: true as const }
         : {}),
       ...(provenKeyTexts ? { provenKeyTexts } : {}),
+      ...(exactComputedPrototypeMethods && {
+        exactComputedPrototypeMethods: {
+          owner: context.identities.declarationIdOf(exactComputedPrototypeMethods.owner),
+          methods: exactComputedPrototypeMethods.methods.map(({ key, method }) => ({
+            key,
+            callable: method ? context.identities.functionIdOf(method) : null
+          }))
+        }
+      }),
+      ...(internalMethod === 'get' && nativeCallbackComputedRead ? { nativeCallbackComputedKeys: nativeCallbackComputedRead.arms } : {}),
       id,
       family: 'property',
       internalMethod,
@@ -1015,7 +2299,15 @@ const buildOperations = (
       operands: [
         internalMethod === 'get' && nativeView !== null
           ? { ...operand('receiver', 0, receiverSource, nativeView, receiverEvaluation), nativeBaseView: true as const }
-          : receiverIsAssertedCensusUnion || receiverIsAssertedDynamic || receiverIsAssertedClassArm
+          : receiverIsAssertedCensusUnion ||
+              receiverIsAssertedDynamic ||
+              receiverIsAssertedClassArm ||
+              ordinaryDataWriteReceiver !== null ||
+              sidecarWriteReceiver !== undefined ||
+              reflectedReceiverType !== null ||
+              guardedObjectReceiverType !== null ||
+              nativeDomExtensionRead?.receiverProjection !== undefined ||
+              ordinaryDataRead?.receiverProjection !== undefined
             ? { ...operand('receiver', 0, receiverSource, receiverType, receiverEvaluation), asserted: true as const }
             : operand('receiver', 0, receiverSource, receiverType, receiverEvaluation),
         operand('key', 0, keySource, key.type, keyEvaluation),
@@ -1023,7 +2315,7 @@ const buildOperations = (
           ? [
               unsharedFreshTableStore()
                 ? { ...operand('value', 0, stored, valueType), unsharedFreshTable: true as const }
-                : operand('value', 0, stored, valueType)
+                : operand('value', 0, stored, storedValueType())
             ]
           : []),
         ...(guardSource && guardExpression
@@ -1337,16 +2629,8 @@ const jsConstructorPrototypeMemberRefusalOf = (node: AccessNode, intent: Propert
   // and its field really is written -- the prototype write is a default the
   // instance overwrites, not the only source of the value. Only a member whose
   // ONLY declaration is the prototype assignment has nothing to read.
-  const declarations = symbol.getDeclarations() ?? []
-  const onlyOnPrototype =
-    declarations.length > 0 &&
-    declarations.every(
-      (declaration) =>
-        ts.isPropertyAccessExpression(declaration) &&
-        ts.isPropertyAccessExpression(declaration.expression) &&
-        declaration.expression.name.text === 'prototype'
-    )
-  if (!onlyOnPrototype) return null
+  const prototypeOwner = prototypeOnlyMemberDeclarationOf(symbol)
+  if (prototypeOwner === null) return null
   // Unless this program HAS a prototype chain for the instance. Under
   // `--dynamic-fallback`, `prototypeMutatedConstructorTypes` marks every
   // construct signature's return type, so the instance is a real
@@ -1362,13 +2646,7 @@ const jsConstructorPrototypeMemberRefusalOf = (node: AccessNode, intent: Propert
   // type -- rather than of the receiver expression here. Those are the ids the
   // census put in the set; `typeAt` on this read's own receiver is a different
   // derivation and would compare two things that only usually agree.
-  const prototypeOwner = declarations[0]
-  if (
-    prototypeOwner !== undefined &&
-    ts.isPropertyAccessExpression(prototypeOwner) &&
-    ts.isPropertyAccessExpression(prototypeOwner.expression) &&
-    constructedTypesAreBoxed(prototypeOwner.expression.expression, context)
-  ) {
+  if (ts.isPropertyAccessExpression(prototypeOwner.expression) && constructedTypesAreBoxed(prototypeOwner.expression.expression, context)) {
     return null
   }
   const what = (symbol.flags & ts.SymbolFlags.Method) !== 0 ? 'a method' : 'a data property'

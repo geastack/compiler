@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { ConversionNode } from '../conversion/algebra.js'
 import type { NativeFieldViewPlan } from '../conversion/native-field-view.js'
 import type { RecordViewPlan } from '../conversion/record-view.js'
-import type { Representation } from '../representation/model.js'
+import { representationKey, type Representation } from '../representation/model.js'
 import type { ClassLayout } from '../projection/classes.js'
 import type { DeclarationId, FunctionId } from '../identity/ids.js'
 import { nativeFieldViewDomainsOf, nativeFieldViewOpenWriteHomesOf, nativeFieldViewPlansByTargetOf } from './native-field-view-domains.js'
@@ -274,6 +274,121 @@ test('an ordinary class arm contributes its actual native storage independently 
       .fieldsOf(instance)
       ?.has('shown'),
     false
+  )
+})
+
+test('a live union read retains typed copied expandos on a plain allocation arm', () => {
+  const source = record('source', text)
+  const viewed = record('viewed', text)
+  const copied = { ...record('copied', text), fields: [] }
+  const missing = { ...record('missing', text), fields: [] }
+  const receiver: Representation = {
+    kind: 'tagged-union',
+    arms: [viewed, copied, missing].map((value, index) => ({
+      tag: String(index),
+      semanticType: String(index) as never,
+      runtimeDiscriminator: { kind: 'carrier' },
+      value
+    }))
+  }
+  const routes = (stored: readonly Representation[]) =>
+    nativeFieldViewDomainsOf(
+      [route(source, viewed, text)],
+      null,
+      () => null,
+      new Map(),
+      (shape, key) => (shape === 'copied' && key === 'shown' ? stored : [])
+    )
+      .fieldsOf(receiver)
+      ?.get('shown')
+  const own = { read: text, write: text }
+  const absent = { read: { kind: 'undefined' }, write: null, originalAbsent: true }
+  const boolean: Representation = { kind: 'scalar', domain: 'boolean' }
+  assert.deepEqual(routes([]), [own, absent])
+  assert.deepEqual(routes([number]), [own, absent, { read: number, write: null }])
+  // An unrelated stored carrier still has to pass the final read conversion.
+  assert.deepEqual(routes([number, boolean]), [own, absent, { read: number, write: null }, { read: boolean, write: null }])
+})
+
+test('a mixed native view reads an unlisted key from the original Document entry', () => {
+  const entry: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  const document = { kind: 'dictionary', key: 'string', ownership: 'shared-refcount', value: entry } as const
+  const omitted = { ...record('document-view', text), fields: [] }
+  const nativeFields: NativeFieldViewPlan = { source: document, target: omitted, fields: [] }
+  const documentView: ConversionNode = {
+    id: 'document-view',
+    source: document,
+    target: omitted,
+    capability: {
+      kind: 'static',
+      materializer: {
+        id: 'document-view',
+        domain: 'document-view',
+        allocates: true,
+        nativeFieldViewProtocol: 'live',
+        documentRecordView: {
+          source: document,
+          target: omitted,
+          step: { kind: 'view', view: { source: document, target: omitted, fields: [], nativeFields, dependencies: [] } },
+          nativeFields: [nativeFields],
+          dependencies: []
+        }
+      }
+    }
+  }
+  const named = { ...record('named', text), fields: [...record('named', text).fields, { key: 'toString', value: text, required: true }] }
+  const union: Representation = {
+    kind: 'tagged-union',
+    arms: [named, omitted].map((value, ordinal) => ({
+      tag: String(ordinal),
+      semanticType: String(ordinal) as never,
+      runtimeDiscriminator: { kind: 'carrier' },
+      value
+    }))
+  }
+  const reads = nativeFieldViewDomainsOf(
+    [documentView],
+    null,
+    () => null,
+    new Map(),
+    (shape, key) => (shape === omitted.shapeId && key === 'shown' ? [number, entry] : [])
+  )
+  const domains = reads.fieldsOf(union)
+  assert.deepEqual(domains?.get('shown'), [
+    { read: text, write: text },
+    { read: { kind: 'undefined' }, write: null, originalAbsent: true },
+    { read: number, write: null },
+    { read: entry, write: null },
+    { read: entry, write: null, declaredAnyEntry: true }
+  ])
+  assert.equal(domains?.has('toString'), false)
+
+  const array: Representation = { kind: 'array-object', element: entry, ownership: 'shared-refcount', extension: null }
+  const arm = (tag: string, value: Representation) => ({
+    tag,
+    value,
+    semanticType: tag as never,
+    runtimeDiscriminator: { kind: 'carrier' as const }
+  })
+  const mixed: Representation = {
+    kind: 'tagged-union',
+    arms: [arm('undefined', { kind: 'undefined' }), arm('present', { ...union, arms: [...union.arms, arm('array', array)] })]
+  }
+  assert.equal(reads.fieldsOf(mixed)?.has('shown'), false)
+  assert.equal(reads.namedReadWithAbsentArmsOf(mixed, 'shown', new Set()), null)
+  assert.equal(reads.namedReadWithAbsentArmsOf(mixed, 'shown', new Set([representationKey(number)])), null)
+  assert.deepEqual(reads.namedReadWithAbsentArmsOf(mixed, 'shown', new Set([representationKey(array)])), domains?.get('shown'))
+  assert.equal(reads.namedReadWithAbsentArmsOf(mixed, 'toString', new Set([representationKey(array)])), null)
+
+  const withPrimitives = { ...mixed, arms: [...mixed.arms, arm('number', number), arm('string', text)] } as const
+  assert.equal(reads.namedReadWithAbsentArmsOf(withPrimitives, 'shown', new Set([representationKey(array)])), null)
+  assert.equal(
+    reads.namedReadWithAbsentArmsOf(withPrimitives, 'shown', new Set([representationKey(array), representationKey(number)])),
+    null
+  )
+  assert.deepEqual(
+    reads.namedReadWithAbsentArmsOf(withPrimitives, 'shown', new Set([array, number, text].map(representationKey))),
+    domains?.get('shown')
   )
 })
 

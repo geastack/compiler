@@ -840,7 +840,13 @@ export const deferredPromiseMethodClaim = (
   }
 }
 
-export const promiseMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrValueId | null): string | null => {
+export const promiseMemberText = (
+  ctx: EmitContext,
+  receiver: IrOperand,
+  key: IrOperand,
+  result: IrValueId | null,
+  resultRepresentation?: Representation
+): string | null => {
   if (receiver.representation.kind !== 'promise') return null
   const staticKey = ctx.staticKeyTexts.get(key.value)
   if (staticKey === undefined) {
@@ -857,6 +863,9 @@ export const promiseMemberText = (ctx: EmitContext, receiver: IrOperand, key: Ir
       )
     }
     return ''
+  }
+  if (result !== null && resultRepresentation?.kind === 'dynamic') {
+    return 'gea::Value{}'
   }
   throw createCppEmitBlockedError(
     'property-access:promise:get:false',

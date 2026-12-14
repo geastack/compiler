@@ -1,5 +1,7 @@
-import { fillHostTemplate, hostNumericIndexReadOf } from './host/host-members.js'
 import type { Ownership, RecordAccessor, RecordField, Representation } from '../../representation/model.js'
+import { domSidecarReceiverCarriersOf } from '../../representation/native-data-properties.js'
+import { nativeAbsentPropertyReadOf } from '../../ir/native-absent-property.js'
+import { hostComputedCallbackGettersOf } from '../../ir/host-template-conversions.js'
 import { errorConstructorGetText, errorConstructorMemberText } from './emit-error-constructor.js'
 import { dictionaryKeyDomainOf, isOpenDocument, ownershipOf, representationKey } from '../../representation/model.js'
 import { carrierDifference, shortCarrierText } from '../../representation/difference.js'
@@ -14,6 +16,7 @@ import { nativeObjectDataGetText, nativeObjectDataSetText } from './emit-native-
 import { nativeDocumentEntryText } from './emit-native-document-entry.js'
 import { nativeCallableOptionalDataReadText } from './emit-native-callable-data.js'
 import type { DefineOwnPropertyOperation, GetOperation, IrOperand, SetOperation } from '../../ir/model.js'
+import { staticNullishPropertyReceiverOf } from '../../ir/native-property-coercibility.js'
 import type { DeclarationId, FunctionId, IrValueId } from '../../identity/ids.js'
 import {
   cppDenseExtentName,
@@ -35,7 +38,13 @@ import {
   storageTypeOf,
   storedEnvironmentText
 } from './emit-context.js'
-import { declaredHostMethodRead, emitNativeHostStore, nativeHostMemberText } from './host/emit-host-properties.js'
+import {
+  declaredHostMethodRead,
+  emitConditionalHostMethodRead,
+  emitNativeHostStore,
+  nativeHostMemberText
+} from './host/emit-host-properties.js'
+import { fillHostTemplate, hostNumericIndexReadOf } from './host/host-members.js'
 import { hostResultText } from './host/emit-host-arity.js'
 import {
   classFamilyOverridesOf,
@@ -69,6 +78,7 @@ import {
   declaredFieldRepresentationOf,
   declaredRecordFieldOf,
   nativeBaseFieldOf,
+  nativeFieldPolicyType,
   tailAwareFieldWriteText,
   tailAwareFieldReadText,
   declaredFieldCreationText,
@@ -85,7 +95,8 @@ import {
   constructorStaticStateText,
   constructorViewFieldFor,
   classConstructorStaticMemberText,
-  constructorIdentityMemberText
+  constructorIdentityMemberText,
+  exactComputedPrototypeMethodText
 } from './class-properties/emit-class-properties.js'
 import { alignedValueText, movedValueText } from './emit-narrowing.js'
 import { operationConversionText } from './emit-certified-conversion.js'
@@ -110,7 +121,7 @@ import {
   regexpStoreRefusal,
   stringObjectMemberText
 } from './prototype/emit-prototype-regexp.js'
-import { emitTaggedUnionSet, taggedUnionGetText } from './emit-union-properties.js'
+import { dispatchedLeafExpression, emitTaggedUnionSet, taggedUnionGetText, unionPropertyLeaves } from './emit-union-properties.js'
 import { stringAppendStatement } from './emit-tostring.js'
 
 /**
@@ -630,6 +641,7 @@ const denseElementText = (ctx: EmitContext, operation: GetOperation): string | n
 }
 
 export const emitGet = (ctx: EmitContext, lines: string[], operation: GetOperation): void => {
+  if (ctx.prototypeMethodReads.get(operation.result.id)?.member === 'push.apply') return
   emitGetRendering(ctx, lines, operation)
   // A field pointer a pointer merge takes whose read rendered as a value of its
   // own: the copy goes to a frame slot whose address the merge takes. Any
@@ -647,15 +659,31 @@ export const emitGet = (ctx: EmitContext, lines: string[], operation: GetOperati
   }
 }
 
+const emitNullishProperty = (ctx: EmitContext, lines: string[], operation: GetOperation | SetOperation): boolean => {
+  const receiver = staticNullishPropertyReceiverOf(operation.receiver.representation)
+  if (receiver === null) return false
+  // Evaluate the operands without coercing the key or entering a storage
+  // carrier. PutValue observes the nullish base only after the RHS runs.
+  for (const operand of [operation.receiver, operation.key]) lines.push(`(void)(${operandText(ctx, operand)});`)
+  if (operation.kind === 'set') lines.push(`(void)(${operandText(ctx, operation.value)});`)
+  const result = operation.result
+  const type = result === null ? 'void' : cppTypeOf(result.representation)
+  const access = operation.kind === 'get' ? 'read' : 'set'
+  const thrown = `gea::host::throwGetPropertyOfNullish<${type}>("${receiver}", "${access}")`
+  lines.push(result === null ? `${thrown};` : `${defineValue(ctx, result)} = ${thrown};`)
+  return true
+}
+
 const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOperation): void => {
-  const index = hostNumericIndexReadOf(
-    ctx.hosts.members,
-    operation.receiver.representation,
-    operation.key.representation,
-    operation.result.representation,
-    ctx.staticKeyTexts.get(operation.key.value) ?? null
-  )
-  if (index) {
+  if (operation.nativeHostNumericIndexRead) {
+    const index = hostNumericIndexReadOf(
+      ctx.hosts.members,
+      operation.receiver.representation,
+      operation.key.representation,
+      operation.result.representation,
+      ctx.staticKeyTexts.get(operation.key.value) ?? null
+    )
+    if (index === null) throw new Error('an installed host index read lost its exact native key or result carrier')
     const receiver = operandText(ctx, operation.receiver)
     const result = cppTypeOf(operation.result.representation)
     const indexedRead = (argument: string): string => {
@@ -678,6 +706,81 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
             `if (gea_numeric_key.numericArrayIndex(gea_native_index)) { ${indexedRead('static_cast<std::uint32_t>(gea_native_index)')} } ` +
             namedRead(key.named, 'gea_numeric_key.text()')
     lines.push(`${defineValue(ctx, operation.result)} = ([&]() -> ${result} { const auto& gea_index_receiver = ${receiver}; ${body} }());`)
+    return
+  }
+  if (operation.nativeCallbackComputedKeys !== undefined) {
+    const getters = hostComputedCallbackGettersOf(ctx.hosts, operation)
+    if (getters === null) throw new Error('an installed computed callback read lost its provider getters')
+    const result = operation.result.representation
+    const tests = getters.map((getter) => {
+      const read = getter.emit === null ? 'gea::Undefined{}' : fillHostTemplate(getter.emit, 'gea_keyed_receiver', [])
+      if (read === null) throw new Error('an installed computed callback read lost its host template')
+      const value = operationConversionText(ctx, operation, 'field-read', getter.result, result, read)
+      if (value === null) throw new Error('an installed computed callback read lost its result conversion')
+      return `if (gea_keyed_name == ${cppStringLiteral(getter.key)}) return ${value}; `
+    })
+    const receiver = operandText(ctx, operation.receiver)
+    const key = propertyKeyText(ctx, operation.key, 'computed native callback read')
+    lines.push(
+      `${defineValue(ctx, operation.result)} = ([&]() -> ${cppTypeOf(result)} { const auto& gea_keyed_receiver = ${receiver}; ` +
+        `const auto gea_keyed_property = ${key}; if (!gea_keyed_property.isSymbol()) { const auto& gea_keyed_name = gea_keyed_property.text(); ${tests.join('')} } ` +
+        'gea::host::throwRuntimeError("TypeError", "Computed native callback key escaped its certified domain"); })();'
+    )
+    return
+  }
+  if (operation.nativeReflectedStringRead) {
+    const { property, optional } = operation.nativeReflectedStringRead
+    const result = operation.result.representation
+    const leaves = unionPropertyLeaves(operation.receiver.representation, operandText(ctx, operation.receiver))
+    const reads = leaves.map(({ representation, text }) => {
+      if (representation.kind === 'null' || representation.kind === 'undefined')
+        return `gea::host::throwGetPropertyOfNullish<${cppTypeOf(result)}>("${representation.kind}")`
+      const read = fillHostTemplate(optional ? property.optionalEmit : property.emit, text, [cppStringLiteral(property.attribute)])
+      if (read === null) throw new Error('an installed native reflected string property names an invalid host template slot')
+      return read
+    })
+    const rendered = dispatchedLeafExpression(leaves, reads)
+    if (rendered === null) throw new Error('an installed native reflected string property has no receiver arm')
+    lines.push(`${defineValue(ctx, operation.result)} = ${rendered};`)
+    return
+  }
+  if (operation.nativeDomExtensionRead) {
+    const result = operation.result.representation
+    const empty = operation.nativeDomExtensionRead.writers.length === 0
+    const mixed = operation.nativeDomExtensionRead.mixedWriterTypes !== undefined
+    if (!empty && !mixed && (result.kind !== 'optional' || result.absence !== 'undefined'))
+      throw new Error('a certified DOM sidecar read lost its absent alternative')
+    const receiver = operandText(ctx, operation.receiver)
+    const key = propertyKeyText(ctx, operation.key, 'typed DOM sidecar read')
+    const payload = !mixed && result.kind === 'optional' ? result.payload : result
+    const type = cppTypeOf(payload)
+    const policy = nativeFieldPolicyType(payload)
+    const helper = mixed ? 'getOwnNativePropertySum' : 'getOwnNativeProperty'
+    const leaves = unionPropertyLeaves(operation.receiver.representation, receiver)
+    const absent = new Set(
+      [
+        ...(operation.nativeDomExtensionRead.absentReceiverTypes ?? []),
+        ...(operation.nativeDomExtensionRead.absentAllocationTypes ?? [])
+      ].map((type) => representationKey(ctx.deriver.derive(type)))
+    )
+    const reads = leaves.map(({ representation, text }) => {
+      if (representation.kind === 'null' || representation.kind === 'undefined')
+        return `gea::host::throwGetPropertyOfNullish<${cppTypeOf(result)}>("${representation.kind}")`
+      if (empty || absent.has(representationKey(representation))) {
+        const missing = cppUndefinedIn(result)
+        if (missing === null) throw new Error('a certified DOM sidecar read lost its absent receiver result')
+        return missing
+      }
+      return `gea::host::element::${helper}<${type}, ${policy}>(${text}, ${key})`
+    })
+    const read = dispatchedLeafExpression(leaves, reads)
+    if (read === null) throw new Error('a certified DOM sidecar read has no receiver arm')
+    lines.push(`${defineValue(ctx, operation.result)} = ${read};`)
+    return
+  }
+  if (nativeAbsentPropertyReadOf(operation) === 'host-singleton') {
+    lines.push(`(void)(${operandText(ctx, operation.receiver)});`)
+    lines.push(`${defineValue(ctx, operation.result)} = gea::Undefined{};`)
     return
   }
   const objectData = nativeObjectDataGetText(ctx, operation)
@@ -833,14 +936,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     )
     return
   }
-  const receiverKind = operation.receiver.representation.kind
-  if (receiverKind === 'undefined' || receiverKind === 'null' || receiverKind === 'void') {
-    const nullishName = defineValue(ctx, operation.result)
-    lines.push(
-      `${nullishName} = gea::host::throwGetPropertyOfNullish<${cppTypeOf(operation.result.representation)}>("${receiverKind === 'null' ? 'null' : 'undefined'}");`
-    )
-    return
-  }
+  if (emitNullishProperty(ctx, lines, operation)) return
   const namespaceMember = namespaceMemberText(ctx, operation)
   if (namespaceMember !== null) {
     // An empty rendering is a deferred method read or a longer path; both are
@@ -849,6 +945,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     lines.push(`${defineValue(ctx, operation.result)} = ${namespaceMember};`)
     return
   }
+  if (emitConditionalHostMethodRead(ctx, lines, operation)) return
   const present = unwrapPresentValue(ctx, lines, operation.receiver)
   if (present !== operation.receiver) {
     emitGet(ctx, lines, { ...operation, receiver: present })
@@ -1072,7 +1169,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     lines.push(`${name} = ${regexpMember};`)
     return
   }
-  const promiseMember = promiseMemberText(ctx, operation.receiver, operation.key, operation.result.id)
+  const promiseMember = promiseMemberText(ctx, operation.receiver, operation.key, operation.result.id, operation.result.representation)
   if (promiseMember !== null) {
     // An empty rendering is a deferred Promise.prototype method read -- see
     // the identical comment on the array-access branch above.
@@ -1237,6 +1334,11 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     // An empty rendering is a deferred Object.prototype method read
     // (`callable-shape`): the call site renders it.
     if (callableRead !== '') lines.push(`${defineValue(ctx, operation.result)} = ${callableRead};`)
+    return
+  }
+  const exactPrototypeRead = exactComputedPrototypeMethodText(ctx, operation)
+  if (exactPrototypeRead !== null) {
+    lines.push(`${defineValue(ctx, operation.result)} = ${exactPrototypeRead};`)
     return
   }
   // A statically typed receiver reached through a key only known at runtime.
@@ -1808,6 +1910,29 @@ export const reactiveRecordFieldClaim = (ctx: EmitContext, operation: GetOperati
 }
 
 /**
+ * The revision cell a read of a record member names as its own, or `null`.
+ *
+ * The record counterpart of `reactiveClassFieldClaim`'s `'revision'` arm: a
+ * member whose carrier cannot be a cell (`slot.words`) has a companion
+ * revision, and a value read out of it -- the array a row maps over -- carries
+ * THAT cell, not the revision of the list the record belongs to.
+ * `slot.words.push(w)` then re-renders the one inner list that reads it.
+ */
+export const reactiveRecordRevisionClaim = (ctx: EmitContext, operation: GetOperation): ReactiveRevisionOrigin | null => {
+  const receiver = operation.receiver.representation
+  if (receiver.kind === 'class-ref') return null
+  const struct = structNameOfReceiver(receiver)
+  if (struct === null) return null
+  const key = ctx.staticKeyTexts.get(operation.key.value)
+  if (key === undefined) return null
+  if (ctx.hosts.reactive.revisions.get(struct)?.has(key) !== true) return null
+  // A member some slot reads through an INDEXED receiver (`rows[i].words`) is
+  // only re-read when the owning array's revision ticks; it keeps that origin.
+  if (ctx.hosts.reactive.revisionBoundRecordFields.get(struct)?.has(key) === true) return null
+  return { struct, key, receiver: operation.receiver }
+}
+
+/**
  * A store, plus the revision tick a store into reactive array state owes.
  *
  * Wrapped rather than pushed inside `emitFieldStoreLines`, which returns from a
@@ -1821,6 +1946,7 @@ export const emitFieldStore = (
   operation: SetOperation | DefineOwnPropertyOperation,
   label: string
 ): void => {
+  if (operation.kind === 'set' && emitNullishProperty(ctx, lines, operation)) return
   if (operation.kind === 'set' && operation.nativeCallableReadonlySet) {
     emitNativeSidecarSet(ctx, lines, operation)
     return
@@ -1947,10 +2073,19 @@ export const emitFieldStore = (
   // write one element's own cell had already notified -- rebuilding every row
   // of the list to deliver a change that touched one field of one element.
   const struct = key === undefined ? null : fieldDeclaringStructOf(ctx.classes, operation.receiver.representation, key)
+  const receiverKind = operation.receiver.representation.kind
+  // A record member with its own revision cell (`slot.words = next`) was
+  // ticked just above, through that cell; the one inner list that reads it
+  // re-renders, and the list the record belongs to keeps every row.
+  const ownRevision =
+    (receiverKind === 'record' || receiverKind === 'native-record-ref') &&
+    struct !== null &&
+    key !== undefined &&
+    ctx.hosts.reactive.revisions.get(struct)?.has(key) === true
   if (
     struct !== null &&
     key !== undefined &&
-    ctx.hosts.reactive.celled.get(struct)?.has(key) === true &&
+    (ctx.hosts.reactive.celled.get(struct)?.has(key) === true || ownRevision) &&
     ctx.hosts.reactive.revisionBoundRecordFields.get(struct)?.has(key) !== true
   )
     return
@@ -1962,7 +2097,6 @@ export const emitFieldStore = (
   // Only for a RECORD receiver. A class field's reactivity is stated by the
   // plugin (`ReactiveCellPlan.fields`), and this map is not that authority;
   // an element record's is derived from what JSX binds, which is exactly this.
-  const receiverKind = operation.receiver.representation.kind
   if (
     struct !== null &&
     key !== undefined &&
@@ -2068,9 +2202,23 @@ const emitFieldStoreLines = (
   // `a!.b = x`, but its erased assertion does not prove runtime presence.
   // Every branch below requires the payload carrier; the shared helper checks
   // absence before exposing it to either a read or a write.
-  const present = unwrapPresentValue(ctx, lines, operation.receiver)
-  if (present !== operation.receiver) {
-    emitFieldStoreLines(ctx, lines, { ...operation, receiver: present }, label)
+  let receiver = operation.receiver
+  const result = operation.result
+  const threadsOptionalReceiver =
+    receiver.representation.kind === 'optional' &&
+    result !== null &&
+    representationKey(result.representation) === representationKey(receiver.representation)
+  if (threadsOptionalReceiver && !ctx.unreadValues.has(result.id)) {
+    // Keep the evaluated receiver even if the write calls a setter that
+    // changes the original cell. The inner write only needs its payload.
+    lines.push(`${defineValue(ctx, result)} = ${operandText(ctx, receiver)};`)
+    receiver = { value: result.id, representation: receiver.representation }
+  }
+  const present = unwrapPresentValue(ctx, lines, receiver)
+  if (present !== receiver) {
+    // The presence check selects the receiver for the write. The original
+    // receiver is still the value the operation threads onward.
+    emitFieldStoreLines(ctx, lines, { ...operation, receiver: present, result: threadsOptionalReceiver ? null : result }, label)
     return
   }
   if (!isDefaultDataDescriptor(operation)) {
@@ -2140,6 +2288,39 @@ const emitFieldStoreLines = (
     return
   }
   if (namespaceMemberStore(ctx, lines, operation)) return
+  if (
+    operation.kind === 'set' &&
+    (typeof operation.nativeDomExtensionWrite === 'string' ||
+      (operation.nativeDomExtensionWrite === true && operation.receiver.representation.kind === 'tagged-union')) &&
+    operation.ordinaryObjectDataWriteAbsent &&
+    domSidecarReceiverCarriersOf(operation.receiver.representation) !== null
+  ) {
+    const domain = operation.nativeDomExtensionWrite
+    const named = domain === true ? ctx.staticKeyTexts.get(operation.key.value) : undefined
+    if (domain === true && named === undefined) throw new Error('an installed named DOM sidecar store lost its literal key')
+    for (const binding of ctx.hosts.members.keys()) {
+      const name = binding.slice(binding.lastIndexOf('.') + 1)
+      if (domain === true && name === named)
+        throw createCppEmitBlockedError('property-access:native-handle(dom-sidecar):set:false', 'DOM extension overlaps a host member')
+      if (typeof domain === 'string' && (name.startsWith(domain) || name === 'undefined'))
+        throw createCppEmitBlockedError('property-access:native-handle(dom-sidecar):set:true', 'DOM extension overlaps a host member')
+    }
+    const receiver = operandText(ctx, operation.receiver)
+    const key = propertyKeyText(ctx, operation.key, 'a DOM extension')
+    const value = operandText(ctx, operation.value)
+    const policy = nativeFieldPolicyType(operation.value.representation)
+    const leaves = unionPropertyLeaves(operation.receiver.representation, receiver)
+    const statements = leaves.map(({ representation, text }) => {
+      if (representation.kind === 'null' || representation.kind === 'undefined')
+        return `gea::host::throwGetPropertyOfNullish<void>("${representation.kind}", "set");`
+      const write = `gea::host::element::setOwnNativeProperty<${policy}>(${text}, ${key}, ${value})`
+      return operation.strict ? `if (!${write}) gea::host::throwRuntimeError("TypeError", "Cannot assign to DOM property");` : `${write};`
+    })
+    const write = statements.reduceRight((later, statement, index) => `if (${leaves[index]!.test}) { ${statement} } else { ${later} }`)
+    lines.push(write)
+    if (operation.result) lines.push(`${defineValue(ctx, operation.result)} = ${receiver};`)
+    return
+  }
   if (emitTaggedUnionSet(ctx, lines, operation)) return
   if (operation.receiver.representation.kind === 'array-object') {
     const arrayReceiver = operandText(ctx, operation.receiver)

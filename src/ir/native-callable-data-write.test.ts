@@ -56,6 +56,80 @@ test('native Function descriptor writes retain typed scalar payloads under sourc
   }
 })
 
+test('a nested literal member Get carries its exact callable identity to native storage', () => {
+  for (const alternate of [false, true]) {
+    const result = compileSource(`export {}
+      let holder = { run: function () { return 1 } }
+      ${alternate ? 'if (Math.random() > 0) holder.run = function () { return 2 }' : ''}
+      ;(holder.run as unknown as { label?: string }).label = 'native'
+    `)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    const sources = [...result.graph.operations.values()].filter(
+      (operation) => operation.family === 'property' && operation.ordinaryLiteralCallableMember !== undefined
+    )
+    assert.equal(sources.length, alternate ? 0 : 1)
+    if (!alternate) {
+      assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+      assert.equal(operationsOf(result).filter((operation) => operation.kind === 'set' && operation.nativeCallableDataWrite).length, 1)
+    }
+  }
+})
+
+test('a fresh function first installs native data despite unrelated owners having open writes', () => {
+  for (const [before, intervening, value, first] of [
+    ['', '', "'native'", true],
+    ['', 'JSON.parse("null")(holder.run);', "'native'", false],
+    ['', '', '(JSON.parse("null")(holder.run), "native")', false],
+    ['Object.defineProperty(Function.prototype, "label", { set() { console.log(7); } });', '', "'native'", false]
+  ] as const) {
+    const result = compileSource(`// @ts-nocheck
+      export {};
+      function install() {
+        JSON.parse("{}")[JSON.parse('"unrelated"')] = 7;
+        ${before}
+        try {
+          const holder = { run: function () { return 1 } };
+          ${intervening}
+          holder.run.label = ${value};
+        } finally {}
+      }
+      install();`)
+    const write = operationsOf(result).find((operation) => operation.kind === 'set' && operation.nativeCallableDataWrite)
+    assert.equal(write !== undefined, first, intervening || before || value)
+    if (first) {
+      assert.ok(write?.kind === 'set' && write.nativeCallableDataWrite)
+      assert.equal(write.nativeCallableDataWrite.prototypeProtocol, 'absent')
+      // The exact initial write keeps the lazy descriptor callback for a
+      // later reflection. It is not a lifetime property-read proof.
+      assert.notEqual(write.nativeCallableDataWrite.materialization, null)
+      assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+    }
+  }
+})
+
+test('an adjacent Function data write keeps its receiver origin before later escape and holder reuse', () => {
+  const result = compileSource(`// @ts-nocheck
+    export {};
+    function install(publish) {
+      try {
+        let holder = { run: function () { return 1 } };
+        holder.run.label = 'native';
+        publish(holder);
+        holder = 0;
+        for (; holder < 2; holder++) {}
+      } finally {}
+    }
+    install(JSON.parse('null'));`)
+  const writer = [...result.graph.operations.values()].find(
+    (operation) => operation.family === 'property' && operation.freshLiteralCallableWriteOwner !== undefined
+  )
+  assert.ok(writer?.family === 'property')
+  const reads = [...result.graph.operations.values()].filter(
+    (operation) => operation.family === 'property' && operation.ordinaryLiteralCallableMember === writer.freshLiteralCallableWriteOwner
+  )
+  assert.equal(reads.length, 1)
+})
+
 test('a later retained subclass initializer cannot publish an earlier fresh arrow field', () => {
   for (const published of [false, true]) {
     const result = compileSource(`export {}

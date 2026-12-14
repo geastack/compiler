@@ -38,6 +38,31 @@ const sum = (...values: Representation[]): Representation => ({
   }))
 })
 const absent = (payload: Representation): Representation => sum({ kind: 'undefined' }, { kind: 'null' }, payload)
+
+test('a nested partial narrowing checks the last record arm instead of silently constructing a replacement', () => {
+  const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  const empty: Representation = { kind: 'record', shapeId: 'type|606', ownership: 'shared-refcount', fields: [], accessors: [] }
+  const props: Representation = {
+    ...empty,
+    shapeId: 'type|476',
+    fields: [{ key: 'children', required: false, value: dynamic }]
+  }
+  const payload = sum(dynamic, { kind: 'string' }, props, empty)
+  const source = sum({ kind: 'null' }, { kind: 'undefined' }, payload)
+  const target: Representation = { kind: 'optional', payload: props, absence: 'null' }
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const conversion = conversions.nodeFor(source, target)
+  const site: ConversionSite = { ...siteOf(conversions), conversionIsCertified: (id) => id === conversion.id }
+  const rendered = namedConversionText(site, 'nested-partial-narrow', conversion, 'source')
+  assert.ok(rendered)
+  assert.ok(rendered.includes('source.get<2>().is<2>() ?'))
+  assert.ok(rendered.includes('{source.get<2>().get<2>()}'))
+  assert.ok(rendered.includes('source.get<2>().is<3>() ?'))
+  assert.ok(rendered.includes('makeRef<gea_record_type_476>'))
+  assert.ok(rendered.includes('unhomedUnionArm<'))
+  assert.ok(rendered.includes('(source.get<2>().index())'))
+  assert.deepEqual(site.printerDrift, [])
+})
 /** Each render goes through the printer's census-backed entry point, as `emitConvert`'s does. */
 const siteOf = (conversions: ConversionCensus): ConversionSite =>
   ({

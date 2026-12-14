@@ -4,6 +4,7 @@ import type { Representation } from '../representation/model.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
 import { createConversionNodes } from './nodes.js'
 import { nativePayloadTransportMatches } from './native-payload-transport.js'
+import { recipePreservesNativePayload } from './recipe-closure.js'
 
 const record: Representation = { kind: 'record', shapeId: 'slot', ownership: 'shared-refcount', fields: [], accessors: [] }
 const reference: Representation = { kind: 'native-record-ref', shapeId: 'slot', ownership: 'shared-refcount', native: null }
@@ -23,6 +24,54 @@ test('selected native record presence conversions preserve payload origins, incl
       assert.ok(nativePayloadTransportMatches(source, target, census.nodeFor(source, target)), `${source.kind} -> ${target.kind}`)
     }
   }
+})
+
+test('a nullable nested record subset checks excluded arms without rebuilding the retained allocations', () => {
+  const tagged = (arms: readonly [string, Representation][]): Representation => ({
+    kind: 'tagged-union',
+    arms: arms.map(([tag, value]) => ({ tag, semanticType: tag as never, runtimeDiscriminator: { kind: 'carrier' }, value }))
+  })
+  const other: Representation = { ...reference, shapeId: 'other' }
+  const foreign: Representation = { ...reference, shapeId: 'foreign' }
+  const retained = tagged([
+    ['first', reference],
+    ['second', other]
+  ])
+  const source = tagged([
+    ['null', { kind: 'null' }],
+    ['undefined', { kind: 'undefined' }],
+    [
+      'present',
+      tagged([
+        ['first', reference],
+        ['second', other],
+        ['foreign', foreign]
+      ])
+    ]
+  ])
+  const census = conversions()
+  const selected = census.nodeFor(source, optional(retained))
+  assert.ok(selected.capability.kind === 'atom')
+  assert.equal(selected.capability.materializer.allocates, false)
+  assert.equal(selected.capability.materializer.requiresSourceGuard, true)
+  assert.equal(selected.capability.materializer.nativeSelection?.step.kind, 'dispatch')
+  assert.ok(recipePreservesNativePayload(selected, census.nodeById))
+  const rebuilt: Representation = { ...reference, shapeId: 'unrelated-target' }
+  assert.equal(
+    recipePreservesNativePayload(
+      census.nodeFor(
+        source,
+        optional(
+          tagged([
+            ['first', reference],
+            ['rebuilt', rebuilt]
+          ])
+        )
+      ),
+      census.nodeById
+    ),
+    false
+  )
 })
 
 test('payload transport requires the cited recipe and a stronger proof than absence of field access', () => {

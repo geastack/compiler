@@ -2,7 +2,6 @@ import ts from '#typescript'
 import { operationId, regionId, semanticResultId } from '../../../identity/ids.js'
 import type { CensusCandidate } from '../census.js'
 import type { CandidateContribution, FamilyProducer } from '../contribution.js'
-import { objectAssignTargetType } from '../derived-expression-type.js'
 import type { ProducerContext } from '../producer-context.js'
 import { bindingKindOf } from './binding-kind.js'
 import { logicalMergeTypeOf } from './logical-merge-type.js'
@@ -26,9 +25,13 @@ import {
   type SemanticOperand
 } from '../../model/operands.js'
 import type { BindingOperation, ComputationOperation } from '../../model/operations.js'
-import { citedValueTypeAt } from './cited-value-type.js'
-import { constantConditionalGuardId, constantConditionalGuardResult } from './conditional-guard.js'
+import { citedValueTypeAt, plainAssignmentValueTypeAt } from './cited-value-type.js'
+import { projectTextOperand } from './text-operand-view.js'
+import { isBitwiseOperator } from '../flow/number-completion.js'
+import { conditionalMergeTypeOf } from '../conditional-merge-type.js'
+import { constantConditionalGuardId, materializeConditionGuard, provenConditionalGuardId } from './conditional-guard.js'
 import { ordinaryObjectDataWriteIsAbsent } from '../callable-data-write.js'
+import { failedIntrinsicProtocolRequirements } from '../deferred-intrinsic-protocols.js'
 
 type ComputationNode =
   | ts.BinaryExpression
@@ -141,7 +144,8 @@ const finishComputation = (
   operands: readonly SemanticOperand[],
   completion: CompletionBehavior,
   effects: EffectBehavior,
-  extraEdges: readonly SemanticEdge[] = []
+  extraEdges: readonly SemanticEdge[] = [],
+  conditionalTruth: boolean | null = null
 ): CandidateContribution => {
   const operationIdentity = mintOperationId(context.ordinals, candidate.id, 'computation')
   // A plain `=` evaluates to the value assigned -- `AssignmentExpression :
@@ -176,28 +180,8 @@ const finishComputation = (
       const first = branches[0]
       const second = branches[1]
       if (!first || !second) throw new Error('a conditional computation must carry consequent and alternate operands')
-      if (first.type === second.type) return first.type
-      // An element-less array arm (`never[]`, or the zero-length tuple) beside
-      // an array arm is already a value of that array: 13.2.4.2 gives it
-      // length 0, and with no element it disagrees with no element type. The
-      // checker subtype-reduces `cond ? xs.map(f) : []` to the populated arm
-      // for the same reason, and `structural.ts` drops the identical arm from
-      // a checker union. Kept as a second arm, the merge was a tagged union of
-      // two arrays the binding had to select from (a regular-expression
-      // router's `ownRoute`), where `mergeIncoming` builds the empty literal directly
-      // in the populated arm's carrier.
-      const shapeOf = (id: typeof first.type) => (context.table.isOpen(id) ? undefined : context.table.get(id).shape)
-      const elementless = (id: typeof first.type): boolean => {
-        const shape = shapeOf(id)
-        if (shape?.kind === 'tuple') return shape.elements.length === 0
-        if (shape?.kind !== 'array') return false
-        const element = shapeOf(shape.element)
-        return element?.kind === 'primitive' && element.primitive === 'never'
-      }
-      const populatedArray = (id: typeof first.type): boolean => shapeOf(id)?.kind === 'array' && !elementless(id)
-      if (elementless(second.type) && populatedArray(first.type)) return first.type
-      if (elementless(first.type) && populatedArray(second.type)) return second.type
-      return context.table.intern({ kind: 'union', members: [first.type, second.type] })
+      if (conditionalTruth !== null) return (conditionalTruth ? first : second).type
+      return conditionalMergeTypeOf(context.table, first.type, second.type)
     }
     if (
       form === 'binary' &&
@@ -234,6 +218,9 @@ const finishComputation = (
     return value.type
   })()
   const operation: ComputationOperation = {
+    ...(form === 'instanceof' && ts.isBinaryExpression(node) && context.ordinaryConstructorInstanceAt?.(node) === true
+      ? { ordinaryConstructorInstance: true as const }
+      : {}),
     ...(form === 'unary' &&
     operatorText === '!' &&
     ts.isPrefixUnaryExpression(node) &&
@@ -289,16 +276,32 @@ const contributeLogical = (
     kind === ts.SyntaxKind.AmpersandAmpersandToken ? 'truthy' : kind === ts.SyntaxKind.BarBarToken ? 'falsy' : 'nullish'
 
   const left = operand('left', 0, leftSource, citedValueTypeAt(context, node.left))
+  const truth = takenWhen === 'nullish' ? null : (context.logicalGuardTruthAt?.(node.left) ?? null)
+  const provedGuard =
+    truth === null
+      ? null
+      : materializeConditionGuard(context, candidate, provenConditionalGuardId(node, context), leftSource, left.type, truth)
+  const condition = provedGuard === null ? leftSource.result : provedGuard.results[0]!.id
   const right = operand('right', 0, sourceForValue(context, node.right), citedValueTypeAt(context, node.right), {
     kind: 'conditional',
-    guard: leftSource.result,
+    guard: condition,
     takenWhen
   })
+  const operands =
+    provedGuard === null
+      ? [left, right]
+      : [left, right, operand('condition', 0, { kind: 'result', result: condition }, provedGuard.results[0]!.type)]
 
   // No conditional edge is published here: gating a whole subtree is what the
   // normalization gating pass does, and two producers of the same relation
   // would order one operation's scope chain two ways.
-  return finishComputation(context, candidate, node, 'logical', tokenText(kind), [left, right], normalCompletion, pureEffects)
+  const contribution = finishComputation(context, candidate, node, 'logical', tokenText(kind), operands, normalCompletion, pureEffects)
+  if (!provedGuard || contribution.kind !== 'operations') return contribution
+  return {
+    ...contribution,
+    operations: [provedGuard, ...contribution.operations],
+    edges: [...valueEdgesInto(provedGuard.id, provedGuard.operands), ...contribution.edges]
+  }
 }
 
 /**
@@ -406,27 +409,16 @@ const contributeConditional = (
 ): CandidateContribution => {
   const rawCondition = sourceForValue(context, node.condition)
   let conditionSource = rawCondition
+  let conditionType = context.types.typeAt(node.condition)
   let materialized: ComputationOperation | null = null
-  if (rawCondition.kind === 'constant') {
-    // A literal is normally an inline operand. A lazy branch additionally
-    // needs a citable result so the generic subtree-gating pass can place all
-    // branch effects under the same guard. This single-value comma preserves
-    // the literal's type/value without coercion or an invented runtime call.
-    const id = constantConditionalGuardId(node.condition, context)
-    const type = context.types.typeAt(node.condition)
-    materialized = {
-      id,
-      family: 'computation',
-      form: 'comma',
-      operator: ',',
-      caller: candidate.caller,
-      evaluationOrdinal: candidate.evaluationOrdinal,
-      operands: [operand('value', 0, rawCondition, type)],
-      results: [mintResult(id, 'value', type)],
-      completion: normalCompletion,
-      effects: pureEffects
-    }
-    conditionSource = { kind: 'result', result: constantConditionalGuardResult(node.condition, context) }
+  const truth = rawCondition.kind === 'result' ? (context.conditionTruthAt?.(node.condition) ?? null) : null
+  if (rawCondition.kind === 'constant' || truth !== null) {
+    const id =
+      rawCondition.kind === 'constant' ? constantConditionalGuardId(node.condition, context) : provenConditionalGuardId(node, context)
+    materialized = materializeConditionGuard(context, candidate, id, rawCondition, conditionType, truth)
+    const result = materialized.results[0]!
+    conditionSource = { kind: 'result', result: result.id }
+    conditionType = result.type
   }
   if (conditionSource.kind !== 'result') {
     return {
@@ -439,7 +431,7 @@ const contributeConditional = (
       )
     }
   }
-  const condition = operand('condition', 0, conditionSource, context.types.typeAt(node.condition))
+  const condition = operand('condition', 0, conditionSource, conditionType)
   const branchValueTypeAt = (branch: ts.Expression) => citedValueTypeAt(context, branch)
   const consequent = operand('consequent', 0, sourceForValue(context, node.whenTrue), branchValueTypeAt(node.whenTrue), {
     kind: 'conditional',
@@ -460,7 +452,9 @@ const contributeConditional = (
     '?:',
     [condition, consequent, alternate],
     normalCompletion,
-    pureEffects
+    pureEffects,
+    [],
+    truth
   )
   if (!materialized || contribution.kind !== 'operations') return contribution
   return {
@@ -619,6 +613,10 @@ const contributeUnaryOrUpdate = (
 
 const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, node: ts.BinaryExpression): CandidateContribution => {
   const kind = node.operatorToken.kind
+  const operandType = (expression: ts.Expression) =>
+    isBitwiseOperator(kind) && ts.isIdentifier(expression) && context.exactBindingReadAt?.(expression) === 'number'
+      ? context.table.intern({ kind: 'primitive', primitive: 'number' })
+      : context.types.typeAt(expression)
 
   if (kind === ts.SyntaxKind.CommaToken) {
     const left = operand('left', 0, sourceForValue(context, node.left), context.types.typeAt(node.left))
@@ -645,24 +643,16 @@ const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, 
     // The read is not invented here: the target's own family already publishes
     // it (a name's GetValue, a property's [[Get]]), and this cites it, so the
     // value combined is the same one any other consumer of that target sees.
-    const assignedObjectTarget = compound === null ? objectAssignTargetType(context.checker, node.right) : null
     const operands = compound
       ? [
-          operand('left', 0, sourceForValue(context, node.left), context.types.typeAt(node.left)),
-          operand('right', 0, sourceForValue(context, node.right), context.types.typeAt(node.right))
+          operand('left', 0, sourceForValue(context, node.left), operandType(node.left)),
+          operand('right', 0, sourceForValue(context, node.right), operandType(node.right))
         ]
       : // Plain `=` never reads the target's old value: it evaluates the target
         // as a Reference and the right-hand side as a value, then performs
         // PutValue. This operation carries the value; the write is published
         // below, or by the property family when the target is a property.
-        [
-          operand(
-            'value',
-            0,
-            sourceForValue(context, node.right),
-            assignedObjectTarget !== null ? context.types.typeOf(assignedObjectTarget) : citedValueTypeAt(context, node.right)
-          )
-        ]
+        [operand('value', 0, sourceForValue(context, node.right), plainAssignmentValueTypeAt(context, node.right))]
 
     const computed = finishComputation(
       context,
@@ -675,6 +665,30 @@ const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, 
       { readsMutableState: compound !== null, writesMutableState: true, allocates: false, callsUserCode: true }
     )
     if (computed.kind !== 'operations') return computed
+    const publication = context.commonJsModuleRecords.namedImportPublicationOf(node)
+    if (publication && failedIntrinsicProtocolRequirements(context, [publication.requirement]).length === 0) {
+      const id = mintOperationId(context.ordinals, candidate.id, 'binding')
+      const value = operand('value', 0, sourceForValue(context, node.right), citedValueTypeAt(context, node.right))
+      const initialize: BindingOperation = {
+        id,
+        family: 'binding',
+        action: 'initialize',
+        declaration: context.identities.declarationIdOf(publication.declaration),
+        mutable: false,
+        temporalDeadZone: false,
+        caller: candidate.caller,
+        operands: [value],
+        results: [mintResult(id, 'value', value.type)],
+        completion: normalCompletion,
+        effects: { ...pureEffects, writesMutableState: true },
+        evaluationOrdinal: candidate.evaluationOrdinal
+      }
+      return {
+        kind: 'operations',
+        operations: [...computed.operations, initialize],
+        edges: [...computed.edges, ...valueEdgesInto(id, [value])]
+      }
+    }
     const write = bindingWriteFor(context, candidate, node, node.left)
     if (!write) return computed
     return { kind: 'operations', operations: [...computed.operations, write.operation], edges: [...computed.edges, ...write.edges] }
@@ -696,10 +710,31 @@ const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, 
   const left =
     inSymbolKey !== null
       ? operand('left', 0, { kind: 'constant', text: inSymbolKey, literal: 'string' }, inKeyType!)
-      : operand('left', 0, sourceForValue(context, node.left), context.types.typeAt(node.left))
-  const right = operand('right', 0, sourceForValue(context, node.right), context.types.typeAt(node.right))
+      : operand('left', 0, sourceForValue(context, node.left), operandType(node.left))
+  const projectText = (expression: ts.Expression, evaluated: SemanticOperand): SemanticOperand => {
+    if (
+      !context.table.reusable(evaluated.type) ||
+      context.table.isOpen(evaluated.type) ||
+      context.table.get(evaluated.type).shape.kind !== 'union'
+    )
+      return evaluated
+    const kinds = context.guardedTextPrimitiveKindsAt?.(expression)
+    return kinds ? projectTextOperand(context, evaluated, { kind: 'typeof', types: [...kinds] }) : evaluated
+  }
+  const right = operand('right', 0, sourceForValue(context, node.right), operandType(node.right))
 
   if (kind === ts.SyntaxKind.EqualsEqualsEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+    const self = context.nativeSingletonSelfComparisonAt?.(node)
+    if (self) {
+      // The named Get either returns this lexical receiver or undefined.
+      // Keep that Get, including its abrupt result. Reading the same bound
+      // identifier again cannot invoke code or change its identity.
+      const member = operand('left', 0, sourceForValue(context, self), citedValueTypeAt(context, self))
+      const undefinedType = context.table.intern({ kind: 'primitive', primitive: 'undefined' })
+      const absent = operand('right', 0, { kind: 'constant', text: 'undefined', literal: 'undefined' }, undefinedType)
+      const operator = kind === ts.SyntaxKind.EqualsEqualsEqualsToken ? '!==' : '==='
+      return finishComputation(context, candidate, node, 'equality', operator, [member, absent], normalCompletion, pureEffects)
+    }
     // Strict (in)equality is `SameValueZero`-like: it never coerces and never
     // invokes user code, so it is the one binary form that provably cannot throw.
     return finishComputation(context, candidate, node, 'equality', tokenText(kind), [left, right], normalCompletion, pureEffects)
@@ -714,6 +749,14 @@ const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, 
     return finishComputation(context, candidate, node, 'instanceof', tokenText(kind), [left, right], throwingCompletion, coercingEffects)
   }
   if (kind === ts.SyntaxKind.InKeyword) {
+    const knownPresence = context.conditionTruthAt?.(node)
+    if (typeof knownPresence === 'boolean') {
+      // The exact native property search completes with this result. Still
+      // evaluate both operands before returning that result.
+      const type = context.table.intern({ kind: 'primitive', primitive: 'boolean' })
+      const membership = operand('value', 0, { kind: 'constant', literal: 'boolean', text: String(knownPresence) }, type)
+      return finishComputation(context, candidate, node, 'comma', ',', [left, right, membership], normalCompletion, pureEffects)
+    }
     // Throws if the right-hand side is not an object; a Proxy `has` trap can
     // run arbitrary code.
     const contribution = finishComputation(
@@ -743,10 +786,27 @@ const contributeBinary = (context: ProducerContext, candidate: CensusCandidate, 
     }
   }
 
+  if (
+    (kind === ts.SyntaxKind.LessThanToken || kind === ts.SyntaxKind.GreaterThanToken) &&
+    context.closedArrayLengthComparisonIsFalse?.(node)
+  ) {
+    // Both operands still finish evaluating. The intrinsic array length is
+    // numeric zero, so the comparison itself has no runtime coercion.
+    const type = context.table.intern({ kind: 'primitive', primitive: 'boolean' })
+    const falsy = operand('value', 0, { kind: 'constant', literal: 'boolean', text: 'false' }, type)
+    return finishComputation(context, candidate, node, 'comma', ',', [left, right, falsy], normalCompletion, pureEffects)
+  }
   // Arithmetic, bitwise, shift, and relational operators: `ToNumeric`/
   // `ToPrimitive` coercion can invoke a user-defined `valueOf`/`toString`, or
   // throw on a `BigInt`/`Number` mix.
-  return finishComputation(context, candidate, node, 'binary', tokenText(kind), [left, right], throwingCompletion, coercingEffects)
+  const operands =
+    kind === ts.SyntaxKind.PlusToken
+      ? [
+          ts.isStringLiteralLike(unwrapErased(node.right)) ? projectText(node.left, left) : left,
+          ts.isStringLiteralLike(unwrapErased(node.left)) ? projectText(node.right, right) : right
+        ]
+      : [left, right]
+  return finishComputation(context, candidate, node, 'binary', tokenText(kind), operands, throwingCompletion, coercingEffects)
 }
 
 export const createComputationProducer = (context: ProducerContext): FamilyProducer => ({

@@ -7,7 +7,9 @@ import { wholeProgram } from '../reachability.js'
 import { attachStatedModuleSet } from './targets.js'
 import { censusArgumentsObjects } from '../arguments-objects.js'
 import { closedCallableAuthorityOf } from './callable-reach.js'
+import { attachDeferredIntrinsicProtocolLedger, createDeferredIntrinsicProtocolLedger } from '../deferred-intrinsic-protocols.js'
 import {
+  recordMemberMayHaveReceiver,
   recordMethodCallResultsOf,
   recordMethodCallTargetsOf,
   sourceRecordDataWritePlanOf,
@@ -21,6 +23,7 @@ interface ProbeOptions {
   readonly entries?: readonly string[]
   readonly stated?: boolean
   readonly slotClosed?: NonNullable<SourceRecordOriginAuthority['recordSlotClosed']>
+  readonly inspectDescriptor?: boolean
 }
 
 /** Compiles `sources` and probes the FIRST one: the write plan of its last
@@ -40,6 +43,8 @@ const probe = (sources: Readonly<Record<string, string>>, options: ProbeOptions 
   const checker = program.getTypeChecker()
   const files = [...contents.keys()].map((name) => program.getSourceFile(name)!)
   const flow = indexValueFlow(checker, files, wholeProgram)
+  const descriptor = options.inspectDescriptor ? createDeferredIntrinsicProtocolLedger() : undefined
+  if (descriptor) attachDeferredIntrinsicProtocolLedger(flow, descriptor)
   if (options.stated !== false) {
     const entries = (options.entries ?? [Object.keys(sources)[0]!]).map((name) => program.getSourceFile(fixture(name))!)
     attachStatedModuleSet(flow, { files, entries })
@@ -71,11 +76,20 @@ const probe = (sources: Readonly<Record<string, string>>, options: ProbeOptions 
   }
   const targets = call ? recordMethodCallTargetsOf(flow, call, authority) : null
   return {
+    descriptor: descriptor?.capture(() => recordMemberMayHaveReceiver(checker, flow, 'get')),
     plan: sourceRecordDataWritePlanOf(flow, receiver, 'target', authority),
     targets: targets?.map((target) => (ts.isFunctionDeclaration(target) ? target.name!.text : ts.SyntaxKind[target.kind])) ?? null,
     results: (call ? recordMethodCallResultsOf(flow, call, authority) : null)?.map((result) => result.getText()) ?? null
   }
 }
+
+test('a fresh intrinsic property descriptor cannot be a record method receiver', () => {
+  const source = 'export {}; const owner = { target: 0 }; owner.target; Object.defineProperty(owner, "entry", { get: () => 1 });'
+  const result = probe({ main: source }, { inspectDescriptor: true }).descriptor
+  assert.equal(result?.value, false)
+  assert.ok(result.requirements.some((receipt) => receipt.intrinsic === 'Object' && receipt.member === 'defineProperty'))
+  assert.equal(probe({ main: `${source} const stored = { get: () => 1 };` }, { inspectDescriptor: true }).descriptor?.value, true)
+})
 
 /** A list-pool factory's shape: a factory whose record's `get` looks a
  * list up in a WeakMap-held pool, or makes one with another factory. */

@@ -34,7 +34,8 @@ export const createLayoutTypeResolver = (
   checker: ts.TypeChecker,
   parameters: ParameterBindingCensus = emptyParameterBindingCensus,
   absent: AbsentGlobalCensus = emptyAbsentGlobalCensus,
-  nativeClassAliasTypeAt?: (node: ts.Node) => ts.Type | null
+  nativeSourceLayoutTypeAt?: (node: ts.Node) => ts.Type | null,
+  computedReadLayoutTypeAt?: (node: ts.ElementAccessExpression) => ts.Type | null
 ): ((node: ts.Node) => ts.Type) => {
   /**
    * An array-pattern element read past the end of a plain array binds
@@ -1689,11 +1690,7 @@ export const createLayoutTypeResolver = (
   // a bit here rather than a second copy of that memo's entry.
   const answers = new WeakMap<ts.Node, ts.Type>()
   const checkerAnswers = new KeySet<ts.Node>()
-  const layoutTypeAt = (node: ts.Node): ts.Type => {
-    // The frontend seals intrinsic obligations after its host census. A
-    // pre-seal `any` memo cannot outrank a later authenticated native alias.
-    const nativeClassAlias = nativeClassAliasTypeAt?.(node)
-    if (nativeClassAlias) return nativeClassAlias
+  const ordinaryLayoutTypeAt = (node: ts.Node): ts.Type => {
     if (checkerAnswers.has(node)) return checker.getTypeAtLocation(node)
     const known = answers.get(node)
     if (known) return known
@@ -1702,6 +1699,28 @@ export const createLayoutTypeResolver = (
     if (selected === memoizedTypeAt(checker, node)) checkerAnswers.add(node)
     else answers.set(node, selected)
     return selected
+  }
+
+  const layoutTypeAt = (node: ts.Node): ts.Type => {
+    // Source proofs are replayed around the ordinary memo because their
+    // intrinsic assumptions become final only after the host census seals.
+    const native = nativeSourceLayoutTypeAt?.(node)
+    if (native) return native
+    const ordinary = ordinaryLayoutTypeAt(node)
+    if (!ts.isElementAccessExpression(node) || !computedReadLayoutTypeAt) return ordinary
+    if ((ordinary.flags & ts.TypeFlags.Any) !== 0) return computedReadLayoutTypeAt(node) ?? ordinary
+    const present = checker.getNonNullableType(ordinary)
+    if (present === ordinary) return ordinary
+    // When an inferred JS indexed shape supplies the callable, its optional
+    // arm covers every key in the bag. The exact evaluated read may reach
+    // only concrete functions, such as a selected own property in a copy.
+    const inferredCallable =
+      (node.flags & ts.NodeFlags.JavaScriptFile) !== 0 &&
+      (checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) !== 0 &&
+      checker.getSignaturesOfType(present, ts.SignatureKind.Call).length > 0
+    if (!ts.isReturnStatement(node.parent) && !inferredCallable) return ordinary
+    const exact = computedReadLayoutTypeAt(node)
+    return exact && checker.isTypeAssignableTo(exact, ordinary) ? exact : ordinary
   }
 
   return layoutTypeAt

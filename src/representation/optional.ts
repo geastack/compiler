@@ -49,8 +49,8 @@ export const optionalOf = (payload: Representation, absence: 'null' | 'undefined
   // A host handle already carries its own absence, so an `Optional` around one
   // is a SECOND absence flag over a value that has one.
   //
-  // This is the host's own answer, not an optimization. Every handle shape in
-  // this compiler is absence-carrying by construction: `gea::NativeHandle`
+  // This is the host's own answer, not an optimization. A nullable handle in
+  // the compiler can carry its own absence: `gea::NativeHandle`
   // default-constructs to `id_ = -1`, and a host-stated carrier does the same --
   // the Apple bridge writes `struct NSObject { double handle = 0; explicit
   // operator bool() const { return handle != 0; } }`. And the hosts THEMSELVES
@@ -66,7 +66,7 @@ export const optionalOf = (payload: Representation, absence: 'null' | 'undefined
   // across an ObjC boundary is ever anything but an object or nil, so a carrier
   // asked to hold `T | undefined` is being asked a question about the program's
   // own values and keeps the flag that answers it.
-  if (payload.kind === 'native-handle' && absence === 'null') return payload
+  if (payload.kind === 'native-handle' && !payload.nonNullableCarrier && absence === 'null') return payload
   // A refcounted class instance is the same argument in the program's own
   // half. `gea::Ref<T>` default-constructs to `nullptr` and converts to `bool`
   // over exactly that, so `TreeNode | null` and `TreeNode` are one physical

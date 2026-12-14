@@ -1,7 +1,12 @@
 import type { ConversionNodeId } from '../conversion/algebra.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
-import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
-import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
+import { nativeFieldViewIdentityTransportOf, nativeFieldViewInstalledPlansOf } from '../conversion/native-field-view.js'
+import {
+  nativeSelectionPreservesPayload,
+  nativeSubsetSelectionRecipeOf,
+  type NativeSelectionRecipe
+} from '../conversion/native-selection.js'
+import { recipeClosureOf, recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
 import type { DeclarationId, IrValueId, OperationId, PhysicalBodyId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import {
@@ -45,10 +50,20 @@ export interface NativeObjectDataSlot {
   readonly keyDomain?: readonly string[]
   /** Authenticated native origin projection of the actual selected alias. */
   readonly original?: Representation
+  /** Tagged receiver leaves dispatch to the actual original record and slot. */
+  readonly dispatch?: readonly { readonly carrier: string; readonly original: Representation; readonly fixed: boolean }[]
   readonly storage: Representation
   readonly writers: readonly OperationId[]
   readonly read: readonly { readonly source: Representation; readonly conversion: ConversionNodeId }[]
   readonly write: { readonly value: IrOperand; readonly conversion: ConversionNodeId } | null
+  readonly writesByKey?: readonly {
+    readonly key: string
+    readonly storage: Representation
+    readonly value: IrOperand
+    readonly conversion: ConversionNodeId
+    readonly selection?: NativeSelectionRecipe
+    readonly materialization?: ConversionNodeId
+  }[]
   /** The stored carrier's Value boundary, present exactly when an accounted
    * dynamic observer (an unknown-key get, an intact values/entries/stringify)
    * can read the descriptor this store installs. */
@@ -108,10 +123,42 @@ export const nativeObjectDataSlotAuthorityOf = (input: NativeObjectDataSlotInput
     const id = input.graph.results.get(lineage)
     return id === undefined ? undefined : input.graph.operations.get(id)
   }
+  const dictionaryWrites = new Set<OperationId>()
   const allocations = new Map<OperationId, Extract<IrOperation, { kind: 'allocate-record' }>[]>()
+  let views: ReadonlyMap<string, ReadonlySet<string>> | undefined
+  const viewsOf = (): ReadonlyMap<string, ReadonlySet<string>> => {
+    if (views) return views
+    const installed = new Map<string, Set<string>>()
+    const scanned = new Set<ConversionNodeId>()
+    for (const body of input.bodies.values())
+      for (const block of body.blocks.values())
+        for (const operation of allOperationsOf(block)) {
+          if (operation.kind !== 'convert' || scanned.has(operation.conversionUse)) continue
+          scanned.add(operation.conversionUse)
+          const conversion = input.conversions.nodeById(operation.conversionUse)
+          if (!conversion || !nativeFieldViewIdentityTransportOf(conversion)) continue
+          for (const node of recipeClosureOf([conversion], input.conversions.nodeById).values())
+            for (const plan of nativeFieldViewInstalledPlansOf(node)) {
+              if (!sharedRecord(plan.source) || !sharedRecord(plan.target)) continue
+              const key = representationKey(plan.source)
+              const targets = installed.get(key) ?? new Set<string>()
+              targets.add(representationKey(plan.target))
+              installed.set(key, targets)
+            }
+        }
+    return (views = installed)
+  }
   for (const body of input.bodies.values())
     for (const block of body.blocks.values())
       for (const operation of allOperationsOf(block)) {
+        if (
+          operation.kind === 'set' &&
+          operation.receiver.representation.kind === 'dictionary' &&
+          operation.receiver.representation.value.kind === 'dynamic'
+        ) {
+          const writer = semanticOf(operation.lineage)
+          if (writer) dictionaryWrites.add(writer.id)
+        }
         if (operation.kind !== 'allocate-record') continue
         const id = semanticOf(operation.lineage)?.id
         if (id !== undefined) allocations.set(id, [...(allocations.get(id) ?? []), operation])
@@ -333,6 +380,119 @@ export const nativeObjectDataSlotAuthorityOf = (input: NativeObjectDataSlotInput
         materialization: observed.materialization
       }
     }
+    const mixedRecordSlotOf = (
+      operation: Extract<IrOperation, { kind: 'get' | 'set' }>,
+      semantic: Extract<SemanticOperation, { family: 'property' }>,
+      key: string
+    ): NativeObjectDataSlot | null => {
+      const slot = semantic.nativeOwnSlot
+      if (!slot || slot.key !== key || slot.roots.length < 2 || objectPrototypeMemberNames.has(key)) return null
+      if (operation.kind === 'get' ? !semantic.ordinaryObjectPrototypeKeyAbsent : !semantic.ordinaryObjectDataWriteAbsent) return null
+      const leaves = new Set<string>()
+      const collect = (carrier: Representation): boolean => {
+        if (carrier.kind === 'optional') return collect(carrier.payload)
+        if (carrier.kind === 'tagged-union') return carrier.arms.every(({ value }) => collect(value))
+        if (carrier.kind === 'null' || carrier.kind === 'undefined') return true
+        if (!sharedRecord(carrier)) return false
+        leaves.add(representationKey(carrier))
+        return true
+      }
+      if (!collect(operation.receiver.representation) || leaves.size < 2) return null
+      const covered = new Map<string, NonNullable<NativeObjectDataSlot['dispatch']>[number]>()
+      const owners: OperationId[] = []
+      const writerIds = new Set<OperationId>()
+      let storage: Representation | null = null
+      let storedValue: IrOperand | null = null
+      let observesExtension = false
+      let extension = false
+      for (const root of slot.roots) {
+        const id = input.graph.results.get(root.allocation)
+        const original = id === undefined ? undefined : allocations.get(id)
+        if (id === undefined || original?.length !== 1) return null
+        const carrier = original[0]!.result.representation
+        const identity = representationKey(carrier)
+        const reachable = new Set([identity])
+        if (!leaves.has(identity)) {
+          for (const source of reachable) for (const target of viewsOf().get(source) ?? []) reachable.add(target)
+        }
+        const held = [...leaves].filter((leaf) => reachable.has(leaf))
+        if (!held.length) return null
+        const layout = carrier.kind === 'native-record-ref' ? input.deriver.layoutOf(carrier.shapeId as StructuralTypeId) : carrier
+        if (layout.kind !== 'record' || layout.accessors.some((field) => field.key === key)) return null
+        const field = layout.fields.find((one) => one.key === key)
+        if (field && !field.required) return null
+        const fixed = field !== undefined
+        for (const leaf of held) {
+          const previous = covered.get(leaf)
+          if (previous && (previous.fixed !== fixed || representationKey(previous.original) !== identity)) return null
+          covered.set(leaf, { carrier: leaf, original: carrier, fixed })
+        }
+        owners.push(id)
+        const schema = source.schemas.get(id)?.get(key)
+        if (schema?.blockers.length) return null
+        if (!fixed && !root.values.length && operation.kind === 'get') {
+          if (schema?.writers.length) return null
+          continue
+        }
+        if (!schema) return null
+        if (
+          fixed &&
+          schema.writers.some(
+            ({ mutation }) =>
+              mutation.operation.family !== 'property' ||
+              (mutation.operation.internalMethod === 'define-own-property' && mutation.operation.descriptor?.writable !== true)
+          )
+        )
+          return null
+        const installed = nativeObjectDataStorageOf(schema, input.deriver)
+        if (!installed || (fixed && representationKey(field.value) !== representationKey(installed.storage))) return null
+        if (storage !== null && representationKey(storage) !== representationKey(installed.storage)) return null
+        storage = installed.storage
+        if (!fixed) {
+          extension = true
+          observesExtension ||= schema.observers.length > 0
+        }
+        for (const { writer } of installed.writers) writerIds.add(writer.mutation.operation.id)
+        if (operation.kind === 'set') {
+          const writer = installed.writers.find(({ writer }) => writer.mutation.operation.id === semantic.id)?.writer
+          const actual = writer?.value && authenticStoredValueOf(operation, writer.value)
+          if (!actual || (storedValue && storedValue.value !== actual.value)) return null
+          storedValue = actual
+        }
+      }
+      if (!extension || storage === null || covered.size !== leaves.size) return null
+      const read: NativeObjectDataSlot['read'][number][] = []
+      let write: NativeObjectDataSlot['write'] = null
+      let materialization: ConversionNodeId | undefined
+      if (operation.kind === 'get') {
+        if (operation.result.representation.kind === 'dynamic') return null
+        for (const physical of [storage, absenceCarrier('undefined')]) {
+          const node = input.conversions.nodeFor(physical, operation.result.representation)
+          if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) return null
+          read.push({ source: physical, conversion: node.id })
+        }
+      } else {
+        if (!storedValue) return null
+        const node = input.conversions.nodeFor(storedValue.representation, storage)
+        if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) return null
+        const observed = materializationOf(storage, observesExtension, input.conversions)
+        if (!observed) return null
+        materialization = observed.materialization
+        write = { value: storedValue, conversion: node.id }
+      }
+      return {
+        allocation: owners[0]!,
+        allocations: owners,
+        owner: operation.receiver,
+        dispatch: [...covered.values()],
+        key,
+        storage,
+        writers: [...writerIds],
+        read,
+        write,
+        ...(materialization === undefined ? {} : { materialization })
+      }
+    }
     // A dynamic result the source itself declares: a string index of any or
     // unknown on the receiver's static type, or an explicit any read.
     const declaredDynamicReadOf = (operation: IrOperation & { kind: 'get' | 'set' }, semantic: SemanticOperation): boolean => {
@@ -371,6 +531,12 @@ export const nativeObjectDataSlotAuthorityOf = (input: NativeObjectDataSlotInput
       )
         continue
       const keyText = keyDomain[0]!
+      const mixed = keyDomain.length === 1 ? mixedRecordSlotOf(operation, semantic, keyText) : null
+      if (mixed !== null) {
+        required.add(operation)
+        result.set(operation, mixed)
+        continue
+      }
       const receiver = operandOf(semantic, 'receiver')
       const sourceType = receiver && input.graph.structuralTypes.get(receiver.type)?.shape
       if (
@@ -408,20 +574,19 @@ export const nativeObjectDataSlotAuthorityOf = (input: NativeObjectDataSlotInput
       if (
         operation.kind === 'get' &&
         declaredDynamicReadOf(operation, semantic) &&
-        keyDomain.every((text) => (nativeObjectDataExtensionSchemaAt(input.graph, semantic.id, text)?.blockers.length ?? 0) > 0)
+        keyDomain.every((text) => {
+          const schema = nativeObjectDataExtensionSchemaAt(input.graph, semantic.id, text)
+          // A dictionary alias writes through the ordinary descriptor table.
+          // Its source payload type cannot certify native descriptor storage.
+          return (
+            schema && (schema.blockers.length > 0 || schema.writers.some((writer) => dictionaryWrites.has(writer.mutation.operation.id)))
+          )
+        })
       )
         continue
       required.add(operation)
       const storage = nativeObjectDataExtensionAt(input.graph, semantic.id, keyText, input.deriver)
       const alternatives = keyDomain.map((text) => nativeObjectDataExtensionAt(input.graph, semantic.id, text, input.deriver))
-      if (!storage || alternatives.some((one) => !one || representationKey(one.storage) !== representationKey(storage.storage))) {
-        const table =
-          operation.kind === 'set' && keyDomain.length === 1
-            ? tableStoreReceiptOf(operation, semantic, allocation.id, original.result.representation, keyText)
-            : null
-        if (table !== null) result.set(operation, table)
-        continue
-      }
       const owner = rootOf(operation.receiver.value)
       const direct = owner === original && dominates(original, operation)
       const projected =
@@ -432,6 +597,150 @@ export const nativeObjectDataSlotAuthorityOf = (input: NativeObjectDataSlotInput
             semantic.nativeOwnSlot?.key === text ? semantic.nativeOwnSlot : semantic.nativeOwnSlots?.find((one) => one.key === text)
           return slot?.roots.length === 1 && input.graph.results.get(slot.roots[0]!.allocation) === allocation.id
         })
+      const debug = process.env['GEA_NATIVE_OBJECT_DATA_DEBUG']
+      const reportCopy =
+        debug && operation.lineage.includes(debug)
+          ? (part: string, value: unknown): void =>
+              console.error('[NATIVE-OBJECT-DATA-COPY]', operation.lineage, part, JSON.stringify(value))
+          : undefined
+      reportCopy?.('candidate', {
+        direct,
+        projected,
+        alternatives: alternatives.map((slot, index) => {
+          const schema = nativeObjectDataExtensionSchemaAt(input.graph, semantic.id, keyDomain[index]!)
+          return {
+            key: keyDomain[index],
+            storage: slot && representationKey(slot.storage),
+            blockers: schema?.blockers.map(({ kind, operation }) => ({ kind, at: operation.id })),
+            observers: schema?.observers.map((observer) => observer.id),
+            values: schema?.storedValues,
+            writers: schema?.writers.map(({ mutation }) => mutation.operation.id)
+          }
+        })
+      })
+      if (
+        operation.kind === 'set' &&
+        semantic.nativeSameKeyDataCopy !== undefined &&
+        keyDomain.length > 1 &&
+        layout.kind === 'record' &&
+        (direct || projected)
+      ) {
+        const donor = definitions.get(operation.value.value)
+        const donorSource = donor?.kind === 'get' ? semanticOf(donor.lineage) : undefined
+        // The reused loop cell may hold undefined before entry. Reading
+        // its present string payload preserves the key and its binding.
+        const keyDefinition = (id: IrValueId) => {
+          const key = definitions.get(id)
+          if (key?.kind !== 'convert') return key
+          const conversion = input.conversions.nodeById(key.conversionUse)
+          const source = key.source.representation
+          if (
+            source.kind !== 'optional' ||
+            source.payload.kind !== 'string' ||
+            key.result.representation.kind !== 'string' ||
+            !conversion ||
+            representationKey(conversion.source) !== representationKey(source) ||
+            representationKey(conversion.target) !== representationKey(key.result.representation) ||
+            conversion.capability.kind !== 'atom' ||
+            conversion.capability.materializer.nativePayloadTransport !== 'preserved'
+          )
+            return undefined
+          const original = definitions.get(key.source.value)
+          return original?.kind === 'binding-read' && original.lineage === key.lineage && dominates(original, key) ? original : undefined
+        }
+        const storeKey = keyDefinition(operation.key.value)
+        const readKey = donor?.kind === 'get' ? keyDefinition(donor.key.value) : undefined
+        reportCopy?.('donor', {
+          kind: donor?.kind,
+          lineage: donor?.lineage,
+          expected: semantic.nativeSameKeyDataCopy,
+          dominates: donor !== undefined && dominates(donor, operation),
+          prototype: donorSource?.family === 'property' && donorSource.ordinaryObjectPrototypeKeyAbsent === true,
+          targets: [operation.key.value, donor?.kind === 'get' ? donor.key.value : null],
+          definitions: [storeKey, readKey].map(
+            (key) =>
+              key && {
+                kind: key.kind,
+                declaration: key.kind === 'binding-read' ? key.declaration : undefined,
+                lineage: key.lineage
+              }
+          ),
+          keys: donor?.kind === 'get' ? donor.provenKeyTexts : undefined,
+          slots:
+            donorSource?.family === 'property'
+              ? donorSource.nativeOwnSlots?.map(({ key, sealedOrdinaryRead }) => ({ key, sealedOrdinaryRead }))
+              : undefined
+        })
+        if (
+          donor?.kind === 'get' &&
+          donor.lineage === semantic.nativeSameKeyDataCopy &&
+          dominates(donor, operation) &&
+          donorSource?.family === 'property' &&
+          donorSource.ordinaryObjectPrototypeKeyAbsent === true &&
+          storeKey?.kind === 'binding-read' &&
+          readKey?.kind === 'binding-read' &&
+          storeKey.declaration === readKey.declaration &&
+          donor.provenKeyTexts?.length === keyDomain.length &&
+          keyDomain.every((text) => donor.provenKeyTexts?.includes(text)) &&
+          keyDomain.every((text) => donorSource.nativeOwnSlots?.some((slot) => slot.key === text && slot.sealedOrdinaryRead))
+        ) {
+          const routes: NonNullable<NativeObjectDataSlot['writesByKey']>[number][] = []
+          for (const [index, text] of keyDomain.entries()) {
+            const slot = alternatives[index]
+            const writer = slot?.writers.find(({ writer }) => writer.mutation.operation.id === semantic.id)
+            const authentic = writer?.writer.value && authenticStoredValueOf(operation, writer.writer.value)
+            reportCopy?.('writer', {
+              key: text,
+              real: operation.value.value,
+              authentic: authentic?.value,
+              cited: writer?.writer.value?.operand.source
+            })
+            if (!slot || !writer?.writer.value || authentic?.value !== operation.value.value) break
+            const conversion = input.conversions.nodeFor(operation.value.representation, slot.storage)
+            const selection = nativeSubsetSelectionRecipeOf(operation.value.representation, slot.storage)
+            if (
+              selection === null
+                ? !recipeIsMaterializableWithoutPriorSourceGuard(conversion, input.conversions.nodeById)
+                : !nativeSelectionPreservesPayload(selection)
+            )
+              break
+            const observed = materializationOf(slot.storage, slot.schema.observers.length > 0, input.conversions)
+            reportCopy?.('observer', { key: text, selection: selection !== null, observed })
+            if (observed === null) break
+            routes.push({
+              key: text,
+              storage: slot.storage,
+              value: operation.value,
+              conversion: conversion.id,
+              ...(selection === null ? {} : { selection }),
+              ...observed
+            })
+          }
+          if (routes.length === keyDomain.length) {
+            result.set(operation, {
+              allocation: allocation.id,
+              owner: direct ? { value: original.result.id, representation: carrier } : operation.receiver,
+              ...(direct ? {} : { original: carrier }),
+              key: keyText,
+              keyDomain,
+              storage: routes[0]!.storage,
+              writers: [semantic.id],
+              read: [],
+              write: null,
+              writesByKey: routes
+            })
+            continue
+          }
+        }
+      }
+      if (!storage || alternatives.some((one) => !one || representationKey(one.storage) !== representationKey(storage.storage))) {
+        const table =
+          operation.kind === 'set' && keyDomain.length === 1
+            ? tableStoreReceiptOf(operation, semantic, allocation.id, original.result.representation, keyText)
+            : null
+        if (table !== null) result.set(operation, table)
+        continue
+      }
       if (layout.kind !== 'record') continue
       // A receiver evaluated in another frame (a captured cell, a closed
       // call's result) is not dominated by the allocation, but the census
@@ -520,6 +829,8 @@ export const nativeObjectDataSlotMatches = (
   representationKey(expected.owner.representation) === representationKey(actual.owner.representation) &&
   expected.key === actual.key &&
   JSON.stringify(expected.keyDomain) === JSON.stringify(actual.keyDomain) &&
+  JSON.stringify(expected.dispatch?.map(({ carrier, original, fixed }) => [carrier, representationKey(original), fixed])) ===
+    JSON.stringify(actual.dispatch?.map(({ carrier, original, fixed }) => [carrier, representationKey(original), fixed])) &&
   (expected.original === undefined
     ? actual.original === undefined
     : actual.original !== undefined && representationKey(expected.original) === representationKey(actual.original)) &&
@@ -532,6 +843,7 @@ export const nativeObjectDataSlotMatches = (
     return entry.conversion === other.conversion && representationKey(entry.source) === representationKey(other.source)
   }) &&
   expected.materialization === actual.materialization &&
+  JSON.stringify(expected.writesByKey) === JSON.stringify(actual.writesByKey) &&
   (expected.write === null
     ? actual.write === null
     : actual.write !== null &&
@@ -571,7 +883,11 @@ export const publishNativeObjectDataSlots = (input: NativeObjectDataSlotInput): 
                   : {
                       ...ordinary,
                       nativeObjectDataSlot: receipt,
-                      conversionRecipes: operation.conversionRecipes?.filter((recipe) => recipe.role !== 'field-write') ?? []
+                      conversionRecipes:
+                        operation.conversionRecipes?.filter(
+                          (recipe) =>
+                            recipe.role !== 'field-write' && (receipt.writesByKey === undefined || recipe.role !== 'dynamic-write')
+                        ) ?? []
                     }
               })
             }

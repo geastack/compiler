@@ -20,6 +20,29 @@ import { boxedValueText, propertyKeyText, unboxedReadText } from '../emit-dynami
 import { intrinsicMemberValueOf } from './emit-host-object.js'
 import { hostPrototypeMethodSignatureText, hostPrototypeMethodValueText } from './emit-host-value.js'
 import { alignedValueText } from '../emit-narrowing.js'
+import { nativeFieldPolicyType } from '../records.js'
+import { toStringText } from '../emit-tostring.js'
+import type { Representation } from '../../../representation/model.js'
+import { conditionalHostReceiverId, hostMemberReceiverText } from './emit-host-arity.js'
+
+/** Snapshot both the original receiver and method presence at [[Get]]. */
+export const emitConditionalHostMethodRead = (ctx: EmitContext, lines: string[], operation: GetOperation): boolean => {
+  const read = ctx.hostMemberReads.get(operation.result.id)
+  if (read?.presenceValue !== operation.result.id) return false
+  const row = hostMemberOf(ctx.hosts.members, read.protocol, read.member)
+  const original = hostMemberReceiverText(ctx, read, true)
+  if (row?.kind !== 'method' || typeof row.arity !== 'number' || row.receiverPresenceTest === undefined || original === null)
+    throw new Error('an installed host method presence read lost its template or receiver')
+  const receiver = defineValue(ctx, { ...operation.result, id: conditionalHostReceiverId(operation.result.id) }, read.protocol)
+  const present = fillHostTemplate(row.receiverPresenceTest, receiver, [])
+  if (present === null) throw new Error('a host method presence test has an unbound template slot')
+  lines.push(`${receiver} = ${original};`, `${defineValue(ctx, operation.result, 'bool')} = ${present};`)
+  return true
+}
+
+/** Fill the explicit host setter input contract using the evaluated value. */
+export const nullableDomStringStoreValueText = (ctx: EmitContext, type: Representation, value: string): string | null =>
+  toStringText(value, type, ctx.classes, ctx.deriver, false, 'nullable-dom-string', true)
 
 /** A declaration-bound host method can share a native carrier with ordinary language objects. */
 export const declaredHostMethodRead = (ctx: EmitContext, operation: GetOperation): boolean => {
@@ -233,7 +256,15 @@ export const nativeHostMemberText = (ctx: EmitContext, receiver: IrOperand, key:
     // though nothing here reads the receiver's text: `String.fromCharCode`
     // is a property access on the `String` class object, not on an instance.
     const receiverText = ctx.hostClassReads.has(receiver.value) ? null : operandText(ctx, receiver)
-    const filled = fillHostTemplate(host.emit, receiverText, [])
+    const target = result?.representation
+    const nullable = host.nullableNativeResult
+    const projected =
+      nullable &&
+      target?.kind === 'optional' &&
+      target.absence === 'null' &&
+      target.payload.kind === 'native-handle' &&
+      target.payload.native === nullable.backing
+    const filled = fillHostTemplate(projected ? nullable.emit : host.emit, receiverText, [])
     if (filled === null) {
       throw createCppEmitBlockedError(
         `host-invocation:${protocol}.${staticKey}`,
@@ -266,6 +297,11 @@ export const nativeHostMemberText = (ctx: EmitContext, receiver: IrOperand, key:
     return filled
   }
   if (host?.kind === 'method') {
+    if (typeof host.arity === 'number' && host.receiverPresenceTest !== undefined)
+      throw createCppEmitBlockedError(
+        `host-invocation:${protocol}.${staticKey}:value`,
+        `"${protocol}.${staticKey}" needs its exact receiver presence and direct call proof`
+      )
     if (result === null) {
       throw createCppEmitBlockedError(
         `host-invocation:${protocol}.${staticKey}`,
@@ -337,6 +373,25 @@ export const emitNativeHostStore = (
   const protocol = representation.kind === 'native-handle' ? representation.protocol : hostProtocol.protocol
   const memberProtocol = hostProtocol.protocol
   const receiverText = ctx.hostClassReads.has(operation.receiver.value) ? null : operandText(ctx, operation.receiver)
+  const indexed =
+    representation.kind === 'native-handle' && representation.native !== null
+      ? ctx.hosts.stringIndexStores?.get(representation.native)
+      : undefined
+  const named = ctx.staticKeyTexts.get(operation.key.value)
+  if (
+    indexed !== undefined &&
+    receiverText !== null &&
+    operation.kind === 'set' &&
+    operation.key.representation.kind === 'string' &&
+    operation.value.representation.kind === 'string' &&
+    (named === undefined || hostMemberOf(ctx.hosts.members, memberProtocol, named) === undefined)
+  ) {
+    const filled = fillHostTemplate(indexed, receiverText, [operandText(ctx, operation.key)], null, operandText(ctx, operation.value))
+    if (filled === null) throw createCppEmitBlockedError(`host-invocation:${protocol}.index.write`, 'unbound host indexed store')
+    lines.push(`if (!(${filled})) gea::host::throwRuntimeError("TypeError", "Unsupported native property name");`)
+    if (operation.result) lines.push(`${defineValue(ctx, operation.result)} = ${receiverText};`)
+    return true
+  }
   // A claim, not a fold: this decides whether the store is a STATIC member at
   // all (falls through to the computed-key store below when it is not), so it
   // must not see a key text `constantTexts` only holds because the render
@@ -347,6 +402,24 @@ export const emitNativeHostStore = (
   }
   const staticKey = staticKeyTextOf(ctx, operation.key, `a "${label}" operation on a "${protocol}" host handle`)
   const host = hostMemberOf(ctx.hosts.members, memberProtocol, staticKey)
+  if (
+    host === undefined &&
+    operation.kind === 'set' &&
+    operation.nativeDomExtensionWrite &&
+    operation.ordinaryObjectDataWriteAbsent &&
+    receiverText !== null &&
+    (representation.kind === 'native-handle' || representation.kind === 'native-record-ref') &&
+    representation.native === 'gea::embedded::ui::NodeHandle'
+  ) {
+    const write =
+      `gea::host::element::setOwnNativeProperty<${nativeFieldPolicyType(operation.value.representation)}>(` +
+      `${receiverText}, gea::PropertyKey::string(${cppStringLiteral(staticKey)}), ${operandText(ctx, operation.value)})`
+    lines.push(
+      operation.strict ? `if (!${write}) gea::host::throwRuntimeError("TypeError", "Cannot assign to DOM node property");` : `${write};`
+    )
+    if (operation.result) lines.push(`${defineValue(ctx, operation.result)} = ${receiverText};`)
+    return true
+  }
   if (host === undefined && !hostProtocol.strict) return false
   if (host?.kind !== 'property' || host.store === null) {
     throw createCppEmitBlockedError(
@@ -354,7 +427,13 @@ export const emitNativeHostStore = (
       `writing "${protocol}.${staticKey}" is claimed by no host member table as a settable property, so there is no host symbol to assign through`
     )
   }
-  const filled = fillHostTemplate(host.store, receiverText, [], null, operandText(ctx, operation.value))
+  const value =
+    host.storeArgument === 'nullable-dom-string'
+      ? nullableDomStringStoreValueText(ctx, operation.value.representation, operandText(ctx, operation.value))
+      : host.sidecar
+        ? boxedValueText(ctx, operation.value, `a store to "${protocol}.${staticKey}"`)
+        : operandText(ctx, operation.value)
+  const filled = value === null ? null : fillHostTemplate(host.store, receiverText, [], null, value)
   if (filled === null) {
     throw createCppEmitBlockedError(
       `host-invocation:${protocol}.${staticKey}.write`,
@@ -417,6 +496,17 @@ const computedNativeHandleGetText = (
   memberProtocol: string
 ): string | null => {
   const members = namespaceIntrinsicMembersOf(ctx, receiver)
+  if (
+    receiver.representation.kind === 'native-handle' &&
+    receiver.representation.native !== null &&
+    ctx.hosts.nativeSingletonFieldReaders?.has(receiver.representation.native) &&
+    result?.representation.kind === 'dynamic'
+  ) {
+    const site = 'a computed singleton field read'
+    return `gea::detail::readNativeSingletonField<${receiver.representation.native}>(${propertyKeyText(ctx, key, site)})`
+  }
+  // Only namespace intrinsics own a protocol-wide sidecar. A collection
+  // instance cannot share one with every other instance of its type.
   if (members === null) return null
   const site = `a computed "get" on a "${protocol}" host handle`
   if (result === null) {
@@ -574,7 +664,12 @@ export const hostMemberReadsOf = (
         const binding = operation.hostMethod
         if (binding !== undefined) {
           if (hostMemberOf(hosts.members, binding.protocol, binding.member)?.kind === 'method')
-            reads.set(operation.result.id, { ...binding, receiver: receiverOf(operation.receiver) })
+            reads.set(
+              operation.result.id,
+              binding.receiverPresence === true
+                ? { ...binding, receiver: operation.receiver, presenceValue: operation.result.id }
+                : { ...binding, receiver: receiverOf(operation.receiver) }
+            )
           continue
         }
         const receiver = presentView(operation.receiver)
@@ -588,6 +683,9 @@ export const hostMemberReadsOf = (
         // prototype channel before ever asking `hostMemberOf`.
         if (nativeHostReflectionMemberOf(hosts.members, hosts.intrinsicMembers, memberProtocol, staticKey)) continue
         const host = hostMemberOf(hosts.members, memberProtocol, staticKey)
+        // A shared backing alone does not install a conditionally present
+        // method. Only the authenticated host binding above can claim it.
+        if (host?.kind === 'method' && typeof host.arity === 'number' && host.receiverPresenceTest !== undefined) continue
         const numericRest = host?.kind === 'property' && host.numericRestCall !== undefined && numericRestCallees.has(operation.result.id)
         const numericArities = numericCallArities.get(operation.result.id)
         const numericDirect =

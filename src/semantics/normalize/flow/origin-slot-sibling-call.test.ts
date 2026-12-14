@@ -582,6 +582,7 @@ test('a private-field-carried allocation origin closes across setContext/getCont
       const context = canvas.getContext('primary')
       if (context) context.setInt2(0, 1, 2)
     }
+    run()
   `
   assert.equal(invocationTargets(source, named('setInt2'))?.length, 1, 'context.setInt2(0, 1, 2)')
   assert.equal(invocationTargets(source, named('setFloat2'))?.length, 1, 'this.setFloat2(location, x, y) inside setInt2')

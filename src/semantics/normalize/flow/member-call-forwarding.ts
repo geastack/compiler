@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { checkerUnionOf } from '../../checker-union.js'
 import {
   heritageClassOrInterfaceOf,
   isClassSpelledSourceClass,
@@ -16,7 +17,7 @@ import {
 } from './targets.js'
 import { sourceClassHasDefaultInstanceOfShape } from './source-class-instanceof.js'
 import { sourceClassStaticDataUseOf } from './source-class-static-data.js'
-import { sourcePrototypeMethodIdentityUseOf } from './source-prototype-method-identity.js'
+import { deferredPrototypeWriteOf, sourcePrototypeMethodIdentityUseOf } from './source-prototype-method-identity.js'
 import { seededOriginSolver, isVacuousOrigin, type SeededOriginNode } from './seeded-origins.js'
 import { nodePathToken } from './node-path-token.js'
 import type { SharedProvenanceAnswer } from './origin-authority.js'
@@ -33,7 +34,11 @@ import { exportIsUnimported } from './targets.js'
 import { inProgramImportReferencesOf } from './export-importers.js'
 import { classConstructorSlotIsOriginal } from './source-class-data.js'
 import { sourceClassFamilyOf } from './owned-class-receivers.js'
-import { localBindingValuesOf } from './value-provenance.js'
+import { dominatingBindingValueOf, localBindingValuesOf, sequencedBindingValueOf } from './value-provenance.js'
+import { callableCompletionSummaryOf } from './callable-completions.js'
+import { sourceCommonJsScopeIsClosed } from './source-commonjs-exports.js'
+import { absentGlobalConditionalArmOf } from '../absent-globals.js'
+import { privateDirectArgumentSourcesOf } from '../property-key-domain.js'
 
 export interface ExactClassAllocationOrigins {
   readonly classes: ReadonlySet<SourceClass>
@@ -62,11 +67,21 @@ const immutableConstructorAliasValueOf = (
     !ts.isIdentifier(declaration.name) ||
     !declaration.initializer ||
     !ts.isVariableDeclarationList(list) ||
-    (list.flags & ts.NodeFlags.Const) === 0 ||
     (ts.getCombinedModifierFlags(declaration) & (ts.ModifierFlags.Export | ts.ModifierFlags.Default)) !== 0 ||
     isModuleExportedDeclaration(checker, declaration, checker.getSymbolAtLocation(declaration.name) ?? null)
   )
     return null
+  if ((list.flags & ts.NodeFlags.Const) === 0) {
+    const initializer = unwrapErasedExpression(declaration.initializer)
+    // A premature construction can throw before assignment. Every successful
+    // construction through this private cell enters the selected fallback.
+    if (
+      !ts.isConditionalExpression(initializer) ||
+      absentGlobalConditionalArmOf(flow, initializer) === null ||
+      hasDynamicConstructorScope(declaration.getSourceFile())
+    )
+      return null
+  }
   const values = localBindingValuesOf(flow, declaration)
   return values?.length === 1 && values[0] === declaration.initializer ? declaration.initializer : null
 }
@@ -184,17 +199,27 @@ const inProgramMentionsOf = (
 const parameterBoundValuesOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
-  parameter: ts.ParameterDeclaration
+  parameter: ts.ParameterDeclaration,
+  reference?: ts.Identifier
 ): readonly ts.Expression[] | null => {
   const body = parameter.parent
   if (!ts.isFunctionDeclaration(body) || body.body === undefined) return null
   if (!sourceBindingIsUnwritten(flow, body) || !flow.callableBodyIsIndexed(body)) return null
+  const block = body.body
+  const readStatement =
+    reference && ts.findAncestor(reference, ts.isFunctionLike) === body
+      ? ts.findAncestor(reference, (node) => node.parent === block)
+      : undefined
   if (
     flow
       .writesToDeclaration(parameter)
       .some(
         (write) =>
-          write.slot === 'whole' && write.edge !== 'call-argument' && write.edge !== 'super-argument' && write.edge !== 'default-parameter'
+          write.slot === 'whole' &&
+          write.edge !== 'call-argument' &&
+          write.edge !== 'super-argument' &&
+          write.edge !== 'default-parameter' &&
+          !(readStatement && write.site.pos >= readStatement.end && ts.findAncestor(write.site, ts.isFunctionLike) === body)
       )
   )
     return null
@@ -297,6 +322,17 @@ export const sourceConstructorPromisedClassesOf = (
   expression: ts.Expression
 ): readonly SourceClass[] => constructorSelectionInventoryOf(checker, flow, expression).promised
 
+const watchedConstructorSelection = process.env['GEA_CONSTRUCTOR_SELECTION_DEBUG']
+const dynamicConstructorScopes = new WeakMap<ts.SourceFile, boolean>()
+const hasDynamicConstructorScope = (file: ts.SourceFile): boolean => {
+  const known = dynamicConstructorScopes.get(file)
+  if (known !== undefined) return known
+  const visit = (node: ts.Node): boolean =>
+    ts.isWithStatement(node) || (ts.isIdentifier(node) && node.text === 'eval') || ts.forEachChild(node, visit) === true
+  const dynamic = visit(file)
+  dynamicConstructorScopes.set(file, dynamic)
+  return dynamic
+}
 const sourceConstructorSelectionsUncached = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
@@ -304,6 +340,13 @@ const sourceConstructorSelectionsUncached = (
 ): ConstructorSelectionInventory => {
   const classes = new Set<SourceClass>()
   const promised = new Set<SourceClass>()
+  const watched = watchedConstructorSelection !== undefined && expression.getText() === watchedConstructorSelection
+  const trace = (node: ts.Node, reason: string): void => {
+    if (!watched) return
+    const file = node.getSourceFile()
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
+    console.error(`[CONSTRUCTOR-SELECTION] ${reason}: ${file.fileName.split('/').pop()}:${line} ${node.getText(file).slice(0, 100)}`)
+  }
   const notePromises = (expression: ts.Expression): void => {
     const type = checker.getTypeAtLocation(expression)
     for (const alternative of type.isUnion() ? type.types : [type]) {
@@ -323,15 +366,40 @@ const sourceConstructorSelectionsUncached = (
   // one: `true` invents a selection nobody proved, `false` refuses a program
   // whose every cell IS named. A cell already scheduled is a cell already
   // answered, so a cycle converges.
-  const cells: (ts.ParameterDeclaration | ts.VariableDeclaration)[] = []
-  const scheduled = new Set<ts.ParameterDeclaration | ts.VariableDeclaration>()
+  const cells: { readonly declaration: ts.ParameterDeclaration | ts.VariableDeclaration; readonly reference: ts.Identifier | undefined }[] =
+    []
+  const scheduled = new Set<ts.Node>()
+  const factories = new Set<ts.FunctionDeclaration>()
   const visit = (expression: ts.Expression): boolean => {
     notePromises(expression)
     const value = unwrapErasedExpression(expression)
     if (ts.isConditionalExpression(value)) {
+      const arm = absentGlobalConditionalArmOf(flow, value)
+      if (arm !== null) return visit(arm)
       const left = visit(value.whenTrue)
       const right = visit(value.whenFalse)
       return left && right
+    }
+    if (ts.isCallExpression(value) && !ts.isCallChain(value)) {
+      const callee = unwrapErasedExpression(value.expression)
+      const target = ts.isIdentifier(callee) ? namedDeclarationAt(checker, callee) : null
+      if (target && ts.isFunctionDeclaration(target) && sourceBindingIsUnwritten(flow, target)) {
+        const file = target.getSourceFile()
+        if (
+          (ts.isExternalModule(file) || sourceCommonJsScopeIsClosed(flow, file)) &&
+          !hasDynamicConstructorScope(file) &&
+          !hasDynamicConstructorScope(value.getSourceFile())
+        ) {
+          const summary = callableCompletionSummaryOf(flow, target)
+          if (summary?.execution === 'sync' && !summary.mayCompleteUndefined && summary.values.length > 0) {
+            if (factories.has(target)) return true
+            factories.add(target)
+            let closed = true
+            for (const result of summary.values) if (!visit(result)) closed = false
+            return closed
+          }
+        }
+      }
     }
     // `new this.constructor( ... )` -- the `clone()` idiom. In an
     // instance member of a class-spelled source class `C`, `this.constructor`
@@ -347,15 +415,22 @@ const sourceConstructorSelectionsUncached = (
       for (const owner of family) classes.add(owner)
       return true
     }
-    const declaration = namedDeclarationAt(checker, value)
+    const declaration = ts.isClassExpression(value) || ts.isFunctionExpression(value) ? value : namedDeclarationAt(checker, value)
     if (declaration && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) {
+      if (ts.isIdentifier(value)) {
+        const stored = sequencedBindingValueOf(flow, value, declaration) ?? dominatingBindingValueOf(flow, value, declaration)
+        if (stored !== null) return visit(stored)
+      }
       if (ts.isVariableDeclaration(declaration) && immutableConstructorAliasValueOf(checker, flow, declaration) === null) {
         if (declaration.initializer) notePromises(declaration.initializer)
+        trace(value, 'open variable alias')
         return false
       }
-      if (!scheduled.has(declaration)) {
-        scheduled.add(declaration)
-        cells.push(declaration)
+      const reference = ts.isParameter(declaration) && ts.isIdentifier(value) ? value : undefined
+      const key = reference ?? declaration
+      if (!scheduled.has(key)) {
+        scheduled.add(key)
+        cells.push({ declaration, reference })
       }
       return true
     }
@@ -364,18 +439,22 @@ const sourceConstructorSelectionsUncached = (
       (!ts.isClassDeclaration(declaration) && !ts.isClassExpression(declaration) && !isConstructorFunction(declaration)) ||
       declaration.getSourceFile().isDeclarationFile ||
       !sourceBindingIsUnwritten(flow, declaration)
-    )
+    ) {
+      trace(value, 'unsupported construction origin')
       return false
+    }
     classes.add(declaration)
     return true
   }
   let closed = visit(expression)
   for (let index = 0; index < cells.length; index++) {
-    const cell = cells[index]!
+    const { declaration: cell, reference } = cells[index]!
     const alias = ts.isVariableDeclaration(cell) ? immutableConstructorAliasValueOf(checker, flow, cell) : null
-    const values = ts.isParameter(cell) ? parameterBoundValuesOf(checker, flow, cell) : alias === null ? null : [alias]
-    if (values === null) closed = false
-    else for (const value of values) if (!visit(value)) closed = false
+    const values = ts.isParameter(cell) ? parameterBoundValuesOf(checker, flow, cell, reference) : alias === null ? null : [alias]
+    if (values === null) {
+      trace(cell, 'open binding inputs')
+      closed = false
+    } else for (const value of values) if (!visit(value)) closed = false
   }
   return { alternatives: closed && classes.size > 0 ? [...classes] : null, promised: [...promised] }
 }
@@ -615,6 +694,11 @@ const classConstructorKeepsInstanceUncached = (
         )
           continue
         if (sourceClassStaticDataUseOf(checker, flow, use)) continue
+        if (
+          (ts.isClassDeclaration(cell.declaration) || ts.isClassExpression(cell.declaration)) &&
+          deferredPrototypeWriteOf(flow, use, cell.declaration)
+        )
+          continue
         if (sourcePrototypeMethodIdentityUseOf(checker, flow, use, type)) continue
         if (staticMethodCallReceiverUse(checker, use)) continue
         // Constructor identity tests neither invoke coercion hooks nor publish
@@ -711,10 +795,11 @@ export const ordinarySourceClassInstanceTestOf = (
 ): boolean => {
   if (expression.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword) return false
   const owner = namedDeclarationAt(checker, expression.right)
-  if (!owner || (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner))) return false
-  const instance = checker.getTypeAtLocation(owner)
+  if (!owner || (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner) && !isConstructorFunction(owner))) return false
+  const symbol = owner.name ? checker.getSymbolAtLocation(owner.name) : checker.getTypeAtLocation(owner).getSymbol()
+  const instance = symbol && checker.getDeclaredTypeOfSymbol(symbol)
   return (
-    instance.isClassOrInterface() &&
+    instance?.isClassOrInterface() === true &&
     sourceClassHasDefaultInstanceOfShape(checker, instance) &&
     classConstructorKeepsInstanceOf(checker, flow, instance)
   )
@@ -797,6 +882,35 @@ export const exactSourceConstructionOf = (
   const fact = exactSourceConstructionUncached(checker, flow, call)
   facts.set(call, fact)
   return fact
+}
+
+export const exactSourceInstanceTypeOf = (checker: ts.TypeChecker, flow: ValueFlowIndex, value: ts.Node): ts.Type | null => {
+  if (!ts.isNewExpression(value) || (value.flags & ts.NodeFlags.Synthesized) !== 0) return null
+  const construction = exactSourceConstructionOf(checker, flow, value)
+  if (!construction || construction.alternatives.length !== 1) return null
+  const type = checker.getTypeAtLocation(value)
+  return type.getSymbol()?.declarations?.includes(construction.alternatives[0]!) ? type : null
+}
+
+/** A complete allocation inventory can nominate one nominal carrier with its actual absences. */
+export const exactSourceNominalValueTypeOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  values: readonly ts.Node[]
+): ts.Type | null => {
+  let instance: ts.Type | null = null
+  const members = new Set<ts.Type>()
+  for (const value of values) {
+    if (value.kind === ts.SyntaxKind.NullKeyword) members.add(checker.getNullType())
+    else if (ts.isVoidExpression(value)) members.add(checker.getUndefinedType())
+    else {
+      const type = exactSourceInstanceTypeOf(checker, flow, value)
+      if (!type || (instance && type !== instance)) return null
+      instance = type
+      members.add(type)
+    }
+  }
+  return instance ? checkerUnionOf(checker, [...members]) : null
 }
 
 const exactSourceConstructionUncached = (
@@ -949,12 +1063,29 @@ const exactClassAllocationOriginsUncached = (
     refuseOrigin(value, reason)
     return { admitted: false, seed: false, dependencies: [] }
   }
-  const dependsOn = (values: readonly ts.Expression[]): SeededOriginNode<ts.Expression> => ({
-    admitted: true,
-    seed: false,
-    dependencies: values.map(unwrapErasedExpression)
-  })
-  const origins = seededOriginSolver<ts.Expression>((value) => {
+  const dependsOn = (values: readonly ts.Expression[]): SeededOriginNode<ts.Expression> => {
+    const dependencies = values.map(unwrapErasedExpression)
+    // Here every alternative has to be a class allocation or nullish.
+    // Check direct counterexamples before any sibling opens a field graph.
+    const nonClass = dependencies.find(
+      (value) =>
+        ts.isObjectLiteralExpression(value) ||
+        ts.isArrayLiteralExpression(value) ||
+        ts.isFunctionExpression(value) ||
+        ts.isArrowFunction(value) ||
+        ts.isClassExpression(value) ||
+        ts.isStringLiteralLike(value) ||
+        ts.isNumericLiteral(value) ||
+        ts.isBigIntLiteral(value) ||
+        value.kind === ts.SyntaxKind.TrueKeyword ||
+        value.kind === ts.SyntaxKind.FalseKeyword
+    )
+    return nonClass ? refused(nonClass, `not-an-allocation:${ts.SyntaxKind[nonClass.kind]}`) : { admitted: true, seed: false, dependencies }
+  }
+  // This invocation asks whether every origin is exact. Once an origin
+  // refuses, collecting allocations from the remaining paths cannot produce
+  // a plan and can recursively trigger further field-origin proofs.
+  const expand = (value: ts.Expression): SeededOriginNode<ts.Expression> => {
     if (isVacuousOrigin(flow, value)) return dependsOn([])
     if (ts.isNewExpression(value)) {
       if (!concreteConstruction(value)) return refused(value, 'new:not-a-concrete-construction')
@@ -967,6 +1098,13 @@ const exactClassAllocationOriginsUncached = (
       return { admitted: true, seed: true, dependencies: [] }
     }
     if (ts.isConditionalExpression(value)) return dependsOn([value.whenTrue, value.whenFalse])
+    // Assignment and sequencing can have effects, but the value carried
+    // forward after either expression completes is the right operand.
+    if (
+      ts.isBinaryExpression(value) &&
+      (value.operatorToken.kind === ts.SyntaxKind.EqualsToken || value.operatorToken.kind === ts.SyntaxKind.CommaToken)
+    )
+      return dependsOn([value.right])
     if (ts.isCallExpression(value)) {
       const completed = authority.callCompletionValuesOf(value)
       if (completed === null) return refused(value, 'call:completion-values-refused')
@@ -995,6 +1133,14 @@ const exactClassAllocationOriginsUncached = (
       return values === null || values === undefined ? refused(value, 'import:values-not-closed') : dependsOn(values)
     }
     if (declaration && ts.isParameter(declaration)) {
+      const stored = sequencedBindingValueOf(flow, value, declaration) ?? dominatingBindingValueOf(flow, value, declaration)
+      if (stored !== null) return dependsOn([stored])
+      // This proof needs a source class construction. If every possible
+      // direct argument is an ordinary record, excluding unreachable calls
+      // cannot supply that construction, so there is no occupancy to solve.
+      const actuals = privateDirectArgumentSourcesOf(checker, flow, declaration, value)
+      if (actuals?.length && actuals.every((actual) => ts.isObjectLiteralExpression(unwrapErasedExpression(actual))))
+        return refused(value, 'parameter:record-literal-origins')
       const values = authority.parameterValuesOf(declaration)
       if (values === null || values.length === 0) return refused(value, 'parameter:values-refused')
       return dependsOn(values)
@@ -1010,8 +1156,8 @@ const exactClassAllocationOriginsUncached = (
       return refused(value, `identifier:${declaration ? ts.SyntaxKind[declaration.kind] : 'no-declaration'}`)
     const values = authority.bindingValuesOf(declaration)
     return values === null ? refused(value, 'identifier:unaccounted-write') : dependsOn(values)
-  })
-  const verdict = origins(unwrapErasedExpression(expression))
+  }
+  const verdict = seededOriginSolver(expand, true)(unwrapErasedExpression(expression))
   if (watchedRoot && (verdict !== 'allocated' || classes.size === 0)) refuseOrigin(expression, `root:${verdict}:classes=${classes.size}`)
   return verdict === 'allocated' && classes.size > 0 ? { classes, constructions } : null
 }

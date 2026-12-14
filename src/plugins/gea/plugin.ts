@@ -1,8 +1,10 @@
+import { dirname, join } from 'node:path'
 import type { DeclarationId, OperationId } from '../../identity/ids.js'
-import type { CompilerPlugin, PluginInstance, PluginOptions } from '../model.js'
+import type { CompilerPlugin, HostOwnedDeclaration, PluginInstance, PluginOptions } from '../model.js'
 import type { GeaElementFacts } from './contract.js'
 import {
   createGeaProviderAuthority,
+  derivesFromGeaReactiveBase,
   geaAfterRenderMemberName,
   geaCreatedMemberName,
   geaRenderBridgeMemberName,
@@ -17,6 +19,7 @@ import {
   geaElementTextLeafTags,
   geaHostConstants,
   geaHostFunctions,
+  geaMemberTables,
   geaNativeFunctionDeclarations,
   geaHostNamespaceMethods,
   geaHostNamespaceProperties,
@@ -27,9 +30,14 @@ import {
   geaNativeProtocols,
   geaNativeViews,
   geaHostSingletons,
+  geaNativeGlobalValueCarrier,
+  geaNativeGlobalValueExpression,
+  geaHostInstanceTests,
+  geaHasNativeGlobalValue,
   geaEmbeddedIncludeGuard,
   geaProtocolCarriers,
   geaNativeReferenceIdentities,
+  geaNativeNonNullableCarriers,
   geaNativeIterableProviders
 } from './host.js'
 import { geaHostMemberVoidResults, geaHostMembers } from './members.js'
@@ -41,6 +49,87 @@ import { geaCppPrelude, microtasksNamespace } from './prelude.js'
 import { lowerGeaRenderBridge } from './render-bridge.js'
 import { geaComponentInlineTransform } from './component-inline.js'
 import { geaReactiveSlotTransform } from './reactive-slots.js'
+import { geaSourceEventRegistryDomain, nativeListenerDeliveryNames } from './dom-event-catalog.js'
+
+const nativeEventScalarReads = (): string[] =>
+  Object.entries(geaMemberTables()?.nativeMemberPropertyGetters ?? {})
+    .filter(([, bindings]) =>
+      bindings.some(
+        (binding) =>
+          binding.doesNotPublishReceiver === true &&
+          binding.receiverTypes?.includes('gea::framework::events::PointerEvent') &&
+          (binding.returnType === 'double' || binding.returnType === 'bool' || binding.returnType === 'std::string')
+      )
+    )
+    .map(([name]) => name)
+
+const nativeEventArrayReads = (): string[] =>
+  Object.entries(geaMemberTables()?.nativeMemberPropertyGetters ?? {})
+    .filter(([, bindings]) =>
+      bindings.some(
+        (binding) =>
+          binding.doesNotPublishReceiver === true &&
+          binding.receiverTypes?.includes('gea::framework::events::PointerEvent') &&
+          binding.resultArrayElementDeclaration !== undefined
+      )
+    )
+    .map(([name]) => name)
+
+// A document-owned NodeHandle may denote any engine node or the empty handle.
+const documentNodeScalarProperties = {
+  nodeType: [0, 1, 3, 8, 11],
+  nodeName: 'string',
+  isConnected: 'boolean',
+  contentEditable: 'string-or-undefined',
+  textContent: 'string',
+  data: 'string-or-undefined',
+  nodeValue: 'string-or-null',
+  value: 'string',
+  ownerDocument: 'owning-singleton',
+  tagName: 'string',
+  namespaceURI: 'string-or-null'
+} as const
+const documentNodeLinks = {
+  parentNode: 'sidecar-owner-or-null',
+  firstChild: 'sidecar-owner-or-null',
+  lastChild: 'sidecar-owner-or-null',
+  previousSibling: 'sidecar-owner-or-null',
+  nextSibling: 'sidecar-owner-or-null'
+} as const
+// These DOM members are absent initially. Programs may define the names
+// in native nodes' ordinary expando storage, so observations need replay.
+const documentNodeInitialPropertyPresence = new Map([
+  ['animate', false],
+  ['getAnimations', false],
+  ['selectionStart', false],
+  ['selectionEnd', false],
+  ['getRootNode', false],
+  ['dispatchEvent', false],
+  ['contentWindow', false],
+  ['window', false]
+])
+const selectionPropertyPresence = new Map([
+  ['rangeCount', true],
+  ['extend', false],
+  ['addRange', false]
+])
+const documentNodeResults = [
+  'body',
+  'documentElement',
+  'head',
+  'activeElement',
+  'createElement',
+  'createElementNS',
+  'createTextNode',
+  'createComment',
+  'createDocumentFragment',
+  'getElementById',
+  'querySelector'
+] as const
+const indexedDocumentQuery = { result: { indexedElement: 'querySelector' } } as const
+const indexedDocumentTagCollection = {
+  result: { indexedElement: 'querySelector', namedIndexFallback: true, elementLookups: { item: 'number', namedItem: 'string' } }
+} as const
 
 /**
  * gea, as a plugin.
@@ -66,6 +155,124 @@ export const geaPlugin: CompilerPlugin = {
   name: 'gea',
   instantiate: (options: PluginOptions): PluginInstance => {
     const rawDeclarationFileName = geaCoreDeclarationFileName(options)
+    const sourceCoreDeclarationFileName = process.env.GEA_CORE_DIR ? geaCoreDeclarationFileName() : rawDeclarationFileName
+    const deliveryNames = nativeListenerDeliveryNames(sourceCoreDeclarationFileName)
+    const eventDeliveryNames = deliveryNames?.document
+    const namespaceRootTypes = geaHostNamespaceRootTypes()
+    const documentCarrier = geaNativeGlobalValueCarrier('document')
+    const windowCarrier = geaNativeGlobalValueCarrier('window')
+    const hasEventSnapshot = geaMemberTables()?.nativeMemberPropertyGetters?.event?.some(
+      (binding) => binding.returnsAmbientEventSnapshot === true && binding.receiverTypes?.includes(windowCarrier ?? '')
+    )
+    const scrollPublication = {
+      registration: 'addEventListener',
+      name: 'scroll',
+      argument: 0,
+      target: 'target',
+      currentTarget: 'currentTarget',
+      ambientPayloads: [
+        {
+          owner: 'window',
+          key: 'event',
+          ...(hasEventSnapshot && deliveryNames
+            ? { snapshot: { declarationName: 'Event', nameKey: 'type', names: deliveryNames.ambient } }
+            : {})
+        }
+      ]
+    }
+    const nativeGlobalValues = new Map(
+      ['document', 'window'].flatMap((name) => {
+        const value = geaNativeGlobalValueExpression(name)
+        return value === undefined ? [] : [[name, value] as const]
+      })
+    )
+    const checkedElementCarrier = geaProtocolCarriers().get('Element')
+    const nativeDeclarations = geaProtocolCarriers()
+    const untypedDocumentBackings = Object.fromEntries(
+      Object.entries(geaMemberTables()?.nativeDocumentMethods ?? {}).flatMap(([member, method]) => {
+        const declarationName = method.untypedResultDeclaration
+        return sourceCoreDeclarationFileName &&
+          typeof declarationName === 'string' &&
+          typeof method.returnType === 'string' &&
+          nativeDeclarations.get(declarationName) === method.returnType
+          ? [[member, { declarationName, declarationFileName: sourceCoreDeclarationFileName }]]
+          : []
+      })
+    )
+    const namespaceProperties = geaHostNamespaceProperties()
+    const inertDocumentNodeReads = ['scrollLeft', 'scrollTop'].filter((key) =>
+      geaMemberTables()?.nativeMemberPropertyGetters?.[key]?.some(
+        (binding) => binding.doesNotPublishReceiver === true && binding.receiverTypes?.includes(checkedElementCarrier ?? '')
+      )
+    )
+    const numericDocumentNodeReads = inertDocumentNodeReads.filter((key) =>
+      geaMemberTables()?.nativeMemberPropertyGetters?.[key]?.some(
+        (binding) => binding.returnType === 'double' && binding.receiverTypes?.includes(checkedElementCarrier ?? '')
+      )
+    )
+    const descriptorPreservingDocumentNodeSetters = numericDocumentNodeReads.filter((key) =>
+      geaMemberTables()?.nativeMemberPropertySetters?.[key]?.some(
+        (binding) => binding.preservesOwnDescriptor === true && binding.receiverTypes?.includes(checkedElementCarrier ?? '')
+      )
+    )
+    const disabledAccessor =
+      !!checkedElementCarrier &&
+      geaMemberTables()?.nativeMemberPropertyGetters?.disabled?.some(
+        (row) => row.returnType === 'bool' && row.receiverTypes?.includes(checkedElementCarrier)
+      ) &&
+      geaMemberTables()?.nativeMemberPropertySetters?.disabled?.some(
+        (row) => row.returnType === 'void' && row.receiverTypes?.includes(checkedElementCarrier)
+      )
+    const documentNodeScalarResults = {
+      ...documentNodeScalarProperties,
+      ...Object.fromEntries(numericDocumentNodeReads.map((key) => [key, 'number' as const]))
+    }
+    const documentNodeResultProperties = { ...documentNodeScalarResults, ...documentNodeLinks, style: 'ordinary-or-null' } as const
+    const linkedDocumentNodeProperties = Object.fromEntries(Object.keys(documentNodeLinks).map((key) => [key, documentNodeScalarResults]))
+    const iframeInterface = nativeDeclarations.get('GeaHTMLIFrameElementInterface')
+    const hasNativeIFrameInstanceTest =
+      iframeInterface !== undefined &&
+      geaHostInstanceTests().has(iframeInterface) &&
+      geaMemberTables()?.nativeMemberPropertyGetters?.HTMLIFrameElement?.some(
+        (binding) => binding.returnType === iframeInterface && binding.receiverTypes?.includes(windowCarrier ?? '')
+      )
+    const namespaceMethods = geaHostNamespaceMethods()
+    const windowNoncallableObjectMethods = Object.fromEntries(
+      ['addEventListener', 'removeEventListener'].flatMap((key) => {
+        const binding = namespaceMethods.get(`window.${key}`)
+        return binding?.kind === 'path' && binding.text === `gea::host::window.${key}`
+          ? [[key, { argument: 1, arity: 3, stringArguments: [0] }]]
+          : []
+      })
+    )
+    const windowDeclaration: HostOwnedDeclaration | undefined =
+      sourceCoreDeclarationFileName && geaHasNativeGlobalValue('window')
+        ? {
+            declarationName: 'window',
+            declarationFileName: sourceCoreDeclarationFileName,
+            ...(['innerWidth', 'innerHeight'].every((key) => namespaceProperties.get('window.' + key) === 'gea::host::window.' + key + '()')
+              ? { ambientNumericPaths: ['innerWidth', 'innerHeight'] }
+              : {}),
+            // WindowFacade has a fixed host surface and no property sidecar.
+            initiallyClosedPropertySurface: true,
+            nativeCarrierHasSingletonIdentity: true,
+            nativeSingletonHasNoSidecar: true,
+            ...(hasNativeIFrameInstanceTest ? { singletonInertInstanceTests: ['HTMLIFrameElement'] } : {}),
+            singletonPropertyAliases: { window: 'window', document: 'document' },
+            // These overloads check listener callability before reading the options.
+            // Adding throws on the rejected branch, while removal does nothing.
+            singletonNoncallableObjectEffectFreeMethods: windowNoncallableObjectMethods,
+            singletonResultMethods: { getSelection: { result: 'independent' } },
+            resultsInitiallyClosedPropertySurface: ['getSelection'],
+            resultPropertyPresence: { getSelection: selectionPropertyPresence },
+            resultProperties: { getSelection: { anchorNode: 'ordinary-or-null', focusNode: 'ordinary-or-null', rangeCount: [0, 1] } },
+            ...(rawDeclarationFileName && rawDeclarationFileName !== sourceCoreDeclarationFileName
+              ? { compatibleDeclarations: [{ declarationName: 'window', declarationFileName: rawDeclarationFileName }] }
+              : {})
+          }
+        : undefined
+    const hostEffectNames = ['console', 'DOMRect', 'getComputedStyle', 'setTimeout', 'clearTimeout', 'setInterval', 'queueMicrotask']
+    if (namespaceProperties.has('Node.DOCUMENT_POSITION_DISCONNECTED')) hostEffectNames.push('Node')
     const facts = new Map<OperationId, GeaElementFacts>()
     const componentClasses = new Set<DeclarationId>()
     const reactiveFields: GeaReactiveFields = new Map()
@@ -128,6 +335,7 @@ export const geaPlugin: CompilerPlugin = {
         // spelling -- see `geaProtocolCarriers`.
         nativeTypes: geaProtocolCarriers(),
         nativeReferenceIdentities: geaNativeReferenceIdentities(),
+        nativeNonNullableCarriers: geaNativeNonNullableCarriers(),
         nativeIterableProviders: geaNativeIterableProviders(),
         // gea's own host types are, like Apple's, ambient declarations with
         // no OTHER, structurally-unrelated ambient name standing in for them
@@ -135,7 +343,53 @@ export const geaPlugin: CompilerPlugin = {
         // `webgl/plugin.ts` for the host this closes a gap for.
         ambientTypeRealizations: new Map(),
         hostMembers: geaHostMembers(),
+        nativeSingletonFieldReaders: new Set(documentCarrier === 'gea::host::DocumentFacade' ? [documentCarrier] : []),
+        ...(windowCarrier &&
+          sourceCoreDeclarationFileName && {
+            hostMethodBindings: new Map(
+              [sourceCoreDeclarationFileName, rawDeclarationFileName].flatMap((file) =>
+                file ? [[file, new Map([['GeaWindow.getSelection', { protocol: windowCarrier, member: 'getSelection' }]])] as const] : []
+              )
+            )
+          }),
         hostMemberVoidResults: geaHostMemberVoidResults(),
+        hostStringIndexStores: new Map([['gea::embedded::ui::Style', '({receiver}).setNamedProperty({arg0}, {value})']]),
+        hostStringPropertyPresence: new Map([['gea::embedded::ui::Style', '({receiver}).hasNamedProperty({arg0})']]),
+        hostNamedPropertyPresence: new Map([
+          [
+            'gea::embedded::ui::NodeHandle',
+            new Map([
+              ['nodeType', 'gea::host::element::hasKnownNativeProperty({receiver})'],
+              ['selectionStart', 'gea::host::element::hasOwnNativeProperty({receiver}, {arg0})']
+            ])
+          ]
+        ]),
+        hostPropertyPresence: new Map([
+          [
+            'gea::host::WindowFacade',
+            new Map([
+              ['AnimationEvent', false],
+              ['CompositionEvent', false],
+              ['ErrorEvent', false],
+              ['TextEvent', false],
+              ['TransitionEvent', false],
+              ['attachEvent', false],
+              ['detachEvent', false],
+              ['navigation', false]
+            ])
+          ],
+          ['gea::host::SelectionFacade', selectionPropertyPresence],
+          [
+            'gea::host::DocumentFacade',
+            new Map([
+              ['body', true],
+              ['oninput', true],
+              ['documentMode', false],
+              ['createRange', false],
+              ['startViewTransition', false]
+            ])
+          ]
+        ]),
         // gea's document/element tree is reached, never constructed -- a
         // program gets its nodes from the runtime rather than by `new`-ing one.
         // But a handful of gea's OTHER host classes really are built with
@@ -152,10 +406,13 @@ export const geaPlugin: CompilerPlugin = {
         // an object, and reading either as one is what produced eight
         // `extern` declarations nothing in the engine defines.
         hostFunctions: geaHostFunctions(),
-        // This host declares each of its free functions once, so there is no
-        // name two of its declarations disagree about and nothing to key by
-        // file -- see `PluginCapabilities.hostFunctionsByDeclaration`.
-        hostFunctionsByDeclaration: new Map(),
+        // The exact declaration map also authenticates calls through source
+        // aliases. The unqualified mapping remains available to the emitter.
+        hostFunctionsByDeclaration: new Map(
+          [sourceCoreDeclarationFileName, rawDeclarationFileName]
+            .filter((file): file is string => typeof file === 'string')
+            .map((file) => [file, geaHostFunctions()] as const)
+        ),
         // The one global this host holds an instance of and reaches by name;
         // derived from the package's own receiverless document table.
         hostSingletons: geaHostSingletons(),
@@ -163,15 +420,172 @@ export const geaPlugin: CompilerPlugin = {
         // above: this host's ambient globals are declared once, in one place,
         // so there is no second file for a singleton name to disagree with.
         hostSingletonsByDeclaration: new Map(),
-        // gea's engine is the browser's stand-in, not a subset of it: the names
-        // it does not implement are simply not declared for a gea program, so
-        // there is no ambient contract here to contradict.
-        absentGlobals: new Set<string>(),
+        hostSingletonDeclarations:
+          sourceCoreDeclarationFileName && documentCarrier
+            ? new Map<string, HostOwnedDeclaration>([
+                [
+                  'document',
+                  {
+                    declarationName: 'document',
+                    declarationFileName: sourceCoreDeclarationFileName,
+                    nativePropertyCarrier: documentCarrier,
+                    nativeCarrierHasSingletonIdentity: true,
+                    // The native app entry clears Document's property storage before running source code.
+                    initiallyClosedPropertySurface: true,
+                    sourceOwnsPropertySidecar: true,
+                    ...(geaHasNativeGlobalValue('window') ? { singletonPropertyAliases: { defaultView: 'window' } } : {}),
+                    // These operations return NodeHandles, which are separate from the DocumentFacade.
+                    resultsExcludeOwner: ['body', 'documentElement', 'head', 'activeElement', 'getElementById', 'querySelector'],
+                    // Each native node identity starts with empty property storage.
+                    resultsInitiallyClosedPropertySurface: documentNodeResults,
+                    resultPropertyPresence: Object.fromEntries(
+                      documentNodeResults.map((name) => [name, documentNodeInitialPropertyPresence])
+                    ),
+                    untypedResultBackingDeclarations: untypedDocumentBackings,
+                    ...(checkedElementCarrier
+                      ? {
+                          resultReflectedStringProperties: {
+                            type: {
+                              discriminator: 'nodeName',
+                              tags: ['INPUT'],
+                              caseNormalizedTags: ['input'],
+                              possibleOrigins: ['activeElement', 'createElement', 'createElementNS', 'getElementById', 'querySelector'],
+                              getterDoesNotPublishReceiver: true,
+                              native: checkedElementCarrier,
+                              attribute: 'type',
+                              emit: 'std::string(({receiver}).domInputType())',
+                              totalOrigins: [],
+                              optionalEmit:
+                                '([&]() -> gea::Optional<std::string> { auto type = ({receiver}).domInputType(); ' +
+                                'return type.empty() ? gea::Optional<std::string>{} : gea::Optional<std::string>(std::move(type)); }())'
+                            },
+                            rel: {
+                              discriminator: 'nodeName',
+                              tags: ['LINK', 'A', 'AREA', 'FORM'],
+                              native: checkedElementCarrier,
+                              attribute: 'rel',
+                              emit: 'std::string(({receiver}).getAttribute({arg0}))',
+                              totalOrigins: ['createElement'],
+                              optionalEmit:
+                                '([&]() -> gea::Optional<std::string> { const auto& node = ({receiver}); const auto* uri = node.namespaceURI(); ' +
+                                'return uri && *uri == "http://www.w3.org/1999/xhtml" ? gea::Optional<std::string>(std::string(node.getAttribute({arg0}))) : gea::Optional<std::string>{}; }())'
+                            }
+                          }
+                        }
+                      : {}),
+                    linkedResultProperties: linkedDocumentNodeProperties,
+                    ...(inertDocumentNodeReads.length ? { resultInertPropertyReads: inertDocumentNodeReads } : {}),
+                    ...(descriptorPreservingDocumentNodeSetters.length
+                      ? { resultDescriptorPreservingSetters: descriptorPreservingDocumentNodeSetters }
+                      : {}),
+                    ...(disabledAccessor ? { resultBooleanAccessors: { createElement: ['disabled'] } } : {}),
+                    resultScalarSetters: ['nodeValue', 'textContent', 'value', ...(disabledAccessor ? ['disabled'] : [])],
+                    ...(eventDeliveryNames?.includes(scrollPublication.name)
+                      ? {
+                          resultEventPublications: { scrollLeft: scrollPublication, scrollTop: scrollPublication },
+                          sourceEventRegistryDomain: geaSourceEventRegistryDomain
+                        }
+                      : {}),
+                    resultStringCoercionSetters: ['nodeValue', 'textContent'],
+                    // appendChild changes the native links above. Input
+                    // retirement can dispatch on the old subtree before the
+                    // new parent is linked, without passing that parent to source.
+                    // Focus changes use the PointerEvent dispatcher, including
+                    // its modeled native event target.
+                    resultVoidMethods: ['setAttribute', 'removeAttribute', 'addEventListener', 'removeEventListener', 'blur'],
+                    resultMethods: {
+                      // These methods consume native NodeHandles. They do
+                      // not run source object coercion before linking or detaching.
+                      appendChild: { result: 'void', linkedArguments: [0], ordinaryArgumentsNeverPublish: [0] },
+                      insertBefore: {
+                        result: { argument: 0, mayReturnNull: true },
+                        linkedArguments: [0, 1],
+                        ordinaryArgumentsNeverPublish: [0, 1]
+                      },
+                      removeChild: { result: { argument: 0 }, linkedArguments: [0], ordinaryArgumentsNeverPublish: [0] },
+                      focus: { result: 'void', ignoredArguments: [0] },
+                      addEventListener: { result: 'void' },
+                      removeEventListener: { result: 'void', linkedArguments: [1], ordinaryArgumentsNeverPublish: [1] },
+                      getAttribute: { result: 'independent' },
+                      hasAttribute: { result: 'independent' },
+                      querySelectorAll: indexedDocumentQuery,
+                      getBoundingClientRect: { result: 'independent' },
+                      compareDocumentPosition: { result: 'independent', linkedArguments: [0], ordinaryArgumentsNeverPublish: [0] }
+                    },
+                    singletonVoidMethods: ['addEventListener'],
+                    singletonResultMethods: {
+                      querySelectorAll: indexedDocumentQuery,
+                      getElementsByTagName: indexedDocumentTagCollection
+                    },
+                    deferredCallbacks: {
+                      // PointerEvent carries the fixed layouts exposed by the event map.
+                      addEventListener: {
+                        parameter: 1,
+                        arity: 1,
+                        argumentTypes: { 0: 'Event' },
+                        // The native callback payload has no browser event
+                        // constructor entry. Own writes still need a separate
+                        // source receipt before an absent Get can be used.
+                        unavailableArgumentConstructors: [0],
+                        argumentVoidMethods: { 0: ['preventDefault', 'stopPropagation'] },
+                        argumentScalarPropertyReads: { 0: nativeEventScalarReads() },
+                        argumentArrayPropertyReads: { 0: nativeEventArrayReads() },
+                        ...(eventDeliveryNames ? { registrationNameDelivery: { argument: 0, names: eventDeliveryNames } } : {}),
+                        closedArgumentPropertyMaps: { 0: 'GeaEventMap' },
+                        argumentObjectProperties: {
+                          0: {
+                            target: { resultShape: 'querySelector', nullable: true },
+                            currentTarget: { resultShape: 'querySelector', nullable: true }
+                          }
+                        }
+                      }
+                    },
+                    resultInertPropertyMembership: { createElement: ['style'] },
+                    resultProperties: {
+                      body: documentNodeResultProperties,
+                      documentElement: documentNodeResultProperties,
+                      head: documentNodeResultProperties,
+                      activeElement: documentNodeResultProperties,
+                      // The engine projects an element tagged '#comment' as a comment.
+                      createElement: {
+                        ...documentNodeResultProperties,
+                        ...(disabledAccessor ? { disabled: 'boolean' as const } : {}),
+                        nodeType: [0, 1, 8],
+                        // Only createElementNS installs an explicit namespace.
+                        namespaceURI: { stringValues: ['http://www.w3.org/1999/xhtml', null] }
+                      },
+                      createElementNS: { ...documentNodeResultProperties, nodeType: [0, 1] },
+                      createTextNode: { ...documentNodeResultProperties, nodeType: [0, 3] },
+                      createComment: { ...documentNodeResultProperties, nodeType: [0, 8] },
+                      createDocumentFragment: { ...documentNodeResultProperties, nodeType: [0, 11] },
+                      getElementById: documentNodeResultProperties,
+                      querySelector: documentNodeResultProperties
+                    },
+                    ...(rawDeclarationFileName && rawDeclarationFileName !== sourceCoreDeclarationFileName
+                      ? { compatibleDeclarations: [{ declarationName: 'document', declarationFileName: rawDeclarationFileName }] }
+                      : {})
+                  }
+                ],
+                ...(windowDeclaration ? [['window', windowDeclaration] as const] : [])
+              ])
+            : new Map(),
+        // These globals have no value binding on the native host. A companion
+        // plugin can supply one, such as process on a Node-compatible target.
+        absentGlobals: new Set([
+          'AbortController',
+          'AbortSignal',
+          'FormData',
+          'HTMLElement',
+          'reportError',
+          'setImmediate',
+          'process',
+          '__REACT_DEVTOOLS_GLOBAL_HOOK__'
+        ]),
         hostNamespaces: {
           roots: geaHostNamespaceRoots(),
           typeofs: new Map(),
-          methods: geaHostNamespaceMethods(),
-          properties: geaHostNamespaceProperties(),
+          methods: namespaceMethods,
+          properties: namespaceProperties,
           propertySetters: geaHostNamespacePropertySetters()
         },
         // Same reasoning again: one declaration file, so no namespace root
@@ -180,7 +594,67 @@ export const geaPlugin: CompilerPlugin = {
         // The type behind each of those roots, from the package's own
         // `hostGlobalObjectTypes` table -- see
         // `PluginCapabilities.hostNamespaceRootTypes`.
-        hostNamespaceRootTypes: geaHostNamespaceRootTypes(),
+        hostNamespaceRootTypes: namespaceRootTypes,
+        hostInstanceTests: geaHostInstanceTests(),
+        hostEffectDeclarations: sourceCoreDeclarationFileName
+          ? [
+              ...hostEffectNames.map((declarationName) => ({
+                declarationName,
+                declarationFileName: sourceCoreDeclarationFileName,
+                ...(declarationName === 'getComputedStyle' && checkedElementCarrier
+                  ? {
+                      checkedNativeArgumentCarriers: new Map([[0, checkedElementCarrier]]),
+                      ...(checkedElementCarrier === 'gea::embedded::ui::NodeHandle'
+                        ? { dynamicArgumentValidators: new Map([[0, 'gea::runtime::host::requireElementArgument']]) }
+                        : {})
+                    }
+                  : {}),
+                ...(declarationName === 'setTimeout' || declarationName === 'setInterval' || declarationName === 'queueMicrotask'
+                  ? { deferredCallbacks: { [declarationName]: { parameter: 0, arity: 0 } } }
+                  : {}),
+                // DOMRect owns coordinate storage independently of the DOM node store.
+                ...(declarationName === 'DOMRect'
+                  ? {
+                      constructionResultExcludesHostSidecars: true as const,
+                      constructionResultInitiallyClosedPropertySurface: true as const
+                    }
+                  : {}),
+                ...(rawDeclarationFileName && rawDeclarationFileName !== sourceCoreDeclarationFileName
+                  ? { compatibleDeclarations: [{ declarationName, declarationFileName: rawDeclarationFileName }] }
+                  : {})
+              })),
+              {
+                declarationName: 'MessageChannel',
+                declarationFileName: join(dirname(sourceCoreDeclarationFileName), 'workers.d.ts'),
+                constructionCreatesDeferredChannel: {
+                  endpoints: ['port1', 'port2'],
+                  callbackProperty: 'onmessage',
+                  sendMethod: 'postMessage'
+                }
+              }
+            ]
+          : [],
+        hostNamespaceRootDeclarations: sourceCoreDeclarationFileName
+          ? ['window', 'performance']
+              .filter((name) => namespaceRootTypes.has(name))
+              .map((declarationName) =>
+                declarationName === 'window' && windowDeclaration
+                  ? windowDeclaration
+                  : {
+                      declarationName,
+                      declarationFileName: sourceCoreDeclarationFileName,
+                      ...(declarationName === 'performance'
+                        ? {
+                            initiallyClosedPropertySurface: true as const,
+                            singletonResultMethods: { now: { result: 'independent' as const } }
+                          }
+                        : {}),
+                      ...(rawDeclarationFileName && rawDeclarationFileName !== sourceCoreDeclarationFileName
+                        ? { compatibleDeclarations: [{ declarationName, declarationFileName: rawDeclarationFileName }] }
+                        : {})
+                    }
+              )
+          : [],
         // What a unit must declare before it may name one of those spellings.
         hostPreambles: geaHostPreambles(),
         // gea's host types are one runtime type wearing thirteen declared
@@ -195,9 +669,15 @@ export const geaPlugin: CompilerPlugin = {
         // The host's own constants: `audioContext` is a global the engine
         // defines and the program only ever reads.
         nativeConstants: geaHostConstants(),
-        // Same one-declaration-file reasoning as `hostFunctionsByDeclaration`:
-        // nothing here for a second file to disagree with.
-        hostConstantsByDeclaration: new Map(),
+        // These declarations have copyable provider facade values. An alias
+        // or conditional can carry them just like a native member result.
+        hostConstantsByDeclaration: new Map(
+          nativeGlobalValues.size
+            ? [sourceCoreDeclarationFileName, rawDeclarationFileName]
+                .filter((file): file is string => typeof file === 'string')
+                .map((file) => [file, nativeGlobalValues] as const)
+            : []
+        ),
         // What the gea engine requires back from a compiled program.
         //
         // `core/packages/core/gea_app_entry.cpp` declares both and defines
@@ -238,6 +718,8 @@ export const geaPlugin: CompilerPlugin = {
         // read by the target after it -- the same shared-by-reference state as
         // `facts` and `componentClasses`, and per-compilation for the same
         // reason. See `PluginCapabilities.reactiveClassFields`.
+        reactiveReceiver: (context, type) =>
+          derivesFromGeaReactiveBase(context.checker, type, createGeaProviderAuthority(context, rawDeclarationFileName)),
         reactiveClassFields: reactiveFields,
         // The engine's own reactive cell, named here rather than derived: it
         // is gea's runtime type, so this package is the only thing that knows
@@ -264,6 +746,10 @@ export const geaPlugin: CompilerPlugin = {
         // unit is compiled against it -- it is the CLI's own line, not this
         // plugin's contribution, so there is nothing to add here.
         generatedSupportIncludes: [],
+        // The builtin adapter's only source listener installers are its
+        // indexed DOM member bindings and the element emitter. The engine's
+        // own bootstrap listeners do not call compiled handler closures.
+        sourceEventRegistry: { domain: geaSourceEventRegistryDomain, role: 'owner' },
         runtimeDefinitions: [
           // The namespace is the BUILD's to state, not this file's. A resident
           // build links several apps into one binary and gives each its own

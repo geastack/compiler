@@ -17,7 +17,9 @@ import {
   type ConversionNodeResolver
 } from '../conversion/algebra.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
+import { nativeSumLeavesOf } from '../conversion/native-sum.js'
 import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
+import { narrowingReachesTarget } from '../conversion/build.js'
 import { nativeCallableSourceOf } from './native-callable-argument.js'
 import { nativeObjectSampleEntryOf } from './native-object-sample.js'
 import { isClosedContiguousTupleRecord } from '../projection/callee.js'
@@ -25,6 +27,7 @@ import type { ClassLayout } from '../projection/classes.js'
 import { classMemberOf } from '../projection/fields.js'
 import type { SlotCensus } from '../projection/slots.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
+import { isArrayConstantOf } from '../representation/host-templates.js'
 import { recordFieldKeyOf } from '../representation/object-shape.js'
 import type { FamilyMemberKeys } from '../conversion/record-view.js'
 import {
@@ -70,6 +73,7 @@ export interface LoweringProgram {
   readonly constructs: ReadonlyMap<FunctionId, CallableAbi>
   /** Checker-authenticated callable identity carried by semantic values. */
   readonly callableOrigins: ReadonlyMap<SemanticResultId, FunctionId>
+  readonly demandedResults: ReadonlySet<SemanticResultId>
   readonly callableOwnPropertyWrites: ReadonlyMap<FunctionId, ReadonlySet<string>>
   readonly functionPrototypePropertyWrites: ReadonlySet<string>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
@@ -515,8 +519,9 @@ export const enter = (
   lineage: SemanticResultId,
   operation: SemanticOperation,
   operand: SemanticOperand,
-  resolved: IrOperand
+  evaluated: IrOperand
 ): IrOperand => {
+  const resolved = guardedTextOperandOf(ctx, block, lineage, operand, evaluated)
   const answer = ctx.program.slots.slotOf(operation, operand)
   if (answer.kind === 'coerce') {
     // The census named an abstract operation, not a store: the node comes from
@@ -562,6 +567,8 @@ export const enter = (
   if (caught !== null) return caught
   const nullish = nullishOptionalArgumentEntry(ctx, block, lineage, operation, operand, resolved, answer.representation)
   if (nullish !== null) return nullish
+  const guardedArray = guardedArrayArgumentEntry(ctx, block, lineage, operand, resolved, answer.representation)
+  if (guardedArray !== null) return guardedArray
   const unproven = unprovenArmEntry(ctx, block, lineage, operation, operand, resolved, answer.representation)
   if (unproven === 'refused') return resolved
   const entered =
@@ -581,6 +588,51 @@ export const enter = (
   if (entered !== null) return entered
   recordDrift(ctx, block, operation.id, operand.role, operand.ordinal, resolved.representation, answer.representation)
   return resolved
+}
+
+const guardedTextOperandOf = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  operand: SemanticOperand,
+  evaluated: IrOperand
+): IrOperand => {
+  const guard = operand.guardedTextOperand
+  if (!guard) return evaluated
+  const source = evaluated.representation
+  const target = ctx.constantDeriver.derive(operand.type)
+  if (!narrowingReachesTarget(source, target)) return evaluated
+  const held = new Set(nativeSumLeavesOf(target).map(representationKey))
+  for (const leaf of nativeSumLeavesOf(source)) {
+    if (held.has(representationKey(leaf))) continue
+    if (guard.kind === 'non-array') {
+      if (leaf.kind !== 'array-object') return evaluated
+      continue
+    }
+    if (leaf.kind === 'dynamic' || leaf.kind === 'proxy-object' || leaf.kind === 'unresolved') return evaluated
+    const kind = leaf.kind === 'scalar' ? (leaf.domain === 'float64' ? 'number' : leaf.domain) : leaf.kind
+    if (guard.types.includes(kind)) return evaluated
+  }
+  return convertTo(ctx, block, lineage, evaluated, target, 'guarded-text-operand') ?? evaluated
+}
+
+const guardedArrayArgumentEntry = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  operand: SemanticOperand,
+  resolved: IrOperand,
+  slot: Representation
+): IrOperand | null => {
+  const source = resolved.representation
+  if (operand.guardedArrayArgument !== true || slot.kind !== 'array-object' || !narrowingReachesTarget(source, slot)) return null
+  const key = representationKey(slot)
+  const includesArray = nativeSumLeavesOf(source).every((arm) => {
+    if (arm.kind === 'array-object') return representationKey(arm) === key
+    if (arm.kind === 'record' && ctx.constantDeriver.isTupleShape(arm.shapeId as StructuralTypeId)) return false
+    return !isOpenDocument(arm) && isArrayConstantOf(arm.kind) === false
+  })
+  return includesArray ? convertTo(ctx, block, lineage, resolved, slot, 'guarded-array-argument') : null
 }
 
 /**
@@ -734,7 +786,10 @@ const unprovenArmEntry = (
       reason:
         `the operand is the whole union ${representationKey(source)}, never narrowed to the arm its conversion into ` +
         `${representationKey(slot)} selects; a census-built union reaches a single-carrier slot only where the slot can hold every arm, ` +
-        `and arm ${representationKey(uncovered.value).slice(0, 200)} has no conversion into it (${uncoveredReason(ctx, uncovered.value, slot)})`
+        `and arm ${representationKey(uncovered.value).slice(0, 200)} has no conversion into it (${uncoveredReason(ctx, uncovered.value, slot)}). ` +
+        `Source arm carriers are ${nativeSumLeavesOf(source)
+          .map((arm) => representationKey(arm).slice(0, 200))
+          .join(', ')}`
     }
   }
   recordDrift(ctx, block, operation.id, operand.role, operand.ordinal, source, slot, unproven)

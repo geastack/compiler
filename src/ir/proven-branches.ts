@@ -9,11 +9,14 @@ import {
 import { carriesNativeUndefined, type Representation } from '../representation/model.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import type { OperandSource } from '../semantics/model/operands.js'
-import { allOperationsOf, type IrBlock, type IrBlockId, type IrBody, type IrNonTerminatorOperation } from './model.js'
+import { allOperationsOf, type IrBlock, type IrBlockId, type IrBody, type IrNonTerminatorOperation, type IrOperand } from './model.js'
 import type { SlotDrift } from './lower-operands.js'
 import { resultOfIrOperation, successorsOfTerminator } from './queries.js'
 import { verifyIrBody } from './verify.js'
 import { closedNormalResultsOf, type ClosedNormalResultInput } from './closed-normal-results.js'
+import { controlFlowGraphOf } from './dominance.js'
+import { exceptionRegionBlocksOf } from './exception-edges.js'
+import { staticNullishPropertyReceiverOf } from './native-property-coercibility.js'
 
 const nonNullPrimitive = (representation: Representation): boolean =>
   representation.kind === 'scalar' ||
@@ -226,7 +229,12 @@ export const provenResultTruthiness = (
         operation.operands[0].ordinal === 0
       )
         truth = false
-      else if (operation.family === 'computation' && operation.form === 'logical') {
+      else if (operation.family === 'computation' && operation.form === 'comma') {
+        // A comma's normal result is its last evaluated operand. Prefix
+        // operations still execute and can throw before any branch is taken.
+        const final = operation.operands.filter((operand) => operand.evaluation.kind !== 'provenance').at(-1)
+        truth = read(final?.source)
+      } else if (operation.family === 'computation' && operation.form === 'logical') {
         const left = read(operation.operands.find((operand) => operand.role === 'left')?.source)
         const right = read(operation.operands.find((operand) => operand.role === 'right')?.source)
         if (operation.operator === '&&') truth = left === false || right === false ? false : left === true ? right : undefined
@@ -272,20 +280,24 @@ export const pruneProvenBranches = (
   )
   const closed = normalResults === undefined ? null : closedNormalResultsOf(bodies, graph, normalResults)
   const absentReads = new Set<SemanticResultId>()
+  const abruptGetReceivers = new Map<SemanticResultId, 'null' | 'undefined' | 'nullish'>()
   for (const operation of graph.operations.values()) {
-    if (operation.family === 'property' && operation.internalMethod === 'get' && operation.normalResult === 'undefined')
-      for (const result of operation.results) if (result.role === 'value') absentReads.add(result.id)
+    if (operation.family !== 'property' || operation.internalMethod !== 'get') continue
+    for (const result of operation.results) {
+      if (result.role !== 'value') continue
+      if (operation.normalResult === 'undefined') absentReads.add(result.id)
+      if (operation.abruptGetReceiver !== undefined) abruptGetReceivers.set(result.id, operation.abruptGetReceiver)
+    }
   }
   const output = new Map(bodies)
   const removedBlocks = new Set<IrBlockId>()
   const truncatedDrift = new Map<IrBlockId, ReadonlySet<OperationId>>()
   let changedAny = false
   for (const [id, body] of bodies) {
-    // These regions have entry/cleanup edges beyond ordinary terminators.
-    // Keep their whole CFG until those edges have an explicit pruning recipe.
-    const protectedFlow = Boolean(
-      body.tryRegions.length || body.iteratorCloseRegions?.length || body.generator || body.generatorPrologueBoundary
-    )
+    // Try handlers and cleanup blocks are rooted by their region anchors
+    // below. Iterator cleanup and generator resumes still have implicit
+    // edges that this walk does not model.
+    const protectedFlow = Boolean(body.iteratorCloseRegions?.length || body.generator || body.generatorPrologueBoundary)
     // This body's own facts over the whole program's closed ones. Copying the
     // closed map into every body's table made the pass bodies x program values.
     const facts = new Map<string, boolean>()
@@ -298,6 +310,10 @@ export const pruneProvenBranches = (
       })
     )
     for (const operation of operations) {
+      if (operation.kind === 'constant' && operation.literal === 'boolean') {
+        facts.set(operation.result.id, operation.text === 'true')
+        continue
+      }
       if (operation.kind === 'compute' && operation.form === 'unary' && operation.operator === '!') {
         const source = semanticResults.get(operation.lineage)
         const expected = source?.operands[0]?.source
@@ -339,11 +355,18 @@ export const pruneProvenBranches = (
       if (truth !== undefined) facts.set(operation.result.id, truth)
     }
     for (const operation of operations) {
-      if (operation.kind !== 'compute' || operation.form !== 'equality' || (operation.operator !== '===' && operation.operator !== '!=='))
-        continue
+      if (operation.kind !== 'compute' || operation.form !== 'equality') continue
       const [left, right] = operation.operands
-      if (left !== undefined && right !== undefined && disjointCarriers(left.representation, right.representation))
+      if (left === undefined || right === undefined) continue
+      if (operation.operator === '==' || operation.operator === '!=') {
+        const nullish = (operand: IrOperand) => operand.representation.kind === 'null' || operand.representation.kind === 'undefined'
+        if (nullish(left) && nullish(right)) facts.set(operation.result.id, operation.operator === '==')
+      } else if (
+        (operation.operator === '===' || operation.operator === '!==') &&
+        disjointCarriers(left.representation, right.representation)
+      ) {
         facts.set(operation.result.id, operation.operator === '!==')
+      }
     }
     for (const operation of operations) {
       if (operation.kind !== 'test' || operation.predicate !== 'to-boolean') continue
@@ -354,40 +377,100 @@ export const pruneProvenBranches = (
     const expandedValues = new Map(body.values)
     let ordinal = 0
     let changed = false
+    let exceptionBlocks: ReadonlySet<IrBlockId> | undefined
     for (const [blockId, unbounded] of blocks) {
       // GetValue on a receiver that can only be `undefined` or `null` throws
       // (ECMA-262 GetV -> ToObject) before anything after it in the block runs.
       // `_effects[ i ].render( renderer, ... )` over an array that never
       // holds anything still lowered the call, and boxing its arguments for a
       // callee that is never reached demanded full reflection of the renderer.
-      const throwing = protectedFlow
+      const missingCallee = unbounded.operations.findIndex((operation) => {
+        if (operation.kind !== 'call' || operation.hostTemplate !== undefined || operation.callee.representation.kind !== 'undefined')
+          return false
+        const definition = definitions.get(operation.callee.value)
+        if (!definition || !absentReads.has(definition.lineage)) return false
+        // An earlier branch pass can materialize a proven absent Get as an
+        // Undefined constant. Its original Get lineage still authenticates
+        // the missing callee, and all evaluated prefix operations remain.
+        return (
+          definition.kind === 'get' ||
+          (definition.kind === 'constant' &&
+            definition.literal === 'undefined' &&
+            definition.text === 'undefined' &&
+            definition.result.representation.kind === 'undefined')
+        )
+      })
+      let throwing = protectedFlow
         ? -1
         : unbounded.operations.findIndex(
             (operation) =>
               operation.kind === 'get' &&
-              (operation.receiver.representation.kind === 'undefined' || operation.receiver.representation.kind === 'null')
+              ((staticNullishPropertyReceiverOf(operation.receiver.representation) !== null &&
+                operation.receiver.representation.kind !== 'void') ||
+                abruptGetReceivers.has(operation.lineage))
           )
+      if (throwing >= 0 && body.tryRegions.length > 0) {
+        exceptionBlocks ??= exceptionRegionBlocksOf(body, controlFlowGraphOf(body))
+        if (exceptionBlocks.has(blockId)) throwing = -1
+      }
       let original = unbounded
-      if (throwing >= 0) {
-        const get = unbounded.operations[throwing] as Extract<IrNonTerminatorOperation, { kind: 'get' }>
-        while (expandedValues.has(irValueId(body.owner, ordinal))) ordinal++
-        const checked = irValueId(body.owner, ordinal++)
-        expandedValues.set(checked, get.receiver.representation)
+      if (!protectedFlow && missingCallee >= 0 && (throwing < 0 || missingCallee < throwing)) {
+        throwing = missingCallee
+        const call = unbounded.operations[throwing] as Extract<IrNonTerminatorOperation, { kind: 'call' }>
+        // Keep the call itself: arguments complete before the TypeError, and
+        // the surrounding region still catches the same throw. Only its
+        // impossible normal continuation is removed.
         original = {
           ...unbounded,
-          operations: [
-            ...unbounded.operations.slice(0, throwing),
-            {
-              kind: 'compute',
-              lineage: get.lineage,
-              form: 'require-object-coercible',
-              operator: 'RequireObjectCoercible',
-              operands: [get.receiver],
-              result: { id: checked, representation: get.receiver.representation }
-            }
-          ],
-          terminator: { kind: 'throw', lineage: get.lineage, value: { value: checked, representation: get.receiver.representation } }
+          operations: unbounded.operations.slice(0, throwing + 1),
+          terminator: { kind: 'throw', lineage: call.lineage, value: call.callee }
         }
+      } else if (throwing >= 0) {
+        const get = unbounded.operations[throwing] as Extract<IrNonTerminatorOperation, { kind: 'get' }>
+        const nullish = abruptGetReceivers.get(get.lineage)
+        const prefix = [...unbounded.operations.slice(0, throwing)]
+        let receiver = get.receiver
+        if (nullish === 'nullish') {
+          // The source Get distinguishes null from undefined in its actual
+          // thrown TypeError. Preserve it and retire only its continuation.
+          original = {
+            ...unbounded,
+            operations: [...prefix, get],
+            terminator: { kind: 'throw', lineage: get.lineage, value: receiver }
+          }
+        } else {
+          if (nullish !== undefined && staticNullishPropertyReceiverOf(receiver.representation) !== nullish) {
+            // Source proved the exact nullish input through a wider physical
+            // binding. Keep its evaluated SSA definition and use the exact
+            // input only for RequireObjectCoercible, without converting it.
+            while (expandedValues.has(irValueId(body.owner, ordinal))) ordinal++
+            const value = irValueId(body.owner, ordinal++)
+            const representation = { kind: nullish } as const
+            expandedValues.set(value, representation)
+            prefix.push({ kind: 'constant', lineage: get.lineage, literal: nullish, text: nullish, result: { id: value, representation } })
+            receiver = { value, representation }
+          }
+          while (expandedValues.has(irValueId(body.owner, ordinal))) ordinal++
+          const checked = irValueId(body.owner, ordinal++)
+          expandedValues.set(checked, receiver.representation)
+          original = {
+            ...unbounded,
+            operations: [
+              ...prefix,
+              {
+                kind: 'compute',
+                lineage: get.lineage,
+                form: 'require-object-coercible',
+                operator: 'RequireObjectCoercible',
+                operands: [receiver],
+                result: { id: checked, representation: receiver.representation }
+              }
+            ],
+            terminator: { kind: 'throw', lineage: get.lineage, value: { value: checked, representation: receiver.representation } }
+          }
+        }
+      }
+      if (throwing >= 0) {
         // A conversion the census could not supply for an operation that now
         // never runs is not a refusal; one also lowered before the throw is.
         const operationOf = (lineage: SemanticResultId | null): OperationId | undefined =>
@@ -462,13 +545,20 @@ export const pruneProvenBranches = (
     }
     const live = new Set([body.entry])
     const pending = [body.entry]
+    const tryRegionsByEntry = new Map(body.tryRegions.map((region) => [region.tryEntry, region]))
     while (pending.length) {
       const block = blocks.get(pending.pop()!)!
-      for (const target of successorsOfTerminator(block.terminator))
-        if (!live.has(target)) {
-          live.add(target)
-          pending.push(target)
-        }
+      const region = tryRegionsByEntry.get(block.id)
+      // A live try has implicit handler and cleanup entries. Its structural
+      // anchors also remain available to the emitter.
+      const anchors = region
+        ? [region.catchEntry, region.finallyEntry, region.finallyExit, region.join, ...(region.externalTransferTargets ?? [])]
+        : []
+      for (const target of [...successorsOfTerminator(block.terminator), ...anchors]) {
+        if (target === null || live.has(target)) continue
+        live.add(target)
+        pending.push(target)
+      }
     }
     const retained = new Map<typeof body.entry, IrBlock>()
     const values = new Map<IrValueId, Representation>()
@@ -497,7 +587,16 @@ export const pruneProvenBranches = (
         if (result) values.set(result.id, result.representation)
       }
     }
-    const pruned = { ...body, blocks: retained, blockOrder: body.blockOrder.filter((block) => live.has(block)), values }
+    const pruned = {
+      ...body,
+      blocks: retained,
+      blockOrder: body.blockOrder.filter((block) => live.has(block)),
+      values,
+      tryRegions: body.tryRegions.filter((region) => live.has(region.tryEntry)),
+      ...(body.bindingLifetimeOrigins
+        ? { bindingLifetimeOrigins: new Map([...body.bindingLifetimeOrigins].filter(([, block]) => live.has(block))) }
+        : {})
+    }
     const violations = verifyIrBody(pruned)
     if (violations.length) throw new Error(`Proven branch pruning produced invalid IR: ${JSON.stringify(violations)}`)
     output.set(id, pruned)

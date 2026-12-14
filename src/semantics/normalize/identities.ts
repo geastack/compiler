@@ -119,6 +119,8 @@ export interface IdentityTable {
    * sources. Display evidence for naming emitted units; nothing decides on it.
    */
   readonly sourceFileNames: ReadonlyMap<string, string>
+  /** Does this witness occur in the canonical source walk? */
+  readonly hasNodeIdentity: (node: ts.Node) => boolean
   readonly nodeIdOf: (node: ts.Node, path?: SpecializationPath) => NodeId
   readonly declarationIdOf: (declaration: ts.Declaration, path?: SpecializationPath) => DeclarationId
   readonly functionIdOf: (declaration: ts.Declaration, path?: SpecializationPath) => FunctionId
@@ -360,6 +362,10 @@ export const createIdentityTable = (
   files.forEach((file, index) => fileIndex.set(file, `f${index}`))
 
   const ordinalsByFile = new Map<ts.SourceFile, NodeOrdinals>()
+  const hasNodeIdentity = (node: ts.Node): boolean => {
+    const file = node.getSourceFile()
+    return file !== undefined && fileIndex.has(file) && walkOrdinals(file).get(node) !== undefined
+  }
   const ordinalOf = (node: ts.Node): { file: string; ordinal: number } => {
     const file = node.getSourceFile()
     const identity = fileIndex.get(file)
@@ -747,6 +753,7 @@ export const createIdentityTable = (
       prefixFor,
       fileIdentityOf,
       sourceFileNames,
+      hasNodeIdentity,
       nodeIdOf: (node, override) => nodeIdOf(node, override ?? pathOf(node)),
       declarationIdOf: (declaration, override) => declarationIdOf(declaration, override ?? pathOf(declaration)),
       functionIdOf: (declaration, override) => functionIdOf(declaration, override ?? pathOf(declaration)),
@@ -774,6 +781,7 @@ export const createIdentityTable = (
     prefixFor,
     fileIdentityOf,
     sourceFileNames,
+    hasNodeIdentity,
     nodeIdOf,
     declarationIdOf,
     functionIdOf,

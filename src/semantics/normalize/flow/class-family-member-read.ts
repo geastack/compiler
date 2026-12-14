@@ -713,6 +713,25 @@ const computeClosureRefusal = (
     if (declaration) return [...targets].some((target) => target === declaration || ancestry(target).has(declaration))
     return [...targets].some((target) => checker.isTypeAssignableTo(instances.get(target)!, type))
   }
+  const directOriginOf = (expression: ts.Expression): ts.Expression => {
+    let value = skipParentheses(expression)
+    while (ts.isAsExpression(value) || ts.isTypeAssertionExpression(value) || ts.isSatisfiesExpression(value))
+      value = skipParentheses(value.expression)
+    return value
+  }
+  const freshNonFamilySyntax = (value: ts.Expression): boolean =>
+    ts.isObjectLiteralExpression(value) ||
+    ts.isArrayLiteralExpression(value) ||
+    ts.isFunctionExpression(value) ||
+    ts.isArrowFunction(value) ||
+    ts.isRegularExpressionLiteral(value)
+
+  // The settled census's type and lexical origin walks can solve further
+  // source dependencies. This preflight uses only the checker's fixed type
+  // and a fresh allocation already covered by the full origin walk.
+  const cheaplyExcludesFamily = (expression: ts.Expression, targets: ReadonlySet<SourceClass>): boolean =>
+    !typeMayHold(checker.getTypeAtLocation(expression), targets) || freshNonFamilySyntax(directOriginOf(expression))
+
   /**
    * Whether every value `expression` can hold was allocated by something that
    * is not a family constructor -- a module-level `const cache = {}` in a
@@ -723,19 +742,10 @@ const computeClosureRefusal = (
    * an unwritten-elsewhere `const`/`let` holds only what its writes put there.
    */
   const excludesFamily = (expression: ts.Expression, active = new Set<ts.Node>()): boolean => {
-    let value = skipParentheses(expression)
-    while (ts.isAsExpression(value) || ts.isTypeAssertionExpression(value) || ts.isSatisfiesExpression(value))
-      value = skipParentheses(value.expression)
+    const value = directOriginOf(expression)
     if (active.has(value)) return true
     active.add(value)
-    if (
-      ts.isObjectLiteralExpression(value) ||
-      ts.isArrayLiteralExpression(value) ||
-      ts.isFunctionExpression(value) ||
-      ts.isArrowFunction(value) ||
-      ts.isRegularExpressionLiteral(value)
-    )
-      return true
+    if (freshNonFamilySyntax(value)) return true
     if (ts.isNewExpression(value)) {
       const constructed = checker.getTypeAtLocation(value)
       const declaration = instanceClassOf(constructed)
@@ -815,6 +825,7 @@ const computeClosureRefusal = (
       // cache -- so the intrinsic requirement it raises lands in whichever
       // capture `closureRefusalOf` has open right now, not a stale one from
       // an earlier round or a different family.
+      if (keyed.value && cheaplyExcludesFamily(keyed.value, family)) continue
       const keyExpression = elementAccessKeyOf(keyed)
       if (keyExpression && keyProvenToExclude(checker, flow, keyExpression, key, completeKeys())) continue
       if (!cannotBeFamily(keyed.value)) return traced('keyed-write-may-create', keyed.site)
@@ -826,8 +837,8 @@ const computeClosureRefusal = (
   }
   const mayHold = (expression: ts.Expression | null, targets: ReadonlySet<SourceClass>): boolean =>
     expression === null || (targets.size > 0 && typeMayHold(typeOf(expression), targets) && !excludesFamily(expression))
-  /** A key typed purely number/symbol can never spell an identifier-shaped `name` (numeric names are refused up front). */
-  const keyCannotName = (key: ts.Expression): boolean => {
+  /** Cheap type/domain checks before consulting the closed key inventory. */
+  const keyTypeOrSyntaxExcludes = (key: ts.Expression): boolean => {
     const type = typeOf(key)
     const parts = type.isUnion() ? type.types : [type]
     const typed = parts.every(
@@ -835,8 +846,7 @@ const computeClosureRefusal = (
         (part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
         (part.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.ESSymbolLike)) !== 0
     )
-    if (typed || !writes.keys.mayName(writes.keys.of(key), name)) return true
-    return keyProvenToExclude(checker, flow, key, name, completeKeys())
+    return typed || !writes.keys.mayName(writes.keys.of(key), name)
   }
   const writes = writeInventoryOf(checker, flow)
   if (writes.reflectiveAlias) return refuse('reflective-mutator-escapes', writes.reflectiveAlias)
@@ -884,7 +894,8 @@ const computeClosureRefusal = (
         if (refusal) return refusal
         continue
       }
-      if (keyCannotName(access.argumentExpression)) continue
+      if (keyTypeOrSyntaxExcludes(access.argumentExpression) || cheaplyExcludesFamily(receiver, lacking)) continue
+      if (keyProvenToExclude(checker, flow, access.argumentExpression, name, completeKeys())) continue
       if (!mayHold(receiver, lacking)) continue
       if (guardedAbsentKeyStore(checker, write, access)) continue
       const refusal = blocked('keyed-write', write.site)

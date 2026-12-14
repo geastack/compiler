@@ -69,6 +69,10 @@ export interface SelectedSignature {
 export type InvocationResultDivergence =
   /** `a?.b()` adds the short-circuit `undefined` path to the call result. */
   | { readonly kind: 'optional-call-short-circuit' }
+  /** A closed source call completes normally with the JavaScript value undefined. */
+  | { readonly kind: 'source-call-undefined-result' }
+  /** The authenticated native factory declares a backing carrier for otherwise unresolved calls. */
+  | { readonly kind: 'native-factory-backing-result' }
   /** `super()` evaluates to `void`, not to the base constructor's instance type. */
   | { readonly kind: 'super-constructor-initialization' }
   /**

@@ -190,7 +190,8 @@ import {
 import { emitHasProperty } from './emit-in.js'
 import { mergeWritesOf } from './emit-namespaces.js'
 import { stringStoreText, templateText, toStringRefusal } from './emit-tostring.js'
-import { mixedDynamicPlusText } from './emit-mixed-binary.js'
+import { toNumberText } from './emit-tonumber.js'
+import { mixedDynamicPlusText, settledStringOrNumberAdditionText, stringOrNumberAdditionResultOf } from './emit-mixed-binary.js'
 import { emitFieldStore, emitGet, isPlainMemberRead } from './emit-properties.js'
 import { classMemberOf, lazyCalleeReadsOf, structNameOfReceiver } from './class-layout.js'
 import {
@@ -541,6 +542,7 @@ const dynamicComparisonText = (ctx: EmitContext, operation: ComputeOperation, fi
 
 const dynamicUnaryText = (ctx: EmitContext, operation: ComputeOperation, operand: IrOperand): string | null => {
   const carrier = operand.representation
+  if (operation.operator !== '-' && operation.operator !== '+' && operation.operator !== '~') return null
   // An optional Number is ToNumber of its payload when present; absent, it is
   // ToNumber(undefined) = NaN or ToNumber(null) = +0 (ECMA-262 7.1.4), which
   // the carrier's own absence states statically.
@@ -549,22 +551,28 @@ const dynamicUnaryText = (ctx: EmitContext, operation: ComputeOperation, operand
     carrier.payload.kind === 'scalar' &&
     carrier.payload.domain !== 'boolean' &&
     carrier.payload.domain !== 'bigint'
-  if (carrier.kind !== 'dynamic' && !optionalNumber) return null
+  const knownNumberInputs = (value: Representation): boolean =>
+    value.kind === 'tagged-union'
+      ? value.arms.every((arm) => knownNumberInputs(arm.value))
+      : value.kind === 'optional'
+        ? knownNumberInputs(value.payload)
+        : value.kind === 'null' ||
+          value.kind === 'undefined' ||
+          value.kind === 'string' ||
+          (value.kind === 'scalar' && value.domain !== 'bigint')
+  const taggedNumber = carrier.kind === 'tagged-union' && knownNumberInputs(carrier)
+  if (carrier.kind !== 'dynamic' && !optionalNumber && !taggedNumber) return null
+  const summedNumber = taggedNumber ? toNumberText('gea_operand', carrier) : null
+  if (taggedNumber && summedNumber === null) return null
   const number =
-    carrier.kind === 'optional'
-      ? `([](const auto& gea_operand) -> double { return gea_operand.has_value() ? static_cast<double>(*gea_operand) : ${
-          carrier.absence === 'null' ? '0.0' : 'std::numeric_limits<double>::quiet_NaN()'
-        }; })(${operandText(ctx, operand)})`
-      : `gea::dynamicToNumber(${operandText(ctx, operand)})`
-  const applied =
-    operation.operator === '-'
-      ? `(-${number})`
-      : operation.operator === '+'
-        ? number
-        : operation.operator === '~'
-          ? `gea::bitwiseNot(${number})`
-          : null
-  if (applied === null) return null
+    summedNumber !== null
+      ? `([](const ${cppTypeOf(carrier)}& gea_operand) -> double { return ${summedNumber}; })(${operandText(ctx, operand)})`
+      : carrier.kind === 'optional'
+        ? `([](const auto& gea_operand) -> double { return gea_operand.has_value() ? static_cast<double>(*gea_operand) : ${
+            carrier.absence === 'null' ? '0.0' : 'std::numeric_limits<double>::quiet_NaN()'
+          }; })(${operandText(ctx, operand)})`
+        : `gea::dynamicToNumber(${operandText(ctx, operand)})`
+  const applied = operation.operator === '-' ? `(-${number})` : operation.operator === '~' ? `gea::bitwiseNot(${number})` : number
   const result = operation.result.representation
   if (result.kind === 'scalar' && result.domain === 'number') return applied
   if (result.kind === 'dynamic') return `gea::Value::box(gea::Value::Tag::Number, ${applied})`
@@ -1099,20 +1107,33 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (operation.operator === '+') {
     const firstDynamic = first.representation.kind === 'dynamic'
     const secondDynamic = second.representation.kind === 'dynamic'
+    const numberOrString = stringOrNumberAdditionResultOf(operation.result.representation)
     if (firstDynamic !== secondDynamic) {
       const dynamicOperand = firstDynamic ? sides[0] : sides[1]
       const typedOperand = firstDynamic ? sides[1] : sides[0]
+      const primitiveNumber = typedOperand?.representation.kind === 'scalar' && typedOperand.representation.domain === 'number'
+      const nativeResult = primitiveNumber ? numberOrString : null
       const native =
-        dynamicOperand && typedOperand ? mixedDynamicPlusText(dynamicOperand, typedOperand, firstDynamic, ctx.classes, ctx.deriver) : null
+        dynamicOperand && typedOperand
+          ? mixedDynamicPlusText(dynamicOperand, typedOperand, firstDynamic, ctx.classes, ctx.deriver, nativeResult)
+          : null
       if (native !== null) {
         const dynamicResult: Representation = { kind: 'dynamic', reason: 'opt-in-fallback' }
-        const text = alignedValueText(ctx, 'emit.ts:711', dynamicResult, operation.result.representation, native)
+        const text =
+          nativeResult === null ? alignedValueText(ctx, 'emit.ts:711', dynamicResult, operation.result.representation, native) : native
         if (text === null)
           throw createCppEmitBlockedError(
             `conversion:dynamic->${representationKey(operation.result.representation)}`,
             'dynamic addition result has no checked conversion'
           )
         lines.push(`${defineValue(ctx, operation.result)} = ${text};`)
+        return
+      }
+    }
+    if (numberOrString && sides[0] && sides[1]) {
+      const native = settledStringOrNumberAdditionText(numberOrString, sides[0], sides[1], ctx.classes, ctx.deriver)
+      if (native !== null) {
+        lines.push(`${defineValue(ctx, operation.result)} = ${native};`)
         return
       }
     }
@@ -1267,6 +1288,34 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
     )
   }
   if (representationKey(first.representation) !== representationKey(second.representation)) {
+    if (operation.operator === '===' || operation.operator === '!==') {
+      const disjointCategory = (r: Representation): string | null => {
+        if (r.kind === 'string') return 'string'
+        if (r.kind === 'scalar') return `scalar:${r.domain}`
+        if (r.kind === 'symbol') return 'symbol'
+        if (r.kind === 'null') return 'null'
+        if (r.kind === 'undefined' || r.kind === 'void') return 'undefined'
+        if (
+          r.kind === 'record' ||
+          r.kind === 'record-with-index' ||
+          r.kind === 'array-object' ||
+          r.kind === 'class-ref' ||
+          r.kind === 'native-record-ref' ||
+          r.kind === 'native-handle' ||
+          r.kind === 'dictionary' ||
+          r.kind === 'keyed-collection' ||
+          r.kind === 'promise'
+        )
+          return 'object'
+        return null
+      }
+      const leftCat = disjointCategory(first.representation)
+      const rightCat = disjointCategory(second.representation)
+      if (leftCat !== null && rightCat !== null && leftCat !== rightCat) {
+        lines.push(`${defineValue(ctx, operation.result)} = ${operation.operator === '!==' ? 'true' : 'false'};`)
+        return
+      }
+    }
     throw createCppEmitBlockedError(
       `conversion:${representationKey(first.representation)}->${representationKey(second.representation)}`,
       `binary "${operation.operator}" mixes a "${first.representation.kind}" and a "${second.representation.kind}" carrier, ` +
@@ -1546,6 +1595,10 @@ const emitTest = (ctx: EmitContext, lines: string[], operation: TestOperation): 
   const hostNamespace = ctx.hostNamespaceReads.get(operation.value.value) ?? ctx.hostNamespaceValues.get(operation.value.value)
   const hostSingleton = ctx.hostClassReads.get(operation.value.value)
   const hostMethod = ctx.hostMemberReads.get(operation.value.value)
+  if (hostMethod?.presenceValue !== undefined) {
+    lines.push(`${name} = ${nameOfValue(ctx, hostMethod.presenceValue)};`)
+    return
+  }
   if (hostNamespace !== undefined || hostSingleton !== undefined || hostMethod !== undefined) {
     // A plugin-declared namespace segment is a real, present object in the
     // source language even though the target fuses its member path and never
@@ -2056,10 +2109,10 @@ const emitOperationStatements = (
       // non-dynamic module result is therefore the consumed source proof, not
       // a second backend shape heuristic.
       if (operation.result.representation.kind !== 'dynamic') {
-        if (operation.global !== 'module') {
+        if (operation.global !== 'module' && operation.global !== 'exports') {
           throw createCppEmitBlockedError(
             'native-boundary:commonjs-binding',
-            `native CommonJS record proof reached the "${operation.global}" wrapper; only the exact module record has a native carrier`
+            `native CommonJS record proof reached the "${operation.global}" wrapper; expected module or exports`
           )
         }
         lines.push(`${defineValue(ctx, operation.result)} = ${cppCommonJsRecordName(operation.owner)}();`)
@@ -2334,6 +2387,9 @@ const emitTerminator = (
     }
     case 'return':
       emitReturn(ctx, lines, terminator)
+      return
+    case 'unreachable':
+      lines.push('std::abort();')
       return
     case 'throw':
       // A C++ `throw` of the value's own carrier, not of a boxed wrapper: what

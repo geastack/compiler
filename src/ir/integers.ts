@@ -718,9 +718,12 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
       // can (`magnitudeOfCell` asks it the same way). Without this a module
       // `let step = 0.5` read here was an integer, and `k * step` with `k: i32`
       // became a wrapping integer product that truncated `step` to 0.
-      const written = cellWrites.get(cell) ?? []
-      if (written.length === 0 ? storage.cellIntegers?.has(cell) === true : written.every((write) => integral.has(write.value.value)))
-        continue
+      const writes = cellWrites.get(cell) ?? []
+      const proven =
+        writes.length === 0
+          ? storage.cellConstants?.has(cell) === true || storage.cellIntegers?.has(cell) === true
+          : writes.every((write) => integral.has(write.value.value))
+      if (proven) continue
       integralCells.delete(cell)
       settling = true
     }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Representation } from '../../representation/model.js'
-import { absenceComparisonText, definedTestText, presenceTestText } from './emit-presence.js'
+import { absenceComparisonText, booleanTestText, definedTestText, presenceTestText } from './emit-presence.js'
 import { strictEqualityText } from './emit-equality.js'
 
 const reference: Representation = {
@@ -21,6 +21,23 @@ const union: Representation = {
     runtimeDiscriminator: { kind: 'carrier' }
   }))
 }
+
+test('host truthiness reads only carriers that can encode null', () => {
+  const nullable: Extract<Representation, { kind: 'native-handle' }> = {
+    kind: 'native-handle',
+    native: 'HostHandle',
+    protocol: 'host',
+    version: 1,
+    bases: [],
+    call: null,
+    construct: null
+  }
+  const value: Representation = { ...nullable, nonNullableCarrier: true }
+  assert.equal(presenceTestText('receiver', value), 'true')
+  assert.equal(booleanTestText('receiver', value), 'true')
+  assert.equal(booleanTestText('receiver', nullable), 'static_cast<bool>(receiver)')
+  assert.equal(booleanTestText('receiver', { kind: 'optional', payload: value, absence: 'null' }), '((receiver).has_value() && true)')
+})
 
 test('definedness and nullish presence recurse into optional native references in union arms', () => {
   const defined = definedTestText('value', union)

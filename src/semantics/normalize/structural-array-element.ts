@@ -7,6 +7,77 @@ import type { CollectionBindingCensus, CollectionTypeArguments } from './collect
 import { bagShapeTypeAt, type ObjectBagCensus } from './object-bag-bindings.js'
 import { isStandardInterfaceType } from './derived-expression-type.js'
 
+/** Transport an inferred mutable array's existing storage through a source result. */
+export const inferredArrayResultTypeAt = (
+  checker: ts.TypeChecker,
+  table: StructuralTypeTable,
+  storageAt: (node: ts.Node) => StructuralTypeId | null,
+  initializedStorageAt: (node: ts.Node) => StructuralTypeId | null,
+  typeOf: (type: ts.Type) => StructuralTypeId,
+  inferredResult: ts.Type | null,
+  node: ts.Node
+): StructuralTypeId | null => {
+  if (
+    !ts.isFunctionDeclaration(node) ||
+    !node.body ||
+    node.type ||
+    node.typeParameters ||
+    node.asteriskToken ||
+    node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ||
+    (node.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 ||
+    ts.getJSDocReturnType(node) ||
+    ts.getJSDocType(node)
+  )
+    return null
+  const signature = checker.getSignatureFromDeclaration(node)
+  if (!signature) return null
+  const raw = inferredResult ?? checker.getReturnTypeOfSignature(signature)
+  const absence = ts.TypeFlags.Null | ts.TypeFlags.Undefined
+  const arms = raw.isUnion() ? raw.types : [raw]
+  const arrays = arms.filter((arm) => (arm.flags & absence) === 0)
+  if (arrays.length !== 1) return null
+  const [present] = arrays
+  const element = checker.isArrayType(present!) ? checker.getIndexTypeOfType(present!, ts.IndexKind.Number) : undefined
+  const erased = (present!.flags & ts.TypeFlags.Any) !== 0 || (element !== undefined && (element.flags & ts.TypeFlags.Any) !== 0)
+  if (!erased && (!element || (element.flags & ts.TypeFlags.Never) === 0)) return null
+
+  let array: StructuralTypeId | undefined
+  const results = new Set(arms.filter((arm) => (arm.flags & absence) !== 0).map(typeOf))
+  const visit = (child: ts.Node): true | undefined => {
+    if (ts.isFunctionLike(child) || ts.isClassLike(child)) return undefined
+    if (!ts.isReturnStatement(child)) return ts.forEachChild(child, visit)
+    if (!child.expression) return true
+    let value = child.expression
+    while (ts.isParenthesizedExpression(value)) value = value.expression
+    // A directly returned empty literal has no earlier owner or element
+    // layout. It can be allocated in the array carrier of the other returns.
+    if (ts.isArrayLiteralExpression(value) && value.elements.length === 0) return undefined
+    const type = checker.getTypeAtLocation(value)
+    if ((type.flags & absence) !== 0) {
+      results.add(typeOf(type))
+      return undefined
+    }
+    if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) && !ts.isArrayLiteralExpression(value)) return true
+    // An erased checker signature needs the whole initialized family proof.
+    // A proposed element type alone cannot retarget an existing mutable array.
+    const storage = (erased ? initializedStorageAt : storageAt)(value)
+    if (storage === null) return true
+    const shape = table.get(storage).shape
+    const members = shape.kind === 'union' ? shape.members : [storage]
+    for (const member of members) {
+      const arm = table.get(member).shape
+      if (arm.kind === 'array' && !arm.readonly) {
+        if (array !== undefined && array !== member) return true
+        array = member
+      } else if (arm.kind !== 'primitive' || (arm.primitive !== 'null' && arm.primitive !== 'undefined')) return true
+      results.add(member)
+    }
+    return undefined
+  }
+  if (ts.forEachChild(node.body, visit) || array === undefined) return null
+  return results.size === 1 ? array : table.intern({ kind: 'union', members: [...results] })
+}
+
 /**
  * `never[]` IS NOT A TYPE THE PROGRAM ASKED FOR.
  *
@@ -275,8 +346,9 @@ export const unstatedNeverArray = (
   node: ts.Node
 ): boolean => {
   const neverElement = (type: ts.Type): boolean => {
-    if (!checker.isArrayType(type)) return false
-    const [element] = checker.getTypeArguments(type as ts.TypeReference)
+    const nonNull = checker.getNonNullableType(type)
+    if (!checker.isArrayType(nonNull)) return false
+    const [element] = checker.getTypeArguments(nonNull as ts.TypeReference)
     return element !== undefined && (element.flags & ts.TypeFlags.Never) !== 0
   }
   if (ts.isArrayLiteralExpression(node)) {
@@ -333,8 +405,10 @@ export const unstatedNeverArray = (
       node.type === undefined &&
       ts.getJSDocType(node) === undefined &&
       ts.getJSDocParameterTags(node).length === 0 &&
-      collections.arrayRefusalForOwner(node) !== null &&
-      checker.isArrayType(layoutTypeAt(node))
+      ((collections.arrayRefusalForOwner(node) !== null && checker.isArrayType(checker.getNonNullableType(layoutTypeAt(node)))) ||
+        (collections.arrayParameterElementAt(node) === null &&
+          collections.arrayElementForOwner(node) === null &&
+          neverElement(layoutTypeAt(node))))
     )
   if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
     if (statesItsOwnType(checker, node)) return false
@@ -392,6 +466,17 @@ export const inferredArrayElementAt = (
   layoutTypeAt: (node: ts.Node) => ts.Type,
   node: ts.Node
 ): ts.Type | null => {
+  // When the census has observed writes whose elements remain unstated,
+  // the fresh literal already uses the open element carrier. Every
+  // inferred owner must describe that same allocation, including a cell
+  // whose initial null value leaves its array arm otherwise untyped.
+  const unresolvedElement = (refusal: string | null): ts.Type | null =>
+    refusal === 'array:element-unresolved' ? checker.getAnyType() : null
+  if (ts.isParameter(node)) return collections.arrayParameterElementAt(node)
+  if (ts.isIdentifier(node)) {
+    const parameterElement = collections.arrayParameterElementAt(node)
+    if (parameterElement) return parameterElement
+  }
   // An array filled with values the census could not join holds the box.
   // Answered here, not by `unstatedNeverArray`, which leaves an object
   // literal's member to the record's `never[]`: the record's member storage is
@@ -416,8 +501,11 @@ export const inferredArrayElementAt = (
   if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) {
     if (node.type) return null
     const declared = layoutTypeAt(node)
-    if (!checker.isArrayType(declared)) return null
-    return collections.arrayElementForOwner(node)
+    if (!checker.isArrayType(checker.getNonNullableType(declared))) return null
+    return (
+      collections.arrayElementForOwner(node) ??
+      (ts.getJSDocType(node) === undefined ? unresolvedElement(collections.arrayRefusalForOwner(node)) : null)
+    )
   }
   // A JavaScript ASSIGNMENT DECLARATION -- `this.updates = []` in a
   // constructor is the property's only declaration, and the node a class
@@ -435,18 +523,18 @@ export const inferredArrayElementAt = (
     // the checker reports the evolving array's auto type, which is not an
     // array reference. The `[]` it is assigned already is one.
     if (statesItsOwnType(checker, node.left)) return null
-    return collections.arrayElementForRead(node.left)
+    return collections.arrayElementForRead(node.left) ?? unresolvedElement(collections.arrayRefusalForRead(node.left))
   }
   if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return null
   const own = layoutTypeAt(node)
-  if (!checker.isArrayType(own)) return null
+  if (!checker.isArrayType(checker.getNonNullableType(own))) return null
   if (statesItsOwnType(checker, node)) return null
   // An evolving checker read can already say number[] before the array is
   // published into an object and a later alias writes undefined. The census
   // owns only unannotated empty-array allocations and joins those alias writes;
   // its physical element must therefore survive every read of that same cell,
   // including earlier reads whose local checker view looks concrete.
-  return collections.arrayElementForRead(node)
+  return collections.arrayElementForRead(node) ?? unresolvedElement(collections.arrayRefusalForRead(node))
 }
 
 /**
@@ -694,8 +782,12 @@ export const inferredCollectionTypeArgumentsAt = (
   typeOf: (type: ts.Type) => StructuralTypeId,
   bags: ObjectBagCensus,
   own: ts.Type,
-  node: ts.Node
+  node: ts.Node,
+  closedRecordValueAt?: (node: ts.Node) => StructuralTypeId | null,
+  layoutTypeAt?: (node: ts.Node) => ts.Type,
+  visiting?: Set<ts.Node>
 ): StructuralTypeId | null => {
+  if (visiting?.has(node)) return null
   const bound: CollectionTypeArguments | null = ts.isNewExpression(node)
     ? collections.typeArgumentsAt(node)
     : ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isParameter(node)
@@ -706,52 +798,40 @@ export const inferredCollectionTypeArgumentsAt = (
           ? collections.typeArgumentsForRead(node.expression)
           : null
   if (!bound) return null
-  const generic = table.get(typeOf(own)).shape
-  // A cell's own type need not be the collection at all -- an `object:
-  // Record | Map` parameter holds a map in one arm and a dictionary in the
-  // other -- so only
-  // a collection is overridden, never the declaration beside it.
-  const direct = isLibKeyedCollection(own) ? overriddenCollectionShape(table, typeOf, bags, bound, generic) : null
-  if (direct !== null) return direct
-  // A cell the program lets go ABSENT holds the collection inside a union,
-  // and refusing there put the census's answer on the reads and the
-  // checker's on the declaration -- the exact two-authorities failure the
-  // owner-keyed accessor exists to prevent, one level down.
-  //
-  // `let programs = properties.programs` is the
-  // shape: the initializer is `Map<any, any> | undefined`, so this refused
-  // and the cell kept `optional(keyed-collection(map, dynamic, dynamic))`,
-  // while every read past the `if ( programs === undefined )` guard is a
-  // bare `Map` this census answers `keyed-collection(map, string, dynamic)`
-  // for -- an unsatisfiable `binding-read-conversion:optional(keyed-
-  // collection@...)->keyed-collection(map,string,...)` per read. The
-  // narrowing `optional(T) -> T` the reads need is installed and licensed;
-  // it simply never applied, because the two `T`s were not the same `T`.
-  //
-  // Admitted only for a union whose every OTHER member is an absence
-  // keyword: `Map<K,V> | undefined` and `Map<K,V> | null` are one storage
-  // the program sometimes leaves empty, and the override belongs to the
-  // payload. A union with a second substantive member is a genuinely
-  // different value in each arm and is refused, exactly as before -- there
-  // is no single collection for the census's answer to be about.
-  //
-  // A cell whose OTHER substantive members are not collections at all --
-  // a `serialize(object: OpenRecord)`, whose cell is the open dictionary
-  // beside the map callers hand it -- still holds exactly one collection, in
-  // exactly one arm, and the census's answer is about that arm's storage.
-  if (generic.kind !== 'union') return null
-  const members = generic.members.map((member) => ({ id: member, shape: table.get(member).shape }))
-  const payloads = members.filter((member) => member.shape.kind !== 'primitive' || !isAbsenceKeyword(member.shape.primitive))
-  const collectionIds = new Set((own.isUnion() ? own.types : []).filter(isLibKeyedCollection).map(typeOf))
-  const collectionsIn = payloads.filter((member) => collectionIds.has(member.id))
-  const payload = payloads.length === 1 ? payloads[0]! : collectionsIn.length === 1 ? collectionsIn[0]! : null
-  if (payload === null) return null
-  const overridden = overriddenCollectionShape(table, typeOf, bags, bound, payload.shape)
-  if (overridden === null) return null
-  return table.intern({
-    kind: 'union',
-    members: generic.members.map((member) => (member === payload.id ? overridden : member))
-  })
+  const active = visiting ?? new Set<ts.Node>()
+  active.add(node)
+  try {
+    const generic = table.get(typeOf(own)).shape
+    const direct = isLibKeyedCollection(own)
+      ? overriddenCollectionShape(collections, table, typeOf, bags, bound, generic, closedRecordValueAt, layoutTypeAt, active)
+      : null
+    if (direct !== null) return direct
+    if (generic.kind !== 'union') return null
+    const members = generic.members.map((member) => ({ id: member, shape: table.get(member).shape }))
+    const payloads = members.filter((member) => member.shape.kind !== 'primitive' || !isAbsenceKeyword(member.shape.primitive))
+    const collectionIds = new Set((own.isUnion() ? own.types : []).filter(isLibKeyedCollection).map(typeOf))
+    const collectionsIn = payloads.filter((member) => collectionIds.has(member.id))
+    const payload = payloads.length === 1 ? payloads[0]! : collectionsIn.length === 1 ? collectionsIn[0]! : null
+    if (payload === null) return null
+    const overridden = overriddenCollectionShape(
+      collections,
+      table,
+      typeOf,
+      bags,
+      bound,
+      payload.shape,
+      closedRecordValueAt,
+      layoutTypeAt,
+      active
+    )
+    if (overridden === null) return null
+    return table.intern({
+      kind: 'union',
+      members: generic.members.map((member) => (member === payload.id ? overridden : member))
+    })
+  } finally {
+    active.delete(node)
+  }
 }
 
 const isAbsenceKeyword = (primitive: string): boolean => primitive === 'undefined' || primitive === 'null'
@@ -793,37 +873,20 @@ const isAssertionOverSameStorage = (node: ts.Node): node is ts.AsExpression | ts
  * and has nothing to say for.
  */
 const overriddenCollectionShape = (
+  collections: CollectionBindingCensus,
   table: StructuralTypeTable,
   typeOf: (type: ts.Type) => StructuralTypeId,
   bags: ObjectBagCensus,
   bound: CollectionTypeArguments,
-  generic: StructuralShape
+  generic: StructuralShape,
+  closedRecordValueAt?: (node: ts.Node) => StructuralTypeId | null,
+  layoutTypeAt?: (node: ts.Node) => ts.Type,
+  visiting?: Set<ts.Node>
 ): StructuralTypeId | null => {
   if (generic.kind !== 'declared') return null
-  // The checker's own key argument stays wherever this census bound none:
-  // `key` is `null` for a collection whose K it could not resolve but whose V
-  // it could -- a statement about K alone, never a refusal of the collection
-  // (`CollectionTypeArguments.key`).
   const keyId = bound.key ? typeOf(bound.key) : generic.typeArguments[0]
   if (keyId === undefined) return null
-  // The FAMILY, not `bound.value`, decides the arity: `bound.value` is `null`
-  // both for a `Set`/`WeakSet` (which the shape asks nothing about, by
-  // `CollectionTypeArguments`'s own doc) AND for a `Map`/`WeakMap` this
-  // census bound a key for but never observed a `.set` call on (`new Map()`
-  // read only through `.has`/`.get`). Those are NOT the same shape: the first
-  // is a genuine 1-argument family, and `deriveKeyedCollection` refuses a
-  // 1-argument `map`/`weak-map` outright ("needs exactly 2"). The checker's
-  // OWN generic-defaulted instantiation already carries the right arity for
-  // whichever family this is -- `MapConstructor`'s bare `new Map()` checks as
-  // `Map<unknown, unknown>`, never `Map<unknown>` -- so `generic.typeArguments
-  // .length` is what this reads, not the census's own value slot. A `map`/
-  // `weak-map` with no bound value keeps the checker's OWN (uninformative)
-  // value argument rather than inventing one: only the KEY improved, exactly
-  // as much as the evidence supports.
-  // `boundValueTypeId`, not `bound.value`: a value slot this census left open
-  // as `value-unresolved` can still be answered here, and the cell's carrier
-  // and every `.get` off it must read the SAME answer.
-  const valueId = boundValueTypeId(table, typeOf, bags, bound)
+  const valueId = boundValueTypeId(collections, table, typeOf, bags, bound, closedRecordValueAt, layoutTypeAt, visiting)
   const typeArguments = generic.typeArguments.length >= 2 ? [keyId, valueId ?? generic.typeArguments[1]!] : [keyId]
   return table.intern({ kind: 'declared', declaration: generic.declaration, typeArguments, body: null })
 }
@@ -849,16 +912,34 @@ const overriddenCollectionShape = (
  * stands, exactly as before.
  */
 const boundValueTypeId = (
+  collections: CollectionBindingCensus,
   table: StructuralTypeTable,
   typeOf: (type: ts.Type) => StructuralTypeId,
   bags: ObjectBagCensus,
-  bound: CollectionTypeArguments
+  bound: CollectionTypeArguments,
+  closedRecordValueAt?: (node: ts.Node) => StructuralTypeId | null,
+  layoutTypeAt?: (node: ts.Node) => ts.Type,
+  visiting?: Set<ts.Node>
 ): StructuralTypeId | null => {
   if (bound.value) return typeOf(bound.value)
   if (bound.valueEvidence.length === 0) return null
   let agreed: StructuralTypeId | null = null
   for (const evidence of bound.valueEvidence) {
-    const resolved = bagShapeTypeAt(table, typeOf, bags, evidence)
+    const nested =
+      layoutTypeAt !== undefined
+        ? inferredCollectionTypeArgumentsAt(
+            collections,
+            table,
+            typeOf,
+            bags,
+            layoutTypeAt(evidence),
+            evidence,
+            closedRecordValueAt,
+            layoutTypeAt,
+            visiting
+          )
+        : null
+    const resolved = nested ?? bagShapeTypeAt(table, typeOf, bags, evidence) ?? closedRecordValueAt?.(evidence) ?? null
     if (resolved === null || (agreed !== null && resolved !== agreed)) return null
     agreed = resolved
   }
@@ -898,7 +979,8 @@ export const collectionMemberResultTypeAt = (
   typeOf: (type: ts.Type) => StructuralTypeId,
   bags: ObjectBagCensus,
   layoutTypeAt: (node: ts.Node) => ts.Type,
-  node: ts.Node
+  node: ts.Node,
+  closedRecordValueAt?: (node: ts.Node) => StructuralTypeId | null
 ): StructuralTypeId | null => {
   if (!ts.isCallExpression(node)) return null
   const callee = node.expression
@@ -921,8 +1003,18 @@ export const collectionMemberResultTypeAt = (
   // emitted `Ref<Map<Value, Value>> = Ref<Map<string, Ref<Slot>>>` and clang
   // rejected it outright -- the receiver had the census's answer and the call
   // that returns that same receiver had the checker's.
-  if (member !== 'get') return inferredCollectionTypeArgumentsAt(collections, table, typeOf, bags, layoutTypeAt(receiver), receiver)
-  const value = boundValueTypeId(table, typeOf, bags, bound)
+  if (member !== 'get')
+    return inferredCollectionTypeArgumentsAt(
+      collections,
+      table,
+      typeOf,
+      bags,
+      layoutTypeAt(receiver),
+      receiver,
+      closedRecordValueAt,
+      layoutTypeAt
+    )
+  const value = boundValueTypeId(collections, table, typeOf, bags, bound, closedRecordValueAt, layoutTypeAt)
   if (value === null) return null
   return table.intern({ kind: 'union', members: [value, table.intern({ kind: 'primitive', primitive: 'undefined' })] })
 }

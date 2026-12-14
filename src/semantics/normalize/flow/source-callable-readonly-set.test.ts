@@ -63,6 +63,15 @@ test('actual closed parameter sources identify the stock readonly key before lat
   assert.equal(proof.entries.length, 1)
 })
 
+test('a different property cannot start a caller proof for readonly function metadata', () => {
+  const checked = inspect('function attempt(obj, key) { obj[key] = 7; obj.next = null; } attempt({}, "other");')
+  const access = checked.flow.propertyAccesses.find((one) => one.getText() === 'obj.next')!
+  const flow = new Proxy(checked.flow, {
+    get: () => assert.fail('an unrelated property should not query value flow')
+  })
+  assert.equal(sourceCallableReadonlySetOf(access, flow, checked.context), null)
+})
+
 test('stated key parameters retain their actual source frame without an inferred storage override', () => {
   const checked = inspect(`
     function attempt(obj, key: 'name' | 'length') { obj[key] = 7 }
@@ -156,7 +165,7 @@ test('an ungrounded recursive wrapper does not become an unentered execution rec
     function cycle() { cycle(); attempt(Date.prototype.getTime, 'name') }
     attempt(Date.prototype.getTime, 'name')
   `)
-  assert.equal(checked.proof(), null)
+  assert.ok(checked.proof() === null)
 })
 
 test('prior deletion, redefinition and an opaque consumer revoke readonly state', () => {

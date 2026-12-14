@@ -58,7 +58,10 @@ test('stock callable builtin data is distinct from a private constructor key abs
   for (const key of ['length', 'prototype', 'caller', 'toString', 'privateKey'])
     assert.equal(ordinaryCallableBuiltinDataWriteOf(key, location, context), null, key)
   assert.equal(ordinaryCallableDataWriteIsAbsent('label', location, context), true)
-  for (const key of ['call', 'apply', 'bind', 'name', 'length', 'prototype', '__proto__'])
+  // A constructor owns this key. It is absent from the inherited chain.
+  assert.equal(Object.hasOwn(Function.prototype, 'prototype'), false)
+  assert.equal(ordinaryCallableDataWriteIsAbsent('prototype', location, context), true)
+  for (const key of ['call', 'apply', 'bind', 'name', 'length', '__proto__'])
     assert.equal(ordinaryCallableDataWriteIsAbsent(key, location, context), false, key)
 })
 

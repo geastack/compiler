@@ -1,6 +1,6 @@
 import type { Ownership, Representation } from '../../representation/model.js'
 import { absenceCarrier, dictionaryKeyDomainOf, representationKey } from '../../representation/model.js'
-import { typedArrayUnionOnly } from '../../representation/host-templates.js'
+import { hostReceiverProtocolOf, typedArrayUnionOnly } from '../../representation/host-templates.js'
 import type { IrValueId } from '../../identity/ids.js'
 import type { DefineOwnPropertyOperation, GetOperation, IrBody, IrOperand, IrOperation, SetOperation } from '../../ir/model.js'
 import { allOperationsOf } from '../../ir/model.js'
@@ -49,7 +49,7 @@ import { cppVirtualMemberName } from './virtual-methods.js'
 import { abiOfCallee } from '../../projection/callee.js'
 import { recordAccessorsOfShape } from './records.js'
 import { cppRecordIndexSidecarName } from './records.js'
-import { hasNativeNumericIndexArms, nativeNumericIndexOf } from '../../representation/numeric-index.js'
+import { hasNativeNumericIndexArms, isNullableStringIndexRead, nativeNumericIndexOf } from '../../representation/numeric-index.js'
 import { nativeDataPropertyText, nativeBufferMethodValueText, typedArrayPrototypeMethods } from './emit-buffers.js'
 import { typeofTextFor } from './emit-typeof.js'
 import { keyedCollectionPrototypeMethods, promisePrototypeMethods } from './prototype/emit-prototype-invoke.js'
@@ -63,6 +63,10 @@ import {
 import { overriddenMethodValueText, publishedMethodCopyOf } from './class-properties/computed-method-value.js'
 import { constructorValueDispatchTypedMemberText, propertyKeyText } from './emit-dynamic-properties.js'
 import { toStringTextOver, type ToStringLayouts } from './emit-tostring.js'
+import { hostUnionGetterOf } from '../../ir/host-template-conversions.js'
+import { fillHostTemplate, hostMemberOf } from './host/host-members.js'
+import { nullableDomStringStoreValueText } from './host/emit-host-properties.js'
+import { presenceTestText } from './emit-presence.js'
 
 /**
  * Whether a read off a union whose every arm is a typed array is a deferred
@@ -234,6 +238,11 @@ const armRuntimeFieldText = (
   const published = operation.result.representation
   if (arm.kind === 'null' || arm.kind === 'undefined') {
     return `gea::host::throwGetPropertyOfNullish<${cppTypeOf(published)}>("${arm.kind}")`
+  }
+  const hostGetter = hostUnionGetterOf(ctx.hosts, arm, key, published)
+  if (hostGetter !== null) {
+    const text = fillHostTemplate(hostGetter.emit, armExprText, [])
+    if (text !== null) return operationConversionText(ctx, operation, 'field-read', hostGetter.result, published, text)
   }
   const nativeProperty = nativeDataPropertyOf(arm, key, ctx.wellKnownSymbols)
   if (nativeProperty !== null) {
@@ -522,6 +531,27 @@ const nativeNumericUnionAccess = (
     // ordinary [[Set]] either way.
     return storage.value.kind === 'dynamic' ? `${member}setProperty(${key}, ${written});` : `${member}operator[](${key}) = ${written};`
   })
+}
+
+const nullableStringIndexGetText = (ctx: EmitContext, operation: GetOperation): string | null => {
+  const result = operation.result
+  if (
+    ctx.staticKeyTexts.get(operation.key.value) === undefined &&
+    isNullableStringIndexRead(operation.receiver.representation, operation.key.representation, result.representation)
+  ) {
+    const key = operandText(ctx, operation.key)
+    const receiver = operandText(ctx, operation.receiver)
+    const leaves = unionPropertyLeaves(operation.receiver.representation, receiver)
+    return dispatchedLeafExpression(
+      leaves,
+      leaves.map(({ representation, text }) =>
+        representation.kind === 'string'
+          ? stringIndexText(text, key, result, null)
+          : `gea::host::throwGetPropertyOfNullish<${cppTypeOf(result.representation)}>("${representation.kind}")`
+      )
+    )
+  }
+  return null
 }
 
 const nativeNumericUnionGetText = (ctx: EmitContext, operation: GetOperation): string | null => {
@@ -1145,6 +1175,8 @@ export const deferredUnionMethodClaim = (ctx: EmitContext, receiver: IrOperand, 
  * compile.
  */
 export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation: GetOperation): string | null => {
+  const stringIndex = nullableStringIndexGetText(ctx, operation)
+  if (stringIndex !== null) return stringIndex
   const receiver = operation.receiver.representation
   if (receiver.kind !== 'tagged-union') return null
   const numeric = nativeNumericUnionGetText(ctx, operation)
@@ -1218,11 +1250,55 @@ export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation:
     return ''
   }
   const leaves = unionPropertyLeaves(receiver, receiverText)
+  const absentArms = operation.exactAbsentMemberArms?.map((arm) => representationKey(ctx.deriver.derive(arm)))
   const armTexts = leaves.map((leaf) => {
+    if (absentArms?.includes(representationKey(leaf.representation))) {
+      const absent = cppUndefinedIn(published)
+      if (absent !== null) return absent
+    }
     const site = armFieldSite(ctx, leaf.representation, leaf.text, key)
     if (site === null) {
       const native = armRuntimeFieldText(ctx, leaf.representation, leaf.text, key, operation)
       if (native !== null) return native
+      if (leaf.representation.kind === 'native-handle') {
+        const host = hostMemberOf(ctx.hosts.members, leaf.representation.protocol, key)
+        if (host === undefined) {
+          const absent = cppUndefinedIn(published)
+          if (absent !== null) return absent
+        } else if (host.kind === 'property' && host.emit !== null && published.kind === 'tagged-union') {
+          const handleArm = published.arms.findIndex((arm) => arm.value.kind === 'native-handle')
+          const nullArm = published.arms.findIndex((arm) => arm.value.kind === 'null')
+          if (handleArm >= 0) {
+            const nullable = host.nullableNativeResult
+            const filled = fillHostTemplate(nullable ? nullable.emit : host.emit, leaf.text, [])
+            if (filled !== null) {
+              const unionType = cppTypeOf(published)
+              if (nullable && nullArm >= 0) {
+                return `([&]() -> ${unionType} { auto __gea_h = ${filled}; return __gea_h.has_value() ? ${unionType}::template ofArm<${handleArm}>(*__gea_h) : ${unionType}::template ofArm<${nullArm}>(gea::Null{}); })()`
+              }
+              return `${unionType}::template ofArm<${handleArm}>(${filled})`
+            }
+          }
+        }
+      }
+      if (
+        leaf.representation.kind === 'keyed-collection' &&
+        leaf.representation.family === 'map' &&
+        leaf.representation.key.kind === 'dynamic' &&
+        leaf.representation.value?.kind === 'dynamic' &&
+        key === 'get' &&
+        published.kind === 'optional' &&
+        published.payload.kind === 'function-value-dispatch' &&
+        published.payload.abi.parameters.length === 1 &&
+        published.payload.abi.parameters[0]?.value.kind === 'dynamic' &&
+        published.payload.abi.result.kind === 'dynamic' &&
+        published.payload.abi.restFrom === null &&
+        published.payload.abi.receiver === null
+      ) {
+        const fnType = cppTypeOf(published.payload)
+        const mapType = cppTypeOf(leaf.representation)
+        return `${cppTypeOf(published)}(${fnType}(+[](void* __gea_env, gea::Value __gea_k) -> gea::Value { auto __gea_r = (*static_cast<${mapType}*>(__gea_env))->get(__gea_k); return __gea_r.has_value() ? *__gea_r : gea::Value{}; }, gea::packEnvironment(${leaf.text})))`
+      }
       // No native recipe is not proof of absence: a prototype or accessor
       // may answer this key. Keep that case visible instead of inventing an
       // undefined result or boxing the typed receiver.
@@ -1272,6 +1348,26 @@ export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation:
   return dispatched
 }
 
+const nativeHostLeafSetText = (
+  ctx: EmitContext,
+  leaf: UnionPropertyLeaf,
+  key: string,
+  valueType: Representation,
+  valueText: string
+): string | null => {
+  const protocol = hostReceiverProtocolOf(leaf.representation)?.protocol
+  const row = protocol === undefined ? undefined : hostMemberOf(ctx.hosts.members, protocol, key)
+  if (row?.kind !== 'property' || row.store === null || row.sidecar) return null
+  const read = row.resultRepresentation ?? row.unionResultRepresentation
+  const value =
+    row.storeArgument === 'nullable-dom-string'
+      ? nullableDomStringStoreValueText(ctx, valueType, valueText)
+      : read?.kind === 'scalar' && read.domain === 'number' && valueType.kind === 'scalar' && valueType.domain === 'number'
+        ? valueText
+        : null
+  return value === null ? null : fillHostTemplate(row.store, leaf.text, [], null, value)
+}
+
 const unionLeafSetText = (
   ctx: EmitContext,
   operation: SetOperation | DefineOwnPropertyOperation,
@@ -1281,6 +1377,13 @@ const unionLeafSetText = (
 ): string => {
   if (leaf.representation.kind === 'null' || leaf.representation.kind === 'undefined') {
     return `gea::host::throwGetPropertyOfNullish<void>("${leaf.representation.kind}", "set");`
+  }
+  if (operation.kind === 'set') {
+    const store = nativeHostLeafSetText(ctx, leaf, key, operation.value.representation, rawValueText)
+    if (store !== null) {
+      const present = presenceTestText(leaf.text, leaf.representation)
+      return present === 'true' ? `${store};` : `if (!(${present})) gea::host::throwGetPropertyOfNullish<void>("null", "set"); ${store};`
+    }
   }
   const site = armFieldSite(ctx, leaf.representation, leaf.text, key, true)
   if (site !== null) {

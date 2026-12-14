@@ -1,5 +1,5 @@
 import { runtimeParametersOf } from './targets.js'
-import { seededOriginSolvers } from './seeded-origins.js'
+import { isVacuousOrigin, seededOriginSolvers } from './seeded-origins.js'
 import {
   enterHypothesisGuard,
   answerDependsOn,
@@ -47,7 +47,7 @@ import { sourceConstructionFramesOf } from './source-construction-frames.js'
 import { collectionKeyArgumentIsInert, collectionStoredValuesOf, collectionValueContinuationsOf } from './collection-value-continuation.js'
 import { objectBindingReadsOf } from './object-binding-continuation.js'
 import { callableArrayTargetsOf, closedCallableTargetsOf, type CallableArrayOriginAuthority } from './callable-array-origins.js'
-import { arrayStoredValuesOf } from './array-element-continuation.js'
+import { arrayStorageFamilyOf, arrayStoredValuesOf } from './array-element-continuation.js'
 import { nativeArrayProtocolPlanOf, type NativeCollectionProtocolPlan } from './native-collection-protocol.js'
 import {
   deferredIntrinsicProtocolLedgerOf,
@@ -56,9 +56,13 @@ import {
   captureAnswer
 } from '../deferred-intrinsic-protocols.js'
 import { sourceGlobalCallableBindingIsClosed } from './source-global-binding.js'
-import { recordMethodCallTargetsOf, sourceRecordDataWritePlanOf } from './source-record-data.js'
+import { sourceCommonJsExportRequirementOf, sourceCommonJsExportValueOf, sourceCommonJsScopeIsClosed } from './source-commonjs-exports.js'
+import { noteFlowCallDeclarationLookup, traceFlowCensus } from './flow-census-diagnostics.js'
+import { sourceCallableObjectOf, sourceCallableOwnDataMayBeWrittenOf } from './source-callable-own-data.js'
+import { recordMemberMayHaveReceiver, recordMethodCallTargetsOf, sourceRecordDataWritePlanOf } from './source-record-data.js'
 import { nodePathToken, nodeSetToken } from './node-path-token.js'
 import { objectLiteralEntryKeyOf, recordLiteralReceiverClosed } from './record-alias-closure.js'
+import { privateDirectOrdinaryRecordOriginsOf } from '../property-key-domain.js'
 import { censusArgumentsObjects, type ArgumentsObjectCensus } from '../arguments-objects.js'
 import {
   sourceInvocationFrame,
@@ -82,11 +86,18 @@ import { coercionHooksAreHost, hostTextSinkArgumentOf } from './host-text-sink.j
 import { enclosingArgumentsFunction, isArgumentsObjectIdentifier } from '../implicit-arguments.js'
 import { constructorCallsOf } from './parameter-values.js'
 import { outermostErasureOf } from '../producers/erasure.js'
+import { expressionResultIsDiscarded } from './expression-result.js'
 import { intrinsicOwnKeyQueryOf } from '../intrinsic-property-call.js'
-import { localBindingValuesOf, localBindingWritesAreComplete } from './value-provenance.js'
-import { computedKeySetOf, type ComputedKeySetAuthority } from './computed-key-set.js'
-import { callableCompletionValuesOf, constructionYieldsCompletionOf } from './callable-completions.js'
-import { sourceValueSessionOf } from './source-value-session.js'
+import {
+  forLoopBodyBindingValuesOf,
+  localBindingValuesOf,
+  localBindingWritesAreComplete,
+  sourceNumericLoopCounter,
+  sourceNumericLoopIndex
+} from './value-provenance.js'
+import { computedKeySetOf, lexicalComputedKeySetOf, type ComputedKeySetAuthority } from './computed-key-set.js'
+import { callableCompletionSummaryOf, callableCompletionValuesOf, constructionYieldsCompletionOf } from './callable-completions.js'
+import { nestedNamedRecordCalleeOf, sourceValueSessionOf } from './source-value-session.js'
 import type { HeldAnswer, SharedProvenanceAnswer } from './origin-authority.js'
 import { settleProofMemoClaims, type ProvisionalProofMemo } from './proof-memo-settlement.js'
 import { KeySet } from '../nullable-memo.js'
@@ -402,8 +413,10 @@ const callsOf = (flow: ValueFlowIndex) => {
   compactCallSites(declarations)
   compactCallSites(callees)
   const result = {
-    declarationSites: (declaration: ts.SignatureDeclaration | ts.JSDocSignature) =>
-      callSitesIn(declarations.get(declaration)) ?? NO_CALL_SITES,
+    declarationSites: (declaration: ts.SignatureDeclaration | ts.JSDocSignature) => {
+      if (traceFlowCensus) noteFlowCallDeclarationLookup(declaration)
+      return callSitesIn(declarations.get(declaration)) ?? NO_CALL_SITES
+    },
     calleeSites: (callee: ts.Expression) => callSitesIn(callees.get(callee)),
     writeReceivers
   }
@@ -760,18 +773,97 @@ export const closedCallableAuthorityOf = (
   )
 }
 
-/**
- * Prove the array can never hold a value under the shared closed-frame
- * authority. Intrinsic obligations go to the caller's active ledger capture.
- */
-export const closedArrayIsProvenEmpty = (checker: ts.TypeChecker, flow: ValueFlowIndex, array: ts.Expression): boolean =>
+/** Enumerate an array's writes under the shared closed-frame authority. */
+export const closedArrayStoredValuesOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  array: ts.Expression,
+  goal: 'all' | 'empty' = 'all'
+): readonly ts.Expression[] | null =>
   arrayStoredValuesOf(
     checker,
     flow,
     array,
     closedCallableAuthorityOf(checker, flow, checkerTypeAtOf(checker), argumentsUsesAtOf(checker, flow)),
-    'empty'
-  )?.length === 0
+    goal
+  )
+
+/** Prove the allocations and writes of one alias-connected array family. */
+export const closedArrayStorageFamilyOf = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  array: ts.Expression,
+  goal: 'all' | 'single-allocation' = 'all',
+  trace?: (reason: string, site?: ts.Node) => void
+) =>
+  arrayStorageFamilyOf(
+    checker,
+    flow,
+    array,
+    closedCallableAuthorityOf(checker, flow, checkerTypeAtOf(checker), argumentsUsesAtOf(checker, flow)),
+    goal,
+    trace
+  )
+
+/** Intrinsic obligations go to the caller's active ledger capture. */
+export const closedArrayIsProvenEmpty = (checker: ts.TypeChecker, flow: ValueFlowIndex, array: ts.Expression): boolean =>
+  closedArrayStoredValuesOf(checker, flow, array, 'empty')?.length === 0
+
+/** Normal completion of a positive length comparison is false here.
+ * The absence of stored elements alone would miss holes and length writes. */
+export const closedArrayLengthComparisonIsFalse = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  test: ts.Expression,
+  admitSealedLoop = false
+): boolean => {
+  let choice = unwrapErasedExpression(test)
+  while (ts.isBinaryExpression(choice) && choice.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+    choice = unwrapErasedExpression(choice.left)
+  if (!ts.isBinaryExpression(choice)) return false
+  const left = unwrapErasedExpression(choice.left)
+  const right = unwrapErasedExpression(choice.right)
+  const ascending = choice.operatorToken.kind === ts.SyntaxKind.LessThanToken
+  if (!ascending && choice.operatorToken.kind !== ts.SyntaxKind.GreaterThanToken) return false
+  const [index, length] = ascending ? [left, right] : [right, left]
+  const literalZero = ts.isNumericLiteral(index) && Number(index.text) === 0
+  if (!literalZero) {
+    if (!admitSealedLoop || !ts.isIdentifier(index) || unwrapErasedExpression(test) !== choice) return false
+    const loop = outermostErasureOf(choice).parent
+    if (!ts.isForStatement(loop) || !loop.condition || unwrapErasedExpression(loop.condition) !== choice) return false
+    const counter = sourceNumericLoopCounter(flow, index)
+    if (!counter || !counter.ascending || Number(counter.initial.text) !== 0) return false
+  }
+  if (!length || !ts.isPropertyAccessExpression(length) || ts.isPropertyAccessChain(length) || length.name.text !== 'length') return false
+  const receiver = unwrapErasedExpression(length.expression)
+  const binding = ts.isIdentifier(receiver) && flow.targetOf(receiver)?.declaration
+  const initial = binding && ts.isVariableDeclaration(binding) && binding.initializer && unwrapErasedExpression(binding.initializer)
+  const authority = closedCallableAuthorityOf(checker, flow, checkerTypeAtOf(checker), argumentsUsesAtOf(checker, flow))
+  const hasZeroExtentGround = (family: NonNullable<ReturnType<typeof arrayStorageFamilyOf>>): boolean =>
+    !family.hasLengthWrite &&
+    family.allocations.length > 0 &&
+    family.allocations.every((allocation) => ts.isArrayLiteralExpression(allocation) && allocation.elements.length === 0)
+  const hasOnlyEmptyAllocations = (root: ts.Expression, proveAbruptWrites = false): boolean => {
+    const empty = arrayStorageFamilyOf(checker, flow, root, authority, 'empty')
+    if (empty && empty.values.length === 0 && hasZeroExtentGround(empty)) return true
+    if (!proveAbruptWrites) return false
+    // A real undefined store grows an array. A write whose payload never
+    // completes normally cannot do so, even if its call has been indexed.
+    const family = arrayStorageFamilyOf(checker, flow, root, authority)
+    if (!family || !hasZeroExtentGround(family) || family.values.length === 0) return false
+    const source = sourceValueSessionOf(checker, flow)
+    return family.values.every((write) => source.valuesOf(write)?.length === 0)
+  }
+  if (initial && ts.isArrayLiteralExpression(initial) && initial.elements.length === 0 && hasOnlyEmptyAllocations(receiver)) return true
+  // Only the sealed loop proof may separate abrupt length reads from the
+  // normal array alternatives. The producer still evaluates the length Get.
+  if (literalZero || !admitSealedLoop) return false
+  const values = sourceValueSessionOf(checker, flow).valuesOf(receiver)
+  if (!values || values.some((value) => !ts.isArrayLiteralExpression(value) && (!ts.isExpression(value) || !isVacuousOrigin(flow, value))))
+    return false
+  const arrays = values.filter(ts.isArrayLiteralExpression)
+  return arrays.length > 0 && arrays.every((array) => array.elements.length === 0 && hasOnlyEmptyAllocations(array, true))
+}
 
 /**
  * The array-callee extension of `closedCallableAuthorityOf`, for a consumer
@@ -1723,6 +1815,21 @@ let walkFrame = 0
 /** How many leaf lines have been emitted, so one refusal is reported once. */
 let leafReports = 0
 const watchedLeafDebug = process.env['GEA_LEAF_DEBUG']
+const watchedSidecarPublicationKey = process.env.GEA_DEBUG_SIDECAR_PUBLICATION
+const reportedCallableSidecarPublications = watchedSidecarPublicationKey
+  ? new WeakMap<ts.PropertyAccessExpression, Set<string>>()
+  : undefined
+const reportCallableSidecarPublication = (store: ts.PropertyAccessExpression, payload: ts.Expression, stage: string): void => {
+  if (!reportedCallableSidecarPublications) return
+  let stages = reportedCallableSidecarPublications.get(store)
+  if (!stages) reportedCallableSidecarPublications.set(store, (stages = new Set()))
+  if (stages.has(stage)) return
+  stages.add(stage)
+  const file = store.getSourceFile()
+  const { line, character } = file.getLineAndCharacterOfPosition(store.getStart(file))
+  const source = payload.getText(file).replace(/\s+/g, ' ').slice(0, 100)
+  console.error(`[SIDECAR-CALLABLE-PUBLICATION] ${file.fileName}:${line + 1}:${character + 1} ${store.getText(file)}: ${stage} (${source})`)
+}
 
 /**
  * `GEA_LEAF_DEBUG='*'` used to see only the `receiver` walk's own leaves
@@ -2570,6 +2677,35 @@ const closedMemberCallableUses = (
     }
     return true
   }
+  const closedFactoryResultCallsOf = (value: ts.Expression, counted: ReadonlySet<ts.Node>, sites: FlowCallSite[]): boolean => {
+    const result = outermostErasureOf(value)
+    const returned = result.parent
+    if (!ts.isReturnStatement(returned) || returned.expression !== result || !ts.isBlock(returned.parent)) return false
+    const body = returned.parent
+    const factory = body.parent
+    if (!ts.isFunctionDeclaration(factory) || !factory.name || factory.body !== body || body.statements.at(-1) !== returned) return false
+    if (
+      factory.asteriskToken ||
+      ts.getModifiers(factory)?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ||
+      (argumentsUsesAt(factory)?.length ?? 0) > 0 ||
+      callableBindingIsWritten(flow, factory) ||
+      (ts.isSourceFile(factory.parent) && !ts.isExternalModule(factory.parent) && !sourceCommonJsScopeIsClosed(flow, factory.parent)) ||
+      isModuleExportedDeclaration(checker, factory, checker.getSymbolAtLocation(factory.name) ?? null)
+    )
+      return false
+    const mayExitOtherwise = (node: ts.Node): boolean => {
+      if (node === returned || ts.isFunctionLike(node)) return false
+      return ts.isReturnStatement(node) || ts.forEachChild(node, mayExitOtherwise) === true
+    }
+    if (ts.forEachChild(body, mayExitOtherwise)) return false
+    for (const reference of flow.referencesToDeclaration(factory)) {
+      if (reference === factory.name || isTypePositionReference(reference)) continue
+      const use = outermostErasureOf(reference)
+      const call = use.parent
+      if (!ts.isCallExpression(call) || call.expression !== use || !closedBindingCallsOf(call, counted, sites, 0)) return false
+    }
+    return true
+  }
   const closedCallerSitesUncached = (declaration: ts.SignatureDeclaration): readonly FlowCallSite[] | null => {
     if (ts.isConstructorDeclaration(declaration)) {
       const calls = constructorCallsOf(checker, flow, declaration)
@@ -2683,7 +2819,7 @@ const closedMemberCallableUses = (
       // that cell never changes and every executable use is an entered call.
       if (!flow.callableBodyIsIndexed(declaration) || (argumentsUsesAt(declaration)?.length ?? 0) > 0) return null
       const sites = [...calls]
-      return closedBindingCallsOf(declaration, counted, sites, 0) ? sites : null
+      return closedBindingCallsOf(declaration, counted, sites, 0) || closedFactoryResultCallsOf(declaration, counted, sites) ? sites : null
     }
     if (!ts.isFunctionDeclaration(declaration) || !declaration.name || !declaration.body) return null
     if (!sourceGlobalCallableBindingIsClosed(checker, flow, declaration)) return null
@@ -3207,6 +3343,27 @@ const closedMemberCallableUses = (
         values.add(parent.arguments[position] ?? parameter.initializer ?? omittedArgumentOf(parent, position))
         continue
       }
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === reference && parent.name.text === 'bind') {
+        const call = parent.parent
+        if (!ts.isCallExpression(call) || call.expression !== parent || call.questionDotToken || parent.questionDotToken) return null
+        const actual = call.arguments[position + 1]
+        const symbol = checker.getSymbolAtLocation(parent.name)
+        // An escaped bound function can be invoked by unknown code, but its
+        // bound argument prefix cannot be replaced by that invocation.
+        if (
+          !actual ||
+          parameter.initializer ||
+          call.arguments.some(ts.isSpreadElement) ||
+          !symbol?.declarations?.length ||
+          !symbol.declarations.every((declaration) => declaration.getSourceFile().hasNoDefaultLib) ||
+          (ts.isSourceFile(owner.parent) && !ts.isExternalModule(owner.parent) && !sourceCommonJsScopeIsClosed(flow, owner.parent)) ||
+          sourceCallableOwnDataMayBeWrittenOf(checker, flow, owner, 'bind') ||
+          deferredIntrinsicProtocolLedgerOf(flow)?.requirePrototypeKeys('Function', { names: ['bind'] }, parent) !== true
+        )
+          return null
+        values.add(actual)
+        continue
+      }
       // The function value may pass through `||`, `??`, `?:` and parentheses
       // on its way to the argument position; each yields it unchanged.
       let argument: ts.Expression = reference
@@ -3254,8 +3411,36 @@ const closedMemberCallableUses = (
    * unannotated parameter) counts as numeric where this proof's census view
    * types it so.
    */
+  const lexicalKeySources = process.env.GEA_SOLVER_LEXICAL_KEY_SOURCES === '1'
+  const lexicalMutationKeys = process.env.GEA_LEXICAL_MUTATION_KEYS === '1'
+  const nativeSidecarCallablePublication = process.env.GEA_NATIVE_SIDECAR_CALLABLE_PUBLICATION === '1'
+  const directParameterKeySourcesAt = (parameter: ts.ParameterDeclaration, use: ts.Identifier) =>
+    sourceValueSessionOf(checker, flow).directParameterSourcesAt(parameter, use)
   const computedKeyAuthority: ClosedInvocationAuthority = {
-    parameterValuesOf,
+    ...(lexicalKeySources && { directParameterSourcesAt: directParameterKeySourcesAt }),
+    parameterValuesOf: (parameter, use, purpose) => {
+      // Record descriptors need an upper bound on the receiver allocations.
+      // The record consumer still checks each allocation's alias and effects.
+      if (purpose === 'record-descriptor' && use) {
+        const loopValues = forLoopBodyBindingValuesOf(flow, use, parameter)
+        // A loop body can see an explicit entry overwrite and every
+        // backedge value without opening the incoming argument graph.
+        // Leave property relays and other uncertain producers to the
+        // existing authority instead of adding a speculative graph solve.
+        if (loopValues?.every((value) => ts.isObjectLiteralExpression(unwrapValue(value)))) {
+          const records = privateDirectOrdinaryRecordOriginsOf(checker, flow, parameter, use, loopValues)
+          if (records) return records
+        }
+        if (lexicalKeySources) {
+          const sources = sourceValueSessionOf(checker, flow).directParameterSourcesAt(parameter, use, true)
+          const records = sources && privateDirectOrdinaryRecordOriginsOf(checker, flow, parameter, use, sources)
+          if (records) return records
+        }
+        const records = privateDirectOrdinaryRecordOriginsOf(checker, flow, parameter, use)
+        if (records !== null) return records
+      }
+      return parameterValuesOf(parameter)
+    },
     receiverValuesOf: (callable) => receiverValuesOf(callable),
     bindingValuesOf: (declaration) => bindingValuesOf(declaration),
     invocationFactOf: (call) => invocationFactOf(call),
@@ -3290,15 +3475,23 @@ const closedMemberCallableUses = (
     // record-method route hands back. (Asking `constructionDataMemberOf` of
     // the receiver instead would re-derive the very plan being built.)
     recordSlotClosed: (receiver, key, roots) => recordRootsClosed(roots, key, receiver, false, 'stable-callable-slot'),
+    initialArrayElementsOf: (call) => sourceValueSessionOf(checker, flow).initialArrayElementsOf(call),
+    stockArrayPushApplyOf: (call) => sourceValueSessionOf(checker, flow).stockArrayPushApplyOf(call),
+    recordStoreReadsOf: (access) => sourceValueSessionOf(checker, flow).recordStoreReadsOf(access),
     slotValuesOf: (access) => {
       const values = sourceValueSessionOf(checker, flow).valuesOf(access)
       return values !== null && values.every(ts.isExpression) ? values : null
     },
+    fieldSnapshotValuesOf: (use) => sourceValueSessionOf(checker, flow).fieldSnapshotValuesOf(use),
     graphValuesOf: (expression) => {
       const values = sourceValueSessionOf(checker, flow).valuesOf(expression)
       return values !== null && values.every(ts.isExpression) ? values : null
     }
   }
+  const lexicalMutationKeyAuthority =
+    lexicalMutationKeys && !lexicalKeySources
+      ? { ...computedKeyAuthority, directParameterSourcesAt: directParameterKeySourcesAt }
+      : computedKeyAuthority
   const arrayContentsOf = (source: ts.Expression): readonly ts.Expression[] | null =>
     arrayStoredValuesOf(checker, flow, source, computedKeyAuthority)
 
@@ -3683,6 +3876,22 @@ const closedMemberCallableUses = (
   const publishAnswers = new Map<MemberPath | null, Map<ts.Node, Answer>>()
   const receiverAnswers = new Map<ts.Node, Answer>()
   const arrayAnswers = new Map<ts.Node, Answer>()
+  let indexedClassMemberKeys: ReadonlySet<string> | undefined
+  const classMayDeclareMember = (key: string): boolean => {
+    if (key.startsWith('#')) return true
+    if (indexedClassMemberKeys === undefined) {
+      const keys = new Set<string>()
+      for (const owner of flow.classDeclarations) {
+        const symbol = owner.name ? checker.getSymbolAtLocation(owner.name) : checker.getTypeAtLocation(owner).getSymbol()
+        if (!symbol) continue
+        for (const member of checker.getDeclaredTypeOfSymbol(symbol).getProperties()) {
+          if (member.declarations?.length) keys.add(member.name)
+        }
+      }
+      indexedClassMemberKeys = keys
+    }
+    return indexedClassMemberKeys.has(key)
+  }
   /**
    * A member lookup asks which DECLARATION a key names, and a receiver still
    * carrying its nullish arms names the same one: `output.setEffects` where
@@ -3707,7 +3916,7 @@ const closedMemberCallableUses = (
     const symbol = key !== null ? checker.getPropertyOfType(checker.getApparentType(named), key) : undefined
     const declared = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
     if (declared) return declared
-    if (key === null) return null
+    if (key === null || !classMayDeclareMember(key)) return null
     const plan = sourceClassDataMemberPlanOf(
       checker,
       flow,
@@ -3730,14 +3939,17 @@ const closedMemberCallableUses = (
     const declared = fieldDeclarationOf(expression, key)
     if (declared) return [declared]
     if (key === null || key === '__proto__' || key === 'constructor') return []
-    const receiver = receiverTypeAt(expression) ?? checker.getTypeAtLocation(expression)
-    const classPlan = sourceClassDataMemberPlanOf(
-      checker,
-      flow,
-      { kind: 'value', receiver: receiver, expression: expression, originsOf: allocationOriginsOf },
-      key
-    )
-    if (classPlan !== null && classPlan.declarations.length > 0) return classPlan.declarations
+    if (classMayDeclareMember(key)) {
+      const receiver = receiverTypeAt(expression) ?? checker.getTypeAtLocation(expression)
+      const classPlan = sourceClassDataMemberPlanOf(
+        checker,
+        flow,
+        { kind: 'value', receiver: receiver, expression: expression, originsOf: allocationOriginsOf },
+        key
+      )
+      if (classPlan !== null && classPlan.declarations.length > 0) return classPlan.declarations
+    }
+    if (!recordMemberMayHaveReceiver(checker, flow, key)) return []
     const recordPlan = sourceRecordDataWritePlanOf(flow, expression, key, computedKeyAuthority)
     if (recordPlan === null || recordPlan.needsDefaultPrototype) return []
     const found: ts.Declaration[] = []
@@ -4525,27 +4737,45 @@ const closedMemberCallableUses = (
       if (!computedKeyMayBe(access.argumentExpression)) continue
       if (mayBeFamilyInstance(access.expression)) return false
     }
+    const mutatorMayWriteMember = (call: ts.CallExpression, name: string): boolean => {
+      if (name === 'setPrototypeOf') return true
+      if (name === 'assign')
+        return call.arguments.slice(1).some((source) => {
+          const keys = literalKeysOf(source)
+          return keys === null || keys.has(key)
+        })
+      const operand = call.arguments[1]
+      if (!operand) return true
+      if (name === 'defineProperties') {
+        const keys = literalKeysOf(operand)
+        return keys === null || keys.has(key)
+      }
+      // `defineProperty` / `Reflect.set` / `Reflect.defineProperty`.
+      const spelled = unwrapValue(operand)
+      if (ts.isStringLiteralLike(spelled)) return spelled.text === key
+      if (!computedKeyMayBe(spelled)) return false
+      if (lexicalMutationKeys && name === 'defineProperty') {
+        const callee = unwrapNaming(call.expression)
+        const owner = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression.text : null
+        const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+        if (
+          (owner === 'Object' || owner === 'Reflect') &&
+          ledger?.guard(() => {
+            const keys = lexicalComputedKeySetOf(checker, flow, spelled, lexicalMutationKeyAuthority)
+            return (
+              keys !== null && !keys.has(key) && !keys.has('__proto__') && !keys.has('prototype') && ledger.requireMember(owner, name, call)
+            )
+          }, Boolean)
+        )
+          return false
+      }
+      return true
+    }
     for (const { call, name } of inventory.intrinsicMutators) {
       const target = call.arguments[0]
-      if (!target || !mayBeFamilyInstance(target)) continue
-      if (name === 'setPrototypeOf') return false
-      if (name === 'assign') {
-        for (const source of call.arguments.slice(1)) {
-          const keys = literalKeysOf(source)
-          if (keys === null || keys.has(key)) return false
-        }
-        continue
-      }
-      if (name === 'defineProperties') {
-        const keys = call.arguments[1] ? literalKeysOf(call.arguments[1]) : null
-        if (keys === null || keys.has(key)) return false
-        continue
-      }
-      // `defineProperty` / `Reflect.set` / `Reflect.defineProperty`: the key is the second operand.
-      const named = call.arguments[1]
-      if (!named) return false
-      const spelled = unwrapValue(named)
-      if (ts.isStringLiteralLike(spelled) ? spelled.text === key : computedKeyMayBe(spelled)) return false
+      // Check the effect's key before asking which allocation the target
+      // can hold. A disjoint write needs no receiver provenance.
+      if (target && mutatorMayWriteMember(call, name) && mayBeFamilyInstance(target)) return false
     }
     return true
   }
@@ -5432,6 +5662,16 @@ const closedMemberCallableUses = (
     collectionValuesOf: (read) => collectionStoredValuesOf(checker, flow, read, nativeProtocolClosed),
     collectionReadsOf: (store, value) => collectionValueContinuationsOf(checker, flow, store, value, nativeProtocolClosed),
     parameterValuesOf,
+    parameterValuesAt: (parameter, use) => {
+      if (
+        !flow
+          .writesToDeclaration(parameter)
+          .some((write) => write.slot === 'whole' && write.edge !== 'call-argument' && write.edge !== 'default-parameter')
+      )
+        return null
+      const values = sourceValueSessionOf(checker, flow).valuesOf(use)
+      return values !== null && values.every((value) => ts.isExpression(value) || ts.isFunctionDeclaration(value)) ? values : null
+    },
     closedCallerSitesOf,
     arrayProtocolClosed: (array) => {
       const plan = nativeArrayProtocolPlanOf(checker, flow, array)
@@ -5655,6 +5895,34 @@ const closedMemberCallableUses = (
             traceReceiver(reference, 'published-store', false, () => 'element owner-open')) &&
           flows()
         )
+      if (nativeSidecarCallablePublication && ts.isPropertyAccessExpression(left)) {
+        const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+        const report = watchedSidecarPublicationKey === left.name.text
+        let stage = 'ledger unavailable'
+        if (
+          ledger?.guard(() => {
+            const observers = sourceValueSessionOf(checker, flow).nativeSidecarPublicationUsesOf(left)
+            if (observers === null) {
+              stage = 'observer inventory refused'
+              return false
+            }
+            if (!observers.every((observer) => onward(observer, tail))) {
+              stage = 'observer continuation refused'
+              return false
+            }
+            if (!flows()) {
+              stage = 'assignment result refused'
+              return false
+            }
+            stage = 'publication accepted'
+            return true
+          }, Boolean)
+        ) {
+          if (report) reportCallableSidecarPublication(left, reference, stage)
+          return true
+        }
+        if (report) reportCallableSidecarPublication(left, reference, stage)
+      }
       // The store must land in a DATA slot on every object the receiver can
       // be: a setter would run with the value as its argument, somewhere no
       // path follows.
@@ -5687,6 +5955,7 @@ const closedMemberCallableUses = (
     // receives is: `listArray[ renderCallDepth ]`, whose one caller
     // passes `renderListStack.length`. A re-entered question refuses.
     const value = unwrapValue(expression)
+    if (ts.isIdentifier(value) && sourceNumericLoopIndex(flow, value)) return true
     const declaration = ts.isIdentifier(value) ? flow.targetOf(value)?.declaration : undefined
     if (!declaration || !ts.isParameter(declaration)) return false
     const held = numericParameters.get(declaration)
@@ -6382,18 +6651,102 @@ const closedMemberCallableUses = (
    * plan's carriers; clone-cycle-entry-order.test.ts asks that cycle's six
    * calls in all 720 orders and requires one answer.
    */
-  const invocationTargetsOf = (call: ts.CallExpression): readonly ts.SignatureDeclaration[] | null => {
-    const answer = sharedAnswerOf(`call-targets:${nodePathToken(call)}`, () => invocationTargetsUncached(call))
+  const invocationTargetAnswerOf = (
+    call: ts.CallExpression
+  ): { readonly targets: readonly ts.SignatureDeclaration[]; readonly jointSource: boolean } | null => {
     const ledger = deferredIntrinsicProtocolLedgerOf(flow)
-    return answer.requirements.length === 0 || ledger?.include(answer.requirements) === true ? answer.value : null
+    const answer = sharedAnswerOf(`call-targets:${nodePathToken(call)}`, () => {
+      // The module record proves the value of the import at this read.
+      // A caller does not need an intact reflection realm to invoke a
+      // compiled function whose exact lexical import already resolved.
+      const importedCallableAt = (importCall: ts.CallExpression) => {
+        const callee = unwrapErasedExpression(importCall.expression)
+        if (!ts.isIdentifier(callee) || ts.isCallChain(importCall)) return null
+        const symbol = checker.getSymbolAtLocation(callee)
+        if (!symbol?.declarations?.some((declaration) => ts.isImportSpecifier(declaration))) return null
+        const value = sourceCommonJsExportValueOf(flow, callee)
+        if (!value) return null
+        const requirement = sourceCommonJsExportRequirementOf(flow, callee)
+        if (requirement && ledger?.include([requirement]) !== true) return null
+        const body = sourceCallableObjectOf(checker, flow, value)
+        return body && (ts.isArrowFunction(body) || flow.receiverReferencesToDeclaration(body).length === 0) ? body : null
+      }
+      const imported = () => importedCallableAt(call)
+      const body = ledger ? ledger.guard(imported, (value) => value !== null) : imported()
+      if (body) return { targets: [body], jointSource: true }
+      const sourceValues = sourceValueSessionOf(checker, flow)
+      const returnedInstanceTargets = () => {
+        const callee = unwrapErasedExpression(call.expression)
+        if (ts.isCallChain(call) || !ts.isPropertyAccessExpression(callee) || ts.isPropertyAccessChain(callee)) return null
+        const receiver = unwrapErasedExpression(callee.expression)
+        if (!ts.isCallExpression(receiver) || receiver.arguments.some(ts.isSpreadElement)) return null
+        const site = flow.callSiteOf(call)
+        if (site?.operands.dispatch.kind !== 'member' || site.operands.receiver !== callee.expression) return null
+        const factory = importedCallableAt(receiver)
+        if (!factory) return null
+        const summary = callableCompletionSummaryOf(flow, factory)
+        // Nominate the direct factory/instance shape only. The joint proof
+        // still checks the evaluated receiver, constructor, and its actual
+        // property Gets, including replacement and prototype interception.
+        if (
+          summary?.execution !== 'sync' ||
+          summary.mayCompleteUndefined ||
+          summary.values.length !== 1 ||
+          !ts.isNewExpression(unwrapErasedExpression(summary.values[0]!))
+        )
+          return null
+        return sourceValues.invocationTargetsOf(call)
+      }
+      const instanceTargets = ledger ? ledger.guard(returnedInstanceTargets, (value) => value !== null) : returnedInstanceTargets()
+      if (instanceTargets !== null) return { targets: instanceTargets, jointSource: true }
+      const jointSource = sourceValues.ownsInvocation(call) || sourceValues.explicitThisOperandsOf(call) !== null
+      const resolve = () => {
+        const run = () => invocationTargetsUncached(call, jointSource)
+        return ledger ? ledger.guard(run, (value) => value !== null) : run()
+      }
+      if (jointSource || nestedNamedRecordCalleeOf(call) === null) {
+        const targets = resolve()
+        return targets === null ? null : { targets, jointSource }
+      }
+      // The exact fallback is independent of the legacy proof. Keep its
+      // exploratory assumptions and diagnostics only if that proof is used.
+      const trail = pushHypothesisTrail()
+      const opens: [ts.Expression, OpenUseKind][] = []
+      const sink = openSink
+      openSink = (reference, kind) => opens.push([reference, kind])
+      let targets: readonly ts.SignatureDeclaration[] | null
+      try {
+        targets = resolve()
+      } finally {
+        popHypothesisTrail()
+        openSink = sink
+      }
+      const selected =
+        targets === null
+          ? sourceValues.nestedRecordInvocationTargetsOf(
+              call,
+              watchedClosedCallee !== undefined && (watchedClosedCallee === '*' || call.getText().includes(watchedClosedCallee))
+                ? (detail) => traceClosedCallee(call, 'invocationTargetsOf/nested-record', detail)
+                : undefined
+            )
+          : null
+      if (selected !== null) return { targets: selected, jointSource: true }
+      for (const key of trail) noteAssumption(key)
+      for (const [reference, kind] of opens) onOpenUse(reference, kind)
+      return targets === null ? null : { targets, jointSource }
+    })
+    if (answer.requirements.length === 0 || ledger?.include(answer.requirements) === true) return answer.value
+    traceClosedCallee(call, 'invocationTargetsOf/receipts', `rejected ${answer.requirements.length} requirements`)
+    return null
   }
-  const invocationTargetsUncached = (call: ts.CallExpression): readonly ts.SignatureDeclaration[] | null => {
+  const invocationTargetsOf = (call: ts.CallExpression): readonly ts.SignatureDeclaration[] | null =>
+    invocationTargetAnswerOf(call)?.targets ?? null
+  const invocationTargetsUncached = (call: ts.CallExpression, jointSource: boolean): readonly ts.SignatureDeclaration[] | null => {
     // Ordinary source interface member calls belong to the joint value/storage/use
     // graph. A refusal is final for this domain: the former receiver-origin
     // fallback would reopen the same field in a fresh proof session.
     const sourceValues = sourceValueSessionOf(checker, flow)
-    if (sourceValues.ownsInvocation(call))
-      return sourceValues.invocationTargetsOf(call) ?? invocationRefusal(call, 'targets:source-value-session')
+    if (jointSource) return sourceValues.invocationTargetsOf(call) ?? invocationRefusal(call, 'targets:source-value-session')
     const site = flow.callSiteOf(call)
     if (!site) return invocationRefusal(call, 'targets:no-site')
     const explicit = site.explicitThis
@@ -6488,15 +6841,15 @@ const closedMemberCallableUses = (
     if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
       const receiver = callee.expression
       const key = accessKeyOf(callee)
-      const origins = key === null ? null : memberReceiverOriginsOf(receiver)
+      const privateKey = ts.isPropertyAccessExpression(callee) && ts.isPrivateIdentifier(callee.name)
+      const origins = key !== null && (privateKey || classMayDeclareMember(key)) ? memberReceiverOriginsOf(receiver) : null
       traceClosedCallee(
         call,
         'invocationTargetsOf/origins',
         `key=${key ?? 'null'} origins=${origins === null ? 'null' : origins.classes.size}`
       )
       if (origins !== null) {
-        const privateDeclarations =
-          ts.isPropertyAccessExpression(callee) && ts.isPrivateIdentifier(callee.name) ? privateMemberDeclarationsOf(callee.name) : null
+        const privateDeclarations = privateKey ? privateMemberDeclarationsOf(callee.name) : null
         const selected = new Set<ts.SignatureDeclaration>()
         for (const owner of origins.classes) {
           const slotDeclarations =
@@ -6585,7 +6938,7 @@ const closedMemberCallableUses = (
     if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return null
     const receiver = callee.expression
     const key = accessKeyOf(callee)
-    const origins = key === null ? null : memberReceiverOriginsOf(receiver)
+    const origins = key !== null && classMayDeclareMember(key) ? memberReceiverOriginsOf(receiver) : null
     const closedWithOverrides = (declared: ts.Declaration, into: Set<ts.SignatureDeclaration>): boolean => {
       for (const slot of slotDeclarationsOf(declared)) {
         if (slotClosedForTargets(slot)) continue
@@ -6713,7 +7066,10 @@ const closedMemberCallableUses = (
     if (known) {
       const sourceValues = sourceValueSessionOf(checker, flow)
       const candidate = sourceValues.candidateOrdinaryOwnCallableOperandsOf(call)
-      const current = candidate === null ? flow.callSiteOf(call)?.operands : sourceValues.ordinaryOwnCallableOperandsOf(call)
+      const current =
+        candidate === null
+          ? (sourceValues.explicitThisOperandsOf(call) ?? flow.callSiteOf(call)?.operands)
+          : sourceValues.ordinaryOwnCallableOperandsOf(call)
       // A conditional own-slot proof may become available in a later ledger
       // capture. A wrapper frame memo cannot stand in for that exact entry.
       if (known.operands === current) return known.requirements.length === 0 || ledger?.include(known.requirements) === true ? known : null
@@ -6729,18 +7085,20 @@ const closedMemberCallableUses = (
     const site = flow.callSiteOf(call)
     if (!site?.operands) return invocationRefusal(call, 'no-operands')
     const compute = () => {
-      const targets = invocationTargetsOf(call)
-      if (targets === null) return invocationRefusal(call, 'no-targets')
+      const selected = invocationTargetAnswerOf(call)
+      if (selected === null) return invocationRefusal(call, 'no-targets')
+      const { targets } = selected
       if (targets.length === 0) return invocationRefusal(call, 'empty-targets')
       const sourceValues = sourceValueSessionOf(checker, flow)
       const candidateOwnOperands = sourceValues.candidateOrdinaryOwnCallableOperandsOf(call)
       const ordinaryOwnOperands = sourceValues.ordinaryOwnCallableOperandsOf(call)
       if (candidateOwnOperands !== ordinaryOwnOperands) return invocationRefusal(call, 'unclosed-own-member-entry')
-      const operands = ordinaryOwnOperands ?? site.operands
-      const candidates = targets.map((body) => sourceInvocationFrame(flow, call, body, argumentsUsesAt, ordinaryOwnOperands ?? undefined))
+      const override = ordinaryOwnOperands ?? sourceValues.explicitThisOperandsOf(call)
+      const operands = override ?? site.operands
+      const candidates = targets.map((body) => sourceInvocationFrame(flow, call, body, argumentsUsesAt, override ?? undefined))
       // An unindexed body contributes missing effects, not an empty frame.
       if (candidates.every((frame) => frame !== null))
-        return { operands, frames: candidates, jointSource: sourceValues.ownsInvocation(call) }
+        return { operands, frames: candidates, jointSource: selected.jointSource || override?.explicitThis === true }
       for (const [index, frame] of candidates.entries())
         if (frame === null) invocationRefusal(targets[index]!, `unmodelled-frame for ${describeCall(call)}`)
       return null
@@ -6825,7 +7183,17 @@ const closedMemberCallableUses = (
       )
     }
     if (ts.isParameter(declaration)) {
-      const values = ts.isIdentifier(declaration.name) ? parameterValuesOf(declaration) : null
+      if (!ts.isIdentifier(declaration.name)) return false
+      const records = privateDirectOrdinaryRecordOriginsOf(checker, flow, declaration, value)
+      if (records !== null) {
+        // Every possible original must have a closed publication walk. A
+        // refusal is conclusive for this upper-bound attempt; do not retry an
+        // exact inventory through proof entries whose receipts rolled back.
+        const prove = (): boolean => records.every((record) => publishInto(record, path))
+        const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+        return ledger ? ledger.guard(prove, (closed) => closed) : prove()
+      }
+      const values = parameterValuesOf(declaration)
       return values !== null && values.every((held) => publishInto(held, path))
     }
     if (ts.isBindingElement(declaration)) return bindingOrigins(declaration, path)
@@ -7026,7 +7394,7 @@ const closedMemberCallableUses = (
       if (!intrinsicArrayMember(parent)) return traceReceiver(reference, 'element', false, () => `non-intrinsic=${parent.name.text}`)
       const written = context.arguments
       const numeric = (from: number, to: number = written.length): boolean => written.slice(from, to).every(numericArrayIndex)
-      const discarded = ts.isExpressionStatement(context.parent)
+      const discarded = expressionResultIsDiscarded(context)
       switch (parent.name.text) {
         case 'push':
         case 'unshift':

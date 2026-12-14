@@ -5,7 +5,7 @@ import { edgeSource } from './edges.js'
 import type { FamilyReport } from './coverage.js'
 import { validateFamilyReport } from './coverage.js'
 import type { SemanticOperation } from './operations.js'
-import type { SemanticCaller } from './operands.js'
+import { operandOf, type SemanticCaller } from './operands.js'
 import type { StructuralType } from './structural-types.js'
 
 /**
@@ -34,6 +34,41 @@ export interface SemanticGraph {
   readonly coverage: ReadonlyMap<OperationFamily, FamilyReport>
   /** Every published result, so a consumer never re-derives one from an operation. */
   readonly results: SemanticResultIndex
+}
+
+/** Source-proven Boolean truth after the original condition completes.
+ * The comma retains that evaluation, including any abrupt effects. */
+export const sealedBooleanGuardOf = (graph: SemanticGraph, guard: SemanticResultId): boolean | undefined => {
+  const producer = graph.operations.get(operationOfResult(guard))
+  if (producer?.family !== 'computation' || producer.form !== 'comma' || producer.operands.length !== 2) return undefined
+  const [evaluated, answer] = producer.operands
+  if (evaluated?.source.kind !== 'result' || answer?.source.kind !== 'constant' || answer.source.literal !== 'boolean') return undefined
+  return answer.source.text === 'true'
+}
+
+/** Read the same guard coordinate used by lowering, for source operations
+ * whose effects cannot execute on any normal completion of the condition. */
+export const operationsExcludedBySealedGuards = (graph: SemanticGraph): ReadonlySet<OperationId> => {
+  const guards = new Map<SemanticResultId, boolean>()
+  for (const operation of graph.operations.values()) {
+    if (
+      !(operation.family === 'control' && operation.form === 'branch') &&
+      !(operation.family === 'computation' && (operation.form === 'conditional' || operation.form === 'logical'))
+    )
+      continue
+    const guard = operandOf(operation, 'condition')?.source
+    if (guard?.kind !== 'result' || guards.has(guard.result)) continue
+    const truth = sealedBooleanGuardOf(graph, guard.result)
+    if (truth !== undefined) guards.set(guard.result, truth)
+  }
+  const excluded = new Set<OperationId>()
+  if (guards.size === 0) return excluded
+  for (const edge of graph.edges) {
+    if (edge.kind !== 'conditional' || (edge.takenWhen !== 'truthy' && edge.takenWhen !== 'falsy')) continue
+    const truth = guards.get(edge.guard)
+    if (truth !== undefined && truth !== (edge.takenWhen === 'truthy')) excluded.add(edge.to)
+  }
+  return excluded
 }
 
 /**

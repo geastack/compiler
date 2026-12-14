@@ -72,6 +72,8 @@ export interface ClassMethod {
   readonly callable: FunctionId | null
   /** Declared `abstract`: the key is stated for subclasses and nothing is installed (`callable` is null). */
   readonly abstract?: true
+  /** The declaration shapes the slot, but the source assignment creates the property. */
+  readonly deferredPrototypeInstall?: true
   /**
    * The census copy of a generic class whose evaluation installed this body
    * (`decl|f0|36@2`), absent for a class that was never copied. A generic
@@ -600,7 +602,17 @@ const collapseSpecializations = (
     merged.set(root, {
       declaration: root,
       ...(group.every((layout) => layout.layoutOnly) ? { layoutOnly: true } : {}),
-      ...(group.every((layout) => layout.constructionDeferred) ? { constructionDeferred: true } : {}),
+      // The constructor object publishes its construction facts on the member
+      // its carrier names -- the physical class, not each copy -- so a copy's
+      // own layout holds neither a construct convention nor the deferral.
+      // Deferral is therefore read the way `construct` is below: from the
+      // layouts that carry the fact. Asking every copy for it left a generic
+      // class nothing constructs (three.js's `Loader<T>` in a program that
+      // loads nothing) "not deferred" with no convention, and emission refused.
+      ...(group.some((layout) => layout.constructionDeferred) &&
+      group.every((layout) => layout.constructionDeferred || layout.construct === null)
+        ? { constructionDeferred: true }
+        : {}),
       base: group.find((layout) => layout.base !== null)?.base ?? null,
       ...(group.find((layout) => layout.base !== null)?.prototypeBase ? { prototypeBase: true as const } : {}),
       ...(group.every((layout) => layout.uninstantiable) ? { uninstantiable: true as const } : {}),
@@ -978,6 +990,7 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
         key: key.source.text,
         callable: method?.source.kind === 'result' ? allocatedCallableOf(allocatedCallables, method.source.result) : null,
         ...(operation.abstractMember ? { abstract: true as const } : {}),
+        ...(operation.deferredPrototypeInstall ? { deferredPrototypeInstall: true as const } : {}),
         ...(operation.placement !== 'static' && genericRootOf(operation.classDeclaration) !== operation.classDeclaration
           ? { publishedBy: operation.classDeclaration }
           : {}),
@@ -1312,12 +1325,13 @@ export const publishClassMethodOverrides = (
     key: string | null,
     prototype: DeclarationId | null = null,
     symbolKeys = true,
-    viaDynamic = false
+    viaDynamic = false,
+    preserveReceiver = false
   ): void => {
-    if (receiver.kind === 'optional') return mark(receiver.payload, key, prototype, symbolKeys, viaDynamic)
-    if (receiver.kind === 'borrowed-ref') return mark(receiver.referent, key, prototype, symbolKeys, viaDynamic)
+    if (receiver.kind === 'optional') return mark(receiver.payload, key, prototype, symbolKeys, viaDynamic, preserveReceiver)
+    if (receiver.kind === 'borrowed-ref') return mark(receiver.referent, key, prototype, symbolKeys, viaDynamic, preserveReceiver)
     if (receiver.kind === 'tagged-union') {
-      for (const arm of receiver.arms) mark(arm.value, key, prototype, symbolKeys, viaDynamic)
+      for (const arm of receiver.arms) mark(arm.value, key, prototype, symbolKeys, viaDynamic, preserveReceiver)
       return
     }
     if (receiver.kind === 'dynamic') {
@@ -1383,10 +1397,16 @@ export const publishClassMethodOverrides = (
         continue
       }
       const fields = overrides.get(owner.declaration) ?? new Map<string, RecordField>()
-      // An own method holds the Function object, independently of the object
-      // used to read it. Its stored entry therefore accepts logical this;
-      // a public method frame adds its typed receiver at the later call.
-      fields.set(name, { key: name, value: { kind: 'function-value-dispatch', abi: { ...abi, receiver: null } }, required: false })
+      // A replacement on a prototype can use the receiver supplied by
+      // any later instance read. Keep that typed frame if a writer needs it.
+      // Receiverless writes must not narrow a slot already used this way.
+      if (preserveReceiver || !fields.has(name)) {
+        fields.set(name, {
+          key: name,
+          value: { kind: 'function-value-dispatch', abi: { ...abi, receiver: preserveReceiver ? abi.receiver : null } },
+          required: false
+        })
+      }
       overrides.set(owner.declaration, fields)
       if (prototype !== null) {
         const keys = prototypeMutations.get(prototype) ?? new Set<string>()
@@ -1431,12 +1451,14 @@ export const publishClassMethodOverrides = (
     const symbolKeys = runtimeKey === undefined || !keyExcludesSymbols(carrierOf(runtimeKey))
     const selected = receiver.source.kind === 'result' ? input.plan.selected.get(receiver.source.result) : undefined
     const prototypeOrigins = receiver.source.kind === 'result' ? prototypes.get(receiver.source.result) : undefined
+    const replacement = operation.family === 'property' && operation.internalMethod === 'set' ? operandOf(operation, 'value') : undefined
+    const receiverfulReplacement = replacement !== undefined && abiOfCallee(carrierOf(replacement))?.receiver != null
     const keys: readonly (string | null)[] = key === null && proven !== undefined && proven.length > 0 ? proven : [key]
     for (const each of keys) {
       if (prototypeOrigins?.size) {
         for (const declaration of prototypeOrigins) {
           const instance = layouts.get(declaration)?.instance
-          if (instance) mark(instance, each, declaration, symbolKeys)
+          if (instance) mark(instance, each, declaration, symbolKeys, false, receiverfulReplacement)
         }
       } else mark(selected ?? input.deriver.derive(receiver.type), each, null, symbolKeys)
     }

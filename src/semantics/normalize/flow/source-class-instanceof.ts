@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import { heritageClassOrInterfaceOf } from './model.js'
+import { heritageClassOrInterfaceOf, isConstructorFunction } from './model.js'
 
 /**
  * Shape half of the ordinary instanceof protocol proof. The caller must also
@@ -20,7 +20,11 @@ export const sourceClassHasDefaultInstanceOfShape = (checker: ts.TypeChecker, in
     if (seen.has(type)) return false
     seen.add(type)
     const owner = type.getSymbol()?.valueDeclaration
-    if (!owner || (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) || owner.getSourceFile().isDeclarationFile) return false
+    if (!owner || owner.getSourceFile().isDeclarationFile) return false
+    // A constructor function has no declared static members. Its later
+    // property writes and escapes are checked by the caller's use inventory.
+    if (isConstructorFunction(owner)) return true
+    if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) return false
     for (const member of owner.members) {
       if ((ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) === 0 || !member.name || !ts.isComputedPropertyName(member.name))
         continue

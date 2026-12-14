@@ -666,6 +666,7 @@ const recordFieldsBuiltText = (
       presences.push([field.key, `(${cell}.tag() != gea::Value::Tag::Undefined)`])
       continue
     }
+    if (read.kind === 'held' && read.nativeRecursive === true) return null
     const held = read.held
     const heldText = heldTextOf(field.key)
     const converted =
