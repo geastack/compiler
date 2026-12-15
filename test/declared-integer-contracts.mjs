@@ -41,6 +41,26 @@ const plugin = {
 }
 const scenarios = [
   {
+    name: 'fixed-point-vector-windows',
+    source: `function scale(a: Uint16Array, b: Int32Array, n: i32, gain: i32) {
+        const factor: i32 = gain & 8191;
+        for (let i: i32 = 0; i < n; i++) a[i] = (a[i]! * factor) >> 12;
+        for (let i: i32 = 0; i < n; i++) b[i] = b[i]! >> 1;
+      }
+      const a = new Uint16Array(19);
+      const b = new Int32Array(19);
+      a.fill(65535); b.fill(-2147483648);
+      a[17] = 3; b[17] = -3;
+      scale(a, b, 18, 2048);
+      console.log(a[0], b[0], a[17], b[17], a[18], b[18]);
+      a[0] = 65535;
+      scale(a, b, 1, 8191);
+      console.log(a[0]);`,
+    expected: '32767 -1073741824 1 -2 65535 -2147483648\n65518\n',
+    signature: /denseScaleGuarded\([^\n]*, 12\)[\s\S]*denseScaleGuarded\([^\n]*, 1, 1\)/,
+    noBoxing: true
+  },
+  {
     name: 'fractional-constant-read-across-bodies',
     source: `const tilt = 0.94;
       const scale: i32 = 4096;

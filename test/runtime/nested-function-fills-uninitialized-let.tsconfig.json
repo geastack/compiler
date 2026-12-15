@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noImplicitAny": false },
+  "files": ["nested-function-fills-uninitialized-let.runtime.js"]
+}

@@ -203,19 +203,20 @@ form. It takes the same options.
 
 ## npm scripts
 
-| Script            | Purpose                                                                                                         |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `architecture`    | Run the architecture gate and the refusal-key check                                                             |
-| `typecheck`       | `tsc -p tsconfig.json --noEmit`                                                                                 |
-| `build`           | Architecture gate, compile to `dist/`, mark the bins executable, then run the post-build checks against `dist/` |
-| `gate`            | Report changes in corpus and runtime output. Add `-- --strict` to fail on any difference                        |
-| `test`            | Build, then run the test suite (`test/run.mjs`)                                                                 |
-| `test:release`    | Release-mode suite (`scripts/release-suite.mjs`)                                                                |
-| `release:check`   | `check`, `build`, `gate` and `test:release`, in that order                                                      |
-| `check:contracts` | Build, then run `test/contracts.mjs`                                                                            |
-| `format`          | `prettier --write .`                                                                                            |
-| `format:check`    | `prettier --check .`                                                                                            |
-| `check`           | Architecture gate, typecheck and format check                                                                   |
+| Script            | Purpose                                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `architecture`    | Run the architecture gate and the refusal-key check                                                                                 |
+| `typecheck`       | `tsc -p tsconfig.json --noEmit`                                                                                                     |
+| `build`           | Architecture gate, compile to `dist/`, mark the bins executable, then run the post-build checks against `dist/`                     |
+| `gate`            | Report changes in corpus and runtime output. Add `-- --strict` to fail on any difference                                            |
+| `test`            | Build, then run the test suite (`test/run.mjs`)                                                                                     |
+| `test:release`    | Release-mode suite (`scripts/release-suite.mjs`)                                                                                    |
+| `release:check`   | `check`, `build`, `gate` and `test:release`, in that order                                                                          |
+| `release:gate`    | From the Mac: run `release:check` on the build machine with one candidate repository and everything else released (docs/TESTING.md) |
+| `check:contracts` | Build, then run `test/contracts.mjs`                                                                                                |
+| `format`          | `prettier --write .`                                                                                                                |
+| `format:check`    | `prettier --check .`                                                                                                                |
+| `check`           | Architecture gate, typecheck and format check                                                                                       |
 
 ## License
 

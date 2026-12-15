@@ -35286,8 +35286,13 @@ const createSession = (
               // An explicit object or callable result replaces the allocated
               // receiver. Follow it through the same construction completion
               // that the outward value query observes.
+              // `root` is a token: every object literal shares one, and a
+              // family's constructions share theirs, so the walk stands for
+              // whichever member this completion returns. The construction
+              // holds that member, not the token's representative.
               const constructed = value(call)
-              if (observe(constructed).has(root)) joinUse(root, call)
+              const token = tokenOf(root)
+              if ([...observe(constructed)].some((held) => held === root || tokenOf(held) === token)) joinUse(root, call)
               else if (sealing) need(constructed)
             }
           }

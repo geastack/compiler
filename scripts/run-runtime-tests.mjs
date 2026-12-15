@@ -21,6 +21,7 @@
  *   //! emitted-once: <substring the emitted C++ must contain exactly once>
  *   //! compile-only                                     (check the C++, do not link it)
  *   //! dynamic-fallback                                 (compile with --dynamic-fallback)
+ *   //! stated-module-set                                (compile with --stated-module-set, as app builds do)
  *
  * `compile-only` is for a program this runner cannot link -- a JSX program
  * needs the engine's node type and a real document. Its shape is still pinned
@@ -263,6 +264,10 @@ const runFile = async (file, workerDir) => {
   // documented escape hatch for (see `targets/cpp/emit.ts`'s mixed-binary
   // dispatch) -- not for working around a defect this suite should catch.
   const dynamicFallback = hasFlag(source, 'dynamic-fallback')
+  // App builds state their module set (`--stated-module-set`), which turns on
+  // whole-program proofs a lone program never reaches -- unentered callable
+  // bodies among them. A program pinning one of those proofs says so.
+  const statedModuleSet = hasFlag(source, 'stated-module-set')
   const shape = [
     ...directives(source, 'emitted-has').flatMap((text) => ['--emitted-has', text]),
     ...directives(source, 'emitted-lacks').flatMap((text) => ['--emitted-lacks', text]),
@@ -277,6 +282,7 @@ const runFile = async (file, workerDir) => {
       ...(layout ? ['--translation-units', layout] : []),
       ...(compileOnly ? ['--compile-only'] : []),
       ...(dynamicFallback ? ['--dynamic-fallback'] : []),
+      ...(statedModuleSet ? ['--stated-module-set'] : []),
       ...['--no-native-cache', '--no-pch', '--timings'].filter((option) => argv.includes(option)),
       ...(flag('--runtime', null) ? ['--runtime', flag('--runtime', null)] : [])
     ]

@@ -867,9 +867,13 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           : null
       if (copy !== null) {
         const counterCell = denseCellName(ctx, counter)
+        const gain = copy.scale?.gain
+        const gainText = gain ? name(gain) : '1'
         const texts = [name(copy.bound), reference(copy.to), name(copy.toOffset), reference(copy.from), name(copy.fromOffset)]
         if (
           counterCell &&
+          gainText !== null &&
+          (!gain || literal(gain) !== null || integralOperand(gain)) &&
           texts.every((text) => text !== null) &&
           [copy.bound, copy.toOffset, copy.fromOffset].every((operand) => literal(operand) !== null || integralOperand(operand))
         ) {
@@ -877,6 +881,7 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           const entries = (graph.predecessors.get(loop.header) ?? []).filter((block) => !loop.blocks.has(block))
           prepass.fillLoops.set(loop.header, {
             kind: 'copy',
+            scale: copy.scale ? { gain: gainText, shift: copy.scale.shift } : null,
             exit,
             preheader: entries.length === 1 ? entries[0]! : null,
             counter: counterCell,
@@ -1308,8 +1313,10 @@ const emitPreheaderGuard = (lines: string[], fill: GemvFillLoop | CopyFillLoop, 
     emitGemvLoop(lines, fill, exitLabel)
     return
   }
+  const kernel = fill.scale ? 'denseScaleGuarded' : 'denseCopyGuarded'
+  const extra = fill.scale ? `, ${fill.scale.gain}, ${fill.scale.shift}` : ''
   lines.push(
-    `if (gea::denseCopyGuarded(*${fill.to}, *${fill.from}, ${fill.counter}, ${fill.bound}, ${fill.toOffset}, ${fill.fromOffset})) {
+    `if (gea::${kernel}(*${fill.to}, *${fill.from}, ${fill.counter}, ${fill.bound}, ${fill.toOffset}, ${fill.fromOffset}${extra})) {
     ${fill.counter} = ${fill.bound};
     goto ${exitLabel};
   }`

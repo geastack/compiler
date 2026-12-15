@@ -1,6 +1,6 @@
 {
   "name": "@geastack/compiler",
-  "version": "1.0.99",
+  "version": "1.0.100",
   "description": "The geastack TypeScript-to-C++ compiler: one semantic spine, no source-shaped authority, no boxing of statically typed values.",
   "license": "Apache-2.0",
   "repository": {
@@ -76,6 +76,7 @@
     "gate": "node scripts/emitted-gate.mjs",
     "test:release": "node scripts/release-suite.mjs",
     "release:check": "npm run check && npm run build && npm run gate && npm run test:release",
+    "release:gate": "bash scripts/release-gate.sh",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check": "npm run architecture && npm run typecheck && npm run format:check",
@@ -98,7 +99,7 @@
     "@geastack/engine": "0.1.64",
     "@geastack/elements": "0.1.10",
     "@geastack/geaos": "0.2.0",
-    "@geastack/apple": "0.2.47",
+    "@geastack/apple": "0.2.48",
     "@geastack/geatsc-plugin-gea": "0.1.43",
     "@geastack/geatsc-plugin-apple-native": "0.1.4",
     "@geastack/native-webgl-angle": "0.1.30"

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noImplicitAny": false },
+  "files": ["factory-closure-default-parameter-called-through-any.runtime.js"]
+}
