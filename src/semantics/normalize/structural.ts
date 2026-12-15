@@ -33,6 +33,7 @@ import { isStrictContext } from './producers/shared.js'
 import { sourceAccessorDescriptorOf, type SourceAccessorDescriptor } from './flow/source-accessor-descriptor.js'
 import { noSloppyAbsence, withAbsences, type SloppyAbsenceCensus } from './sloppy-absence.js'
 import { emptySuppressedWriteArmCensus, type SuppressedWriteArmCensus } from './suppressed-write-arms.js'
+import { predicateFalseArmsAt } from './predicate-false-arms.js'
 import { recordStorageFamilies, type RecordStorageFamilies } from './record-storage-families.js'
 import { emptyRecordStandInArmCensus, type RecordStandInArmCensus } from './record-stand-in-arms.js'
 import { emptyAssertedArgumentArmCensus, type AssertedArgumentArmCensus } from './asserted-argument-arms.js'
@@ -8940,12 +8941,18 @@ class StructuralView extends StructuralViewInputs {
         traceSourceSelectedParameter(parameter, node, 'source parameter selected', sourceParameter)
       return sourceParameter
     }
+    // A read a user predicate narrowed only by answering false, handing its
+    // value on, keeps the arms that predicate removed: see
+    // `predicate-false-arms.ts`.
     const type = this.withForeignArms(
-      this.withSloppyAbsence(
-        node,
-        this.preparedRules.resolve(node, this.recordDisagreement) ?? this.typeOf(this.absentSubstitutedTypeAt(node))
+      this.withForeignArms(
+        this.withSloppyAbsence(
+          node,
+          this.preparedRules.resolve(node, this.recordDisagreement) ?? this.typeOf(this.absentSubstitutedTypeAt(node))
+        ),
+        this.suppressedWrites.armsAt(node)
       ),
-      this.suppressedWrites.armsAt(node)
+      predicateFalseArmsAt(this.checker, node)
     )
     const settled = this.projectNativeSidecarPayloadRead(node, type) ?? this.settledParameterTypeAt(node, type)
     if (sourceSelectedParameterWatch && parameter && ts.isParameter(parameter))
