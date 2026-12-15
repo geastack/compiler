@@ -83,3 +83,67 @@ const tree = <div><Whole label={playLabel(player.position)} /></div>
 `)
   assert.equal(out, null)
 })
+
+import { fuseCanvasPixels } from './plugin.js'
+
+const pixelLoop = `import type { CanvasRenderingContext2D as Context } from '@geastack/core'
+function paint(ctx:Context){
+  const img = ctx.createImageData(7, 5)
+  const dst = img.data
+  for(let n=0;n<35;n++){
+    const red = n * 9
+    dst[n*4]=red
+    dst[n*4+1]=12
+    dst[n*4+2]=20
+    dst[n*4+3]=255
+  }
+  ctx.putImageData(img,0,0)
+}`
+const pixels = (text: string) => fuseCanvasPixels({ fileName: 'paint.ts', text })
+
+test('opaque canvas writes use one native store only for a closed producer', () => {
+  const output = pixels(pixelLoop)
+  assert.ok(output && output.includes('__storeOpaque(img, n, red, 12, 20)'))
+  assert.ok(output.includes('__createPackedImage(7, 5)'))
+  assert.ok(!output.includes('img.data'))
+  for (const escape of [
+    'consume(img)',
+    'consume(dst[0])',
+    'consume({dst})',
+    'consume(dst.buffer)',
+    'const other = img.data',
+    'consume({img})'
+  ]) {
+    assert.equal(pixels(pixelLoop.replace('ctx.putImageData', escape + '; ctx.putImageData')), null, escape)
+  }
+  for (const changed of [
+    pixelLoop.replace('255', '128'),
+    pixelLoop.replace('n*4+2', 'n*4+1'),
+    pixelLoop.replace('n*4+1', 'n*4+1.5'),
+    pixelLoop.replace('const red', 'n=0.25; const red'),
+    pixelLoop.replace('@geastack/core', 'another-library')
+  ])
+    assert.equal(pixels(changed), null)
+})
+
+test('immediate offscreen draw retains byte storage when the producer reads pixels', () => {
+  const scaled = pixelLoop.replace(
+    'ctx.putImageData(img,0,0)',
+    `const buf=new OffscreenCanvas(img.width,img.height)
+  buf.getContext('2d')!.putImageData(img,0,0)
+  ctx.drawImage(buf,1,2,70,50)`
+  )
+  assert.ok(pixels(scaled)?.includes('__storeOpaque'))
+  const read = pixels(scaled.replace('const buf', 'consume(dst[0]); const buf'))
+  assert.ok(read?.includes('__drawPixels(img,1,2,70,50)'))
+  assert.ok(read?.includes('img.data'))
+  assert.equal(pixels(scaled.replace('ctx.drawImage', 'consume(buf); ctx.drawImage')), null)
+})
+
+test('byte-stride canvas loops preserve length and require four-byte alignment', () => {
+  const loop = pixelLoop.replace('n<35;n++', 'n<dst.length;n+=4').replaceAll('n*4', 'n')
+  const out = pixels(loop)
+  assert.ok(out?.includes('__storeOpaque(img, (n / 4)'))
+  assert.ok(out?.includes('img.width * img.height * 4'))
+  assert.equal(pixels(loop.replace('n+=4', 'n+=2')), null)
+})

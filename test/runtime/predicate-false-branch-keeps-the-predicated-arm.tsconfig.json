@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "files": ["predicate-false-branch-keeps-the-predicated-arm.runtime.js"]
+}

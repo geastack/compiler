@@ -4925,11 +4925,88 @@ const runFrontendAttempt = (
     return !!binding && valueFlow.targetOf(tested)?.declaration === binding
   }
   const reactiveReads = new Map<ts.Type, boolean>()
+  // Whether a function other than the binding's own scope writes it: another
+  // entry point that can reassign it between this invocation's reads. Writes
+  // in the declaring scope itself (a module's initialization) run before any
+  // callback can observe the binding, and the flow facts already cover them.
+  const foreignWrites = new Map<ts.VariableDeclaration, boolean>()
+  const writtenByAnotherFunction = (declaration: ts.VariableDeclaration): boolean => {
+    const known = foreignWrites.get(declaration)
+    if (known !== undefined) return known
+    const symbol = ts.isIdentifier(declaration.name) ? compiled.checker.getSymbolAtLocation(declaration.name) : undefined
+    const home = ts.findAncestor(declaration, ts.isFunctionLike)
+    let found = symbol === undefined
+    const visit = (node: ts.Node): void => {
+      if (found) return
+      if (ts.isIdentifier(node) && node !== declaration.name && isWriteOf(node) && ts.findAncestor(node, ts.isFunctionLike) !== home) {
+        if (compiled.checker.getSymbolAtLocation(node) === symbol) found = true
+        return
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(home ?? declaration.getSourceFile())
+    foreignWrites.set(declaration, found)
+    return found
+  }
+  const isWriteOf = (identifier: ts.Identifier): boolean => {
+    let node: ts.Node = identifier
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent
+    const parent = node.parent
+    if (ts.isBinaryExpression(parent))
+      return (
+        parent.left === node &&
+        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      )
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+      return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken
+    return (
+      (ts.isShorthandPropertyAssignment(parent) ||
+        ts.isArrayLiteralExpression(parent) ||
+        ts.isPropertyAssignment(parent) ||
+        ts.isSpreadElement(parent)) &&
+      ts.findAncestor(parent, (up) => ts.isBinaryExpression(up) && up.operatorToken.kind === ts.SyntaxKind.EqualsToken) !== undefined
+    )
+  }
   const requiresRuntimeGuard = (expression: ts.Expression): boolean => {
     const node = unwrapErasedExpression(expression)
     if (ts.isBinaryExpression(node)) return requiresRuntimeGuard(node.left) || requiresRuntimeGuard(node.right)
     if (ts.isPrefixUnaryExpression(node)) return requiresRuntimeGuard(node.operand)
+    // A nullable call result may snapshot storage owned by another callback.
+    // Its declared alternatives must survive even through a local alias.
+    if (ts.isCallExpression(node)) {
+      const result = compiled.checker.getTypeAtLocation(node)
+      return result.isUnion() && result.types.some((part) => (part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) !== 0)
+    }
+    // Source origins describe observed entries, not every future invocation.
+    // A boolean parameter can receive either value through a callback, and
+    // mutable class fields can change between calls on the same instance.
+    if (ts.isIdentifier(node)) {
+      const declaration = valueFlow.targetOf(node)?.declaration
+      if (declaration && ts.isParameter(declaration) && declaration.type?.kind === ts.SyntaxKind.BooleanKeyword) return true
+      if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+        const source = unwrapErasedExpression(declaration.initializer)
+        if (ts.isCallExpression(source) && requiresRuntimeGuard(source)) return true
+      }
+      // A captured binding another entry point writes may have been
+      // reassigned while this invocation was suspended. One written only in
+      // its own scope keeps the facts flow already proved (a module flag set
+      // once during initialization still selects its branch).
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        ts.isVariableDeclarationList(declaration.parent) &&
+        !(declaration.parent.flags & ts.NodeFlags.Const) &&
+        ts.findAncestor(declaration, ts.isFunctionLike) !== ts.findAncestor(node, ts.isFunctionLike) &&
+        writtenByAnotherFunction(declaration)
+      )
+        return true
+    }
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false
+    if (ts.isPropertyAccessExpression(node)) {
+      const field = compiled.checker.getSymbolAtLocation(node.name)?.valueDeclaration
+      if (field && ts.isPropertyDeclaration(field) && !(ts.getCombinedModifierFlags(field) & ts.ModifierFlags.Readonly)) return true
+    }
     const type = compiled.checker.getTypeAtLocation(node.expression)
     // A computed class lookup with no static result can read through a
     // prototype or a sidecar. A list of own-field origins alone cannot

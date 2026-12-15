@@ -33,8 +33,11 @@
 #include <cmath>
 #include <cstdint>
 #if defined(ESP_PLATFORM) && __has_include("sdkconfig.h")
-// `denseDotInt8` picks the ESP32-P4 vector path from the chip's own config.
+// Select the PIE instruction family from the chip config, not the compilation host.
 #include "sdkconfig.h"
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#include "freertos/FreeRTOS.h"
+#endif
 #endif
 #include <cstdio>
 #include <exception>
@@ -640,7 +643,7 @@ template <typename Seed, typename Base, typename Bound, typename Step>
 
 // The sum of a[i] * b[i] over n int8 pairs, exact: a dense loop the compiler
 // recognised as `acc += a[ia + i] * b[ib + i]` hands its whole window here
-// (`ir/dot-loops.ts`). The ESP32-P4's PIE multiplies sixteen pairs
+// (`ir/dot-loops.ts`). The ESP32-P4/S31's PIE multiplies sixteen pairs
 // an instruction into its 40-bit accumulator; any n below 2^24 cannot leave
 // it. Neither pointer need be aligned: each 16-byte step is two aligned
 // loads joined at the pointer's offset (`esp.ld.128.usar` + `esp.src.q`), and
@@ -648,7 +651,7 @@ template <typename Seed, typename Base, typename Bound, typename Step>
 // reaches past the 16-byte block holding the window's last element.
 [[gnu::hot]] inline std::int64_t denseDotInt8(const std::int8_t* a, const std::int8_t* b, std::int32_t n) {
   std::int64_t sum = 0;
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31)
   // PIE address operands are compressed-register fields (x8-x15): "cr".
   if (n >= 16 && n < (1 << 24)) {
     const std::int32_t blocks = n >> 4;
@@ -685,7 +688,7 @@ template <typename Seed, typename Base, typename Bound, typename Step>
         "esp.vmulas.s8.xacc q2, q5\n"
         "esp.movx.r.xacc.l %[low]\n"
         "esp.movx.r.xacc.h %[high]\n"
-        : [low] "=r"(low), [high] "=r"(high)
+        : [low] "=cr"(low), [high] "=cr"(high)
         :
         : "memory");
     sum = static_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::int8_t>(high)) << 32) | low);
@@ -694,16 +697,43 @@ template <typename Seed, typename Base, typename Bound, typename Step>
     b += done;
     n -= done;
   }
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  // Keep the PIE state local to a short, non-preemptible block. An aligned
+  // window needs no speculative reads before or after either typed array.
+  if (((reinterpret_cast<std::uintptr_t>(a) ^ reinterpret_cast<std::uintptr_t>(b)) & 15u) == 0) {
+    while (n > 0 && (reinterpret_cast<std::uintptr_t>(a) & 15u)) {
+      sum += *a++ * *b++;
+      --n;
+    }
+    while (n >= 16) {
+      const int blocks = std::min<int>(n / 16, 32);
+      std::int32_t partial;
+      const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+      asm volatile(
+          "ee.zero.accx\n"
+          "loopnez %[blocks], 1f\n"
+          "ee.vld.128.ip q0, %[a], 16\n"
+          "ee.vld.128.ip q1, %[b], 16\n"
+          "ee.vmulas.s8.accx q0, q1\n"
+          "1: rur.accx_0 %[partial]\n"
+          : [a] "+&r"(a), [b] "+&r"(b), [partial] "=r"(partial)
+          : [blocks] "r"(blocks)
+          : "memory");
+      portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+      sum += partial;  // 512 products fit in the low signed word.
+      n -= blocks * 16;
+    }
+  }
 #endif
   for (std::int32_t i = 0; i < n; ++i) sum += static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
   return sum;
 }
 
-// Clears `count` bytes. On the ESP32-P4 a run of whole 16-byte blocks is
+// Clears `count` bytes. On the ESP32-P4/S31 a run of whole 16-byte blocks is
 // stored from a zeroed vector register: newlib's `memset` stored a word a
 // cycle (about 1 GB/s, measured), a fifth of what the vector store does.
 inline void denseZeroBytes(void* target, std::size_t count) {
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31)
   if (count >= 64) {
     auto* p = static_cast<std::uint8_t*>(target);
     const std::size_t head = (16u - (reinterpret_cast<std::uintptr_t>(p) & 15u)) & 15u;
@@ -721,18 +751,38 @@ inline void denseZeroBytes(void* target, std::size_t count) {
     std::memset(p, 0, count);
     return;
   }
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  auto* dst = static_cast<std::uint8_t*>(target);
+  if (count >= 64 && ((reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0) {
+    while (count >= 16) {
+      const int blocks = std::min<std::size_t>(count / 16, 32);
+      const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+      asm volatile(
+          "ee.zero.q q0\n"
+          "loopnez %[blocks], 1f\n"
+          "ee.vst.128.ip q0, %[dst], 16\n"
+          "1: nop\n"
+          : [dst] "+&r"(dst)
+          : [blocks] "r"(blocks)
+          : "memory");
+      portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+      count -= blocks * 16;
+    }
+    std::memset(dst, 0, count);
+    return;
+  }
 #endif
   std::memset(target, 0, count);
 }
 
 // Copies `count` bytes forward, front to back: `into` is not inside
 // (from, from + count), so each byte is read before any store reaches it. On
-// the ESP32-P4 the destination is aligned and each 16-byte block of the source
+// the ESP32-P4/S31 the destination is aligned and each 16-byte block of the source
 // is two aligned loads funnel-shifted (`esp.src.q`): the second load ends in
 // the aligned block holding the run's last byte, so no load leaves the source.
 // newlib's `memmove` copied a misaligned source at about 2 cycles a byte.
 inline void denseCopyForward(void* into, const void* from, std::size_t count) {
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31)
   if (count >= 64) {
     auto* d = static_cast<std::uint8_t*>(into);
     const auto* f = static_cast<const std::uint8_t*>(from);
@@ -753,6 +803,27 @@ inline void denseCopyForward(void* into, const void* from, std::size_t count) {
     for (std::size_t index = 0; index < count; ++index) d[index] = f[index];
     return;
   }
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  auto* dst = static_cast<std::uint8_t*>(into);
+  auto* src = static_cast<const std::uint8_t*>(from);
+  if (count >= 64 && ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0) {
+    while (count >= 16) {
+      const int blocks = std::min<std::size_t>(count / 16, 32);
+      const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+      asm volatile(
+          "loopnez %[blocks], 1f\n"
+          "ee.vld.128.ip q0, %[src], 16\n"
+          "ee.vst.128.ip q0, %[dst], 16\n"
+          "1: nop\n"
+          : [dst] "+&r"(dst), [src] "+&r"(src)
+          : [blocks] "r"(blocks)
+          : "memory");
+      portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+      count -= blocks * 16;
+    }
+    std::memmove(dst, src, count);
+    return;
+  }
 #endif
   std::memmove(into, from, count);
 }
@@ -760,7 +831,7 @@ inline void denseCopyForward(void* into, const void* from, std::size_t count) {
 // acc[o] += sum over t of x[t] * w[t * stride + o], for o < n, wrapping each
 // accumulator like the int32 store it replaces: a dense loop nest the compiler
 // recognised as an int8 matrix-vector product (`ir/gemv-loops.ts`), the
-// output-channel-parallel form of a convolution. The ESP32-P4's PIE keeps
+// output-channel-parallel form of a convolution. The ESP32-P4/S31's PIE keeps
 // sixteen accumulators in QACC across the taps, the way ESP-DL's own int8
 // convolution does: sixteen input bytes are loaded once and each multiplies a
 // sixteen-byte weight row, lane by lane (`vsmulas`), two instructions a tap.
@@ -775,7 +846,7 @@ inline void denseCopyForward(void* into, const void* from, std::size_t count) {
 [[gnu::hot, gnu::always_inline]] inline void denseGemvInt8(const std::int8_t* x, const std::int8_t* w, std::int32_t stride, std::int32_t taps,
                                        std::int32_t* acc, std::int32_t n) {
   std::int32_t o = 0;
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31)
   if (taps > 0 && n >= 16) {
     alignas(16) std::int32_t lanes[16];
     const bool aligned = ((reinterpret_cast<std::uintptr_t>(w) | static_cast<std::uint32_t>(stride)) & 15u) == 0;
@@ -1045,6 +1116,50 @@ inline void denseCopyForward(void* into, const void* from, std::size_t count) {
 #pragma GCC unroll 16
         for (int k = 0; k < 16; ++k)
           out[k] = static_cast<std::int32_t>(static_cast<std::uint32_t>(out[k]) + static_cast<std::uint32_t>(lanes[k]));
+      }
+    }
+  }
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+  // TIE728 has sixteen signed 20-bit saturating lanes. Even (-128)*(-128)
+  // fits for 31 taps, but the 32nd can saturate. Drain before that happens.
+  if (taps > 0 && ((reinterpret_cast<std::uintptr_t>(w) | static_cast<std::uint32_t>(stride)) & 15u) == 0) {
+    alignas(16) std::uint32_t raw[16];
+    for (; o <= n - 16; o += 16) {
+      for (int done = 0; done < taps;) {
+        const int chunk = std::min<int>(31, taps - done);
+        const auto* px = x + done;
+        const auto* pw = w + static_cast<std::size_t>(done) * stride + o;
+        auto* dump = raw;
+        const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+        asm volatile(
+            "ee.zero.qacc\n"
+            "loopnez %[chunk], 1f\n"
+            "ee.vldbc.8.ip q0, %[px], 1\n"
+            "ee.vld.128.xp q1, %[pw], %[stride]\n"
+            "ee.vmulas.s8.qacc q1, q0\n"
+            "1: ee.st.qacc_l.l.128.ip %[dump], 16\n"
+            "ee.st.qacc_l.h.32.ip %[dump], 16\n"
+            "ee.st.qacc_h.l.128.ip %[dump], 16\n"
+            "ee.st.qacc_h.h.32.ip %[dump], 4\n"
+            : [px] "+&r"(px), [pw] "+&r"(pw), [dump] "+&r"(dump)
+            : [chunk] "r"(chunk), [stride] "r"(stride)
+            : "memory");
+        portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+        // Each 160-bit half is stored at a 32-byte boundary. Reassemble
+        // split lanes and sign-extend before adding modulo 2^32.
+        for (int half = 0; half < 16; half += 8) {
+#pragma GCC unroll 8
+          for (int k = 0; k < 8; ++k) {
+            const int word = half + k * 20 / 32;
+            const int shift = k * 20 % 32;
+            auto bits = raw[word] >> shift;
+            if (shift > 12) bits |= raw[word + 1] << (32 - shift);
+            const auto part = static_cast<std::int32_t>(bits << 12) >> 12;
+            auto& lane = acc[o + half + k];
+            lane = static_cast<std::int32_t>(static_cast<std::uint32_t>(lane) + static_cast<std::uint32_t>(part));
+          }
+        }
+        done += chunk;
       }
     }
   }
@@ -11465,6 +11580,91 @@ template <typename Input, typename Weights, typename Accumulators, typename Begi
   const std::uint32_t weightBegin = static_cast<std::uint32_t>(weightOffset) + static_cast<std::uint32_t>(begin) * static_cast<std::uint32_t>(stride);
   denseGemvInt8(inputData + inputBegin, weightData + weightBegin, stride, static_cast<std::int32_t>(count), accumulatorData + accumulatorOffset,
                 width);
+  return true;
+}
+
+// A fixed-point pass over one typed window. The unsigned product must fit
+// signed int32 before >>, and its shifted result must fit uint16. A larger
+// gain takes the original loop (JS wraps where the vector unit saturates).
+template <typename To, typename From, typename Gain>
+inline bool denseScaleGuarded(To& to, From& from, std::int64_t begin, std::int64_t end, std::int64_t dstOffset,
+                              std::int64_t srcOffset, Gain gain, int shift) {
+  using T = std::remove_cv_t<std::remove_pointer_t<decltype(to.attachedData())>>;
+  constexpr bool narrow = std::is_same_v<T, std::uint16_t>;
+  static_assert(narrow || std::is_same_v<T, std::int32_t>);
+  if (shift < 1 || shift > (narrow ? 15 : 31)) return false;
+  if constexpr (narrow) {
+    if (gain < 0 || gain > (1 << shift) || static_cast<int>(gain) != gain) return false;
+  } else if (gain != 1) return false;
+  if (begin < INT32_MIN || end > INT32_MAX || begin >= end || dstOffset < -begin || srcOffset < -begin ||
+      dstOffset > static_cast<std::int64_t>(to.size()) - end || srcOffset > static_cast<std::int64_t>(from.size()) - end)
+    return false;
+  auto* dst = to.attachedData() + (dstOffset + begin);
+  const T* src = from.attachedData() + (srcOffset + begin);
+  auto count = static_cast<std::size_t>(end - begin);
+  const auto d = reinterpret_cast<std::uintptr_t>(dst);
+  const auto s = reinterpret_cast<std::uintptr_t>(src);
+  if (d > s && d - s < count * sizeof(T)) return false;
+  const auto scalar = [&](T x) { return static_cast<T>((static_cast<std::int32_t>(x) * static_cast<int>(gain)) >> shift); };
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32S31) || defined(CONFIG_IDF_TARGET_ESP32P4)
+  constexpr int lanes = 16 / sizeof(T);
+  if (((d ^ s) & 15u) != 0) return false;
+  while (count && (reinterpret_cast<std::uintptr_t>(dst) & 15u)) {
+    *dst++ = scalar(*src++);
+    --count;
+  }
+  alignas(16) const std::uint16_t factor = static_cast<std::uint16_t>(gain);
+  while (count >= lanes) {
+    const int blocks = std::min<std::size_t>(count / lanes, 32);
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+    if constexpr (narrow) {
+      asm volatile(
+          "wsr.sar %[shift]\n"
+          "ee.vldbc.16 q1, %[factor]\n"
+          "loopnez %[blocks], 1f\n"
+          "ee.vld.128.ip q0, %[src], 16\n"
+          "ee.vmul.u16 q2, q0, q1\n"
+          "ee.vst.128.ip q2, %[dst], 16\n"
+          "1: nop\n"
+          : [src] "+&r"(src), [dst] "+&r"(dst)
+          : [factor] "r"(&factor), [blocks] "r"(blocks), [shift] "r"(shift)
+          : "memory");
+    } else {
+      asm volatile(
+          "wsr.sar %[shift]\n"
+          "loopnez %[blocks], 1f\n"
+          "ee.vld.128.ip q0, %[src], 16\n"
+          "ee.vsr.32 q2, q0\n"
+          "ee.vst.128.ip q2, %[dst], 16\n"
+          "1: nop\n"
+          : [src] "+&r"(src), [dst] "+&r"(dst)
+          : [blocks] "r"(blocks), [shift] "r"(shift)
+          : "memory");
+    }
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+#else
+    // Floor, independent of the rounding mode left by another PIE user.
+    std::uint32_t cfg, floorCfg, sar;
+    asm volatile("esp.movx.r.cfg %0\nesp.movx.r.sar %1\n" : "=cr"(cfg), "=cr"(sar) : : "memory");
+    floorCfg = cfg & ~0xf0u;
+    asm volatile("esp.movx.w.cfg %0\nesp.movx.w.sar %1\n" : : "cr"(floorCfg), "cr"(shift) : "memory");
+    if constexpr (narrow) {
+      const auto* multiplier = &factor;
+      asm volatile("esp.vldbc.16.ip q1, %0, 0\n" : "+cr"(multiplier) : : "memory");
+    }
+    for (int i = 0; i < blocks; ++i) {
+      asm volatile("esp.vld.128.ip q0, %0, 16\n" : "+cr"(src) : : "memory");
+      if constexpr (narrow) asm volatile("esp.vmul.u16 q2, q0, q1\n" ::: "memory");
+      else asm volatile("esp.vsr.s32 q2, q0\n" ::: "memory");
+      asm volatile("esp.vst.128.ip q2, %0, 16\n" : "+cr"(dst) : : "memory");
+    }
+    asm volatile("esp.movx.w.sar %0\nesp.movx.w.cfg %1\n" : : "cr"(sar), "cr"(cfg) : "memory");
+#endif
+    count -= blocks * lanes;
+  }
+#endif
+  for (std::size_t i = 0; i < count; ++i) dst[i] = scalar(src[i]);
   return true;
 }
 
