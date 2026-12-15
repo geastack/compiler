@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noImplicitAny": false },
+  "files": ["closure-memo-dictionary-of-nullable-host-result.runtime.js"]
+}

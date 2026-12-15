@@ -50,10 +50,70 @@ Compiler exceptions, failed shards and previously emitted programs that now
 fail to emit still fail the check. For a refactor that must preserve output,
 use `npm run gate -- --strict`. Neither mode rewrites the baselines.
 
-Before any
-release or publish, run `GEASTACK_ROOT=<dir> npm run release:check` (checks, build, gate,
-release suite) on the build machine; a release does not go out until it passes. Pebble's
-SDK-dependent size check is documented in [PEBBLE-SIZE.md](PEBBLE-SIZE.md).
+Pebble's SDK-dependent size check is documented in [PEBBLE-SIZE.md](PEBBLE-SIZE.md).
+
+## The release gate
+
+Nothing is released until `npm run release:gate -- <repository>` passes. Run it from
+the Mac, in `compiler/`; it does the work on the build machine (WSL).
+
+```bash
+npm run release:gate                 # releasing the compiler
+npm run release:gate -- core         # releasing core (or targets, cli, apple, ...)
+npm run release:gate -- compiler targets   # releasing several repositories together
+npm run release:gate -- compiler targets@main   # targets as GitHub main has it
+```
+
+`<repository>@main` takes that candidate from GitHub `main` instead of the Mac: what a
+release of it would merge. Use it when the Mac checkout holds someone else's unfinished
+work; push the change being released to `main` first.
+
+A release of one repository is checked against what is already **released** of every
+other repository, and nothing else:
+
+- **The candidates**, the repositories named on the command line (default `compiler`),
+  are the only content taken from the Mac. Name several when they must ship together,
+  for example when released core broke a released `targets` test and both go out
+  together. Its tree is copied as it is, uncommitted changes
+  included: it is the change about to be released.
+- **Every other repository** comes from GitHub at `origin/release`, the published state,
+  even when its Mac checkout is dirty or ahead. `examples`, `demos` and `benchmarks` are
+  not published and have no release branch; they come from `origin/main`. No Mac working
+  tree and no unreleased commit of a sibling ever enters the check.
+- **Dependencies** are installed from each repository's lockfile (`npm ci` wherever the
+  lockfile changed since the last install), so siblings resolve the published
+  `@geastack` packages their lockfiles name, never a stale `node_modules`.
+
+It runs in a workspace of its own on the build machine, `~/geastack-release-check`
+(override with `GATE_ROOT`), that nobody edits in: the gate fetches every repository
+there, puts each at its ref (detached), cleans out untracked leftovers, copies the
+candidate over, runs `scripts/release-setup.mjs` with the builds the suite imports
+(compiler `dist/`, core's `geatsc-plugin-gea`, `@geastack/windows`) deleted so they are
+rebuilt, and then runs `npm run release:check` (checks, build, gate, release suite) with
+`GEASTACK_ROOT` set to the workspace, on every CPU (the release suite opens a quarter as
+many lanes beside the compiler suite), in a systemd unit capped at 16 GB, with the build
+checks run 4 at a time (`GEATSC_BUILD_CHECK_JOBS`; all at once they outgrow the cap) and
+the compiler suite on 8 workers (`TEST_JOBS`; it sizes itself from the machine's free
+memory, not the cap). It
+waits, prints
+every failed step and the exit code, and exits non-zero unless the check passed. The full
+log is `~/geastack-release-check/release-gate.log` on the build machine; the setup log is
+`release-gate-setup.log` beside it. `--prepare-only` sets the workspace up without running
+the check. One gate runs at a time. The check runs detached on the build machine, but
+WSL powers the distro off about 15 seconds after its last `wsl.exe` session ends, units
+and all, so the Mac waits inside one open session for the whole run and reconnects within
+seconds when SSH drops. Do not replace that with periodic short polls. `npm run release:gate -- --wait <repos>`
+re-attaches to a gate that is already running.
+
+Do not run `release:check` in the shared mirror `~/geastack` (what `scripts/wsl-mirror.sh`
+writes) as a release gate: that tree holds the Mac's uncommitted and unreleased work in
+every sibling and whatever `node_modules` it was last installed with, so a failure there
+says nothing about the release. A compiler release check run there on 2026-12-15 failed
+on an unreleased `targets` test, an unreleased `gea3d` package and a months-old core in
+`targets/node_modules`, none of it the compiler's change.
+
+After the gate passes, release as the repository's release workflow says: bump the
+version on `main`, push `main`, and merge `main` into `release`.
 
 ## Inventory compiler regressions
 

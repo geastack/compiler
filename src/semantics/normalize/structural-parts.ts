@@ -317,7 +317,29 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
   const parameterOf = (parameter: ts.Symbol, forceRest = false): SignatureParameter => {
     const declaration = identities.declarationOfSymbol(parameter)
     const isParameter = declaration !== null && ts.isParameter(declaration)
-    const bound = isParameter ? parameters.typeAt(declaration) : null
+    const censusBound = isParameter ? parameters.typeAt(declaration) : null
+    // An unstated DEFAULTED parameter some caller hands an untyped value: the
+    // census's answer is then `any`, which says only that the caller's value
+    // is unknown to it -- not what the cell holds. The body's own binding of
+    // that parameter (`structural.ts`'s `typeAt`, and the default-value
+    // producer that reads it) keeps the checker's answer, the default's own
+    // type, and `settledParameterTypeAt` deliberately leaves a defaulted
+    // parameter alone. Publishing the census's `any` as the slot split the
+    // two: three.js's `get( texture, usePMREM = false )`, handed `usePMREM`
+    // by an untyped renderer, bound `boolean | undefined` in its body against
+    // an ABI declaring `dynamic`, and the whole program was refused. The slot
+    // follows the body; the untyped caller converts into it at the call, as
+    // it does into any typed parameter.
+    const bound =
+      censusBound !== null &&
+      isParameter &&
+      declaration.initializer !== undefined &&
+      declaration.type === undefined &&
+      ts.getJSDocType(declaration) === undefined &&
+      (censusBound.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+      (checker.getTypeAtLocation(declaration).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+        ? null
+        : censusBound
     const boundArms = isParameter ? parameters.unionArmsAt(declaration) : null
     // The published ABI and the body it wraps read the SAME rest parameter --
     // see `parameter-slot.ts`'s `restParameterArrayTypeOf`, which the body's
