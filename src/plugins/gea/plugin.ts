@@ -1,6 +1,7 @@
+import ts from '#typescript'
 import { dirname, join } from 'node:path'
 import type { DeclarationId, OperationId } from '../../identity/ids.js'
-import type { CompilerPlugin, HostOwnedDeclaration, PluginInstance, PluginOptions } from '../model.js'
+import type { PluginSourceFile, CompilerPlugin, HostOwnedDeclaration, PluginInstance, PluginOptions } from '../model.js'
 import type { GeaElementFacts } from './contract.js'
 import {
   createGeaProviderAuthority,
@@ -299,7 +300,8 @@ export const geaPlugin: CompilerPlugin = {
       transformSource: (input) => {
         const inlined = geaComponentInlineTransform(input)
         const source = inlined === null ? input : { fileName: input.fileName, text: inlined }
-        return geaReactiveSlotTransform(source) ?? inlined
+        const pixels = geaMemberTables()?.canvasContextMethods?.__storeOpaque ? fuseCanvasPixels(source) : null
+        return geaReactiveSlotTransform(pixels === null ? source : { fileName: input.fileName, text: pixels }) ?? pixels ?? inlined
       },
       lower: (ctx, block, operation) =>
         lowerGeaElement(ctx, block, operation, facts) || lowerGeaRenderBridge(ctx, block, operation, componentClasses),
@@ -834,4 +836,307 @@ export const geaPlugin: CompilerPlugin = {
       }
     }
   }
+}
+
+// The image and byte view must be closed over this producer. Resolve bindings
+// before rewriting so shadowing cannot hide a read or redirect a native store.
+export const fuseCanvasPixels = ({ fileName, text }: PluginSourceFile): string | null => {
+  if (!text.includes('createImageData') || !text.includes('putImageData')) return null
+  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true)
+  const options = { noLib: true, noResolve: true, target: ts.ScriptTarget.Latest }
+  const host = ts.createCompilerHost(options)
+  host.getSourceFile = (name) => (name === fileName ? file : undefined)
+  const checker = ts.createProgram([fileName], options, host).getTypeChecker()
+  const symbol = (n: ts.Node) => checker.getSymbolAtLocation(n)
+  const refs = new Map<ts.Symbol, ts.Identifier[]>()
+  const declarations: ts.VariableDeclaration[] = []
+  const contexts = new Set<ts.Symbol>()
+  let unsafe = false
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node)) {
+      const key = symbol(node)
+      if (key) {
+        const uses = refs.get(key) ?? []
+        uses.push(node)
+        refs.set(key, uses)
+      }
+      if (node.text === 'eval') unsafe = true
+      if (ts.isShorthandPropertyAssignment(node.parent)) {
+        const value = checker.getShorthandAssignmentValueSymbol(node.parent)
+        if (value) refs.set(value, [...(refs.get(value) ?? []), node])
+      }
+    }
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === '@geastack/core') {
+      const bindings = node.importClause?.namedBindings
+      if (bindings && ts.isNamedImports(bindings))
+        for (const item of bindings.elements) {
+          const key = symbol(item.name)
+          if (key && (item.propertyName ?? item.name).text === 'CanvasRenderingContext2D') contexts.add(key)
+        }
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isVariableDeclarationList(node.parent) &&
+      node.parent.flags & ts.NodeFlags.Const &&
+      node.parent.declarations.length === 1 &&
+      ts.isVariableStatement(node.parent.parent) &&
+      ts.isBlock(node.parent.parent.parent)
+    )
+      declarations.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  if (unsafe) return null
+  const edits: { start: number; end: number; value: string }[] = []
+  const edit = (node: ts.Node, value: string) => ({ start: node.getStart(file), end: node.end, value })
+  const isNum = (node: ts.Node | undefined, n: number) => !!node && ts.isNumericLiteral(node) && Number(node.text) === n
+  const uses = (key: ts.Symbol) => refs.get(key) ?? []
+  const attempt = (decl: ts.VariableDeclaration) => {
+    const call = decl.initializer
+    if (
+      !ts.isIdentifier(decl.name) ||
+      !call ||
+      !ts.isCallExpression(call) ||
+      call.arguments.length !== 2 ||
+      !ts.isPropertyAccessExpression(call.expression) ||
+      call.expression.name.text !== 'createImageData' ||
+      call.questionDotToken ||
+      call.expression.questionDotToken
+    )
+      return
+    const ctx = call.expression.expression
+    if (!ts.isIdentifier(ctx)) return
+    const param = symbol(ctx)?.valueDeclaration
+    if (!param || !ts.isParameter(param) || !param.type || !ts.isTypeReferenceNode(param.type)) return
+    const type = symbol(param.type.typeName)
+    if (!type || !contexts.has(type)) return
+    const image = symbol(decl.name)
+    if (!image) return
+    const view = declarations.find(
+      (d) =>
+        d.initializer &&
+        ts.isPropertyAccessExpression(d.initializer) &&
+        symbol(d.initializer.expression) === image &&
+        d.initializer.name.text === 'data'
+    )
+    if (!view || !ts.isIdentifier(view.name) || !view.initializer || !ts.isPropertyAccessExpression(view.initializer)) return
+    const bytes = symbol(view.name)
+    if (!bytes) return
+    const allowed = new Set<ts.Node>([decl.name, view.initializer.expression])
+    const changes: typeof edits = []
+    const sameScope = (at: ts.Node) =>
+      checker.resolveName(ctx.text, at, ts.SymbolFlags.Value, false) === symbol(ctx) &&
+      checker.resolveName(decl.name.getText(file), at, ts.SymbolFlags.Value, false) === image
+    for (const use of uses(image)) {
+      const put = use.parent
+      if (
+        !ts.isCallExpression(put) ||
+        put.arguments[0] !== use ||
+        !ts.isPropertyAccessExpression(put.expression) ||
+        put.expression.name.text !== 'putImageData'
+      )
+        continue
+      const receiver = put.expression.expression
+      if (symbol(receiver) === symbol(ctx) && [3, 7].includes(put.arguments.length)) {
+        allowed.add(use)
+        continue
+      }
+      // A fresh offscreen surface filled at (0,0) and immediately drawn
+      // whole needs neither a second buffer nor an intermediate upload.
+      const get = ts.isNonNullExpression(receiver) ? receiver.expression : receiver
+      if (
+        !ts.isCallExpression(get) ||
+        !ts.isPropertyAccessExpression(get.expression) ||
+        get.expression.name.text !== 'getContext' ||
+        get.arguments.length !== 1 ||
+        !get.arguments[0] ||
+        !ts.isStringLiteral(get.arguments[0]) ||
+        get.arguments[0].text !== '2d' ||
+        put.arguments.length !== 3 ||
+        !isNum(put.arguments[1], 0) ||
+        !isNum(put.arguments[2], 0)
+      )
+        return
+      const surface = symbol(get.expression.expression)
+      const def = declarations.find((d) => symbol(d.name) === surface)
+      const init = def?.initializer
+      if (
+        !surface ||
+        !def ||
+        uses(surface).length !== 3 ||
+        !init ||
+        !ts.isNewExpression(init) ||
+        !ts.isIdentifier(init.expression) ||
+        init.expression.text !== 'OffscreenCanvas' ||
+        symbol(init.expression)?.valueDeclaration ||
+        init.arguments?.length !== 2
+      )
+        return
+      for (const [i, arg] of init.arguments.entries()) {
+        if (!ts.isPropertyAccessExpression(arg) || symbol(arg.expression) !== image || arg.name.text !== (i ? 'height' : 'width')) return
+        allowed.add(arg.expression)
+      }
+      const st = put.parent
+      if (!ts.isExpressionStatement(st) || !ts.isBlock(st.parent)) return
+      const next = st.parent.statements[st.parent.statements.indexOf(st) + 1]
+      if (!next || !ts.isExpressionStatement(next) || !ts.isCallExpression(next.expression)) return
+      const draw = next.expression
+      if (
+        !ts.isPropertyAccessExpression(draw.expression) ||
+        symbol(draw.expression.expression) !== symbol(ctx) ||
+        draw.expression.name.text !== 'drawImage' ||
+        draw.arguments.length !== 5 ||
+        !draw.arguments[0] ||
+        symbol(draw.arguments[0]) !== surface ||
+        !sameScope(draw)
+      )
+        return
+      allowed.add(use)
+      changes.push(
+        edit(def.parent.parent, ''),
+        edit(st, ''),
+        edit(draw.expression.name, '__drawPixels'),
+        edit(draw.arguments[0], decl.name.text)
+      )
+    }
+    // A readable image still needs its scaled presentation even if its
+    // byte view cannot be eliminated.
+    edits.push(...changes)
+    if (!uses(image).every((ref) => allowed.has(ref)) || allowed.size < 3) return
+    const lengths: ts.PropertyAccessExpression[] = []
+    const stores = uses(bytes).filter((ref) => {
+      if (ref === view.name) return false
+      const length = ref.parent
+      if (
+        ts.isPropertyAccessExpression(length) &&
+        length.expression === ref &&
+        length.name.text === 'length' &&
+        ts.isBinaryExpression(length.parent) &&
+        length.parent.right === length &&
+        length.parent.operatorToken.kind === ts.SyntaxKind.LessThanToken &&
+        sameScope(ref)
+      ) {
+        lengths.push(length)
+        return false
+      }
+      return true
+    })
+    let byteIndex: boolean | undefined
+    if (stores.length !== 4) return
+    let index: ts.Identifier | undefined
+    const statements: ts.ExpressionStatement[] = []
+    const values: string[] = []
+    for (const [lane, ref] of stores.entries()) {
+      const access = ref.parent
+      if (!ts.isElementAccessExpression(access) || access.expression !== ref) return
+      const assign = access.parent
+      if (
+        !ts.isBinaryExpression(assign) ||
+        assign.left !== access ||
+        assign.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+        !ts.isExpressionStatement(assign.parent)
+      )
+        return
+      let base = access.argumentExpression
+      if (lane) {
+        if (!ts.isBinaryExpression(base) || base.operatorToken.kind !== ts.SyntaxKind.PlusToken || !isNum(base.right, lane)) return
+        base = base.left
+      }
+      byteIndex ??= ts.isIdentifier(base)
+      if (!byteIndex) {
+        if (!ts.isBinaryExpression(base) || base.operatorToken.kind !== ts.SyntaxKind.AsteriskToken || !isNum(base.right, 4)) return
+        base = base.left
+      }
+      if (!ts.isIdentifier(base)) return
+      index ??= base
+      if (!symbol(index) || symbol(base) !== symbol(index)) return
+      const value = assign.right
+      if (lane === 3 ? !isNum(value, 255) : !ts.isNumericLiteral(value) && !ts.isIdentifier(value)) return
+      if (ts.isIdentifier(value)) {
+        const d = symbol(value)?.valueDeclaration
+        if (
+          !d ||
+          !ts.isVariableDeclaration(d) ||
+          !declarations.includes(d) ||
+          d.parent.parent.parent !== assign.parent.parent ||
+          d.end > assign.getStart(file)
+        )
+          return
+      }
+      values.push(value.getText(file))
+      statements.push(assign.parent)
+    }
+    const first = statements[0],
+      last = statements[3]
+    if (!first || !last || !index || !ts.isBlock(first.parent) || !sameScope(first)) return
+    const body = first.parent
+    const loop = body.parent
+    if (
+      !ts.isForStatement(loop) ||
+      !loop.initializer ||
+      !ts.isVariableDeclarationList(loop.initializer) ||
+      loop.initializer.declarations.length !== 1 ||
+      !loop.incrementor
+    )
+      return
+    const step = loop.incrementor
+    if (byteIndex) {
+      if (
+        !ts.isBinaryExpression(step) ||
+        step.operatorToken.kind !== ts.SyntaxKind.PlusEqualsToken ||
+        !isNum(step.right, 4) ||
+        symbol(step.left) !== symbol(index)
+      )
+        return
+    } else if (
+      !ts.isPostfixUnaryExpression(step) ||
+      step.operator !== ts.SyntaxKind.PlusPlusToken ||
+      symbol(step.operand) !== symbol(index)
+    )
+      return
+    const counter = loop.initializer.declarations[0]
+    if (
+      !counter ||
+      symbol(counter.name) !== symbol(index) ||
+      !isNum(counter.initializer, 0) ||
+      uses(symbol(index)!).some((id) => {
+        const parent = id.parent
+        if (
+          id === counter.name ||
+          parent === loop.incrementor ||
+          (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.PlusToken && parent.left === id) ||
+          (ts.isElementAccessExpression(parent) && parent.argumentExpression === id)
+        )
+          return false
+        return (
+          !ts.isBinaryExpression(parent) ||
+          parent.left !== id ||
+          !(parent.operatorToken.kind === ts.SyntaxKind.LessThanToken || parent.operatorToken.kind === ts.SyntaxKind.AsteriskToken)
+        )
+      })
+    )
+      return
+    const start = body.statements.indexOf(first)
+    if (!statements.every((st, i) => body.statements[start + i] === st)) return
+    for (const length of lengths) edits.push(edit(length, '(' + decl.name.text + '.width * ' + decl.name.text + '.height * 4)'))
+    edits.push(edit(call.expression.name, '__createPackedImage'), edit(view.parent.parent, ''), {
+      start: first.getStart(file),
+      end: last.end,
+      value:
+        ctx.text +
+        '.__storeOpaque(' +
+        [decl.name.text, byteIndex ? '(' + index.text + ' / 4)' : index.text, ...values.slice(0, 3)].join(', ') +
+        ');'
+    })
+  }
+  for (const decl of declarations) attempt(decl)
+  if (!edits.length) return null
+  let result = text,
+    limit = text.length
+  for (const change of edits.sort((a, b) => b.start - a.start)) {
+    if (change.end > limit) return null
+    result = result.slice(0, change.start) + change.value + result.slice(change.end)
+    limit = change.start
+  }
+  return result
 }
