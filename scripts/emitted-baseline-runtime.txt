@@ -131,7 +131,8 @@ bind-of-unknown-origin-method-guards-own-bind.runtime.ts.cpp 07380bfd85c2
 bind-shadow-retains-surplus-arguments.runtime.ts.cpp ed32ad5f33e9
 bind-stays-builtin-when-a-computed-write-cannot-reach-the-function.runtime.ts.cpp 86bb50c642e1
 bind-stays-builtin-when-an-emitter-is-viewed-as-an-interface.runtime.ts.cpp af76ab7783d3
-boolean-host-class-read-as-value.ts.cpp 35e1b1967130
+boolean-as-a-predicate-beside-a-direct-boolean-call.runtime.ts.cpp 1ebc885bf945
+boolean-host-class-read-as-value.ts.cpp a365eebae2e4
 borrow-dynamic-guard.ts.cpp 37cfd2324439
 borrow-effectful-private-actual.ts.cpp 6526bd36438c
 borrow-getter-reentry.ts.cpp 1c4046301fb2
@@ -567,6 +568,7 @@ generic-array-field-alias-storage.runtime.ts.cpp b528a5b9284c
 generic-arrow-copies.ts.cpp f3ad5c2b2400
 generic-arrow-field-never-called.ts.cpp 72ca320e51f3
 generic-arrow-to-hof.ts.cpp 40909536c71b
+generic-assigned-to-a-callback-beside-a-direct-call.runtime.ts.cpp ee71fc9ff68e
 generic-async-iterator-yields-narrowed-composite-filling.runtime.ts.cpp cbaa730b8ee4
 generic-base-any-default-receiver-upcast.runtime.ts.cpp 7ced04c5a1b6
 generic-base-copy-minted-by-a-derived-class-keeps-its-own-this.runtime.ts.cpp 3fa9c7e817c6
