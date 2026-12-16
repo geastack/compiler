@@ -845,8 +845,12 @@ export const fuseCanvasPixels = ({ fileName, text }: PluginSourceFile): string |
   const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true)
   const options = { noLib: true, noResolve: true, target: ts.ScriptTarget.Latest }
   const host = ts.createCompilerHost(options)
-  host.getSourceFile = (name) => (name === fileName ? file : undefined)
-  const checker = ts.createProgram([fileName], options, host).getTypeChecker()
+  // The program asks for its root by TypeScript's normalized name, which the
+  // source file already carries: a Windows path arrives with backslashes and
+  // would otherwise match nothing, leaving an empty program whose checker
+  // throws on the first lookup.
+  host.getSourceFile = (name) => (name === file.fileName ? file : undefined)
+  const checker = ts.createProgram([file.fileName], options, host).getTypeChecker()
   const symbol = (n: ts.Node) => checker.getSymbolAtLocation(n)
   const refs = new Map<ts.Symbol, ts.Identifier[]>()
   const declarations: ts.VariableDeclaration[] = []
