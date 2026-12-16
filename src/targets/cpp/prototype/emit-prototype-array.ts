@@ -731,6 +731,15 @@ const concatText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
   const appends = carrier.kind === 'array-object' && elementKey(carrier.element) === elementKey(element)
   const mixed = !spreads && !appends ? mixedConcatText(ctx, receiverText, element, packed) : null
   if (mixed !== null) return mixed
+  // One array the checker typed present but whose carrier may be absent --
+  // `const hole = holes[ i ]; vertices = vertices.concat( hole )` in an untyped
+  // file, where the local keeps the element read's own optional carrier. The
+  // presence check runs once per call, as the read itself would have run it,
+  // and the result stays an array of the receiver's element: admitting the
+  // absent arm would append `undefined` and make every later element read of
+  // the result a presence test.
+  if (carrier.kind === 'optional' && carrier.payload.kind === 'array-object' && elementKey(carrier.payload.element) === elementKey(element))
+    return `gea::runtime::array::concat(${receiverText}, (*gea::host::presentOrThrow(${operandText(ctx, packed)})))`
   if (!spreads && !appends) {
     throw createCppEmitBlockedError(
       `runtime-helper:element:concat:${elementKey(element)}`,

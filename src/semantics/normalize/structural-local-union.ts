@@ -17,6 +17,7 @@ import { classConstructorKeepsInstanceOf } from './flow/member-call-forwarding.j
 import { sourceExecutionGuardsOf } from './flow/private-initial-condition.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import { readsStatedDynamicValue } from './stated-dynamic-value.js'
+import { narrowedUnionReadOf } from './narrowed-union-read.js'
 
 export const freshCopyTargetCandidate = (call: ts.CallExpression): ts.ObjectLiteralExpression | undefined => {
   const target = call.arguments[0]
@@ -677,84 +678,10 @@ export const createLocalUnionResolver = (
     }
     return null
   }
-  // The kinds of value a checker type admits, coarse enough that the census's
-  // own members can be sorted into them without mapping either type system
-  // onto the other. `array` is split from other objects because
-  // `Array.isArray` is exactly that split.
-  type ValueKind = 'boolean' | 'number' | 'string' | 'bigint' | 'symbol' | 'null' | 'undefined' | 'array' | 'object'
-  const kindsOf = (type: ts.Type): ReadonlySet<ValueKind> | null => {
-    const kinds = new Set<ValueKind>()
-    for (const member of type.isUnion() ? type.types : [type]) {
-      const flags = member.flags
-      if (flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.Instantiable)) return null
-      if (flags & ts.TypeFlags.BooleanLike) kinds.add('boolean')
-      else if (flags & ts.TypeFlags.NumberLike) kinds.add('number')
-      else if (flags & ts.TypeFlags.StringLike) kinds.add('string')
-      else if (flags & ts.TypeFlags.BigIntLike) kinds.add('bigint')
-      else if (flags & ts.TypeFlags.ESSymbolLike) kinds.add('symbol')
-      else if (flags & ts.TypeFlags.Null) kinds.add('null')
-      else if (flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) kinds.add('undefined')
-      else if (flags & ts.TypeFlags.Never) continue
-      else if (checker.isArrayType(member) || checker.isTupleType(member)) kinds.add('array')
-      else if (flags & ts.TypeFlags.Object && member.getCallSignatures().length === 0) {
-        // `object`, `Object`, `{}` and array-like interfaces may hold an array.
-        const symbol = member.getSymbol()
-        if (symbol && (symbol.flags & ts.SymbolFlags.Class) !== 0) kinds.add('object')
-        else if (member.getProperties().some((property) => property.name === 'length')) return null
-        else kinds.add('object')
-      } else return null
-    }
-    return kinds
-  }
-  const allKinds: ReadonlySet<ValueKind> = new Set<ValueKind>([
-    'boolean',
-    'number',
-    'string',
-    'bigint',
-    'symbol',
-    'null',
-    'undefined',
-    'array',
-    'object'
-  ])
-  const memberKindOf = (id: StructuralTypeId): ValueKind | null => {
-    const shape = table.get(id).shape
-    if (shape.kind === 'primitive' || shape.kind === 'literal')
-      return ['boolean', 'number', 'string', 'bigint', 'symbol', 'null', 'undefined'].includes(shape.primitive)
-        ? (shape.primitive as ValueKind)
-        : null
-    if (shape.kind === 'unique-symbol') return 'symbol'
-    if (shape.kind === 'array' || shape.kind === 'tuple') return 'array'
-    if (shape.kind === 'object' || shape.kind === 'object-anchor' || shape.kind === 'class-instance') return 'object'
-    return null
-  }
-  // A writer union completed from source is the cell's storage, not the value
-  // at one read: `if (x instanceof Grid)` and `if (!Array.isArray(x)) throw`
-  // narrow the read, and the checker's type there already carries that
-  // narrowing. Drop a member only for a kind the binding's own declared type
-  // admits and this read's type no longer does, so a checker that is stale
-  // about the writes (the reason this census owns them) never removes one.
-  // three's `WebGLRenderer` reads `volume.texture` under
-  // `volume instanceof NativeLightProbeGrid`, `volume` holding
-  // `boolean | NativeLightProbeGrid | null`: without this the read kept the
-  // boolean arms and had no native `texture` to read off them.
-  const narrowedAtRead = (node: ts.Identifier, declaration: ts.VariableDeclaration, result: StructuralTypeId): StructuralTypeId => {
-    const shape = table.get(result).shape
-    if (shape.kind !== 'union' || ts.isCallExpression(node.parent)) return result
-    const atRead = kindsOf(checker.getTypeAtLocation(node))
-    if (atRead === null) return result
-    // A binding the checker could only type `any` admits every kind, and a
-    // read of it that is not `any` was narrowed by a runtime guard.
-    const declaredType = checker.getTypeAtLocation(declaration.name)
-    const declared = (declaredType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ? allKinds : kindsOf(declaredType)
-    if (declared === null) return result
-    const kept = shape.members.filter((id) => {
-      const kind = memberKindOf(id)
-      return kind === null || atRead.has(kind) || !declared.has(kind)
-    })
-    if (kept.length === shape.members.length || kept.length === 0) return result
-    return kept.length === 1 ? kept[0]! : table.intern({ kind: 'union', members: kept })
-  }
+  // The checker's narrowing at a read of a census-completed union -- see
+  // `narrowed-union-read.ts`.
+  const narrowedAtRead = (node: ts.Identifier, declaration: ts.VariableDeclaration, result: StructuralTypeId): StructuralTypeId =>
+    narrowedUnionReadOf(checker, table, node, declaration.name, result)
   const typeAt = (node: ts.Node): StructuralTypeId | null => {
     if (ts.isVariableDeclaration(node)) return resolve(node)
     if (!ts.isIdentifier(node)) return null
