@@ -296,6 +296,7 @@ computed-record-union.ts.cpp 0752a4199e27
 computed-this-read-over-own-methods-into-any.runtime.js.cpp d810acb840f6
 computed-union-key-literal-keeps-insertion-order.runtime.ts.cpp 5c86d36284ea
 computed-union-key-object-literal.runtime.ts.cpp 169cbcb2cb47
+concat-of-a-possibly-absent-indexed-array-checks-once.runtime.js.cpp 102c8abdd6f8
 conditional-and-spread-into-field-record-literal.runtime.ts.cpp 9d4e3b5be189
 conditional-any-arm-returned-as-optional.ts.cpp afc234a9c619
 conditional-empty-array-arm-takes-the-populated-arm.runtime.ts.cpp 3eeabb1f8aaf
@@ -1194,7 +1195,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt b95637250880
+printer-drift.txt 29ac1f43326c
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
