@@ -126,6 +126,11 @@ test('opaque canvas writes use one native store only for a closed producer', () 
     assert.equal(pixels(changed), null)
 })
 
+test('opaque canvas writes fuse when the file name is a Windows path', () => {
+  const windows = fuseCanvasPixels({ fileName: 'C:\\app\\src\\paint.ts', text: pixelLoop })
+  assert.equal(windows, pixels(pixelLoop))
+})
+
 test('immediate offscreen draw retains byte storage when the producer reads pixels', () => {
   const scaled = pixelLoop.replace(
     'ctx.putImageData(img,0,0)',
