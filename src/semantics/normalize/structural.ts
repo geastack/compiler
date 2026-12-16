@@ -1359,6 +1359,13 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    name: 'contextual-host-value',
+    forms: [ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return this.contextualHostValueTypeAt(node)
+    }
+  },
+  {
     name: 'call-result',
     forms: [ts.SyntaxKind.CallExpression],
     resolve(node) {
@@ -6224,6 +6231,50 @@ class StructuralView extends StructuralViewInputs {
    * lowering packs the item, where the joined overload set declared no rest
    * slot and the item reached `Array.prototype.splice`'s renderer bare.
    */
+  contextualHostValueTypeAt(node: ts.Node): StructuralTypeId | null {
+    if (!ts.isIdentifier(node)) return null
+    const parent = node.parent
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === node) return null
+    const declaration = this.checker.getSymbolAtLocation(node)?.valueDeclaration
+    if (!declaration || !isAmbientDeclaration(declaration)) return null
+    const value = this.checker.getTypeAtLocation(node)
+    const [generic, ...otherGenerics] = value.getCallSignatures()
+    const holes = generic?.getTypeParameters() ?? []
+    const genericDeclaration = generic?.getDeclaration()
+    if (!generic || otherGenerics.length > 0 || holes.length === 0 || !genericDeclaration) return null
+    const [contextual, ...otherContextuals] = this.checker.getContextualType(node)?.getCallSignatures() ?? []
+    if (!contextual || otherContextuals.length > 0 || (contextual.getTypeParameters()?.length ?? 0) > 0) return null
+    const isHole = (type: ts.TypeNode): boolean => {
+      const written = this.checker.getTypeAtLocation(type)
+      return holes.some((hole) => hole === written)
+    }
+    const mentionsHole = (type: ts.Node): boolean => (ts.isTypeNode(type) && isHole(type)) || ts.forEachChild(type, mentionsHole) === true
+    if (genericDeclaration.type && mentionsHole(genericDeclaration.type)) return null
+    const filled = new Map<number, ts.Type>()
+    for (const [position, parameter] of genericDeclaration.parameters.entries()) {
+      if (!parameter.type || !mentionsHole(parameter.type)) continue
+      const symbol = contextual.parameters[position]
+      const supplied = symbol?.valueDeclaration
+      if (!isHole(parameter.type) || !symbol || !supplied || !ts.isParameter(supplied) || supplied.questionToken || supplied.dotDotDotToken)
+        return null
+      filled.set(position, this.checker.getTypeOfSymbolAtLocation(symbol, node))
+    }
+    const declared = this.table.get(this.typeOf(value)).shape
+    if (declared.kind !== 'declared' || declared.body === null) return null
+    const body = this.table.get(declared.body).shape
+    const [call, ...otherCalls] = body.kind === 'signature' ? body.call : []
+    if (body.kind !== 'signature' || !call || otherCalls.length > 0) return null
+    const parameters = call.parameters.map((parameter, position) => {
+      const type = filled.get(position)
+      if (type === undefined) return parameter
+      const siteType = this.typeOf(type)
+      return { ...parameter, type: siteType, slot: siteType, optional: false, hasInitializer: false }
+    })
+    const minimumArity = Math.max(call.minimumArity, ...[...filled.keys()].map((position) => position + 1))
+    const site = this.table.intern({ ...body, call: [{ ...call, parameters, minimumArity }] })
+    return this.table.intern({ ...declared, body: site })
+  }
+
   censusMemberSignatureAt(node: ts.Node): StructuralTypeId | null {
     if (!ts.isPropertyAccessExpression(node)) return null
     if ((this.absentSubstitutedTypeAt(node).flags & ts.TypeFlags.Any) === 0) return null
