@@ -49,6 +49,7 @@ import {
 } from './bivariant-slot-parameter.js'
 import { emptyDeclaredMemberCensus, type DeclaredMemberCensus } from './structural-declarations.js'
 import { createLocalUnionResolver, freshCopyTargetCandidate } from './structural-local-union.js'
+import { narrowedUnionReadOf } from './narrowed-union-read.js'
 import { createAnyBindingConsumerLayout } from './structural-any-binding-consumer.js'
 import { anyCastMemberCallOf } from './any-cast-member-call.js'
 import { createMutableMethodResolver } from './structural-mutable-method.js'
@@ -10138,7 +10139,14 @@ class StructuralView extends StructuralViewInputs {
     // own parameter selection even if an earlier generic layout lookup fell
     // back to the checker before that entry storage was available.
     const symbol = this.checker.getSymbolAtLocation(parameter.name)
-    return symbol ? this.structuralParts.parameterOf(symbol).type : current
+    if (!symbol) return current
+    const cell = this.structuralParts.parameterOf(symbol).type
+    // The census agrees this read denotes the cell, but a guard the checker
+    // saw may still have narrowed it: under `Array.isArray(shapes)` the read
+    // is `any[]`, and only the cell's array arm can be what it holds.
+    return ts.isIdentifier(node) && node !== parameter.name
+      ? narrowedUnionReadOf(this.checker, this.table, node, parameter.name, cell)
+      : cell
   }
 
   toMapper(): StructuralMapper {
