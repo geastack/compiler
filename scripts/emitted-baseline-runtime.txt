@@ -1187,7 +1187,7 @@ pending-promise-payload-narrowed-at-call.ts.cpp 5b8ecb3fcf9f
 physical-class-ancestry-declared.ts.cpp a2aa6d222a4b
 physical-class-ancestry-live.ts.cpp 15d58a13319c
 physical-class-ancestry-optional.ts.cpp fa1f2aa6f101
-plain-allocation-of-a-view-target-reads-its-forwarded-slots.runtime.ts.cpp 7a429c67c0c1
+plain-allocation-of-a-view-target-reads-its-forwarded-slots.runtime.ts.cpp a2465685569c
 plain-function-returns-generator.runtime.js.cpp 6fff91e5c538
 plain-object-with-class-layout-reflects-as-object.runtime.ts.cpp cd0e6542bbe4
 plain-regex-test-and-ascii-string-search.runtime.ts.cpp 92a5592365f5

@@ -16,8 +16,34 @@ import type { ProgramReachability } from '../reachability.js'
  * itself, and those are not the same symbol (see `FlowTarget`).
  */
 
-/** The stable, reference-independent key: a symbol's first declaration node. */
-const declarationOf = (symbol: ts.Symbol | null): ts.Node | null => symbol?.getDeclarations()?.[0] ?? null
+/**
+ * The stable, reference-independent key: a symbol's first declaration node,
+ * except for a source function or method written with overloads. Its bodiless
+ * signatures come first but are only a compile-time view; the value a
+ * reference names is the implementation, so every reference keys there.
+ * Keyed by the first signature instead, a call's callee value never held the
+ * body, and a function reached only through its overloads had no callers.
+ */
+export const declarationOfSymbol = (symbol: ts.Symbol | null | undefined): ts.Node | null => {
+  const declarations = symbol?.getDeclarations()
+  const first = declarations?.[0]
+  if (!first) return null
+  if (
+    (ts.isFunctionDeclaration(first) || ts.isMethodDeclaration(first)) &&
+    first.body === undefined &&
+    !first.getSourceFile().isDeclarationFile
+  ) {
+    const implementation = declarations.find(
+      (candidate) =>
+        (ts.isFunctionDeclaration(candidate) || ts.isMethodDeclaration(candidate)) &&
+        candidate.body !== undefined &&
+        candidate.parent === first.parent
+    )
+    if (implementation) return implementation
+  }
+  return first
+}
+const declarationOf = declarationOfSymbol
 
 /** Export-list aliases do not appear as expression references in value flow.
  * Ask the module's resolved export identities before claiming local closure. */

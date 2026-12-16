@@ -980,9 +980,17 @@ export const indexValueFlow = (
    * property accesses, so picking one would do exactly that.
    */
   const recordReference = (expression: ts.Expression): void => {
+    const parent = expression.parent
+    // An overload signature's name declares the function it overloads, as the
+    // implementation's own name does; it is no use of that function's value.
+    if (
+      (ts.isFunctionDeclaration(parent) || ts.isMethodDeclaration(parent)) &&
+      parent.name === expression &&
+      implementationOfOverload(checker, parent) !== null
+    )
+      return
     const target = targetOf(expression)
     if (!target) return
-    const parent = expression.parent
     const aliasDeclaration =
       ts.isNamespaceImport(parent) ||
       ts.isImportSpecifier(parent) ||
@@ -1007,7 +1015,9 @@ export const indexValueFlow = (
       const canonical = resolveFlowSymbolAlias(checker, symbol)
       if (!canonical) return
       symbols.add(canonical)
-      const declaration = canonical.valueDeclaration ?? canonical.declarations?.[0]
+      // An overloaded function is named by its implementation, as `flowTargetOf` keys it.
+      const first = canonical.valueDeclaration ?? canonical.declarations?.[0]
+      const declaration = (first && implementationOfOverload(checker, first)) ?? first
       if (declaration) declarations.add(declaration)
     }
     addSymbol(target.symbol)

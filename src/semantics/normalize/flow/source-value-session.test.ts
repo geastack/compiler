@@ -1705,6 +1705,35 @@ test('a stored function can remain observable without an executable entry', () =
   assert.equal(check('const construct = callbacks.idle; new construct(1)'), null)
 })
 
+test('an overloaded function is entered through calls that resolve to its overload signatures', () => {
+  const checked = inspect(`
+    interface Copy { into: string[] }
+    function build(label: string): string
+    function build(label: string, copy: Copy): null
+    function build(label: string, copy: Copy | null = null): string | null {
+      if (copy) {
+        copy.into.push(label)
+        return null
+      }
+      return label
+    }
+    const into: string[] = []
+    build('copy', { into })
+    const own = build('own')
+  `)
+  const body = checked.file.statements.find(
+    (statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'build' && statement.body !== undefined
+  )
+  assert.ok(body)
+  const callers = checked.ledger.capture(() => checked.session.callerSitesOf(body)).value
+  assert.deepEqual(
+    callers?.map((call) => call.getText(checked.file)),
+    ["build('copy', { into })", "build('own')"]
+  )
+  assert.equal(checked.ledger.capture(() => checked.session.privateCallableExecutionOf(body)).value, null)
+})
+
 test('a stock collection forEach enters its callback only when its allocation can hold entries', () => {
   const check = (collection: string, operation = '', excluded?: string) => {
     const checked = inspect(`
