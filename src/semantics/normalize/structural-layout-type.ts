@@ -1400,6 +1400,15 @@ export const createLayoutTypeResolver = (
     if (ts.isArrayLiteralExpression(node) && isAssertedOperand(node) && !checker.isTypeAssignableTo(own, candidate)) return own
     if (statesNoStorageBeyondTheLiteral(node, candidate, own)) return own
     if (discardsLiteralAccessor(node, candidate, own)) return own
+    // A template index admits concrete keys without declaring fields for
+    // them. Adopting only the declared fields would discard literal stores.
+    const literalContext = candidate
+    if (
+      ts.isObjectLiteralExpression(node) &&
+      checker.getIndexInfosOfType(candidate).some((info) => (info.keyType.flags & ts.TypeFlags.TemplateLiteral) !== 0) &&
+      own.getProperties().some((field) => !checker.getPropertyOfType(literalContext, field.getName()))
+    )
+      return own
     // AN ARRAY LITERAL FILLING AN `Iterable<E>` SLOT IS STILL AN ARRAY, of `E`.
     // `new Map<string, Direction>([['z', 'asc'], ['y', { $meta }]])` resolves
     // the iterable overload, and keeping the literal's own

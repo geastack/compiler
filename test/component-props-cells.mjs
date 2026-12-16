@@ -11,6 +11,8 @@ assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
 assert.deepEqual(result.loweringBlockers, [])
 assert.deepEqual(result.emissionRefusals, [])
 const cpp = result.source
+assert.match(cpp, /reactiveStyleApply\([^;]*"--displayMode"/, 'A reactive CSS variable must retain its literal spelling')
+assert.match(cpp, /styleProperty\([^;]*"left"/, 'The same literal must keep its declared properties')
 const record = /struct (gea_record_type_\d+) final \{[^}]*gea::embedded::ui::Signal<bool> picked;/.exec(cpp)
 assert(record, 'A prop the component binds and its caller computes reactively must be held in a cell')
 assert(

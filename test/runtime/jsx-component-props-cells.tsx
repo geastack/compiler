@@ -26,7 +26,7 @@ function Row(props: { item: Item; picked: boolean }) {
 function Items(props: { source: Source; picked: string }) {
   return (
     <view>
-      <text>{describe(props.source)}</text>
+      <text style={{ left: 3, '--displayMode': describe(props.source) }}>{describe(props.source)}</text>
       {props.source.items.map((item) => (
         <Row item={item} picked={props.picked === `${props.source.id}/${item.id}`} />
       ))}

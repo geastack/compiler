@@ -773,7 +773,7 @@ jsx-arm-text-reads-optional-row.tsx.cpp d6727ae7fd3e
 jsx-class-component-inherited-props-unread-template.tsx.cpp 7b42e4afb9b0
 jsx-class-map.tsx.cpp 084e51b64dfc
 jsx-component-prop-record-field-tick.tsx.cpp 389a41101a3c
-jsx-component-props-cells.tsx.cpp fc38eb0735bf
+jsx-component-props-cells.tsx.cpp c76d7468d5f9
 jsx-component-timer-initialization.tsx.cpp 906625772979
 jsx-conditional-component-arm-keeps-mount.tsx.cpp 02fd5fc35b34
 jsx-conditional-component-arm-rebuilds-on-callback-read.tsx.cpp dd69cad6d4d6
