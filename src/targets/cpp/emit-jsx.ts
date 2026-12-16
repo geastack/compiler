@@ -393,6 +393,7 @@ const isPlainName = (text: string): boolean => {
  * literal, and the rule is one branch per character anyway.
  */
 const cssPropertyName = (member: string): string => {
+  if (member.startsWith('--')) return member
   let name = ''
   for (const character of member) {
     const lower = character.toLowerCase()

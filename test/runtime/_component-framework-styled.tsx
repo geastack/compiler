@@ -20,7 +20,15 @@ declare global {
     id?: string
     width?: number
     key?: string | number
-    style?: { left?: number; top?: number; width?: number; height?: number; opacity?: number; display?: string }
+    style?: {
+      [name: `--${string}`]: string | undefined
+      left?: number
+      top?: number
+      width?: number
+      height?: number
+      opacity?: number
+      display?: string
+    }
     children?: unknown
   }
   namespace JSX {
