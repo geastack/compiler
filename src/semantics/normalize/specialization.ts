@@ -721,17 +721,14 @@ const unify = (
  * the nth would pair a generic's second overload with a concrete's second for
  * no reason beyond position.
  */
-const unifySignatures = (
+const unifyResults = (
   checker: ts.TypeChecker,
-  generics: readonly ts.Signature[],
-  concretes: readonly ts.Signature[],
+  generic: ts.Signature,
+  concrete: ts.Signature,
   depth: number,
   record: (parameter: ts.Type, bound: ts.Type) => void,
-  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null = null
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null
 ): void => {
-  const generic = generics[0]
-  const concrete = concretes[0]
-  if (generics.length !== 1 || concretes.length !== 1 || !generic || !concrete) return
   unify(checker, generic.getReturnType(), concrete.getReturnType(), depth + 1, record, recordPair)
   // A type guard's predicate is part of its return: `getReturnType` answers
   // `boolean` and drops `value is readonly T[]`. A guard
@@ -741,6 +738,16 @@ const unifySignatures = (
   const genericPredicate = checker.getTypePredicateOfSignature(generic)?.type
   const concretePredicate = checker.getTypePredicateOfSignature(concrete)?.type
   if (genericPredicate && concretePredicate) unify(checker, genericPredicate, concretePredicate, depth + 1, record, recordPair)
+}
+
+const unifyParameters = (
+  checker: ts.TypeChecker,
+  generic: ts.Signature,
+  concrete: ts.Signature,
+  depth: number,
+  record: (parameter: ts.Type, bound: ts.Type) => void,
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null
+): void => {
   // `this` IS a parameter -- ECMA-262 gives it a binding in the function
   // environment like any other -- and it is the only one `Signature.parameters`
   // leaves out. A generic whose type parameter appears ONLY there was therefore
@@ -770,6 +777,22 @@ const unifySignatures = (
     const rightType = typeOfParameter(checker, right)
     if (leftType && rightType) unify(checker, leftType, rightType, depth + 1, record, recordPair)
   }
+}
+
+const unifySignatures = (
+  checker: ts.TypeChecker,
+  generics: readonly ts.Signature[],
+  concretes: readonly ts.Signature[],
+  depth: number,
+  record: (parameter: ts.Type, bound: ts.Type) => void,
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null = null,
+  order: 'results-first' | 'parameters-first' = 'results-first'
+): void => {
+  const generic = generics[0]
+  const concrete = concretes[0]
+  if (generics.length !== 1 || concretes.length !== 1 || !generic || !concrete) return
+  const halves = order === 'results-first' ? [unifyResults, unifyParameters] : [unifyParameters, unifyResults]
+  for (const half of halves) half(checker, generic, concrete, depth, record, recordPair)
 }
 
 /** A parameter symbol's declared type, or `null` when the symbol has no declaration to read it at. */
@@ -1975,10 +1998,11 @@ export const censusSpecializations = (
         },
         (composite, closed) => {
           if (!pairs.has(composite)) pairs.set(composite, closed)
-        }
+        },
+        'parameters-first'
       )
       if (bound.size === typeParametersOf(subject).length) {
-        recordTuple(subject, bound, node, 0, null, [open, contextualSignature], false, pairs)
+        recordTuple(subject, bound, node, 0, null, null, false, pairs)
         return
       }
     }
