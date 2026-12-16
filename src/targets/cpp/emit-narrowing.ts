@@ -603,6 +603,23 @@ const classFamilyDispatchText = (
   return `([&](const ${cppTypeOf(inner)}& ${source}) -> ${targetType} { return ${result}; }(${text}))`
 }
 
+export const absorbedArmRecastAdmits = (
+  source: Extract<Representation, { kind: 'tagged-union' }>,
+  target: Extract<Representation, { kind: 'tagged-union' }>
+): boolean => {
+  const keepsIdentity = (arm: Representation): boolean => {
+    if (callableObjectAbi(arm) === null) return false
+    const homes = recastHomesOf(arm, target, 'gea_conversion_probe').map((home) => target.arms[home.index]?.value)
+    return homes.length > 0 && homes.every((home) => home !== undefined && callableObjectAbi(home) !== null)
+  }
+  const dropped = source.arms.filter((arm) => !target.arms.some((candidate) => narrowingReachesTarget(arm.value, candidate.value)))
+  return (
+    dropped.length > 0 &&
+    dropped.every((arm) => keepsIdentity(arm.value)) &&
+    tryCandidateText(() => recastedUnionText(source, target, 'gea_conversion_probe')) !== null
+  )
+}
+
 const narrowedUnionSubsetText = (
   inner: Extract<Representation, { kind: 'tagged-union' }>,
   read: Extract<Representation, { kind: 'tagged-union' }>,
@@ -1781,6 +1798,32 @@ export const armViewText = (source: Representation, target: Representation, text
   return `[&]() -> ${cppTypeOf(target)} { return ${result}; }()`
 }
 
+const recastHomesOf = (
+  held: Representation,
+  target: Extract<Representation, { kind: 'tagged-union' }>,
+  armText: string,
+  viaLayout?: (source: Representation, target: Representation, text: string) => string | null
+): RecastUnionHome[] => {
+  const homes: RecastUnionHome[] = []
+  for (const [candidateIndex, candidate] of target.arms.entries()) {
+    // An absence arm is never the home of a live value: the chain's
+    // `unreachable-value` step would answer it by DISCARDING the value
+    // (correct only for a flow-proved `undefined` read), and as the first
+    // home found it silently turned every such arm into `undefined`.
+    const absence = candidate.value.kind === 'undefined' || candidate.value.kind === 'null' || candidate.value.kind === 'void'
+    if (absence && candidate.value.kind !== held.kind) continue
+    // `convertedValueText` and not `widenedStoreText` alone: an arm can
+    // reach its home by a recast rather than a widening -- two records that
+    // declare the same fields under two interned shapes, which is what a
+    // generic result alias instantiated twice is made of -- and only the superset tries all of
+    // them.
+    const stored = tryCandidateText(() => convertedValueText(held, candidate.value, armText))
+    const home = stored ?? viaLayout?.(held, candidate.value, armText) ?? null
+    if (home !== null) homes.push({ index: candidateIndex, text: home })
+  }
+  return homes
+}
+
 export const recastedUnionText = (
   source: Extract<Representation, { kind: 'tagged-union' }>,
   target: Extract<Representation, { kind: 'tagged-union' }>,
@@ -1860,23 +1903,7 @@ export const recastedUnionText = (
         return { index: -1, text: classFamilyChainText(below, cppTypeOf(target), armText), whole: true }
       }
     }
-    const homes: RecastUnionHome[] = []
-    for (const [candidateIndex, candidate] of target.arms.entries()) {
-      // An absence arm is never the home of a live value: the chain's
-      // `unreachable-value` step would answer it by DISCARDING the value
-      // (correct only for a flow-proved `undefined` read), and as the first
-      // home found it silently turned every such arm into `undefined`.
-      const absence = candidate.value.kind === 'undefined' || candidate.value.kind === 'null' || candidate.value.kind === 'void'
-      if (absence && candidate.value.kind !== arm.value.kind) continue
-      // `convertedValueText` and not `widenedStoreText` alone: an arm can
-      // reach its home by a recast rather than a widening -- two records that
-      // declare the same fields under two interned shapes, which is what a
-      // generic result alias instantiated twice is made of -- and only the superset tries all of
-      // them.
-      const stored = tryCandidateText(() => convertedValueText(arm.value, candidate.value, armText))
-      const home = stored ?? viaLayout?.(arm.value, candidate.value, armText) ?? null
-      if (home !== null) homes.push({ index: candidateIndex, text: home })
-    }
+    const homes = recastHomesOf(arm.value, target, armText, viaLayout)
     if (homes.length <= 1) return homes[0] ?? null
     const literal = literalDiscriminatorChoice(arm, target, homes, armText)
     if (literal !== 'unresolved') return literal
@@ -6018,6 +6045,8 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
     if (materializer.dictionaryRead)
       return dictionaryReadText(materializer.dictionaryRead, text, (child, value) => recipeText(ctx, child, value))
     if (materializer.readOnlyDictionary) return dictionaryViewText(ctx, materializer.readOnlyDictionary, text)
+    if (materializer.absorbedArmRecast && node.source.kind === 'tagged-union' && node.target.kind === 'tagged-union')
+      return recastedUnionText(node.source, node.target, text)
     if (materializer.documentRecordView) return documentRecordViewText(ctx, materializer.documentRecordView, text)
     if (materializer.nativeDescriptorSnapshot) return nativeDescriptorSnapshotViewText(ctx, materializer.nativeDescriptorSnapshot, text)
     if (materializer.nativeObjectSample)

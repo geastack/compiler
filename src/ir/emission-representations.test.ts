@@ -62,6 +62,7 @@ const emptyConversions = (nodes = new Map<string, ConversionNode>()): Conversion
   nativeDescriptorSnapshotFor: () => null,
   dictionaryReadFor: () => null,
   readOnlyDictionaryFor: () => null,
+  absorbedArmRecastFor: () => null,
   coercionFor: () => {
     throw new Error('coercionFor is not used by emission reachability')
   },

@@ -87,6 +87,7 @@ export interface ConversionCensus {
   ) => ConversionNode | null
   readonly dictionaryReadFor: (source: Representation, target: Representation) => ConversionNode | null
   readonly readOnlyDictionaryFor: (source: Representation, target: Representation) => ConversionNode | null
+  readonly absorbedArmRecastFor: (source: Representation, target: Representation) => ConversionNode | null
   readonly callArgumentFor: (source: Representation, target: Representation) => ConversionNode
   readonly fieldReadFor: (source: Representation, target: Representation) => ConversionNode
   /** The selected live view's checked primitive reader, replayed on its original native storage. */
@@ -789,6 +790,10 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
     const materializer = input.registry.readOnlyDictionaryRecipe?.(source, target, nodeFor, nodeById, dictionaryReadFor)
     return materializer?.readOnlyDictionary === undefined ? null : contextualNode(source, target, 'read-only-dictionary', materializer)
   }
+  const absorbedArmRecastFor = (source: Representation, target: Representation): ConversionNode | null => {
+    const materializer = input.registry.absorbedArmRecastRecipe?.(source, target)
+    return materializer?.absorbedArmRecast === undefined ? null : contextualNode(source, target, 'absorbed-arm-recast', materializer)
+  }
   const nativeObjectSampleFor = (
     context: string,
     plan: import('./native-object-sample.js').NativeObjectSamplePlan
@@ -1436,6 +1441,7 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
     nativeDescriptorSnapshotFor,
     dictionaryReadFor,
     readOnlyDictionaryFor,
+    absorbedArmRecastFor,
     callArgumentFor,
     fieldReadFor,
     checkedFieldReadFor,

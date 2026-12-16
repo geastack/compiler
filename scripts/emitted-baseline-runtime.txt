@@ -299,6 +299,7 @@ computed-union-key-object-literal.runtime.ts.cpp 169cbcb2cb47
 concat-of-a-possibly-absent-indexed-array-checks-once.runtime.js.cpp 102c8abdd6f8
 conditional-and-spread-into-field-record-literal.runtime.ts.cpp 9d4e3b5be189
 conditional-any-arm-returned-as-optional.ts.cpp afc234a9c619
+conditional-callable-arm-absorbed-by-the-binding-union.runtime.ts.cpp 4f02f8093004
 conditional-empty-array-arm-takes-the-populated-arm.runtime.ts.cpp 3eeabb1f8aaf
 conditional-guard-preserves-effects.runtime.js.cpp 290214f33fa1
 conditional-guard-preserves-handlers.runtime.js.cpp 15ddf3b45925

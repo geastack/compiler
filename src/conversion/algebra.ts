@@ -105,6 +105,7 @@ export interface MaterializerContract {
   readonly dictionaryView?: import('./dictionary-view.js').ComposedDictionaryViewPlan
   readonly dictionaryRead?: import('./dictionary-view.js').DictionaryReadContract
   readonly readOnlyDictionary?: import('./dictionary-view.js').ComposedDictionaryViewPlan
+  readonly absorbedArmRecast?: true
   readonly nativeObjectSample?: import('./native-object-sample.js').NativeObjectSamplePlan
   readonly nativeMethod?: NativeUnboundMethodContract
   readonly nativeMethodResult?: NativeMethodResultContract

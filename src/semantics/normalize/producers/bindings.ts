@@ -732,10 +732,10 @@ const contributeVariableDeclaration = (
         'initializer',
         0,
         cited.source,
-        nativeLocal ??
-          (ts.isConditionalExpression(initializer) ? citedValueTypeAt(context, initializer) : context.types.typeAt(initializer))
+        nativeLocal ?? (conditionalOf(initializer) ? citedValueTypeAt(context, initializer) : context.types.typeAt(initializer))
       ),
-      ...(assertsType(initializer, context.checker) ? { asserted: true as const } : {})
+      ...(assertsType(initializer, context.checker) ? { asserted: true as const } : {}),
+      ...(nativeLocal === null && conditionalArmsFitCell(context.checker, initializer, node) ? { absorbedBySlot: true as const } : {})
     })
   } else if (loopValueResult) {
     operands.push(operand('initializer', 0, { kind: 'result', result: loopValueResult }, context.types.typeAt(node)))
@@ -767,6 +767,19 @@ const contributeVariableDeclaration = (
     ...(external ? { external } : {})
   }
   return { kind: 'operations', operations: [operation], edges: [] }
+}
+
+const conditionalOf = (expression: ts.Expression): ts.ConditionalExpression | null => {
+  let current = expression
+  while (ts.isParenthesizedExpression(current) && ts.getJSDocTypeTag(current) === undefined) current = current.expression
+  return ts.isConditionalExpression(current) ? current : null
+}
+
+const conditionalArmsFitCell = (checker: ts.TypeChecker, initializer: ts.Expression, cell: ts.VariableDeclaration): boolean => {
+  const conditional = conditionalOf(initializer)
+  if (conditional === null) return false
+  const cellType = checker.getTypeAtLocation(cell)
+  return [conditional.whenTrue, conditional.whenFalse].every((arm) => checker.isTypeAssignableTo(checker.getTypeAtLocation(arm), cellType))
 }
 
 export const createBindingProducer = (context: ProducerContext): FamilyProducer => ({
