@@ -511,11 +511,81 @@ export const censusLazyArrowFields = (
   const bodyBySourceOwner = new Map<FunctionId | RegionId, IrBody>()
   for (const body of bodies) bodyBySourceOwner.set(body.sourceOwner, body)
 
+  // A subclass that initializes a field an ancestor also declares
+  // (`class B extends S { mark = ... }`) fills the ancestor's storage, but a
+  // read typed as the ancestor resolves the ancestor's plan: with an
+  // initializer there, `const s: S = new B()` ran S's arrow; with none
+  // (`mark!: ...`), it read the empty slot and aborted "not callable". Only
+  // storage knows the class the object was built as, so every initializer of
+  // such a key stays eager -- the ancestor's too: a read typed as the subclass
+  // resolves the subclass's (now absent) plan, and one that runs before the
+  // subclass's initializer (a base constructor calling an override) must find
+  // what the ancestor stored there, not an empty slot. A subclass that only
+  // restates the key (`declare mark: ...`) shares the ancestor's storage too,
+  // and a read typed as it finds no plan of its own, so the ancestor's stays
+  // eager for it as well.
+  const contested = new Set<string>()
+  const keysOf = (declaration: DeclarationId): ReadonlySet<string> =>
+    new Set((classes.get(declaration)?.fields ?? []).map((field) => field.key))
+  for (const [declaration, layout] of classes) {
+    const own = keysOf(declaration)
+    if (own.size === 0) continue
+    const seen = new Set<DeclarationId>([declaration])
+    for (let ancestor = layout.base; ancestor !== null && !seen.has(ancestor); ancestor = classes.get(ancestor)?.base ?? null) {
+      seen.add(ancestor)
+      for (const key of keysOf(ancestor)) {
+        if (!own.has(key)) continue
+        contested.add(`${declaration}\u0000${key}`)
+        contested.add(`${ancestor}\u0000${key}`)
+      }
+    }
+  }
+
+  // A lazy field's empty slot means "not materialized yet", so a read that
+  // runs before its initializer -- a base constructor calling an override, an
+  // earlier initializer calling a method -- materialized the arrow and ran it
+  // where JavaScript finds no property and throws. A field stays lazy only
+  // when no code can run before its initializer: every earlier initializer of
+  // its class and every initializer of its bases only allocates or names a
+  // constant, and no base has a written constructor or a base this cannot see.
+  // Otherwise it is eager, whose slot is empty until the initializer stores.
+  const runsNoCode = (initializer: FunctionId | null): boolean => {
+    if (initializer === null) return true
+    const thunk = bodyBySourceOwner.get(initializer)
+    if (thunk === undefined || thunk.blocks.size !== 1) return false
+    const only = [...thunk.blocks.values()][0]!
+    return (
+      only.terminator.kind === 'return' &&
+      only.operations.every(
+        (operation) => operation.kind === 'allocate-callable' || operation.kind === 'receiver' || operation.kind === 'constant'
+      )
+    )
+  }
+  const baseConstructionRunsNoCode = (layout: ClassLayout): boolean => {
+    if (layout.nativeBase !== null) return false
+    const seen = new Set<DeclarationId>()
+    for (let current = constructedBaseOf(layout); current !== null;) {
+      if (seen.has(current)) return false
+      seen.add(current)
+      const base = classes.get(current)
+      if (base === undefined || base.nativeBase !== null || base.constructor !== null) return false
+      if (!base.fields.every((field) => runsNoCode(field.initializer))) return false
+      current = constructedBaseOf(base)
+    }
+    return true
+  }
+
   const result = new Map<DeclarationId, Map<string, LazyArrowFieldPlan>>()
   for (const [declaration, layout] of classes) {
+    const baseQuiet = baseConstructionRunsNoCode(layout)
+    let earlierQuiet = true
     for (const field of layout.fields) {
+      const readableBefore = !baseQuiet || !earlierQuiet
+      earlierQuiet &&= runsNoCode(field.initializer)
+      if (readableBefore) continue
       if (field.initializer === null || field.representation === null || callableObjectAbi(field.representation) === null) continue
       if (field.representation.kind === 'function-value-dispatch' && field.representation.recursive) continue
+      if (contested.has(`${declaration}\u0000${field.key}`)) continue
       const thunkBody = bodyBySourceOwner.get(field.initializer)
       if (!thunkBody) continue
       // Finding an arrow somewhere inside `new Client({ callback: () => ... })`

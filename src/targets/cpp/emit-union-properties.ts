@@ -42,7 +42,7 @@ import { nativeInheritedMemberOf } from '../../representation/prototype-domains.
 import { canonicalIndexLiteral, stringIndexText, isDeclaredStringPrototypeKey } from './emit-carrier-members.js'
 import { nativeDataPropertyOf } from '../../representation/native-data-properties.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
-import { classFamilyOverridesOf, classMemberOf } from './class-layout.js'
+import { classFamilyOverridesOf, classMemberOf, lazyArrowFieldPlanOf, lazyMaterializedFieldText } from './class-layout.js'
 import { classMethodOverrideOf, classStaticMemberOf, nativeBaseFieldOf } from '../../projection/fields.js'
 import { virtualDispatchKey } from '../../projection/dispatch.js'
 import { cppVirtualMemberName } from './virtual-methods.js'
@@ -186,6 +186,28 @@ const armFieldSite = (
     representation: declared,
     presence: generated && field && !field.required ? `${armExprText}${accessor}${cppRecordFieldPresenceName(key)}` : null
   }
+}
+
+/**
+ * A class arm's lazy arrow field (`censusLazyArrowFields`) is empty until its
+ * first read, so a union READ of it must take the same materializing text a
+ * lone class receiver's `get` does; the raw slot answered "not callable" for
+ * `for (const s of [new A(), new B()]) s.mark(1)`. Writes keep the raw slot.
+ */
+const materializedArmFieldSite = <Site extends { readonly text: string }>(
+  ctx: EmitContext,
+  arm: Representation,
+  armExprText: string,
+  key: string,
+  site: Site | null
+): Site | null => {
+  if (site === null || arm.kind !== 'class-ref') return site
+  const member = classMemberOf(ctx.classes, arm.declaration, key)
+  if (member?.kind !== 'field') return site
+  const plan = lazyArrowFieldPlanOf(ctx.classes, member.owner, key)
+  const ownership = addressableArmOwnership(arm)
+  if (plan === null || ownership === null) return site
+  return { ...site, text: lazyMaterializedFieldText(armExprText, memberAccessOperator(ownership), key, plan) }
 }
 
 /**
@@ -1256,7 +1278,7 @@ export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation:
       const absent = cppUndefinedIn(published)
       if (absent !== null) return absent
     }
-    const site = armFieldSite(ctx, leaf.representation, leaf.text, key)
+    const site = materializedArmFieldSite(ctx, leaf.representation, leaf.text, key, armFieldSite(ctx, leaf.representation, leaf.text, key))
     if (site === null) {
       const native = armRuntimeFieldText(ctx, leaf.representation, leaf.text, key, operation)
       if (native !== null) return native
