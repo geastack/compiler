@@ -1,3 +1,4 @@
+import { classMemberOf, lazyArrowFieldPlanOf, lazyMaterializedFieldText } from './class-layout.js'
 import { usesRealmStorage } from './realm-storage.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
 import type {
@@ -1329,6 +1330,18 @@ const emitSpreadIntoFields = (
     // tail was never allocated stays that way even for the required-field
     // (unconditional) branch.
     const sourceFields = fields ?? []
+    // A lazily materialized arrow field (`censusLazyArrowFields`) holds an
+    // empty callable until its first read; the copy stores what that read
+    // yields, as `object-protocol.ts`'s `getOwnValue` does for the walk.
+    // Copying the slot raw handed the new object a value that is not callable.
+    const sourceFieldReadText = (key: string, sourceText: string): string => {
+      const accessor = memberAccessOperator(ownershipOfSpreadSource(from))
+      const site = from.kind === 'class-ref' ? classMemberOf(ctx.classes, from.declaration, key) : null
+      const plan = site?.kind === 'field' ? lazyArrowFieldPlanOf(ctx.classes, site.owner, key) : null
+      return plan === null
+        ? tailAwareFieldReadText(sourceFields, key, `${sourceText}${accessor}`)
+        : lazyMaterializedFieldText(sourceText, accessor, key, plan)
+    }
     const skipMarks: string[] = []
     // A shared source may be a live view whose struct slots are inert: its
     // own keys and values live behind its routes. The same stores, each read
@@ -1354,7 +1367,7 @@ const emitSpreadIntoFields = (
         if (mark !== '') skipMarks.push(field.required ? mark : `if (${member}${cppRecordFieldPresenceName(field.key)}) ${mark}`)
         continue
       }
-      const write = staticWrite(receiverText, field.key, field.value, tailAwareFieldReadText(sourceFields, field.key, member))
+      const write = staticWrite(receiverText, field.key, field.value, sourceFieldReadText(field.key, text))
       if (write === null)
         throw createCppEmitBlockedError(
           'runtime-helper:protocol:spread:next:unrepresented-own-key',
@@ -1375,12 +1388,7 @@ const emitSpreadIntoFields = (
               : `if (gea::record::hasOwnFieldView(gea::Ref<void>(${text}), gea::PropertyKey::string(${cppStringLiteral(field.key)}))) { ${viewWrite} }`
           )
       }
-      const outlined = staticWrite(
-        'gea_spread_target',
-        field.key,
-        field.value,
-        tailAwareFieldReadText(sourceFields, field.key, outlinedMember)
-      )
+      const outlined = staticWrite('gea_spread_target', field.key, field.value, sourceFieldReadText(field.key, 'gea_spread_source'))
       if (outlined !== null) {
         const line = field.required ? outlined : `if (${outlinedMember}${cppRecordFieldPresenceName(field.key)}) { ${outlined} }`
         outlinedLines.push(line)
