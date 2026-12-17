@@ -3306,6 +3306,7 @@ export const emitBody = (
   // promise, and which the linear emit would otherwise discover only after
   // the read had already rendered.
   const receiverValues = new Set<IrValueId>()
+  const superReceiverValues = new Set<IrValueId>()
   const bindingWriteCounts = new Map<DeclarationId, number>()
   // Reads of a cell holding its one plain allocation (`ir/program-facts.ts`'s
   // `allocationCells`): stable receivers, never a live view.
@@ -3335,6 +3336,7 @@ export const emitBody = (
       // member access has to know whether its receiver came from `super`, and
       // the operation that defines it is the only place that says so.
       if (operation.kind === 'receiver') receiverValues.add(operation.result.id)
+      if (operation.kind === 'receiver' && operation.super === true) superReceiverValues.add(operation.result.id)
       if (operation.kind === 'super-initialize') callsSuper = true
       if (operation.kind !== 'binding-write') continue
       bindingWriteCounts.set(operation.declaration, (bindingWriteCounts.get(operation.declaration) ?? 0) + 1)
@@ -3398,6 +3400,7 @@ export const emitBody = (
     deferredMethodValues: deferredMethodValuesOf(body),
     borrowedFieldReads: new Set([...fieldReads].filter((value) => memberReceivers.has(value) && fieldReadUses.get(value) === 1)),
     receiverValues,
+    superReceiverValues,
     bindingWriteCounts,
     stableCellReads: stableCellReadsOf(body, (declaration) => placements.get(declaration)?.storage.kind === 'local'),
     stableFieldReads,
@@ -3516,7 +3519,7 @@ export const emitBody = (
   for (const value of lazyCalleeReadsOf(ctx, body)) prepass.lazyCalleeReads.add(value)
   // Immediate method dispatches consume the receiver published by each call.
   for (const [value, read] of unionMethodReadsOf(ctx, body)) prepass.unionMethodReads.set(value, read)
-  for (const [value, callee] of virtualCalleesOf(ctx, body)) prepass.virtualCallees.set(value, callee)
+  for (const [value, callee] of virtualCalleesOf(ctx, body, writeEffects)) prepass.virtualCallees.set(value, callee)
   // A member read nothing but `typeof` consumes, off arms that disagree about
   // the member; the read renders nothing and the `typeof` renders the dispatch.
   for (const [value, read] of unionMemberTypeofReadsOf(ctx, body)) prepass.unionMemberTypeofReads.set(value, read)

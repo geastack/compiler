@@ -11,6 +11,8 @@ import type { ConversionCensus } from '../conversion/nodes.js'
 import {
   classDynamicMethodShadowOf,
   classFamilyOverridesOf,
+  classFieldImplementorAt,
+  classMethodFieldShadowerOf,
   extendsClass,
   virtualDispatchFor,
   type VirtualDispatchVerdict
@@ -834,6 +836,8 @@ interface ResolvedCall {
   readonly target: CallDispatchTarget
   readonly closedCallee?: CallCalleeIdentity
   readonly ownShadowGuard?: { readonly functionId: FunctionId; readonly key: string }
+  /** Dispatched through a field implementor's member (`classFieldImplementorAt`), whose held value takes no receiver. */
+  readonly fieldImplementor?: true
 }
 
 const unresolvedCall: ResolvedCall = { target: unresolvedTarget }
@@ -909,6 +913,24 @@ const methodCopyPreferenceOf = (
   }
 }
 
+/**
+ * The class a method call's receiver is read on. A receiver still `optional`
+ * here -- a local narrowed by a truthiness test, an element asserted with `!`
+ * -- is refined to its class before emission, and the read then selects the
+ * method by the object's class. That selection cannot name a subclass whose
+ * own field shadows the method, so for such a family alone the call resolves
+ * on the payload's class and dispatches through the family's member.
+ */
+const classReceiverOf = (
+  representation: Representation,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  key: string
+): Extract<Representation, { kind: 'class-ref' }> | null => {
+  if (representation.kind === 'class-ref') return representation
+  if (representation.kind !== 'optional' || representation.payload.kind !== 'class-ref') return null
+  return classMethodFieldShadowerOf(classes, representation.payload.declaration, key) === null ? null : representation.payload
+}
+
 /** Resolve the member once; captures affect its physical call convention only. */
 const resolveClassMethod = (
   producer: GetOperation,
@@ -920,16 +942,30 @@ const resolveClassMethod = (
   verdict: VirtualDispatchVerdict,
   key: string
 ): ResolvedCall | null => {
-  const receiver = producer.receiver.representation
-  if (receiver.kind !== 'class-ref') return null
+  const receiver = classReceiverOf(producer.receiver.representation, classes, key)
+  if (receiver === null) return null
   const site = classMemberOf(classes, receiver.declaration, key, methodCopyPreferenceOf(abiOfCallee(producer.result.representation), abiOf))
+  // A field that shadows an inherited method is empty until its initializer
+  // runs, while a read from a base constructor or an earlier initializer
+  // finds the inherited method: the family's member answers both, where
+  // calling the slot aborted on the empty callable.
+  if (site?.kind === 'field') {
+    const owner = classFieldImplementorAt(classes, receiver.declaration, key)
+    if (owner === null) return null
+    const held = abiOfCallee(producer.result.representation)
+    const family = virtualDispatchFor(verdict.dispatched, receiver.declaration, key, 'call', held, (entry) => entry.rootAbi)?.entry
+    if (!family?.family.fieldImplementors?.some((implementor) => implementor.declaration === owner)) return null
+    return { target: { kind: 'virtual', owner: receiver.declaration, key, role: 'call' }, fieldImplementor: true }
+  }
   if (site === null || site.kind !== 'method' || site.method.callable === null) return null
   // Lowering represents super at the base class, distinct from this frame's
-  // receiver class. Such a member access binds statically even with overrides.
+  // receiver class, and marks it so (an arrow has no frame receiver to compare
+  // with). Such a member access binds statically even with overrides.
+  const receiverProducer = producers.get(producer.receiver.value)
   const isSuperAccess =
-    producers.get(producer.receiver.value)?.kind === 'receiver' &&
-    body.abi?.receiver?.kind === 'class-ref' &&
-    body.abi.receiver.declaration !== receiver.declaration
+    receiverProducer?.kind === 'receiver' &&
+    (receiverProducer.super === true ||
+      (body.abi?.receiver?.kind === 'class-ref' && body.abi.receiver.declaration !== receiver.declaration))
   if (classPrototypeMethodMutableOf(classes, receiver.declaration, key)) return unresolvedCall
   if (!isSuperAccess && classMethodOverrideOf(classes, receiver.declaration, key)) {
     // Only an own property can replace the body here: no subclass redeclares
@@ -1021,6 +1057,10 @@ const resolveCall = (
     // the Function already selected from a.
     const heldAbi = abiOfCallee(operation.callee.representation)
     const actual = operation.thisArgument ?? operation.receiver
+    // A field implementor's member takes the object as its receiver whatever
+    // the field holds, so only the object has to be the one the Get read.
+    if (classCall.fieldImplementor === true)
+      return actual?.value === producer.receiver.value && operation.argumentsAreSpread !== true ? classCall : unresolvedCall
     if (heldAbi === null || heldAbi.receiver === null || actual?.value !== producer.receiver.value)
       return { target: unresolvedTarget, ...(classCall.closedCallee ? { closedCallee: classCall.closedCallee } : {}) }
     // The guarded body receives the call's own arguments in the held frame, so

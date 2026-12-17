@@ -1065,7 +1065,8 @@ const lowerOneOperation = (
           block,
           lineage,
           representation,
-          receiverOperand?.role === 'captured-receiver' ? 'lexical' : undefined
+          receiverOperand?.role === 'captured-receiver' ? 'lexical' : undefined,
+          true
         )
         registerResult(ctx, operation, value)
         return

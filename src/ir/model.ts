@@ -787,6 +787,13 @@ export interface ReceiverOperation extends IrOperationBase {
   readonly kind: 'receiver'
   /** Normalization authenticated this as the enclosing scope's receiver, not incoming logical this. */
   readonly origin?: 'lexical'
+  /**
+   * Minted for `super`, at the base class. Inside a method the frame's own
+   * receiver class already tells the two apart, but an arrow declares no
+   * receiver: `super` and `this` there are both lexical, and only this says
+   * which member access binds statically.
+   */
+  readonly super?: true
   readonly result: IrResult
 }
 

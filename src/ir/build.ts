@@ -267,7 +267,13 @@ export interface IrBodyBuilder {
   readonly bindingWrite: (block: IrBlockId, lineage: SemanticResultId, declaration: DeclarationId, value: IrOperand) => void
   readonly bindingRenew: (block: IrBlockId, lineage: SemanticResultId, declaration: DeclarationId) => void
   readonly parameter: (block: IrBlockId, lineage: SemanticResultId, ordinal: number, representation: Representation) => IrValueId
-  readonly receiver: (block: IrBlockId, lineage: SemanticResultId, representation: Representation, origin?: 'lexical') => IrValueId
+  readonly receiver: (
+    block: IrBlockId,
+    lineage: SemanticResultId,
+    representation: Representation,
+    origin?: 'lexical',
+    superAccess?: true
+  ) => IrValueId
   readonly globalThis: (block: IrBlockId, lineage: SemanticResultId, representation: Representation) => IrValueId
   readonly unresolvableReference: (block: IrBlockId, lineage: SemanticResultId, representation: Representation) => IrValueId
   /**
@@ -929,9 +935,9 @@ export const createIrBodyBuilder = (
     return result.id
   }
 
-  const receiver: IrBodyBuilder['receiver'] = (block, lineage, representation, origin) => {
+  const receiver: IrBodyBuilder['receiver'] = (block, lineage, representation, origin, superAccess) => {
     const result = mintResult(representation)
-    append(block, { kind: 'receiver', lineage, result, ...(origin ? { origin } : {}) })
+    append(block, { kind: 'receiver', lineage, result, ...(origin ? { origin } : {}), ...(superAccess ? { super: superAccess } : {}) })
     return result.id
   }
 

@@ -846,6 +846,8 @@ export interface EmitBodyFacts {
   readonly deferredMethodValues: ReadonlySet<IrValueId>
   /** See `EmitContext.receiverValues`. */
   readonly receiverValues: ReadonlySet<IrValueId>
+  /** See `EmitContext.superReceiverValues`. */
+  readonly superReceiverValues: ReadonlySet<IrValueId>
   /** See `EmitContext.bindingWriteCounts`. */
   readonly bindingWriteCounts: ReadonlyMap<DeclarationId, number>
   /** See `EmitContext.stableCellReads`. */
@@ -1438,6 +1440,12 @@ export interface EmitContext {
    * Settled from `EmitBodyFacts.receiverValues` -- see that type's own doc.
    */
   readonly receiverValues: ReadonlySet<IrValueId>
+  /**
+   * The receiver-defined values `ir/lower.ts` minted for `super`
+   * (`ReceiverOperation.super`). An arrow declares no frame receiver, so the
+   * class comparison above cannot find a `super` captured into one.
+   */
+  readonly superReceiverValues: ReadonlySet<IrValueId>
   /**
    * The class whose constructor body this is, or `null` for every other body
    * -- and, for a derived one, whether its IR holds a `super-initialize` at
@@ -2432,6 +2440,7 @@ export const createEmitContext = (
     dynamicIteratorDoneStates: new Map(),
     stringMetadataNames: new Map(),
     receiverValues: bodyFacts.receiverValues,
+    superReceiverValues: bodyFacts.superReceiverValues,
     constructorOf: bodyFacts.constructorOf,
     generatorBody: bodyFacts.generatorBody,
     asyncCoroutineBody: bodyFacts.asyncCoroutineBody,

@@ -398,7 +398,15 @@ export const programConversionInputsOf = (input: ProgramConversionInputs): reado
     for (const { declaration, field } of family.fieldImplementors ?? []) {
       if (field.representation === null) continue
       const owner = virtualConversionOwnerOf(family, declaration)
-      if (family.role === 'get') virtual('virtual-field', owner, '', field.representation, rootAbi.result)
+      if (family.role === 'call') {
+        if (field.representation.kind !== 'function-value-dispatch') continue
+        const fieldAbi = field.representation.abi
+        for (const [position, parameter] of fieldAbi.parameters.entries()) {
+          const source = rootAbi.parameters[position]
+          if (source) virtual('virtual-field', owner, `parameter:${position}`, source.value, parameter.value)
+        }
+        virtual('virtual-field', owner, 'result', fieldAbi.result, rootAbi.result)
+      } else if (family.role === 'get') virtual('virtual-field', owner, '', field.representation, rootAbi.result)
       else {
         const written = rootAbi.parameters[0]?.value
         if (written) virtual('virtual-field', owner, '', written, field.representation)
