@@ -134,3 +134,31 @@ test('boxing result adapters and capturing overrides never acquire native transp
   assert.equal(capturing.families.length, 0)
   assert.equal(capturing.refused.length, 1)
 })
+
+test('a rest mismatch keeps the root refused while a narrower receiver still dispatches every override', () => {
+  const leaf = 'dispatch-leaf' as DeclarationId
+  const leafMethod = 'dispatch-leaf-method' as FunctionId
+  const hierarchy = new Map(classes)
+  hierarchy.set(leaf, { ...layout(leaf, leafMethod), base: derived })
+  const check = (leafAbi: CallableAbi) =>
+    virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => (id === baseMethod ? { ...abi(base), restFrom: 0 } : id === derivedMethod ? abi(derived) : leafAbi),
+      () => true,
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+  const result = check(abi(leaf))
+  assert.deepEqual(
+    result.refused.map((entry) => entry.owner),
+    [base]
+  )
+  assert.deepEqual(
+    result.families.map((entry) => entry.family.root),
+    [derived]
+  )
+  assert.deepEqual(
+    result.families[0]?.family.implementors.map((entry) => entry.declaration),
+    [derived, leaf]
+  )
+  assert.equal(check({ ...abi(leaf), restFrom: 0 }).families.length, 0)
+})

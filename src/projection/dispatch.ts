@@ -913,7 +913,10 @@ export const virtualDispatchVerdictOf = (
   const families: VirtualFamilyVerdict[] = []
   const refused: VirtualFamilyRefusal[] = []
 
-  for (const family of virtualMethodFamiliesOf(classes).flatMap((whole) => virtualCopyFamiliesOf(classes, whole, abiOf))) {
+  const pending = virtualMethodFamiliesOf(classes).flatMap((whole) =>
+    virtualCopyFamiliesOf(classes, whole, abiOf).map((family) => ({ whole, family }))
+  )
+  for (const { whole, family } of pending) {
     const rootImplementor = family.implementors.find((implementor) => implementor.declaration === family.root)
     // An ABSTRACT root has no body, and therefore no ABI of its own to state
     // the slot's convention with. Every override is checked against the same
@@ -997,6 +1000,26 @@ export const virtualDispatchVerdictOf = (
         break
       }
       if (rootAbi.restFrom !== actualAbi.restFrom || rootAbi.argumentsFrame !== actualAbi.argumentsFrame) {
+        // The root still cannot dispatch. A receiver below its first override
+        // cannot reach a sibling or the original rest convention, though.
+        // Recheck each disjoint subtree with every override still present.
+        if (family.role === 'call' && family.implementors.length >= 3) {
+          const descendants = family.implementors.filter((entry) => entry.declaration !== family.root)
+          for (const { declaration: root } of descendants) {
+            if (descendants.some((other) => extendsClass(classes, root, other.declaration))) continue
+            const implementors = descendants.filter((entry) => entry.declaration === root || extendsClass(classes, entry.declaration, root))
+            if (implementors.length < 2) continue
+            // A generic ancestor can separate copies. Only a complete branch
+            // with one concrete body per declaration has an unambiguous slot.
+            const complete = whole.implementors.filter(
+              (entry) => entry.declaration === root || extendsClass(classes, entry.declaration, root)
+            )
+            if (complete.length !== implementors.length || new Set(complete.map((entry) => entry.declaration)).size !== complete.length)
+              continue
+            const branch: VirtualMethodFamily = { key: family.key, role: family.role, root, implementors, abstractRoot: false }
+            pending.push({ whole: branch, family: branch })
+          }
+        }
         incompatible =
           `implementation ${implementor.declaration} uses rest slot ${String(actualAbi.restFrom)}, while the family root uses ` +
           `${String(rootAbi.restFrom)}; repartitioning an already-packed rest array is not installed`
