@@ -43,6 +43,7 @@ import {
   cppUndefinedIn
 } from './types.js'
 import { programConversionText, dynamicCarrierBoxText, type ConversionSite } from './emit-narrowing.js'
+import { cppShadowDefinedFlagName, shadowDefinedFlagKey } from './class-layout.js'
 
 /**
  * Dispatch for a method the program overrides.
@@ -260,6 +261,34 @@ export interface VirtualMethodEmission {
   readonly refused: readonly VirtualMethodRefusal[]
   /** Every `class key` a call site may dispatch, with the root member ABI it must call. */
   readonly dispatched: ReadonlyMap<string, CallableAbi>
+  /** The fields (`shadowDefinedFlagKey`) whose members fall back to an inherited implementation until defined. */
+  readonly shadowDefinedFlags: ReadonlySet<string>
+}
+
+/**
+ * The class above `declaration` whose own implementation of the family's key
+ * an instance answers with before `declaration`'s field is defined, or `null`
+ * when only an abstract declaration is above it.
+ */
+const inheritedImplementationOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  family: VirtualMethodFamily,
+  declaration: DeclarationId
+): DeclarationId | null => {
+  const implemented = new Set<DeclarationId>([
+    ...family.implementors.map((implementor) => implementor.declaration),
+    ...(family.fieldImplementors ?? []).map((implementor) => implementor.declaration)
+  ])
+  const walked = new Set<DeclarationId>()
+  for (
+    let current: DeclarationId | null = classes.get(declaration)?.base ?? null;
+    current !== null && !walked.has(current);
+    current = classes.get(current)?.base ?? null
+  ) {
+    walked.add(current)
+    if (implemented.has(current)) return current
+  }
+  return null
 }
 
 /**
@@ -286,6 +315,7 @@ export const virtualMethodEmission = (
   const membersByStruct = new Map<string, string[]>()
   const definitions: string[] = []
   const reparented = reparentedAllocationsOf(reparentTargets)
+  const shadowDefinedFlags = new Set<string>()
 
   for (const { family, rootAbi } of verdict.families) {
     const adapters = new Map<DeclarationId, VirtualMethodAdapter>()
@@ -339,9 +369,12 @@ export const virtualMethodEmission = (
         `${result} ${structName}::${cppVirtualMemberName(family.key, family.role, family.copy)}(${formals}) { ${prefix}${result === 'void' ? '' : 'return '}${adapter.result}; }`
       )
     }
-    // A derived class whose own data field implements the accessor: the
-    // override reads (or writes) that field, which is what the property is
-    // on such an instance (`VirtualMethodFamily.fieldImplementors`).
+    // A derived class whose own data field implements the accessor or the
+    // method: the override reads, writes or calls that field, which is what
+    // the property is on such an instance (`VirtualMethodFamily.fieldImplementors`).
+    // The field is an own property only once its initializer has run -- a base
+    // constructor reaching the key earlier finds the inherited implementation
+    // -- so where one exists the override answers with it until then.
     for (const { declaration, field } of family.fieldImplementors ?? []) {
       const structName = cppClassName(declaration)
       const stored = field.representation
@@ -349,12 +382,26 @@ export const virtualMethodEmission = (
       const member = cppVirtualMemberName(family.key, family.role, family.copy)
       const slot = `this->${cppRecordFieldName(family.key)}`
       const owner = virtualConversionOwnerOf(family, declaration)
+      const base = classes.get(declaration)?.base ?? null
+      const inherited = base === null ? null : inheritedImplementationOf(classes, family, declaration)
+      const flag = cppShadowDefinedFlagName(family.key)
+      const formalNames = rootAbi.parameters.map((_, position) => cppFormalName(position))
+      const fallback =
+        inherited === null || base === null
+          ? ''
+          : `if (!this->${flag}) return ${cppClassName(base)}::${member}(${formalNames.join(', ')}); `
+      if (inherited !== null && !shadowDefinedFlags.has(shadowDefinedFlagKey(declaration, family.key))) {
+        shadowDefinedFlags.add(shadowDefinedFlagKey(declaration, family.key))
+        membersByStruct.set(structName, [...(membersByStruct.get(structName) ?? []), `  bool ${flag} = false;`])
+      }
       const written = rootAbi.parameters[0]?.value
       const body =
-        family.role === 'get'
-          ? `return ${virtualValueConversionText(site, classes, 'virtual-field', owner, '', stored, rootAbi.result, slot) ?? throwVirtualFieldDrift(declaration, family.key)};`
-          : `${slot} = ${(written && virtualValueConversionText(site, classes, 'virtual-field', owner, '', written, stored, cppFormalName(0))) ?? throwVirtualFieldDrift(declaration, family.key)};` +
-            (result === 'void' ? '' : ` return ${cppUndefinedIn(rootAbi.result) ?? throwVirtualFieldDrift(declaration, family.key)};`)
+        family.role === 'call'
+          ? `${fallback}${fieldCallText(site, classes, family, declaration, owner, stored, rootAbi, slot, result)}`
+          : family.role === 'get'
+            ? `${fallback}return ${virtualValueConversionText(site, classes, 'virtual-field', owner, '', stored, rootAbi.result, slot) ?? throwVirtualFieldDrift(declaration, family.key)};`
+            : `${fallback}${slot} = ${(written && virtualValueConversionText(site, classes, 'virtual-field', owner, '', written, stored, cppFormalName(0))) ?? throwVirtualFieldDrift(declaration, family.key)};` +
+              (result === 'void' ? '' : ` return ${cppUndefinedIn(rootAbi.result) ?? throwVirtualFieldDrift(declaration, family.key)};`)
       membersByStruct.set(structName, [...(membersByStruct.get(structName) ?? []), `  ${result} ${member}(${formals}) override;`])
       definitions.push(`${result} ${structName}::${member}(${formals}) { ${body} }`)
     }
@@ -364,8 +411,60 @@ export const virtualMethodEmission = (
     membersByStruct,
     definitions,
     refused: verdict.refused.map((refusal: VirtualFamilyRefusal) => ({ key: refusal.key, owner: refusal.owner, reason: refusal.reason })),
-    dispatched: new Map([...verdict.dispatched].map(([key, entry]) => [key, entry.rootAbi]))
+    dispatched: new Map([...verdict.dispatched].map(([key, entry]) => [key, entry.rootAbi])),
+    shadowDefinedFlags
   }
+}
+
+/**
+ * A method family's member body on a class whose own field holds the method's
+ * replacement: call what the field holds. The verdict admitted only a
+ * receiverless `function-value-dispatch` whose parameters and result convert
+ * (`virtualDispatchVerdictOf`); an empty slot -- an abstract method's field
+ * read before its initializer -- raises the TypeError calling `undefined` does.
+ */
+const fieldCallText = (
+  site: ConversionSite,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  family: VirtualMethodFamily,
+  declaration: DeclarationId,
+  owner: string,
+  stored: Representation,
+  rootAbi: CallableAbi,
+  slot: string,
+  result: string
+): string => {
+  if (stored.kind !== 'function-value-dispatch') return throwVirtualFieldDrift(declaration, family.key)
+  const fieldAbi = stored.abi
+  const actuals = fieldAbi.parameters.map((parameter, position) => {
+    const source = rootAbi.parameters[position]
+    if (source === undefined) return cppUndefinedIn(parameter.value) ?? throwVirtualFieldDrift(declaration, family.key)
+    return (
+      virtualValueConversionText(
+        site,
+        classes,
+        'virtual-field',
+        owner,
+        `parameter:${position}`,
+        source.value,
+        parameter.value,
+        cppFormalName(position)
+      ) ?? throwVirtualFieldDrift(declaration, family.key)
+    )
+  })
+  // `object.key(...)` passes the object as `this` whatever the field holds --
+  // an arrow ignores it, but a function the field was assigned (a borrowed
+  // prototype method) reads it, as the direct call through the field does.
+  // Built only for such a target (`callWithLazyReceiver`): building it per
+  // call -- a retain and two releases -- cost every arrow field a receiver it
+  // never reads.
+  const self = `gea::Ref<${cppClassName(declaration)}>(gea::Ref<${cppClassName(declaration)}>::adopt(this, true))`
+  const receiver = `[this]() -> gea::NativeCallReceiver { return gea::NativeCallReceiver::object(${self}); }`
+  const invocation = `${slot}.callWithLazyReceiver(${[receiver, ...actuals].join(', ')})`
+  const converted =
+    virtualValueConversionText(site, classes, 'virtual-field', owner, 'result', fieldAbi.result, rootAbi.result, invocation) ??
+    throwVirtualFieldDrift(declaration, family.key)
+  return result === 'void' ? `${converted};` : `return ${converted};`
 }
 
 /**

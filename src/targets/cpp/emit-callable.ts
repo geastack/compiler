@@ -1724,7 +1724,10 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
   // is declared with the family root's reconciled ABI. Convert the receiver
   // and arguments into that ABI before invoking the member; using `args`
   // directly is only valid when every override repeats the root signature.
-  const virtualReceiver = operation.receiver
+  // A field implementor's held value takes no receiver, so its call carries
+  // the object as the logical `this` instead; `ir/call-dispatch.ts` dispatched
+  // it only when that is the object the callee was read from.
+  const virtualReceiver = operation.receiver ?? (dispatched === undefined ? undefined : operation.thisArgument)
   if (dispatched !== undefined && !virtualReceiver) {
     throw createCppEmitBlockedError('call-abi:receiver-mismatch', 'a virtual member call has no receiver to dispatch on')
   }

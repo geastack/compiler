@@ -485,14 +485,63 @@ export const classMemberOf = (
   declaration: DeclarationId,
   key: string,
   prefer?: ClassMethodPreference
-): ClassMemberSite | null =>
-  memberSiteAlong(
+): ClassMemberSite | null => {
+  // Only the looked-up key's field can answer, so only it is tested: testing
+  // every `declare` field walked each one's own chain from every level. The
+  // walk stops at the first member it keeps, so every `declare` field it
+  // passes has only other passed ones between it and the next: they all
+  // restate the same member, and one ancestor walk answers for all of them.
+  let overBehaviour: boolean | undefined
+  return memberSiteAlong(
     classes,
     declaration,
     key,
-    (layout) => ({ fields: layout.fields, accessors: layout.accessors, methods: layout.methods }),
+    (layout) => ({
+      fields: layout.fields.some((field) => field.key === key && field.ambient === true)
+        ? layout.fields.filter(
+            (field) =>
+              field.key !== key || field.ambient !== true || !(overBehaviour ??= ambientOverInheritedBehaviour(classes, layout.base, field))
+          )
+        : layout.fields,
+      accessors: layout.accessors,
+      methods: layout.methods
+    }),
     prefer
   )
+}
+
+// A `declare` field restates the key's type and defines no own property, so
+// over an inherited method or accessor the lookup finds that member, as the
+// language's does -- not the field's slot, which a write over the method
+// never fills (it lands in the method's own-shadow slot,
+// `classMethodOverrideOf`). Over an inherited field it is the same storage
+// either way; over an `abstract` method, which installs nothing, or with
+// nothing above it, the field is the only member the key has.
+//
+// One walk up the chain, not a `classMemberOf` per level: a `declare` field
+// above is skipped either way -- over behaviour the lookup passes it, and
+// otherwise nothing above it is behaviour -- so the first real field,
+// accessor or non-abstract method decides. Recursing through `classMemberOf`
+// re-ran this test at every ancestor, exponential in the chain's length.
+export const ambientOverInheritedBehaviour = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  base: DeclarationId | null,
+  field: ClassField
+): boolean => {
+  if (field.ambient !== true) return false
+  const walked = new Set<DeclarationId>()
+  for (let current = base; current !== null && !walked.has(current);) {
+    walked.add(current)
+    const layout = classes.get(current)
+    if (!layout) return false
+    if (layout.fields.some((candidate) => candidate.key === field.key && candidate.ambient !== true)) return false
+    if (layout.accessors.some((accessor) => accessor.key === field.key)) return true
+    const method = selectedMethod(layout.methods, field.key, undefined)
+    if (method && method.abstract !== true) return true
+    current = layout.base
+  }
+  return false
+}
 
 /** The one physical slot shared by own shadows of an inherited method. */
 export const classMethodOverrideOf = (
@@ -511,12 +560,27 @@ export const classMethodOverrideOf = (
   const physical = classes.get(declaration)?.nativeStorage
   const resolve = (candidate: RecordField | null): RecordField | null =>
     candidate !== null && physical !== undefined && !physical.fields.some((field) => field.key === candidate.key) ? null : candidate
+  // `declare` fields with only abstract methods and other `declare` fields
+  // between them restate the same member (`ambientOverInheritedBehaviour`
+  // skips both), so one ancestor walk answers until a method that installs
+  // something is passed; walking again at every level made this quadratic.
+  let overBehaviour: boolean | undefined
   for (let current: DeclarationId | null = declaration; current !== null && !seen.has(current);) {
     seen.add(current)
     const layout = classes.get(current)
     if (!layout) break
-    if (layout.fields.some((field) => field.key === key) || layout.accessors.some((accessor) => accessor.key === key))
+    // A `declare` field over a method defines no property, so it neither
+    // hides the method nor owns the slot an own write over it lands in.
+    if (
+      layout.fields.some(
+        (field) =>
+          field.key === key && (field.ambient !== true || !(overBehaviour ??= ambientOverInheritedBehaviour(classes, layout.base, field)))
+      ) ||
+      layout.accessors.some((accessor) => accessor.key === key)
+    )
       return resolve(selected)
+    const method = selectedMethod(layout.methods, key, undefined)
+    if (method && method.abstract !== true) overBehaviour = undefined
     selected = layout.methodOverrides?.find((field) => field.key === key) ?? selected
     current = layout.base
   }

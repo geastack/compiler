@@ -1101,7 +1101,8 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
       ),
       ...(ts.getJSDocTags(node).some((tag) => tag.tagName.text === 'geaSubclassMemberOverlay')
         ? { syntheticSubclassMemberOverlay: true }
-        : {})
+        : {}),
+      ...(ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword) ? { ambient: true as const } : {})
     }
     operations.push(defineOperation)
     if (initializerValue) edges.push({ kind: 'value', result: initializerValue.id, to: defineId, role: 'initializer', ordinal: 0 })

@@ -53,6 +53,53 @@ export const classPrototypeMethodValueArmsOf = (
   return arms.length === 0 ? null : arms
 }
 
+/**
+ * The first class at or below `receiver` whose own field shadows the method
+ * `receiver` finds under `key`, or `null`. A method VALUE read selects a
+ * prototype implementation by allocation, and such an instance answers with
+ * whatever its field holds, so `classPrototypeMethodValueArmsOf` has no arm
+ * for it; the read is refused by this name.
+ */
+/**
+ * The class whose own field `key` resolves to on `declaration`, when that
+ * field shadows a method or accessor it inherits -- a family's field
+ * implementor (`VirtualMethodFamily.fieldImplementors`) -- or `null`.
+ *
+ * Until the field's initializer runs the instance has no such property, and a
+ * read finds the inherited member: a base constructor, or an earlier
+ * initializer, reaching the key through a receiver typed as the subclass. The
+ * slot is empty then, so such a read goes through the family's member, which
+ * answers with the inherited implementation until the field is defined.
+ */
+export const classFieldImplementorAt = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): DeclarationId | null => {
+  const site = classMemberOf(classes, declaration, key)
+  if (site?.kind !== 'field') return null
+  const owner = classes.get(site.owner)
+  if (!owner?.fields.some((field) => field.key === key && definesOwnProperty(field))) return null
+  const inherited = owner.base === null ? null : classMemberOf(classes, owner.base, key)
+  return inherited?.kind === 'method' || inherited?.kind === 'accessor' ? site.owner : null
+}
+
+export const classMethodFieldShadowerOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  receiver: DeclarationId,
+  key: string
+): DeclarationId | null => {
+  // Asked at every call on an optional receiver: a key no class declares as a
+  // field cannot be one at any allocation, and skips the walk of every class.
+  if (!declarerIndexOf(classes).anyFieldKeys.has(key)) return null
+  for (const [allocation, layout] of classes) {
+    if (allocation !== receiver && !extendsClass(classes, allocation, receiver)) continue
+    if (layout.uninstantiable === true || layout.allocationAbsent === true) continue
+    if (runtimeClassMemberOf(classes, allocation, key)?.kind === 'field') return allocation
+  }
+  return null
+}
+
 /** The exact allocations below `receiver` whose lookup of `key` reaches a
  * descendant's accessor although `receiver` itself finds a data field: three's
  * `Material.clearcoat`, a field its `fromJSON` assigns, which
@@ -283,27 +330,43 @@ export const classFamilyMayAllocate = (classes: ReadonlyMap<DeclarationId, Class
 // ever grows while it is being built.
 const declarersByKey = new WeakMap<
   ReadonlyMap<DeclarationId, ClassLayout>,
-  { readonly size: number; readonly byKey: Map<string, DeclarationId[]> }
+  {
+    readonly size: number
+    readonly byKey: Map<string, DeclarationId[]>
+    readonly fieldsByKey: Map<string, DeclarationId[]>
+    readonly anyFieldKeys: Set<string>
+  }
 >()
 
-const declarersOf = (classes: ReadonlyMap<DeclarationId, ClassLayout>, key: string): readonly DeclarationId[] => {
+// A field that defines an own property at construction. A subclass-member
+// overlay was never declared by the program, and a `declare` field only
+// restates the key's type: under either, the inherited member keeps answering.
+const definesOwnProperty = (field: ClassField): boolean => !field.syntheticSubclassMemberOverlay && field.ambient !== true
+
+const declarerIndexOf = (classes: ReadonlyMap<DeclarationId, ClassLayout>) => {
   let held = declarersByKey.get(classes)
   if (!held || held.size !== classes.size) {
     const byKey = new Map<string, DeclarationId[]>()
+    const fieldsByKey = new Map<string, DeclarationId[]>()
+    const anyFieldKeys = new Set<string>()
+    const add = (index: Map<string, DeclarationId[]>, member: string, candidate: DeclarationId): void => {
+      const declarers = index.get(member)
+      if (declarers) declarers.push(candidate)
+      else index.set(member, [candidate])
+    }
     for (const [candidate, layout] of classes) {
       const keys = new Set<string>()
       for (const entry of layout.accessors) keys.add(entry.key)
       for (const entry of layout.methods) keys.add(entry.key)
-      for (const member of keys) {
-        const declarers = byKey.get(member)
-        if (declarers) declarers.push(candidate)
-        else byKey.set(member, [candidate])
-      }
+      for (const member of keys) add(byKey, member, candidate)
+      const fieldKeys = new Set(layout.fields.filter(definesOwnProperty).map((field) => field.key))
+      for (const member of fieldKeys) add(fieldsByKey, member, candidate)
+      for (const field of layout.fields) anyFieldKeys.add(field.key)
     }
-    held = { size: classes.size, byKey }
+    held = { size: classes.size, byKey, fieldsByKey, anyFieldKeys }
     declarersByKey.set(classes, held)
   }
-  return held.byKey.get(key) ?? []
+  return held
 }
 
 export const classFamilyOverridesOf = (
@@ -311,9 +374,25 @@ export const classFamilyOverridesOf = (
   declaration: DeclarationId,
   key: string
 ): readonly DeclarationId[] => {
+  const index = declarerIndexOf(classes)
   const overriding: DeclarationId[] = []
-  for (const candidate of declarersOf(classes, key)) {
+  for (const candidate of index.byKey.get(key) ?? []) {
     if (candidate === declaration) continue
+    if (extendsClass(classes, candidate, declaration)) overriding.push(candidate)
+  }
+  // A derived class's own field is an own data property of each of its
+  // instances, defined when its initializer runs, so it shadows a method or
+  // accessor the receiver's class finds up the chain exactly as a redeclared
+  // method would: binding the prototype member for a base-typed receiver ran
+  // the base's method or getter for the derived instance. A field under a
+  // receiver that itself finds a field is not this question
+  // (`classFieldAccessorArmsOf` answers the accessor-below-a-field one).
+  const fieldShadowers = index.fieldsByKey.get(key) ?? []
+  if (fieldShadowers.length === 0) return overriding
+  const found = classMemberOf(classes, declaration, key)?.kind
+  if (found !== 'method' && found !== 'accessor') return overriding
+  for (const candidate of fieldShadowers) {
+    if (candidate === declaration || overriding.includes(candidate)) continue
     if (extendsClass(classes, candidate, declaration)) overriding.push(candidate)
   }
   return overriding
@@ -448,13 +527,17 @@ export const virtualMethodFamiliesOf = (classes: ReadonlyMap<DeclarationId, Clas
     }
   }
   // A data field a class below an accessor's root declares under the same
-  // key implements both halves of it for that class's instances.
+  // key implements both halves of it for that class's instances, and under a
+  // method's root it answers that class's calls of the key.
+  // Only the classes declaring such a field under the key are candidates:
+  // walking every class for every member entry made this pass quadratic in
+  // the class count for a program with no fields at all.
+  const declarers = declarerIndexOf(classes)
   const fieldImplementorsOf = (entry: { key: string; role: VirtualMemberRole; root: DeclarationId }): VirtualFieldImplementor[] => {
-    if (entry.role === 'call') return []
     const found: VirtualFieldImplementor[] = []
-    for (const [declaration, layout] of classes) {
+    for (const declaration of declarers.fieldsByKey.get(entry.key) ?? []) {
       if (declaration === entry.root || !extendsClass(classes, declaration, entry.root)) continue
-      const field = layout.fields.find((candidate) => candidate.key === entry.key && !candidate.syntheticSubclassMemberOverlay)
+      const field = classes.get(declaration)?.fields.find((candidate) => candidate.key === entry.key && definesOwnProperty(candidate))
       if (field !== undefined) found.push({ declaration, field })
     }
     return found.sort((left, right) => (left.declaration < right.declaration ? -1 : 1))
@@ -904,6 +987,56 @@ const joinedClassResultOf = (
  * for a body some `allocate-callable` operation names, and a plain instance
  * method almost never is one.
  */
+/** The first class strictly below a family's root that declares its key as the other kind of member, or `null`. */
+const otherKindRedeclarerOf = (classes: ReadonlyMap<DeclarationId, ClassLayout>, family: VirtualMethodFamily): DeclarationId | null => {
+  const found: DeclarationId[] = []
+  for (const declaration of declarerIndexOf(classes).byKey.get(family.key) ?? []) {
+    const layout = classes.get(declaration)
+    if (layout === undefined || declaration === family.root || !extendsClass(classes, declaration, family.root)) continue
+    const other =
+      family.role === 'call'
+        ? layout.accessors.some((accessor) => accessor.key === family.key)
+        : layout.methods.some((method) => method.key === family.key)
+    if (other) found.push(declaration)
+  }
+  return found.sort()[0] ?? null
+}
+
+/**
+ * The first class strictly below a family's root that redeclares its key as a
+ * method or accessor under a class whose own field already defines it, with
+ * that field's class, or `null`. The field is an own data property on every
+ * instance once it is initialized, so it shadows the lower prototype member,
+ * while that member's override would answer the family's slot for its class.
+ */
+const prototypeMemberBelowFieldOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  family: VirtualMethodFamily
+): { readonly declaration: DeclarationId; readonly field: DeclarationId } | null => {
+  const found: { readonly declaration: DeclarationId; readonly field: DeclarationId }[] = []
+  for (const declaration of declarerIndexOf(classes).byKey.get(family.key) ?? []) {
+    const layout = classes.get(declaration)
+    if (layout === undefined || declaration === family.root || !extendsClass(classes, declaration, family.root)) continue
+    const redeclares =
+      layout.methods.some((method) => method.key === family.key) || layout.accessors.some((accessor) => accessor.key === family.key)
+    if (!redeclares) continue
+    const walked = new Set<DeclarationId>()
+    for (
+      let current: DeclarationId | null = layout.base;
+      current !== null && current !== family.root && !walked.has(current);
+      current = classes.get(current)?.base ?? null
+    ) {
+      walked.add(current)
+      const fields = classes.get(current)?.fields ?? []
+      if (fields.some((field) => field.key === family.key && definesOwnProperty(field))) {
+        found.push({ declaration, field: current })
+        break
+      }
+    }
+  }
+  return found.sort((left, right) => (left.declaration < right.declaration ? -1 : 1))[0] ?? null
+}
+
 export const virtualDispatchVerdictOf = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   abiOf: (callable: FunctionId) => CallableAbi | null,
@@ -1006,7 +1139,22 @@ export const virtualDispatchVerdictOf = (
       nativeFieldProtocolUnused = false
       protocolBoundaries.push({ source, target })
     }
-    for (const implementor of family.implementors) {
+    // A class below the root that redeclares the key as the OTHER kind of
+    // member -- an accessor under a method, a method under an accessor -- is
+    // in neither the family's implementors nor its field implementors, so its
+    // instances would inherit the root's member and answer with it. Such a
+    // family is refused rather than dispatched to the wrong body.
+    const otherKind = otherKindRedeclarerOf(classes, family)
+    if (otherKind !== null)
+      incompatible = `${otherKind} redeclares ${family.key} as ${family.role === 'call' ? 'an accessor' : 'a method'}, which this family's member cannot answer for`
+    // The same holds for a method or accessor under a subclass's own field:
+    // the field answers on every instance once initialized, so the lower
+    // class's override of the slot would answer where JavaScript reads the
+    // field (and a getter-only one would throw on a write the field accepts).
+    const belowField = incompatible === null ? prototypeMemberBelowFieldOf(classes, family) : null
+    if (belowField !== null)
+      incompatible = `${belowField.declaration} redeclares ${family.key} below ${belowField.field}'s own field, which shadows it on every instance`
+    for (const implementor of incompatible === null ? family.implementors : []) {
       const actualAbi = abiOf(implementor.callable)
       if (actualAbi === null) {
         incompatible = `implementation ${implementor.declaration} names no callable convention`
@@ -1084,6 +1232,50 @@ export const virtualDispatchVerdictOf = (
       observeProtocol(actualAbi.result, rootAbi.result)
     }
     for (const { declaration, field } of incompatible === null ? (family.fieldImplementors ?? []) : []) {
+      // A method's dispatch member calls what the field holds, so the field
+      // must hold a function value of a convention the member's arguments and
+      // result convert through. Only a receiverless one: the arrow a field is
+      // almost always initialized with closes over its own `this`, and a
+      // function value that takes one would need the instance threaded through
+      // the field's call, which is not installed.
+      if (family.role === 'call') {
+        const held = field.representation
+        if (held === null || held.kind !== 'function-value-dispatch' || held.recursive !== undefined) {
+          incompatible = `${declaration}'s own field ${family.key} shadows the method with a value that is not a callable carrier`
+          break
+        }
+        const fieldAbi = held.abi
+        if (fieldAbi.receiver !== null) {
+          incompatible = `${declaration}'s own field ${family.key} shadows the method with a function that takes its own receiver`
+          break
+        }
+        if (fieldAbi.restFrom !== rootAbi.restFrom || fieldAbi.argumentsFrame !== rootAbi.argumentsFrame) {
+          incompatible = `${declaration}'s own field ${family.key} packs its arguments differently from the method it shadows`
+          break
+        }
+        for (const [position, parameter] of fieldAbi.parameters.entries()) {
+          const source = rootAbi.parameters[position]
+          if (source === undefined) {
+            if (!admitsUndefined(parameter.value)) {
+              incompatible = `${declaration}'s own field ${family.key} takes parameter ${position}, which the method's call never supplies`
+              break
+            }
+            continue
+          }
+          if (!virtualValueConvertible(classes, conversions, source.value, parameter.value)) {
+            incompatible = `${declaration}'s own field ${family.key} expects "${representationKey(parameter.value)}" at parameter ${position}`
+            break
+          }
+          observeProtocol(source.value, parameter.value)
+        }
+        if (incompatible !== null) break
+        if (!virtualValueConvertible(classes, conversions, fieldAbi.result, rootAbi.result)) {
+          incompatible = `${declaration}'s own field ${family.key} returns "${representationKey(fieldAbi.result)}"`
+          break
+        }
+        observeProtocol(fieldAbi.result, rootAbi.result)
+        continue
+      }
       const stored = field.representation
       const written = rootAbi.parameters[0]?.value
       if (stored === null) incompatible = `field implementation ${declaration}.${family.key} publishes no carrier`

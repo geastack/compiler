@@ -708,6 +708,8 @@ export interface ClassLifecycleOperation extends SemanticOperationBase {
   readonly placement: 'own' | 'prototype' | 'static' | null
   /** True only for a field synthesized onto an ancestor by the subclass-member overlay. */
   readonly syntheticSubclassMemberOverlay?: boolean
+  /** A `declare` field: it types the key and defines no own property at construction. */
+  readonly ambient?: true
   /**
    * An `abstract` method or accessor: the class states the key for its
    * subclasses and installs nothing. A lookup on an instance of this very

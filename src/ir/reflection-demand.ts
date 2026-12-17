@@ -2081,17 +2081,19 @@ export const reflectionExposureOf = (
   }
   // `ir/lower.ts` mints a `super` access's `receiver` at the BASE's class, so a
   // receiver value typed at any class other than its frame's is a super access
-  // (`targets/cpp/class-layout.ts`'s `dispatchesStatically`, the same predicate).
+  // (`targets/cpp/class-layout.ts`'s `dispatchesStatically`, the same predicate),
+  // and marks it (`ReceiverOperation.super`) for an arrow, which has no frame.
   const superReceivers = new Set<IrValueId>()
   for (const body of bodies) {
     const frame = body.abi?.receiver
-    if (frame?.kind !== 'class-ref') continue
     for (const block of body.blocks.values())
       for (const candidate of block.operations)
         if (
           candidate.kind === 'receiver' &&
-          candidate.result.representation.kind === 'class-ref' &&
-          candidate.result.representation.declaration !== frame.declaration
+          (candidate.super === true ||
+            (frame?.kind === 'class-ref' &&
+              candidate.result.representation.kind === 'class-ref' &&
+              candidate.result.representation.declaration !== frame.declaration))
         )
           superReceivers.add(candidate.result.id)
   }

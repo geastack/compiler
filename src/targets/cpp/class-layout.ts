@@ -58,7 +58,15 @@ export const cppFieldInitializerStatements = (
   // Whether an earlier initializer of this class ran code that could have
   // stored into a later field's slot (`x = this.setup()` assigning `this.mark`).
   let ownCodeRan = false
+  // A field that shadows an inherited method or accessor defines its own
+  // property only once its initializer has run; until then the dispatch
+  // member answers with the inherited one (`shadowDefinedFlagOf`). The flag is
+  // raised after the field's store, whichever way that store was spelled.
+  let raiseDefined: string | null = null
   for (const field of fields) {
+    if (raiseDefined !== null) statements.push(raiseDefined)
+    const defined = shadowDefinedFlagOf(site.classes, classDeclaration, field.key)
+    raiseDefined = defined === null ? null : `${receiver}->${defined} = true;`
     const writtenBefore = ownCodeRan || ancestorConstructionMayWrite(site.classes, classDeclaration, field.key)
     if (field.initializer && !initializerRunsNoCode(site.classes, classDeclaration, field.key)) ownCodeRan = true
     // A field with no initializer keeps the struct's own default: the language
@@ -144,6 +152,7 @@ export const cppFieldInitializerStatements = (
     }
     statements.push(`{ auto ${local} = ${initialized}; ${receiver}->${cppRecordFieldName(field.key)} = ${converted};${markPresent} }`)
   }
+  if (raiseDefined !== null) statements.push(raiseDefined)
   return statements
 }
 
@@ -238,6 +247,48 @@ export interface LazyArrowFieldPlan {
    * travels" from "the receiver travels in its lexical environment".
    */
   readonly bodyReceiverRepresentation: Representation | null
+}
+
+const shadowDefinedFlagSidecar = new WeakMap<ReadonlyMap<DeclarationId, ClassLayout>, ReadonlySet<string>>()
+
+/**
+ * Publishes the fields whose dispatch members fall back to an inherited method
+ * or accessor until the field is defined (`virtual-methods.ts`'s
+ * `virtualMethodEmission` decides which). Called once, before any body
+ * renders -- mirrors `publishLazyArrowFieldPlans`.
+ */
+export const publishShadowDefinedFlags = (classes: ReadonlyMap<DeclarationId, ClassLayout>, flagged: ReadonlySet<string>): void => {
+  shadowDefinedFlagSidecar.set(classes, flagged)
+}
+
+/** The identity `publishShadowDefinedFlags` keys one class's field by. */
+export const shadowDefinedFlagKey = (declaration: DeclarationId, key: string): string => `${declaration}\u0000${key}`
+
+/** The per-instance member that says a shadowing field has been defined. */
+export const cppShadowDefinedFlagName = (key: string): string => `gea_defined_${cppRecordFieldName(key)}`
+
+/** The flag `declaration`'s own field `key` raises when its initializer has run, or `null` when it has none. */
+export const shadowDefinedFlagOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): string | null =>
+  shadowDefinedFlagSidecar.get(classes)?.has(shadowDefinedFlagKey(declaration, key)) === true ? cppShadowDefinedFlagName(key) : null
+
+/**
+ * The flag a store of `key` through a receiver of `representation` raises:
+ * the flag of the field the store writes, which an ordinary store defines as
+ * an own property just as its initializer does. `null` when the store writes
+ * no flagged field.
+ */
+export const shadowDefinedFlagOfStore = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  representation: Representation,
+  key: string
+): string | null => {
+  if (representation.kind !== 'class-ref') return null
+  const site = classMemberOf(classes, representation.declaration, key)
+  return site?.kind === 'field' ? shadowDefinedFlagOf(classes, site.owner, key) : null
 }
 
 const lazyArrowFieldSidecar = new WeakMap<
@@ -644,6 +695,12 @@ export const censusLazyArrowFields = (
       if (field.initializer === null || field.representation === null || callableObjectAbi(field.representation) === null) continue
       if (field.representation.kind === 'function-value-dispatch' && field.representation.recursive) continue
       if (contested.has(`${declaration}\u0000${field.key}`)) continue
+      // A field over an inherited method or accessor is read through the
+      // family's virtual member (`virtualMethodFamiliesOf`'s field
+      // implementors), which returns the raw slot: a lazy slot is empty there
+      // until a read typed as this class alone has filled it.
+      const inherited = layout.base === null ? null : classMemberOf(classes, layout.base, field.key)?.kind
+      if (inherited === 'method' || inherited === 'accessor') continue
       const thunkBody = bodyBySourceOwner.get(field.initializer)
       if (!thunkBody) continue
       // Finding an arrow somewhere inside `new Client({ callback: () => ... })`
@@ -735,6 +792,7 @@ export const fieldDeclaringStructOf = (
  */
 export const dispatchesStatically = (ctx: EmitContext, receiver: IrOperand): boolean => {
   const frameReceiver = ctx.abi?.receiver
+  if (ctx.superReceiverValues.has(receiver.value)) return true
   return (
     ctx.receiverValues.has(receiver.value) &&
     frameReceiver?.kind === 'class-ref' &&

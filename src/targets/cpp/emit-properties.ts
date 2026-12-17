@@ -53,6 +53,7 @@ import {
   fieldDeclaringStructOf,
   lazyArrowFieldGetPlanOf,
   lazyMaterializedFieldText,
+  shadowDefinedFlagOfStore,
   structNameOfReceiver,
   isConstructorViewShape,
   type LazyArrowFieldPlan
@@ -2054,6 +2055,13 @@ export const emitFieldStore = (
     return
   }
   emitFieldStoreLines(ctx, lines, operation, label)
+  // A store defines the field as an own property, as its initializer does: a
+  // `this.m = ...` that runs before the initializer (an earlier initializer
+  // calling a method that assigns it) must make the dispatch member answer
+  // with the stored value from then on, not the inherited method.
+  const flaggedKey = ctx.staticKeyTexts.get(operation.key.value)
+  const definedFlag = flaggedKey === undefined ? null : shadowDefinedFlagOfStore(ctx.classes, operation.receiver.representation, flaggedKey)
+  if (definedFlag !== null) lines.push(`${operandText(ctx, operation.receiver)}->${definedFlag} = true;`)
   // REPLACING a revision-backed field, before the store-INTO-it rule below.
   // `this.items = builder.items` is the largest change such a field can
   // undergo -- every element at once -- and it was the one change nothing
