@@ -5,7 +5,7 @@ import { allOperationsOf } from '../../ir/model.js'
 import { censusClassStaticFieldSlots, censusConstructorViewShapes, staticStorageOwnerOf } from '../../ir/class-static-fields.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import type { CaptureIndex, EmitContext } from './emit-context.js'
-import type { ClassField, ClassLayout, ClassMethod } from '../../projection/classes.js'
+import { constructedBaseOf, type ClassField, type ClassLayout, type ClassMethod } from '../../projection/classes.js'
 import { classFamilyOverridesOf } from '../../projection/dispatch.js'
 export { classFamilyOverridesOf }
 import { classMemberOf, classStaticMemberOf, type ClassMemberSite } from '../../projection/fields.js'
@@ -55,7 +55,12 @@ export const cppFieldInitializerStatements = (
   storedFieldOf: (field: ClassField) => Pick<RecordField, 'value' | 'required'> | null
 ): readonly string[] | string => {
   const statements: string[] = []
+  // Whether an earlier initializer of this class ran code that could have
+  // stored into a later field's slot (`x = this.setup()` assigning `this.mark`).
+  let ownCodeRan = false
   for (const field of fields) {
+    const writtenBefore = ownCodeRan || ancestorConstructionMayWrite(site.classes, classDeclaration, field.key)
+    if (field.initializer && !initializerRunsNoCode(site.classes, classDeclaration, field.key)) ownCodeRan = true
     // A field with no initializer keeps the struct's own default: the language
     // installs `undefined` there, and this carrier cannot hold one, so writing
     // anything would be inventing a value.
@@ -67,7 +72,20 @@ export const cppFieldInitializerStatements = (
     // exactly the "no initializer" default the `continue` above already
     // grants a field the language itself never initializes; the difference
     // is that THIS field's default is temporary, not permanent.
-    if (lazyArrowFieldPlanOf(site.classes, classDeclaration, field.key) !== null) continue
+    //
+    // That default is only still there when nothing stored into the slot
+    // first. If something may have, the language's initializer overwrites that
+    // store here, so the slot is put back to the unmaterialized default --
+    // which the first read then materializes, exactly as on a fresh instance.
+    if (lazyArrowFieldPlanOf(site.classes, classDeclaration, field.key) !== null) {
+      if (writtenBefore) {
+        const member = `${receiver}->${cppRecordFieldName(field.key)}`
+        const storage = storedFieldOf(field)
+        const clearPresence = storage !== null && !storage.required ? ` ${receiver}->${cppRecordFieldPresenceName(field.key)} = false;` : ''
+        statements.push(`{ ${member} = decltype(${member}){};${clearPresence} }`)
+      }
+      continue
+    }
     const initialized = `${cppBodyName(field.initializer)}(${receiver})`
     const storage = storedFieldOf(field)
     if (storage === null || field.representation === null) {
@@ -91,10 +109,12 @@ export const cppFieldInitializerStatements = (
     // no side effect to lose), its representation must already be the
     // storage's (no conversion to skip), the field must be required (an
     // optional's presence bit is `false` by declaration and would still need
-    // setting), and the constant must be the carrier's own value-initialized
-    // value.
+    // setting), the constant must be the carrier's own value-initialized
+    // value, and nothing may have stored into the slot before this point (a
+    // base's `n = 5` that this class's `n = 0` re-initializes).
     const constant = constantFieldInitializerOf(site.classes, classDeclaration, field.key)
     if (
+      !writtenBefore &&
       constant !== null &&
       storage.required &&
       representationKey(field.representation) === representationKey(stored) &&
@@ -125,6 +145,44 @@ export const cppFieldInitializerStatements = (
     statements.push(`{ auto ${local} = ${initialized}; ${receiver}->${cppRecordFieldName(field.key)} = ${converted};${markPresent} }`)
   }
   return statements
+}
+
+/** An initializer evaluating it runs nothing: one constant, or a lazy arrow field's deferred allocation. */
+const initializerRunsNoCode = (classes: ReadonlyMap<DeclarationId, ClassLayout>, declaration: DeclarationId, key: string): boolean =>
+  constantFieldInitializerOf(classes, declaration, key) !== null || lazyArrowFieldPlanOf(classes, declaration, key) !== null
+
+/**
+ * Whether the base construction that precedes `declaration`'s own field
+ * initializers may already have stored into the instance's `key` slot.
+ *
+ * Narrower than "has a base" on purpose: a base chain of plain field holders
+ * -- no written constructor, every initializer a constant or a lazy arrow,
+ * none of them for `key` -- runs no code and stores nothing there, and that
+ * keeps the default-constant elision above for the common shape of a subclass
+ * adding defaults to a data base class. Anything else may store into the slot:
+ * a base initializer for the same key, a constructor body (a direct store,
+ * `Object.assign(this, ...)`, a call to a method the subclass overrides), a
+ * computed initializer, or a native or unknown base whose construction this
+ * cannot see.
+ */
+const ancestorConstructionMayWrite = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): boolean => {
+  const own = classes.get(declaration)
+  if (own === undefined) return true
+  if (own.nativeBase !== null) return true
+  for (let current = constructedBaseOf(own); current !== null;) {
+    const layout = classes.get(current)
+    if (layout === undefined || layout.nativeBase !== null || layout.constructor !== null) return true
+    for (const field of layout.fields) {
+      if (field.initializer === null) continue
+      if (field.key === key || !initializerRunsNoCode(classes, current, field.key)) return true
+    }
+    current = constructedBaseOf(layout)
+  }
+  return false
 }
 
 /**
