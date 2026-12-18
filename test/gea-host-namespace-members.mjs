@@ -15,7 +15,7 @@ import { reusedNumericLoopBindingSourceTransform } from '../dist/semantics/reuse
 
 const root = resolve(import.meta.dirname, '..')
 const fixture = resolve(root, 'test/fixtures/gea-host-namespace-members')
-adoptGeaPackage(resolve(root, '../core/packages/geatsc-plugin-gea/dist/index.js'))
+adoptGeaPackage(resolve(process.env.GEA_CORE_ROOT || resolve(root, '../core'), 'packages/geatsc-plugin-gea/dist/index.js'))
 
 test('native emitter preserves tagged numeric, membership and nullable invocation carriers', () => {
   const core = resolve(root, '../core/packages/core')
