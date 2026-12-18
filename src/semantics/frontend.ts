@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import { sourceNativeIterableOf } from './normalize/source-native-iterable.js'
 import { transformedAssignmentCaptureOf, transformedAssignmentCaptureRequirement } from './source-transform-capture.js'
 import type { NativeIterableProvider } from '../plugins/native-iterable-providers.js'
@@ -5967,6 +5968,21 @@ const runFrontendAttempt = (
     }
   }
   progress('structural @2120 native constructors done; censusGlobalHostMutations')
+  const toolchainDeclarationFiles = new Set(
+    [
+      ...(input.nativeFunctionDeclarations ?? []),
+      ...(input.hostTypedArrayDeclarations ?? []),
+      ...(input.nativeTypesByDeclaration?.values() ?? []),
+      ...(input.hostSingletonDeclarations?.values() ?? []),
+      ...(input.hostGlobalFunctionDeclarations?.values() ?? []),
+      ...(input.hostNamespaceRootDeclarations ?? []),
+      ...(input.hostEffectDeclarations ?? []),
+      ...(input.commonJsGlobals?.values() ?? [])
+    ].map((owned) => resolve(owned.declarationFileName))
+  )
+  const platformDeclaration = platformDeclarationTest(compiled.program)
+  const toolchainDeclaration = (declaration: ts.Declaration): boolean =>
+    platformDeclaration(declaration) || toolchainDeclarationFiles.has(resolve(declaration.getSourceFile().fileName))
   const hostMutationCensus = (mutationReachability: ProgramReachability) =>
     censusGlobalHostMutations(
       compiled.checker,
@@ -5993,7 +6009,8 @@ const runFrontendAttempt = (
           compiled.sourceFileOf,
           compiled.absentRequirePackageOf
         )?.kind ?? null,
-      input.hostSidecarMembers
+      input.hostSidecarMembers,
+      toolchainDeclaration
     )
   const initialHostMutations = hostMutationCensus(reachable)
   progress('host mutation census finished; checking startup guards')
