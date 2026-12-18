@@ -180,8 +180,8 @@ export const isDataOnlyObjectShape = (
 }
 
 /**
- * Whether an object shape is a plain string dictionary: no named members and
- * exactly one string index signature over a non-callable value.
+ * Whether an object shape is a plain dictionary: no named members and
+ * exactly one carriable index signature over a non-callable value.
  *
  * The other transparent host shape beside `isDataOnlyObjectShape`'s records.
  * A dictionary is a layout this compiler owns (`dictionary` carrier) just as a
@@ -190,12 +190,12 @@ export const isDataOnlyObjectShape = (
  * on it, so binding it as an opaque handle demanded a protocol no host could
  * register (`native-boundary:ProcessEnv@1`).
  */
-export const isStringDictionaryObjectShape = (
+export const isDictionaryObjectShape = (
   shape: StructuralShape | null,
   shapeOf: (id: StructuralTypeId) => StructuralShape | null
 ): boolean => {
   if (shape?.kind !== 'object' || shape.membersDropped) return false
   if (shape.members.length !== 0 || shape.index.length !== 1) return false
   const index = shape.index[0]!
-  return index.key === 'string' && index.finite !== true && shapeOf(index.value)?.kind !== 'signature'
+  return carriableIndexOf(index) !== null && index.finite !== true && shapeOf(index.value)?.kind !== 'signature'
 }
