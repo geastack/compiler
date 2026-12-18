@@ -43,6 +43,7 @@ export interface ConversionRuntimeRegistry {
     read?: (source: Representation, target: Representation) => ConversionNode | null
   ) => MaterializerContract | null
   readonly dictionaryReadRecipe?: (conversion: ConversionNode) => MaterializerContract | null
+  readonly absorbedArmRecastRecipe?: (source: Representation, target: Representation) => MaterializerContract | null
   /** Structural recipes cite each exact leaf admitted by the same census. */
   readonly structuralRecipe?: (
     source: Representation,

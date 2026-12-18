@@ -579,6 +579,7 @@ export const enter = (
     unsharedFreshTableEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
     unprovenClassEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
     freshEmptyArrayLiteralEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
+    absorbedArmEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
     convertTo(ctx, block, lineage, resolved, answer.representation) ??
     familyMemberEntry(ctx, block, lineage, operation, operand, resolved, answer.representation) ??
     assertedArmEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
@@ -1411,6 +1412,19 @@ const unsharedOperandArrayEntry = (
     ),
     representation: arm
   }))
+}
+
+const absorbedArmEntry = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  operand: SemanticOperand,
+  resolved: IrOperand,
+  slot: Representation
+): IrOperand | null => {
+  if (operand.absorbedBySlot !== true) return null
+  const node = ctx.program.conversions.absorbedArmRecastFor(resolved.representation, slot)
+  return node === null ? null : { value: ctx.builder.convert(block, lineage, node.id, resolved, slot), representation: slot }
 }
 
 const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {

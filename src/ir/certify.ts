@@ -648,6 +648,19 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
             detail: 'a contextual dictionary reader has an unproved mutation or escape'
           }
         ]
+      if (
+        node?.capability.kind === 'static' &&
+        node.capability.materializer.absorbedArmRecast === true &&
+        (ctx.conversions.absorbedArmRecastFor(operation.source.representation, operation.result.representation) !== node ||
+          ctx.semanticOperationOf(operation.lineage)?.operands.some((operand) => operand.absorbedBySlot === true) !== true)
+      )
+        return [
+          {
+            key: `conversion:${operation.conversionUse}`,
+            verdict: 'missing',
+            detail: 'an absorbed-arm recast has no checker proof that every arm fits its slot'
+          }
+        ]
       const carriers = convertCarriersOf(operation)
       return carriers === null ||
         (node !== null &&

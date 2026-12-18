@@ -110,6 +110,7 @@ export interface SemanticOperand {
    * wrote. An assertion to `any`/`unknown` states no arm and is not marked.
    */
   readonly asserted?: true
+  readonly absorbedBySlot?: true
   /** This actual passed the sealed Array.isArray guard for the same binding revision. */
   readonly guardedArrayArgument?: true
   /** Closed source proof selects existing native leaves before text conversion. */

@@ -83,7 +83,8 @@ import {
   tryCandidateText,
   VIEW_ADAPTED_CALLABLE,
   CHECKED_ARM_NARROWING,
-  checkedArmNarrowingText
+  checkedArmNarrowingText,
+  absorbedArmRecastAdmits
 } from './emit-narrowing.js'
 import {
   NATIVE_SUM_CLASSIFIER,
@@ -2756,6 +2757,17 @@ const cppConversionTables = (
         executesSourceGuard: true,
         dictionaryRead: { kind: 'dynamic-payload', conversion, target, tag },
         dependencies: [conversion]
+      }
+    },
+    absorbedArmRecastRecipe: (source, target) => {
+      if (source.kind !== 'tagged-union' || target.kind !== 'tagged-union' || !isSpellable(source) || !isSpellable(target)) return null
+      if (!absorbedArmRecastAdmits(source, target)) return null
+      return {
+        id: 'chain:union-recast',
+        domain: 'static:absorbed-arm-recast',
+        allocates: true,
+        absorbedArmRecast: true,
+        ...fieldTableUnusedWhen(false)
       }
     },
     readOnlyDictionaryRecipe: (source, target, lookup, resolve, read) => {
