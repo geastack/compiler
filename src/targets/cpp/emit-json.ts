@@ -23,7 +23,7 @@ import { dynamicCarrierBoxText } from './emit-narrowing.js'
 import { classBoxable } from './class-layout.js'
 import { readsCell } from './deferral-safety.js'
 import { cppDateType } from './prototype/emit-prototype-date.js'
-import { recordFieldsOfShape, tailAwareFieldWriteText, tailAwareFieldReadText } from './records.js'
+import { recordFieldsOfShape, tailAwareFieldWriteText, tailAwareFieldReadText, tracksDeclaredFieldCreation } from './records.js'
 import {
   cppBodyName,
   cppClassName,
@@ -163,6 +163,14 @@ interface JsonCollected {
   readonly nullableUnions: Map<string, JsonNullableUnionEntry>
   readonly valueUnions: Map<string, JsonValueUnionEntry>
   readonly recursiveContainers: Map<string, JsonRecursiveContainerEntry>
+  /**
+   * The record structs some carrier on the walk holds outside a `Ref`
+   * allocation: a value record (`value-records.ts`) is a `T[]` element, a
+   * dictionary value or an optional's payload in place. Their readers decode
+   * into that storage, which has no refcount header for the runtime's
+   * creation-order log to key on.
+   */
+  readonly heldInPlace: Set<string>
 }
 
 /** A fresh, empty collector for one walk. */
@@ -171,7 +179,8 @@ const emptyJsonCollected = (): JsonCollected => ({
   classes: new Map(),
   nullableUnions: new Map(),
   valueUnions: new Map(),
-  recursiveContainers: new Map()
+  recursiveContainers: new Map(),
+  heldInPlace: new Set()
 })
 
 /**
@@ -671,6 +680,9 @@ const jsonUnsupportedReason = (
         return null
       }
       const structName = cppRecordStructName(representation.shapeId)
+      // Noted before either early return below: one struct can be reached
+      // through more than one carrier, and a single in-place one decides.
+      if (!tracksDeclaredFieldCreation(representation)) collected.heldInPlace.add(structName)
       // A record reached while it is still on this walk's own stack is a
       // RECURSIVE TYPE, and a recursive type is not a cyclic value. `type Node
       // = { children: Node[] }` describes every tree as well as every cycle,
@@ -980,7 +992,7 @@ const renderJsonTupleOverloads = (entry: JsonStructEntry): string => {
   return `${writeLines.join('\n')}\n\n${readLines.join('\n')}`
 }
 
-const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
+const renderJsonRecordOverloads = (entry: JsonStructEntry, heldInPlace: boolean): string => {
   if (entry.tuple) return renderJsonTupleOverloads(entry)
   // Whether the object's first property is known at GENERATION time. It is,
   // until a field that ECMA-262 25.5.2.2 may omit is reached -- and for a record
@@ -1175,7 +1187,12 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   // record get a creation-order log (`noteNativeIndexKeyCreated`); a
   // document in layout order pays a flag test per key. A repeated key keeps
   // its first place, as 10.1.9 [[Set]] on an existing property does.
-  const ordered = entry.fields.length > 1
+  //
+  // A struct held in place is read into storage that is not a `Ref`
+  // allocation, so it gets no log: the runtime keys one on the block's
+  // refcount header. Its order is its layout order, as for a literal stored
+  // into it (`tracksDeclaredFieldCreation`).
+  const ordered = !heldInPlace && entry.fields.length > 1
   if (ordered) {
     const opening = readLines.indexOf(`  for (;;) {`)
     readLines.splice(opening, 0, `  bool gea_json_seen[${entry.fields.length}] = {};`, `  int gea_json_last = -1;`)
@@ -1389,7 +1406,7 @@ export const renderJsonStructDeclarations = (
   const declarations = [
     ...forwards,
     ...classForwards,
-    ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry)),
+    ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry, collected.heldInPlace.has(name))),
     ...classNames.map((name) => renderJsonClassOverload(collected.classes.get(name) as JsonClassEntry)),
     ...(unionForwards.length === 0 ? [] : ['namespace gea_json_unions {', 'using ::gea_json_write;', 'using ::gea_json_read;']),
     ...unionNames.map((name) => renderJsonNullableUnionOverloads(collected.nullableUnions.get(name) as JsonNullableUnionEntry)),
