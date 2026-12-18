@@ -59,6 +59,12 @@ export const functionReflectionDemandOf = (bodies: Iterable<IrBody>): FunctionRe
         operation.form !== 'typeof' &&
         operation.operator !== '===' &&
         operation.operator !== '!==' &&
+        // Abstract equality against null or undefined tests only absence.
+        // Other loose comparisons can coerce a function and observe its source.
+        !(
+          (operation.operator === '==' || operation.operator === '!=') &&
+          operation.operands.some(({ representation }) => representation.kind === 'null' || representation.kind === 'undefined')
+        ) &&
         operation.operands.some((operand) => holdsCallable(operand.representation))
       )
         return { facts: true, sources: true }
