@@ -399,6 +399,22 @@ export const classFamilyOverridesOf = (
 }
 
 /**
+ * The classes strictly below `declaration` whose own accessor under `key`
+ * declares no setter. Such a redeclaration hides every inherited setter
+ * (OrdinarySet finds the derived accessor first and stops there), so a write
+ * through `declaration` that reaches one of those instances fails rather than
+ * running an ancestor's setter.
+ */
+export const classAccessorSetterHiddenBelow = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): readonly DeclarationId[] =>
+  classFamilyOverridesOf(classes, declaration, key)
+    .filter((candidate) => classes.get(candidate)?.accessors.some((accessor) => accessor.key === key && accessor.setter === null))
+    .sort()
+
+/**
  * Which of a member's three dispatchable halves a family is.
  *
  * A key is a method OR an accessor, never both, so `call` never coexists with
@@ -448,6 +464,13 @@ export interface VirtualMethodFamily {
    * slot fell through to the abstract root's stub and aborted.
    */
   readonly fieldImplementors?: readonly VirtualFieldImplementor[]
+  /**
+   * For a `set` family: the derived classes that redeclare the accessor with
+   * only a getter (`classAccessorSetterHiddenBelow`). Each answers the set
+   * member itself, as the failed [[Set]] it is; inheriting the root's slot ran
+   * the base setter on an instance whose own class hides it.
+   */
+  readonly setterHiddenIn?: readonly DeclarationId[]
 }
 
 export interface VirtualMethodImplementor {
@@ -542,22 +565,32 @@ export const virtualMethodFamiliesOf = (classes: ReadonlyMap<DeclarationId, Clas
     }
     return found.sort((left, right) => (left.declaration < right.declaration ? -1 : 1))
   }
+  // A getter-only redeclaration matters only where some class in the family
+  // has a setter body it would otherwise inherit.
+  const setterHiddenInOf = (entry: { key: string; role: VirtualMemberRole; root: DeclarationId; implementors: readonly unknown[] }) =>
+    entry.role === 'set' && entry.implementors.length > 0 ? classAccessorSetterHiddenBelow(classes, entry.root, entry.key) : []
   return (
     [...byRoot.values()]
-      .map((entry) => ({ entry, fieldImplementors: fieldImplementorsOf(entry) }))
+      .map((entry) => ({ entry, fieldImplementors: fieldImplementorsOf(entry), setterHiddenIn: setterHiddenInOf(entry) }))
       .filter(
-        ({ entry, fieldImplementors }) =>
-          fieldImplementors.length > 0 || entry.implementors.some((implementor) => implementor.declaration !== entry.root)
+        ({ entry, fieldImplementors, setterHiddenIn }) =>
+          fieldImplementors.length > 0 ||
+          setterHiddenIn.length > 0 ||
+          entry.implementors.some((implementor) => implementor.declaration !== entry.root)
       )
       .filter(({ entry }) => entry.rootDeclares)
-      // Each family spelled whole, with and without its field implementors: a
+      // Each family spelled whole, with and without each optional list: a
       // conditional spread has no native layout to land in `VirtualMethodFamily`.
-      .map(({ entry, fieldImplementors }): VirtualMethodFamily => {
+      .map(({ entry, fieldImplementors, setterHiddenIn }): VirtualMethodFamily => {
         const abstractRoot = !entry.implementors.some((implementor) => implementor.declaration === entry.root)
         const implementors = [...entry.implementors].sort((left, right) => (left.declaration < right.declaration ? -1 : 1))
+        const { key, role, root } = entry
+        if (fieldImplementors.length > 0 && setterHiddenIn.length > 0)
+          return { key, role, root, abstractRoot, implementors, fieldImplementors, setterHiddenIn }
+        if (setterHiddenIn.length > 0) return { key, role, root, abstractRoot, implementors, setterHiddenIn }
         return fieldImplementors.length > 0
-          ? { key: entry.key, role: entry.role, root: entry.root, abstractRoot, implementors, fieldImplementors }
-          : { key: entry.key, role: entry.role, root: entry.root, abstractRoot, implementors }
+          ? { key, role, root, abstractRoot, implementors, fieldImplementors }
+          : { key, role, root, abstractRoot, implementors }
       })
       .sort((left, right) => (`${left.root} ${left.key} ${left.role}` < `${right.root} ${right.key} ${right.role}` ? -1 : 1))
   )

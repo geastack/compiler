@@ -405,6 +405,18 @@ export const virtualMethodEmission = (
       membersByStruct.set(structName, [...(membersByStruct.get(structName) ?? []), `  ${result} ${member}(${formals}) override;`])
       definitions.push(`${result} ${structName}::${member}(${formals}) { ${body} }`)
     }
+    // A getter-only redeclaration: OrdinarySet (10.1.9.2) finds this class's
+    // accessor, its [[Set]] is undefined, and the assignment fails. Every site
+    // that reaches this member is strict (`emit-properties.ts` refuses a sloppy
+    // one), where PutValue turns that failure into a TypeError.
+    for (const declaration of family.setterHiddenIn ?? []) {
+      const structName = cppClassName(declaration)
+      const member = cppVirtualMemberName(family.key, family.role, family.copy)
+      const prefix = reparentPrefixOf(classes, family, declaration, reparented, rootAbi.parameters.length)
+      const failure = `gea::host::throwRuntimeError("TypeError", ${cppStringLiteral(`Cannot set property ${family.key}, which has only a getter`)});`
+      membersByStruct.set(structName, [...(membersByStruct.get(structName) ?? []), `  ${result} ${member}(${formals}) override;`])
+      definitions.push(`${result} ${structName}::${member}(${formals}) { ${prefix}${failure} }`)
+    }
   }
 
   return {
@@ -503,7 +515,7 @@ const implementorFor = (
   family: VirtualMethodFamily,
   declaration: DeclarationId
 ): DeclarationId | null => {
-  const implementors = new Set(family.implementors.map((implementor) => implementor.declaration))
+  const implementors = new Set([...family.implementors.map((implementor) => implementor.declaration), ...(family.setterHiddenIn ?? [])])
   const walked = new Set<DeclarationId>()
   for (
     let current: DeclarationId | null = declaration;

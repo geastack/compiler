@@ -16,7 +16,7 @@ import {
   type IteratorResultHome,
   type RecordViewPlan
 } from '../../conversion/record-view.js'
-import { classFamilyOverridesOf, virtualDispatchKey } from '../../projection/dispatch.js'
+import { classAccessorSetterHiddenBelow, classFamilyOverridesOf, extendsClass, virtualDispatchKey } from '../../projection/dispatch.js'
 import { cppVirtualMemberName } from './virtual-methods.js'
 import { classMemberOf } from './class-layout.js'
 import {
@@ -843,9 +843,23 @@ const liveRecordFieldsText = (
         const setter = member.accessor.setter
         const dispatch = ctx.virtualDispatch?.get(virtualDispatchKey(source.declaration, field.key, 'set'))
         if (dispatch && representationKey(dispatch.parameters[0]?.value ?? { kind: 'void' }) !== representationKey(route.write)) return null
+        // A view's write answers a failed [[Set]] with `false`, where the
+        // dispatch member of a getter-only subclass throws: an instance whose
+        // own class finds the getter-only accessor answers `false` first.
+        const hidden =
+          dispatch && classAccessorSetterHiddenBelow(ctx.classes, source.declaration, field.key).length > 0
+            ? [...ctx.classes.keys()].filter((candidate) => {
+                if (!extendsClass(ctx.classes, candidate, source.declaration)) return false
+                const found = classMemberOf(ctx.classes, candidate, field.key)
+                return found?.kind === 'accessor' && found.accessor.setter === null
+              })
+            : []
         write = {
           value: route.write,
           statement:
+            (hidden.length > 0
+              ? `if (gea::host::hasNativeClassLayoutRef<${hidden.map(cppClassName).join(', ')}>(${actual})) return false; `
+              : '') +
             (dispatch
               ? `${actual}->${cppVirtualMemberName(field.key, 'set')}(*gea_value);`
               : `${cppBodyName(setter)}(${[...environment(field.key, setter, 'setter'), actual, '*gea_value'].join(', ')});`) +
