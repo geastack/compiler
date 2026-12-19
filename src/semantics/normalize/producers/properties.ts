@@ -48,7 +48,7 @@ import { sameKeyComputedStoreDonorOf } from '../flow/source-value-session.js'
 import { isUnsharedFreshTableStore } from '../fresh-table-last-use.js'
 import { nativeCallableReadonlySetSourceOf } from './native-callable-readonly-set.js'
 import { assertedReceiverArmMayLackMember } from '../asserted-arm-absence.js'
-import { keySetTouches } from '../host-mutation-keys.js'
+import { globalBindingMayBeReplaced, keySetTouches } from '../host-mutation-keys.js'
 import { privateNameKeyText } from '../../model/structural-types.js'
 import {
   ordinaryCallableBuiltinDataWriteOf,
@@ -2504,7 +2504,7 @@ const hostGlobalMemberBindingOf = (
 ): DeclarationId | null => {
   const declaration = hostGlobalMemberDeclarationOf(node, key, context)
   if (declaration === null) return null
-  return context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(declaration) ? null : declaration
+  return globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration) ? null : declaration
 }
 
 /**
@@ -2552,7 +2552,7 @@ export const isAlwaysPresentHostExpression = (expression: ts.Expression, context
     const declaration = symbol ? context.identities.symbolValueDeclarationId(symbol, current) : null
     if (declaration === null) return false
     if (!context.hostSingletonBindings.has(declaration) && !context.hostNamespaceBindings.has(declaration)) return false
-    return !context.globalHostMutationTaint.hasEntry('*') && !context.globalHostMutationTaint.hasEntry(declaration)
+    return !globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration)
   }
   if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false
   const key = keyOf(current, context)
@@ -2672,10 +2672,7 @@ const contributeAccess = (candidate: CensusCandidate, node: AccessNode, context:
   const key = keyOf(node, context)
   if (key.kind === 'blocked') return { kind: 'blocked', blocker: blocked(candidate.id, 'property', key.reason, key.missingPrimitive) }
   const globalDeclaration = hostGlobalMemberDeclarationOf(node, key, context)
-  if (
-    globalDeclaration !== null &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(globalDeclaration))
-  ) {
+  if (globalDeclaration !== null && globalBindingMayBeReplaced(context.globalHostMutationTaint, globalDeclaration)) {
     return {
       kind: 'blocked',
       blocker: blocked(
@@ -2687,10 +2684,7 @@ const contributeAccess = (candidate: CensusCandidate, node: AccessNode, context:
     }
   }
   const scriptGlobalDeclaration = scriptGlobalMemberDeclarationOf(node, key, context)
-  if (
-    scriptGlobalDeclaration !== null &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(scriptGlobalDeclaration))
-  ) {
+  if (scriptGlobalDeclaration !== null && globalBindingMayBeReplaced(context.globalHostMutationTaint, scriptGlobalDeclaration)) {
     return {
       kind: 'blocked',
       blocker: blocked(

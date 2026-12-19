@@ -1453,6 +1453,27 @@ test('reflective reads and member-only parameters do not put the global object i
   assert.ok(globalHostMutationTaintOf(`${probes}\n;(Reflect as any).get = (target: unknown) => target`).has('*'))
 })
 
+test('an unknown-key reflective write that cannot reach the global object leaves its bindings alone', () => {
+  const writes = `
+    interface Process {}
+    declare var hostProcess: Process
+    declare function make(): object
+    const holder = make()
+    declare const key: string
+    declare const extras: Record<string, unknown>
+    Reflect.set(holder, key, 1)
+    Object.assign(holder, extras)
+  `
+  const taint = globalHostMutationTaintOf(writes)
+  // Still a write that might land on any intrinsic object, so every intrinsic proof stays refused...
+  assert.ok(taint.has('*') && taint.surfaceKeys.every, [...taint].join(','))
+  // ...but the global object never entered data, so no host binding can have been replaced.
+  assert.equal(taint.hasGlobalSurfaceWildcard?.(), false)
+  // Once the global object is a value the receiver may hold, the same writes replace bindings again.
+  const escaped = globalHostMutationTaintOf(`declare function keep(value: unknown): void\nkeep(globalThis)\n${writes}`)
+  assert.equal(escaped.hasGlobalSurfaceWildcard?.(), true)
+})
+
 test('a genuinely opaque method receiver remains fail-closed', () => {
   assertWildcardHostTaint(`
     declare const opaque: unknown

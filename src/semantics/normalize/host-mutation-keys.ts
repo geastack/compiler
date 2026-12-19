@@ -150,6 +150,11 @@ export interface GlobalHostMutationTaint extends ReadonlySet<DeclarationId | '*'
   readonly surfaceKeys: MutationKeySet
   /** Source locations of the realm wildcard, or null when any origin escaped the census. */
   readonly surfaceWildcardSites?: ReadonlySet<ts.Node> | null
+  /**
+   * Whether an unknown-key write may have landed on the GLOBAL OBJECT itself. `'*'` is wider: it
+   * also holds for a write whose receiver can only be some intrinsic object, never the global one.
+   */
+  readonly hasGlobalSurfaceWildcard?: () => boolean
   readonly surfaceNamedSitesOf?: (key: string) => ReadonlySet<ts.Node> | null | undefined
   readonly objectWildcardSitesOf?: (object: DeclarationId) => ReadonlySet<ts.Node> | null | undefined
   readonly objectWildcardIsArgumentOnlyAt?: (object: DeclarationId, site: ts.Node) => boolean
@@ -211,6 +216,13 @@ const omitLaterNamedWrites = (
   }
   return names ? { ...keys, names } : keys
 }
+
+/**
+ * May the program have replaced what this global binding holds? Asked about the global object's own
+ * slots, so an unknown-key write onto a receiver that can only be some other intrinsic does not count.
+ */
+export const globalBindingMayBeReplaced = (taint: GlobalHostMutationTaint, declaration: DeclarationId): boolean =>
+  (taint.hasGlobalSurfaceWildcard?.() ?? taint.hasEntry('*')) || taint.hasEntry(declaration)
 
 /** May a proof that depends on `query` of this intrinsic object still stand? */
 export const intrinsicObjectKeysIntact = (
@@ -284,6 +296,8 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
   #surfaceWildcardSites: Set<ts.Node> | null = new Set()
   #ordinarySurfaceWildcardSites: Set<ts.Node> | null = new Set()
   readonly #argumentSurfaceWildcardSites = new Set<ts.CallExpression>()
+  #globalSurfaceWildcard = false
+  readonly #globalOrdinarySurfaceWildcardSites = new Set<ts.Node>()
   readonly #surfaceNamedSites = new Map<string, Set<ts.Node> | null>()
   readonly #objects = new Map<DeclarationId, MutableKeySet>()
   readonly #objectWildcardSites = new Map<DeclarationId, Set<ts.Node> | null>()
@@ -323,6 +337,8 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
   hasEntry(entry: DeclarationId | '*'): boolean {
     return this.has(entry)
   }
+
+  readonly hasGlobalSurfaceWildcard = (): boolean => this.#globalSurfaceWildcard
 
   readonly taintedObjects = (): readonly DeclarationId[] => {
     const objects: DeclarationId[] = []
@@ -404,9 +420,18 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
     this.#recordSurface(everyKey, call, call)
   }
 
-  #recordSurface(key: MutationKey, site?: ts.Node, argumentCall?: ts.CallExpression): void {
+  /** An unknown-key write whose receiver may be an intrinsic object but provably not the global object. */
+  taintIntrinsicSurfaceWildcard(site: ts.Node): void {
+    this.#recordSurface(everyKey, site, undefined, true)
+  }
+
+  #recordSurface(key: MutationKey, site?: ts.Node, argumentCall?: ts.CallExpression, intrinsicOnly = false): void {
     if (key.kind === 'every' && dropsWildcardKeys) return
     if (key.kind === 'every') {
+      if (!intrinsicOnly || site === undefined) {
+        this.#globalSurfaceWildcard = true
+        if (site !== undefined && argumentCall === undefined) this.#globalOrdinarySurfaceWildcardSites.add(site)
+      }
       if (site === undefined) this.#surfaceWildcardSites = null
       else this.#surfaceWildcardSites?.add(site)
       if (argumentCall !== undefined) this.#argumentSurfaceWildcardSites.add(argumentCall)
@@ -454,7 +479,10 @@ export class HostMutationTaint extends Set<DeclarationId | '*'> implements Globa
       if (other instanceof HostMutationTaint) {
         const sites = other.#ordinarySurfaceWildcardSites
         if (sites === null) this.taintSurface(everyKey)
-        else for (const site of sites) this.taintSurface(everyKey, site)
+        else
+          for (const site of sites)
+            if (other.#globalOrdinarySurfaceWildcardSites.has(site)) this.taintSurface(everyKey, site)
+            else this.taintIntrinsicSurfaceWildcard(site)
         for (const call of other.#argumentSurfaceWildcardSites)
           if (!excludedArgumentSurfaceWildcards?.has(call)) this.taintArgumentSurfaceWildcard(call)
       } else {

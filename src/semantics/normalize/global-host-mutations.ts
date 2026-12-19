@@ -507,6 +507,17 @@ export const censusGlobalHostMutations = (
     if (argumentCall) tainted.taintArgumentSurfaceWildcard(argumentCall)
     else tainted.taintSurface(everyKey, node)
   }
+  // An unknown-key write onto a receiver that may be some intrinsic object but, by `mayAliasGlobal`,
+  // not the global object: every intrinsic proof stays as refused as before, while the global
+  // object's own slots (the host bindings) are untouched by it.
+  const markIntrinsicWildcard = (node: ts.Node, reason: string): void => {
+    if (process.env['GEA_DEBUG_GLOBAL_MUTATION']) debugSite(node, `${reason} (intrinsic only)`)
+    if (process.env['GEA_PROGRAM_BODY_DEBUG']) {
+      const tagged = `${reason} (intrinsic only)`
+      wildcardReasonCounts.set(tagged, (wildcardReasonCounts.get(tagged) ?? 0) + 1)
+    }
+    tainted.taintIntrinsicSurfaceWildcard(node)
+  }
   const hostAccessorNames = hostAccessorNamesOf(declarationFiles, files)
   const reachableStatements = new Map<ts.SourceFile, ReadonlySet<ts.Statement>>()
   const reachableStatementsOf = (file: ts.SourceFile): ReadonlySet<ts.Statement> => {
@@ -6560,9 +6571,10 @@ export const censusGlobalHostMutations = (
    * the key names an accessor some host or library object owns (whose
    * effect no body states), or `globalThis` itself.
    */
-  const taintSurfaceKey = (key: MutationKey, site: ts.Node, reason: string, unknownReason: string): void => {
+  const taintSurfaceKey = (key: MutationKey, site: ts.Node, reason: string, unknownReason: string, receiverMayBeGlobal = true): void => {
     if (key.kind === 'every') {
-      markWildcard(site, unknownReason)
+      if (receiverMayBeGlobal) markWildcard(site, unknownReason)
+      else markIntrinsicWildcard(site, unknownReason)
       return
     }
     if (key.kind === 'name' && (key.name === 'globalThis' || hostAccessorNames.has(key.name))) {
@@ -6639,7 +6651,7 @@ export const censusGlobalHostMutations = (
         continue
       }
       if (facts.global) taintGlobalKey(key, site, unknownReason)
-      if (surfaceIsUnproven) taintSurfaceKey(key, site, reason, unknownReason)
+      if (surfaceIsUnproven) taintSurfaceKey(key, site, reason, unknownReason, mayAliasGlobal(actualReceiver))
     }
   }
   const taintAccess = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression): void =>
@@ -7975,8 +7987,10 @@ export const censusGlobalHostMutations = (
         // one is not a surface: its keys are the alias graph's business.)
         if (mayMutateReflectedSurface(target)) {
           const keys = mutatorTargetKeys(node, mutator)
-          if (keys.some((key) => key.kind === 'every')) markWildcard(node, 'unknown bulk-mutator keys')
-          else taintMutationKeys(target, keys)
+          if (keys.some((key) => key.kind === 'every')) {
+            if (mayAliasGlobal(target)) markWildcard(node, 'unknown bulk-mutator keys')
+            else markIntrinsicWildcard(node, 'unknown bulk-mutator keys')
+          } else taintMutationKeys(target, keys)
         }
       }
       // Handing the global object to an unknown callable is itself a possible
