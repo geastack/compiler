@@ -370,6 +370,13 @@ export interface CallOperation extends IrOperationBase {
   /** An authenticated borrowed own-key query uses ToPropertyKey before ToObject. */
   readonly borrowedOwnKeyCall?: true
   readonly stockArrayPushApply?: true
+  /**
+   * `JSON.parse(text) as T`: for each interface family layout `T` reaches,
+   * keyed by carrier shape id, the keys the members `T` names declare. The
+   * layout also holds fields only a family-mate declares; a document typed
+   * as `T` never carries those, so the decode may leave them absent.
+   */
+  readonly jsonDecodeKeys?: ReadonlyMap<string, ReadonlySet<string>>
   /** Raw slots entering a provider's checked native overload. */
   readonly checkedNativeArguments?: import('../semantics/model/operations.js').CheckedNativeArguments
   /** Getter-blind original Array descriptor capture with lazy native snapshot fields. */

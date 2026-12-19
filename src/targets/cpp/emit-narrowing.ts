@@ -104,6 +104,7 @@ import {
   cppRecordFieldKeyIsSymbol,
   cppRecordFieldPresenceName,
   cppRecordStructName,
+  cppRecursiveContainerName,
   cppResultTypeOf,
   cppStringLiteral,
   cppTypeOf,
@@ -2557,7 +2558,8 @@ const recastedRecordToDictionaryText = (
   const dictArrow = target.ownership === 'shared-refcount' ? '->' : '.'
   const container =
     target.key === 'number' ? 'gea::NumericDictionary' : target.key === 'symbol' ? 'gea::SymbolDictionary' : 'gea::Dictionary'
-  const storage = `${container}<${cppTypeOf(target.value)}>`
+  // A recursive dictionary (`JsonObject`) is its own wrapper struct, the type its `Ref` names.
+  const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `${container}<${cppTypeOf(target.value)}>`
   const inserts = source.fields.map((field) => {
     if (target.key === 'symbol') return null
     const key = cppStringLiteral(field.key)
@@ -2652,7 +2654,7 @@ const creationOrderedDictionaryCopyText = (
     convertedValueText({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }, target.value, 'gea_value')
   )
   if (converted === null) return ''
-  const storage = `gea::Dictionary<${cppTypeOf(target.value)}>`
+  const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `gea::Dictionary<${cppTypeOf(target.value)}>`
   const shared = target.ownership === 'shared-refcount'
   const construct = shared ? `auto gea_ordered = gea::makeRef<${storage}>();` : `${storage} gea_ordered{};`
   return (
@@ -4462,16 +4464,19 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     // runtime's `Ref<T>` rule reads a box back by identity alone -- so a
     // parsed or decoded document element aborted. The element takes this function's own
     // record conversion instead, the one every other `any -> record` read takes.
+    // A recursive Array (`JsonValue[]` inside `JsonValue`) is its own wrapper
+    // struct; see the dictionary arm below.
+    const storage = target.recursive === undefined ? '' : `, ${cppRecursiveContainerName(target.recursive.type)}`
     if (adoptsDynamicRecord(target.element)) {
       const element = 'gea_dynamic_element'
       const load = unboxedLoadText(target.element, element)
       if (load === null) return null
       return (
-        `gea::detail::unboxDynamicArrayWith<${cppTypeOf(target.element)}>(${text}, ${cppStringLiteral(assertionSite(target))}, ` +
+        `gea::detail::unboxDynamicArrayWith<${cppTypeOf(target.element)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))}, ` +
         `[](const gea::Value& ${element}) -> ${cppTypeOf(target.element)} { return ${load}; })`
       )
     }
-    return `gea::detail::unboxDynamicArray<${cppTypeOf(target.element)}>(${text}, ${cppStringLiteral(assertionSite(target))})`
+    return `gea::detail::unboxDynamicArray<${cppTypeOf(target.element)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   // `conversions.ts`'s `dynamicPromiseAdoptionMaterializer`, spelled: the
   // boxed promise adopted, each fulfilment value through the payload's own
@@ -4509,7 +4514,11 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     return `gea::detail::unboxDynamicSet(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   if (target.kind === 'dictionary' && target.key === 'string' && target.ownership === 'shared-refcount') {
-    return `gea::detail::unboxDynamicDictionary<${cppTypeOf(target.value)}>(${text}, ${cppStringLiteral(assertionSite(target))})`
+    // A recursive dictionary (`JsonObject`) is its own wrapper struct, so the
+    // helper builds and identity-tests that struct rather than a bare
+    // `Dictionary<V>`; a non-recursive dictionary keeps the one-argument form.
+    const storage = target.recursive === undefined ? '' : `, ${cppRecursiveContainerName(target.recursive.type)}`
+    return `gea::detail::unboxDynamicDictionary<${cppTypeOf(target.value)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   // A generic shared structural load requires the selected live field plan.
   // A context-free identity cast cannot stand in for that plan. Nominal and

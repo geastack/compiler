@@ -957,7 +957,24 @@ export const virtualDispatchVerdictOf = (
       borrowed === null || rootInstance === null
         ? null
         : { ...borrowed, receiver: rootInstance, ...(borrowedResult ? { result: borrowedResult } : {}) }
-    const rootAbi = (rootImplementor ? abiOf(rootImplementor.callable) : null) ?? (family.abstractRoot ? inheritedAbi : null)
+    const rootOwnAbi = rootImplementor ? abiOf(rootImplementor.callable) : null
+    // A concrete root may declare fewer parameters than an override reads: the
+    // overload pattern `isGlobal(builder: NodeBuilder): boolean; isGlobal():
+    // boolean { ... }` gives the root body none, while every call passes the
+    // builder its overrides use. The slot keeps the root's own convention and
+    // takes the trailing parameters it lacks from the widest implementor; the
+    // root's adapter ignores them, as the language does. Without them the
+    // overrides' extra parameter had to be filled with an undefined it cannot
+    // hold, and the whole family was refused.
+    const rootSlotAbi =
+      rootOwnAbi !== null &&
+      borrowed !== null &&
+      borrowed.parameters.length > rootOwnAbi.parameters.length &&
+      rootOwnAbi.restFrom === null &&
+      borrowed.restFrom === null
+        ? { ...rootOwnAbi, parameters: [...rootOwnAbi.parameters, ...borrowed.parameters.slice(rootOwnAbi.parameters.length)] }
+        : rootOwnAbi
+    const rootAbi = rootSlotAbi ?? (family.abstractRoot ? inheritedAbi : null)
     if (family.copyAbsentFrom !== undefined) {
       refused.push({
         key: family.key,

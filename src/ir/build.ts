@@ -200,7 +200,8 @@ export interface IrBodyBuilder {
     namedDataDefinitionKey?: string,
     checkedNativeArguments?: CallOperation['checkedNativeArguments'],
     borrowedOwnKeyCall?: true,
-    stockArrayPushApply?: true
+    stockArrayPushApply?: true,
+    jsonDecodeKeys?: CallOperation['jsonDecodeKeys']
   ) => IrValueId | null
   readonly commonJsRequire: (
     block: IrBlockId,
@@ -802,7 +803,8 @@ export const createIrBodyBuilder = (
     namedDataDefinitionKey,
     checkedNativeArguments,
     borrowedOwnKeyCall,
-    stockArrayPushApply
+    stockArrayPushApply,
+    jsonDecodeKeys
   ) => {
     const result = mintOptionalResult(representation)
     append(block, {
@@ -816,6 +818,7 @@ export const createIrBodyBuilder = (
       ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
       ...(borrowedOwnKeyCall ? { borrowedOwnKeyCall } : {}),
       ...(stockArrayPushApply ? { stockArrayPushApply } : {}),
+      ...(jsonDecodeKeys ? { jsonDecodeKeys } : {}),
       ...(family ? { family } : {}),
       ...(builtinModuleLookup ? { builtinModuleLookup } : {}),
       ...(argumentsAreSpread ? { argumentsAreSpread } : {}),

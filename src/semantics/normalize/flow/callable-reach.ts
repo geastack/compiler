@@ -2090,6 +2090,27 @@ const pathInterningOf = (flow: ValueFlowIndex): PathInterning => {
 
 const slotDeclarationsCaches = new WeakMap<ValueFlowIndex, Map<ts.Declaration, readonly ts.Declaration[]>>()
 
+/**
+ * Every declared member key of the round's source classes. It depends only on
+ * the flow's class list and the checker, so it belongs to the flow rather than
+ * to one `closedMemberCallableUses` invocation, which rebuilt it per proof.
+ */
+const classMemberKeyIndexes = new WeakMap<ValueFlowIndex, { readonly checker: ts.TypeChecker; readonly keys: ReadonlySet<string> }>()
+const classMemberKeysOf = (checker: ts.TypeChecker, flow: ValueFlowIndex): ReadonlySet<string> => {
+  const held = classMemberKeyIndexes.get(flow)
+  if (held && held.checker === checker) return held.keys
+  const keys = new Set<string>()
+  for (const owner of flow.classDeclarations) {
+    const symbol = owner.name ? checker.getSymbolAtLocation(owner.name) : checker.getTypeAtLocation(owner).getSymbol()
+    if (!symbol) continue
+    for (const member of checker.getDeclaredTypeOfSymbol(symbol).getProperties()) {
+      if (member.declarations?.length) keys.add(member.name)
+    }
+  }
+  classMemberKeyIndexes.set(flow, { checker, keys })
+  return keys
+}
+
 // Caller discovery can re-enter through a fresh member proof while resolving
 // a parameter's allocation origins. Its guard therefore belongs to the flow,
 // rather than to one closedMemberCallableUses invocation.
@@ -3876,22 +3897,7 @@ const closedMemberCallableUses = (
   const publishAnswers = new Map<MemberPath | null, Map<ts.Node, Answer>>()
   const receiverAnswers = new Map<ts.Node, Answer>()
   const arrayAnswers = new Map<ts.Node, Answer>()
-  let indexedClassMemberKeys: ReadonlySet<string> | undefined
-  const classMayDeclareMember = (key: string): boolean => {
-    if (key.startsWith('#')) return true
-    if (indexedClassMemberKeys === undefined) {
-      const keys = new Set<string>()
-      for (const owner of flow.classDeclarations) {
-        const symbol = owner.name ? checker.getSymbolAtLocation(owner.name) : checker.getTypeAtLocation(owner).getSymbol()
-        if (!symbol) continue
-        for (const member of checker.getDeclaredTypeOfSymbol(symbol).getProperties()) {
-          if (member.declarations?.length) keys.add(member.name)
-        }
-      }
-      indexedClassMemberKeys = keys
-    }
-    return indexedClassMemberKeys.has(key)
-  }
+  const classMayDeclareMember = (key: string): boolean => key.startsWith('#') || classMemberKeysOf(checker, flow).has(key)
   /**
    * A member lookup asks which DECLARATION a key names, and a receiver still
    * carrying its nullish arms names the same one: `output.setEffects` where

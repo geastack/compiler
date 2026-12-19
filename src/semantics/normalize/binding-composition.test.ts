@@ -352,9 +352,9 @@ test('a native recursive traversal can start from an immutable erased property s
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -404,9 +404,9 @@ test('a proved abrupt argument does not add its stated dynamic carrier to a nati
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -470,9 +470,9 @@ test('a direct call shares its selected native field return with the function AB
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(
               name,
               `interface NativeNode { readonly nodeType: number }
@@ -534,9 +534,9 @@ test('a closed native ternary snapshot retains both authenticated carriers', () 
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -626,9 +626,9 @@ test('a native traversal formal retains a singleton entry beside the wider node 
     const host = ts.createCompilerHost(options)
     const read = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : read(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -703,9 +703,9 @@ test('a selected nested native field keeps its carrier through an immutable loca
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(
               name,
               `
@@ -771,9 +771,9 @@ test('an immutable owning-singleton read keeps the receiver of its native alias 
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -859,9 +859,9 @@ test('a proven unentered recursive rebind leaves the native incoming parameter c
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -925,9 +925,9 @@ test('a completed native snapshot retains its carrier across an erased record Ge
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === hostFile
+        : resolve(name) === hostFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, hostFile], options, host)
@@ -1023,9 +1023,9 @@ test('a loop cursor adopts the same authenticated native shape from its initiali
     const host = ts.createCompilerHost(options)
     const originalRead = host.getSourceFile.bind(host)
     host.getSourceFile = (name, version, ...rest) =>
-      name === entry
+      resolve(name) === entry
         ? ts.createSourceFile(name, source, version, true)
-        : name === declarationFile
+        : resolve(name) === declarationFile
           ? ts.createSourceFile(name, declarations, version, true)
           : originalRead(name, version, ...rest)
     const program = ts.createProgram([entry, declarationFile], options, host)

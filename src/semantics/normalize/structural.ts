@@ -162,6 +162,7 @@ import {
 import {
   restParameterArrayElementAt,
   restParameterUnionOfTuplesElementAt,
+  restParameterCopyImageAt,
   censusRestElementAt,
   impliedPatternArrayElementAt,
   isOverloadOmissibleParameter
@@ -2000,10 +2001,11 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       // tuples collapsed to one element, then the unannotated-tuple widening.
       const restElement =
         censusRestElementAt(this.checker, this.identities, this.parameters, node) ??
-        restParameterUnionOfTuplesElementAt(this.checker, this.identities, node) ??
+        restParameterUnionOfTuplesElementAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type)) ??
         restParameterArrayElementAt(this.checker, this.identities, node)
       if (restElement) return this.table.intern({ kind: 'array', element: this.typeOf(restElement), readonly: false, extension: [] })
-      return null
+      const copyImage = restParameterCopyImageAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type))
+      return copyImage ? this.typeOf(copyImage) : null
     }
   },
   {

@@ -337,18 +337,46 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     }
     scan(shape)
   }
+  // A shape is written once per id (`intern`, or `complete`/`abandon` of an
+  // anchor that had none), so the ids it cites never change and the scan that
+  // finds them runs once per id rather than once per question.
+  const citedIds = new Map<StructuralTypeId, readonly StructuralTypeId[]>()
+  const citedIdsOf = (id: StructuralTypeId, shape: StructuralShape): readonly StructuralTypeId[] => {
+    let cited = citedIds.get(id)
+    if (!cited) {
+      const found: StructuralTypeId[] = []
+      forEachCitedId(shape, (next) => found.push(next))
+      citedIds.set(id, (cited = found))
+    }
+    return cited
+  }
+  // Both answers are permanent once known. `abandoned` only grows and shapes
+  // never change, so reaching an abandoned id stays true. A reach that met no
+  // open anchor is closed -- nothing in it can gain a citation or be abandoned
+  // later, since only open anchors are -- so every id it visited stays false.
+  const citingAbandoned = new Set<StructuralTypeId>()
+  const closedClean = new Set<StructuralTypeId>()
   const citesAbandoned = (id: StructuralTypeId): boolean => {
+    if (citingAbandoned.has(id)) return true
+    if (closedClean.has(id)) return false
     const seen = new Set<StructuralTypeId>()
     const pending: StructuralTypeId[] = [id]
+    let closed = true
     while (pending.length > 0) {
       const next = pending.pop()
       if (next === undefined || seen.has(next)) continue
       seen.add(next)
-      if (abandoned.has(next)) return true
+      if (abandoned.has(next) || citingAbandoned.has(next)) {
+        citingAbandoned.add(id)
+        return true
+      }
+      if (closedClean.has(next)) continue
+      if (openAnchors.has(next)) closed = false
       const shape = byId.get(next)
       if (!shape) continue
-      forEachCitedId(shape, (cited) => pending.push(cited))
+      for (const cited of citedIdsOf(next, shape)) pending.push(cited)
     }
+    if (closed) for (const visited of seen) closedClean.add(visited)
     return false
   }
   const reuseChecks = new Map<StructuralTypeId, number>()
