@@ -458,6 +458,32 @@ export const emitAllocateArrayObject = (ctx: EmitContext, lines: string[], opera
         lines.push(`{ const auto& gea_spread_union = ${operandText(ctx, slot.value)}; ${branches.join('')} }`)
         continue
       }
+      // A typed array drains `%TypedArray%.prototype.values` (ECMA-262
+      // 23.2.3.37): one Number per index, in order, read at each step -- a
+      // range copy of the view as it stands, which the lowering admits with a
+      // per-element conversion (`IrArrayElement.element`) whenever this
+      // array's element is not that Number.
+      if (spread.kind === 'typed-array' && slot.from === 0) {
+        const number: Representation = { kind: 'scalar', domain: 'number' }
+        const converted =
+          representationKey(representation.element) === representationKey(number)
+            ? 'gea_element'
+            : slot.element !== undefined && representationKey(slot.element) === representationKey(representation.element)
+              ? alignedValueText(ctx, 'emit-arrays.ts:typed-array-spread', number, representation.element, 'gea_element')
+              : null
+        if (converted === null) {
+          throw createCppEmitBlockedError(
+            `conversion:${representationKey(number)}->${representationKey(representation.element)}`,
+            `a typed array spread element yields Numbers, which this array's "${representationKey(representation.element)}" element carrier cannot hold`
+          )
+        }
+        lines.push(
+          `{ const auto& gea_spread_view = ${operandText(ctx, slot.value)}; ` +
+            `if (gea_spread_view) for (std::size_t gea_index = 0; gea_index < gea_spread_view->size(); ++gea_index) ` +
+            `{ const double gea_element = static_cast<double>((*gea_spread_view)[gea_index]); ${name}->push(${converted}); } }`
+        )
+        continue
+      }
       if (spread.kind !== 'array-object') {
         throw createCppEmitBlockedError(
           `conversion:${representationKey(spread)}->${representationKey(representation.element)}`,

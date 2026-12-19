@@ -14,6 +14,7 @@ import type { DeclarationId, StructuralTypeId } from '../../identity/ids.js'
 import type { StructuralTypeTable } from '../model/structural-type-table.js'
 import type { HostProtocolBinding } from '../host-protocols.js'
 import type { KeyedCollectionFamily } from '../../representation/policies.js'
+import type { TypedArrayElementDomain } from '../../representation/model.js'
 import type { IdentityTable, SpecializationPath } from './identities.js'
 import type { SpecializationCensus } from './specialization.js'
 import type { StructuralMapper } from './structural.js'
@@ -394,6 +395,13 @@ export interface ProducerContext {
    * silently unlowered loop.
    */
   readonly keyedCollections: ReadonlyMap<DeclarationId, KeyedCollectionFamily>
+  /**
+   * The typed-array instance declarations and their element widths -- the
+   * deriver's own `typed-array` carrier census, read by the spread producers so
+   * `f(...view)` and `[...view]` admit exactly the sources the deriver carries
+   * as a typed array. Filled before any producer runs.
+   */
+  readonly typedArrayElements: ReadonlyMap<DeclarationId, TypedArrayElementDomain>
   /**
    * The native-collection members each class's family redeclares
    * (`class-heritage.ts`'s `nativeCollectionOverridesOf`): a member read off

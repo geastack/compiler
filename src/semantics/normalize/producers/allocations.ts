@@ -12,6 +12,7 @@ import {
   sourceForValue,
   valueEdgesInto,
   hasNativeIterationCursor,
+  isTypedArraySpreadSource,
   staticPropertyKeyTextOf,
   isRuntimeSymbolMember,
   objectSpreadCopiesAtRuntime,
@@ -711,7 +712,12 @@ export const gathersDeclaredIterator = (context: ProducerContext, expression: ts
   // is a withheld certificate, which is what `[...state.items, action.item]`
   // became when this predicate answered on the symbol alone.
   const type = context.types.typeAt(expression)
-  if (hasNativeIterationCursor(context, type) || isDynamicIterationSource(context, type) || isClosedTupleSpread(context, expression))
+  if (
+    hasNativeIterationCursor(context, type) ||
+    isTypedArraySpreadSource(context, type) ||
+    isDynamicIterationSource(context, type) ||
+    isClosedTupleSpread(context, expression)
+  )
     return false
   return iteratorMethodSymbolOf(context.types.rawTypeAt(expression)) !== null
 }
@@ -842,6 +848,7 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
         (element) =>
           ts.isSpreadElement(element) &&
           !hasNativeIterationCursor(context, context.types.typeAt(element.expression)) &&
+          !isTypedArraySpreadSource(context, context.types.typeAt(element.expression)) &&
           !isDynamicIterationSource(context, context.types.typeAt(element.expression)) &&
           !isClosedTupleSpread(context, element.expression) &&
           !gathersDeclaredIterator(context, element.expression)

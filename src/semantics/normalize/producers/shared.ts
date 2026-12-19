@@ -1272,6 +1272,21 @@ export const isNativeIterableSetType = (context: ProducerContext, type: Structur
 }
 
 /**
+ * Whether a structural type is one of the nine non-BigInt typed arrays the
+ * deriver carries as `typed-array` -- a SPREAD source only, never a general
+ * iteration cursor. Spreading one drains `%TypedArray%.prototype.values`
+ * (ECMA-262 23.2.3.37) to completion, one Number per index in order, which is
+ * exactly a range copy of the view's elements; no program code runs between
+ * steps, so the copy is observably the iteration. `for`-`of` and array
+ * destructuring are deliberately left out: those keep their own refusals until
+ * a typed-array cursor exists.
+ */
+export const isTypedArraySpreadSource = (context: ProducerContext, type: StructuralTypeId): boolean => {
+  const shape = context.table.get(type).shape
+  return shape.kind === 'declared' && context.typedArrayElements.has(shape.declaration)
+}
+
+/**
  * Whether a structural type is the standard `Map<K, V>` -- the fourth source
  * whose iteration needs no dynamic `@@iterator` lookup, and the only one whose
  * element is not storage the source already holds.

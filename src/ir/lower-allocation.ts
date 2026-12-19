@@ -292,7 +292,9 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
                     ? ({ kind: 'string' } as const)
                     : source.representation.kind === 'iterator'
                       ? source.representation.element
-                      : null
+                      : source.representation.kind === 'typed-array'
+                        ? ({ kind: 'scalar', domain: 'number' } as const)
+                        : null
           // A tagged union whose every arm is itself range-copyable into this
           // literal's element -- `producers/shared.ts`'s
           // `hasNativeIterationCursor` admits an all-array or array-and-Set
@@ -310,7 +312,7 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
           if (spreadElement === null) {
             throw new IrLoweringBlockedError(
               `an array literal spreads a "${representationKey(source.representation)}" source; the native range copy only covers an ` +
-                '"array-object", a "Set", a "Map", a "string" and a cursor'
+                '"array-object", a typed array, a "Set", a "Map", a "string" and a cursor'
             )
           }
           // An Array or Set whose element the census converts into this
@@ -322,7 +324,9 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
           if (
             tuple.kind === 'array-object' &&
             representationKey(spreadElement) !== representationKey(tuple.element) &&
-            (source.representation.kind === 'array-object' || collection?.family === 'set') &&
+            (source.representation.kind === 'array-object' ||
+              source.representation.kind === 'typed-array' ||
+              collection?.family === 'set') &&
             ctx.program.conversions.nodeFor(spreadElement, tuple.element).capability.kind !== 'never'
           ) {
             return { kind: 'spread', value: source, from: 0, element: tuple.element }

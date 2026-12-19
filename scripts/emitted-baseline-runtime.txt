@@ -1208,7 +1208,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 45576e6c69de
+printer-drift.txt b1799373600b
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1511,6 +1511,7 @@ typed-array-multiple-windows.ts.cpp e86cf94d8d90
 typed-array-narrowing-over-class.ts.cpp dd921fc1920c
 typed-array-over-array-buffer-like-slice.runtime.ts.cpp b67c93fdc1c2
 typed-array-set-from-dynamic-source.runtime.js.cpp 695b306be920
+typed-array-spread-source.runtime.ts.cpp dcc3f2be3efb
 typed-array-table-read-by-char-code.runtime.ts.cpp 957f59f9cbb2
 typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
