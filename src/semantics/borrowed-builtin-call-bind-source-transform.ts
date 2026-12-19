@@ -209,10 +209,76 @@ const memberCallText = (file: ts.SourceFile, owner: string, member: string, args
   return `${base}.${member}(${rest.join(', ')})`
 }
 
+/**
+ * `Function.prototype.toString.call(value)` -- the source text of a callable
+ * value, the idiom a cache key uses to fingerprint a function it was handed.
+ *
+ * Its checker frame is `Function.prototype.call`'s generic one, which leaves
+ * the receiver an opaque `Function` whose construction this compiler has no
+ * native boundary for (`FunctionConstructor`). The source text itself is
+ * already native: `String(f)` of a callable reads its source text, over a
+ * typed carrier and a boxed one alike. So the call becomes a local arrow that
+ * performs the borrowed algorithm's one check -- a receiver that is not
+ * callable is a TypeError (ECMA-262 20.2.3.5), never another object's own
+ * `toString` -- and then converts the narrowed function. Like the Array
+ * borrows, a function that installs its own `toString` would be read through
+ * it; the `Function.prototype` keys this reads are mandatory final-ledger
+ * requirements, so a program that replaces them is refused, not rewritten,
+ * and a file that declares its own `String` keeps the original call.
+ */
+const declaresName = (file: ts.SourceFile, name: string): boolean => {
+  let found = false
+  const visit = (node: ts.Node): void => {
+    if (found) return
+    if (
+      (ts.isVariableDeclaration(node) ||
+        ts.isParameter(node) ||
+        ts.isFunctionDeclaration(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isBindingElement(node) ||
+        ts.isImportSpecifier(node) ||
+        ts.isImportClause(node) ||
+        ts.isNamespaceImport(node)) &&
+      node.name !== undefined &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === name
+    )
+      found = true
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return found
+}
+
+const functionSourceCallText = (file: ts.SourceFile, node: ts.CallExpression): string | null => {
+  const member = node.expression
+  if (!ts.isPropertyAccessExpression(member) || member.name.text !== 'call') return null
+  const toString = member.expression
+  if (!ts.isPropertyAccessExpression(toString) || toString.name.text !== 'toString') return null
+  const prototype = toString.expression
+  if (!ts.isPropertyAccessExpression(prototype) || prototype.name.text !== 'prototype') return null
+  if (!ts.isIdentifier(prototype.expression) || prototype.expression.text !== 'Function') return null
+  const receiver = node.arguments[0]
+  if (node.arguments.length !== 1 || !receiver || ts.isSpreadElement(receiver) || declaresName(file, 'String')) return null
+  const typed = !isJavaScriptSource(file)
+  return (
+    `((gea_function_source${typed ? ': unknown' : ''})${typed ? ': string' : ''} => { ` +
+    `if (typeof gea_function_source !== 'function') throw new TypeError('Function.prototype.toString requires that \\'this\\' be a Function'); ` +
+    `return String(gea_function_source) })(${receiver.getText(file)})`
+  )
+}
+
 /** Rewrite supported direct borrows and retain the own-query protocol requirements. */
 const directCallEdits = (file: ts.SourceFile, objectProtocolsClosed: boolean, protocols: SourceTransformProtocol[]): Edit[] => {
   const found: Edit[] = []
   const visit = (node: ts.Node): void => {
+    const functionSource = objectProtocolsClosed && ts.isCallExpression(node) ? functionSourceCallText(file, node) : null
+    if (functionSource !== null) {
+      found.push({ start: node.getStart(file), end: node.end, text: functionSource })
+      protocols.push({ intrinsic: 'Function', prototypeKeys: ['toString', 'call'] })
+      // The receiver is copied as written; an edit inside it would overlap this one.
+      return
+    }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'call') {
       const borrowed = borrowedMemberOf(node.expression.expression)
       const objectTag = borrowed?.owner === 'Object' && borrowed.member === 'toString'

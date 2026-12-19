@@ -540,6 +540,7 @@ function-generator-overload-result.ts.cpp 9355603f8007
 function-identity-does-not-retain-source.runtime.ts.cpp 8256f867f196
 function-metadata-does-not-retain-source.runtime.js.cpp 54814b2b45fd
 function-name-length-descriptor.runtime.js.cpp 162d6bad838a
+function-prototype-to-string-call-reads-source.runtime.ts.cpp 5d90d62c583d
 function-value-bind-current-facts.ts.cpp f69ae0b54cb8
 function-value-bind.ts.cpp 545fed1e03b1
 function-value-computed-symbol.ts.cpp 719c6b70c795
