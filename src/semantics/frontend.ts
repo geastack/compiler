@@ -5022,6 +5022,9 @@ const runFrontendAttempt = (
     if (!reactiveReads.has(type)) reactiveReads.set(type, !!input.reactiveReceiver?.(context, type))
     return reactiveReads.get(type) === true
   }
+  // Declared ahead of the producer context, which shares it, and filled by the
+  // host census below -- before `normalizeProgram` runs any producer.
+  const typedArrayElements = new Map<DeclarationId, TypedArrayElementDomain>()
   const context: Omit<ProducerContext, 'ordinals' | 'evaluationOrdinals'> = {
     voidCallReturnsUndefinedAt,
     ...(input.hostScalarGetterResults === undefined ? {} : { hostScalarGetterResults: input.hostScalarGetterResults }),
@@ -5706,6 +5709,7 @@ const runFrontendAttempt = (
     reassignedBindings: createReassignedBindingCensus(compiled.checker, valueFlow),
     namespacePaths,
     keyedCollections,
+    typedArrayElements,
     collections,
     bags,
     parameters,
@@ -5841,7 +5845,6 @@ const runFrontendAttempt = (
     absent
   }
   progress('structural @2020 typedArrayElements')
-  const typedArrayElements = new Map<DeclarationId, TypedArrayElementDomain>()
   progress('structural @2021 hostProtocolBindings')
   hostProtocolBindings(hostInput, hosts)
   progress('structural @2022 ambientHostBindings')

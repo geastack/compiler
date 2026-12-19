@@ -10,7 +10,7 @@ import type { ProducerContext } from '../producer-context.js'
 import { argumentsObjectValueAt, isArgumentsObjectIdentifier } from './bindings.js'
 import { assertsJsDocType, assertsType } from './erasure.js'
 import { operand } from './mint.js'
-import { hasNativeIterationCursor, sourceForValue } from './shared.js'
+import { hasNativeIterationCursor, isTypedArraySpreadSource, sourceForValue } from './shared.js'
 import { isDynamicIterationSource, mintIteratorSteps } from './protocol.js'
 import { gathersDeclaredIterator } from './allocations.js'
 import {
@@ -339,12 +339,13 @@ export const buildArgumentOperands = (
       if (
         !isArguments &&
         !hasNativeIterationCursor(context, context.types.typeAt(argument.expression)) &&
+        !isTypedArraySpreadSource(context, context.types.typeAt(argument.expression)) &&
         !isDynamicIterationSource(context, context.types.typeAt(argument.expression))
       ) {
         return {
           kind: 'refused',
           reason:
-            'a spread argument whose source is not an array, a Set, a Map, a string, a generator or a genuinely dynamic value needs the general ' +
+            'a spread argument whose source is not an array, a typed array, a Set, a Map, a string, a generator or a genuinely dynamic value needs the general ' +
             'iterator protocol, which is not installed'
         }
       }

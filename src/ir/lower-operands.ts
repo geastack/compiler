@@ -1765,6 +1765,8 @@ export type ArgumentSlot = {
   readonly from?: number
 }
 
+const typedArraySpreadElement: Representation = { kind: 'scalar', domain: 'number' }
+
 export const packRestArguments = (
   ctx: LoweringContext,
   block: IrBlockId,
@@ -1896,9 +1898,15 @@ export const packRestArguments = (
     // tail, whose array carries the union of every position -- converts per
     // element on the way in; the emitter installs the conversion from the
     // ordinary recipes and refuses by name where none exists.
-    const converts =
-      entry.value.representation.kind === 'array-object' &&
-      representationKey(entry.value.representation.element) !== representationKey(restArray.element)
+    // A typed array yields one Number per index (ECMA-262 23.2.3.37), so its
+    // range copy converts whenever the rest element is not that Number.
+    const sourceElement =
+      entry.value.representation.kind === 'array-object'
+        ? entry.value.representation.element
+        : entry.value.representation.kind === 'typed-array'
+          ? typedArraySpreadElement
+          : null
+    const converts = sourceElement !== null && representationKey(sourceElement) !== representationKey(restArray.element)
     return converts
       ? { kind: 'spread' as const, value: entry.value, from: entry.from ?? 0, element: restArray.element }
       : { kind: 'spread' as const, value: entry.value, from: entry.from ?? 0 }
