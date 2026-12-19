@@ -1216,20 +1216,22 @@ export const createReferenceProducer = (context: ProducerContext): FamilyProduce
       // this an ordinary name resolution -- the one thing `arguments` is not.
       const phantomOrdinal = context.argumentsObjects.phantomOrdinalOf(node)
       if (phantomOrdinal !== null) return buildArgumentsObjectReference(candidate, node, phantomOrdinal, context)
-      // The magic binding in a function the checker gave no implicit rest
-      // frame -- every TypeScript-file function, whose callers are held to
-      // the declared arity. Its value is the list the CALLER passed, before
-      // any default applies, and no convention records that list or its
-      // length; an ordinary name resolution here would cite a cell nobody
-      // declares and surface only as a consumer's dropped citation.
+      // The magic binding in a function with no arguments slot: a
+      // TypeScript function whose declared rest parameter or overloads keep
+      // it from taking the synthetic one (`implicitArgumentsSlotOf`). Its
+      // value is the list the CALLER passed, before any default applies, and
+      // no convention records that list or its length; an ordinary name
+      // resolution here would cite a cell nobody declares and surface only as
+      // a consumer's dropped citation.
       if (isArgumentsObjectIdentifier(node, context.checker)) {
         return {
           kind: 'blocked',
           blocker: blocked(
             candidate.id,
             'reference',
-            'the `arguments` object of a function whose signature carries no implicit rest frame: a TypeScript function receives ' +
-              'its declared parameters only, and no calling convention records the list (or the count) its caller passed',
+            'the `arguments` object of a function whose signature carries no arguments frame: a TypeScript function that declares ' +
+              'a rest parameter or overloads receives its declared parameters only, and no calling convention records the list (or the ' +
+              'count) its caller passed',
             null
           )
         }

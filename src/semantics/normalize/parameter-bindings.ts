@@ -1,6 +1,7 @@
 import { isRealCallableDeclaration, isModuleExportedDeclaration, isTypePositionReference, runtimeParametersOf } from './flow/targets.js'
 import { inProgramImportReferencesOf } from './flow/export-importers.js'
 import ts from '#typescript'
+import { isStrictContext } from './producers/shared.js'
 import { stockLiteralStringSplitOf } from './stock-array-operation.js'
 import { checkerUnionOf } from '../checker-union.js'
 import {
@@ -5980,13 +5981,22 @@ export const censusParameterBindings = (
   for (const [owner, uses] of index.implicitArgumentsUses) {
     const infer = (): ImplicitArgumentsInference => {
       const signature = checker.getSignatureFromDeclaration(owner)
-      const slot = signature ? implicitArgumentsSlotOf(signature) : null
+      const slot = signature ? implicitArgumentsSlotOf(signature, checker) : null
       if (!slot) return { refused: 'implicit-arguments-no-frame' }
       const escape = escapeReason(owner, true)
       if (escape) return { refused: escape }
-      if (owner.parameters.some((parameter) => parameter.initializer || parameter.dotDotDotToken))
+      // A TypeScript owner's synthetic slot is the full actual frame, which
+      // its named parameters never alias when the frame is unmapped: in strict
+      // code, and wherever a default makes the parameter list non-simple
+      // (ECMA-262 10.2.11 creates a mapped object only for sloppy simple
+      // lists). Its defaults and parameter writes then cannot reach the frame.
+      const unmapped =
+        slot.symbol === null &&
+        (isStrictContext(owner, valueFlow.buildIsStrict) || owner.parameters.some((parameter) => parameter.initializer))
+      if (owner.parameters.some((parameter) => parameter.dotDotDotToken || (parameter.initializer && !unmapped)))
         return { refused: 'implicit-arguments-non-simple-parameters' }
       if (
+        !unmapped &&
         owner.parameters.some((parameter) => {
           const symbol = checker.getSymbolAtLocation(parameter.name)
           return symbol !== undefined && index.assigned.has(symbol)

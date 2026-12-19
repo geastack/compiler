@@ -308,6 +308,14 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
    * (`parameterSlotTypeOf`): an optional trailing tuple element still has to
    * hold `undefined` when the call omits it.
    */
+  const syntheticArgumentsSlotOf = (type: StructuralTypeId): SignatureParameter => ({
+    type,
+    slot: type,
+    optional: false,
+    rest: true,
+    hasInitializer: false
+  })
+
   const parameterOfTupleElement = (element: { readonly type: ts.Type; readonly optional: boolean }): SignatureParameter => {
     const flags = { optional: element.optional, rest: false, hasInitializer: false }
     const type = typeOf(element.type)
@@ -705,7 +713,8 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // `producers/control.ts`), which is the only place ECMAScript actually
     // performs this unwrap -- see citations.md finding 2.
     const signatureParameters = signature.getParameters()
-    const phantomIndex = implicitArgumentsSlotOf(signature)?.ordinal ?? null
+    const phantomSlot = implicitArgumentsSlotOf(signature, checker)
+    const phantomIndex = phantomSlot?.ordinal ?? null
     // A JSDoc closure-style function type (`function(this: T, ...number):
     // string`, the shape `@returns` synthesizes for an ABI-recovery callback)
     // parses its rest parameter into a plain `ts.ParameterDeclaration` with NO
@@ -741,12 +750,25 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       }
       return [parameterOf(parameter, index === semanticRestIndex)]
     }
+    // A synthetic slot (a TypeScript body reading `arguments`) has no symbol
+    // and no checker type to fall back on: its only type is the census frame
+    // below, and without one the slot stays unresolved -- the convention is
+    // then refused, never laid out as a frame nothing fills.
+    const phantomSymbol = phantomSlot?.symbol ?? null
     const parameterShapes =
       phantomIndex === null
         ? signatureParameters.flatMap(parametersOf)
         : [
             ...signatureParameters.slice(0, phantomIndex).flatMap(parametersOf),
-            parameterOf(signatureParameters[phantomIndex] as ts.Symbol, true)
+            phantomSymbol !== null
+              ? parameterOf(phantomSymbol, true)
+              : syntheticArgumentsSlotOf(
+                  table?.intern({
+                    kind: 'unresolved',
+                    reason:
+                      'the `arguments` frame of a TypeScript function whose callers are not all closed and typed (census:parameter:implicit-arguments-*)'
+                  }) ?? typeOf(checker.getNeverType())
+                )
           ]
     // The census's arguments frame: a closed tuple when every body read names
     // a fixed position (each position its own joined fact, the ones some

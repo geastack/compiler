@@ -1209,7 +1209,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt b1799373600b
+printer-drift.txt 22e0460c0130
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1539,6 +1539,7 @@ typed-shared-view-preserves-primitive-sidecar-aliases.runtime.ts.cpp 194836e2622
 typeof-runtime-string.ts.cpp da9b50fcc2df
 typeof-self-guards-a-host-scope-handle.runtime.js.cpp 246f7e0b7178
 typeof-then-discriminates-a-union.ts.cpp 95b96f1f5dc0
+typescript-function-arguments-object.runtime.ts.cpp 443c3fe449a2
 unbound-native-method-absence-transport.runtime.ts.cpp d11107879fc8
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
