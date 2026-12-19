@@ -1502,6 +1502,7 @@ typed-array-byte-offsets.runtime.ts.cpp 761f30a6c3a0
 typed-array-construct-from-boxed-array-or-length.runtime.js.cpp f8fec3d65d01
 typed-array-copy-loop.ts.cpp 2bf5ca0f1aa7
 typed-array-dense-offsets.ts.cpp 70c86eae7f05
+typed-array-for-of-and-array-pattern.runtime.ts.cpp 31438290ebbe
 typed-array-from-an-absent-buffer-entry.runtime.ts.cpp 693bdb9ab5b6
 typed-array-into-buffer-source-parameter.runtime.ts.cpp 7e86051a4bb5
 typed-array-key-bounds-the-read-not-the-rewrite.runtime.ts.cpp 2b849b5ea443

@@ -212,7 +212,8 @@ const isTupleUnionCarrier = (representation: Representation): boolean =>
   representation.kind === 'tagged-union' && representation.arms.every((arm) => isTupleCarrier(arm.value.kind))
 
 /** Whether a carrier is a source this pattern reads by SNAPSHOT rather than in place -- see `lowerArrayPatternSource`. */
-const isSnapshotSource = (kind: string): boolean => kind === 'string' || kind === 'keyed-collection' || kind === 'native-record-ref'
+const isSnapshotSource = (kind: string): boolean =>
+  kind === 'string' || kind === 'keyed-collection' || kind === 'native-record-ref' || kind === 'typed-array'
 
 /**
  * Whether a carrier is ALREADY the native cursor `gea::Iterator<E>` --
