@@ -909,10 +909,13 @@ const typeReferenceName = (node: ts.TypeNode): string | null =>
  *    because shapes are interned by type; putting the bodies in the interning
  *    key would mint two shapes for one declared type, which then could not
  *    convert to each other though the program says they are the same type.
- *  - so the only sound answer is a program-wide one that REFUSES when two
- *    implementers of one named type disagree. A conflicted member is left out
- *    entirely, which returns it to the named refusal -- fail-closed, never
- *    "whichever was walked first".
+ *  - so the answer is program-wide. One implementer keeps the static form;
+ *    two that disagree -- two getters, or a getter beside a literal that
+ *    stores the member as plain data -- make the member PER-OBJECT
+ *    (`StructuralAccessor.implementers`): every implementer is listed, each
+ *    allocation names its own, and the target dispatches on it. Never
+ *    "whichever was walked first". An implementer with only a setter has no
+ *    read to dispatch to, and still returns the member to the named refusal.
  *
  * Why a census and not a branch: granting EVERY interface method a receiver is
  * a measured regression (`structural-receiver.ts` records it, twice) -- it costs
@@ -981,8 +984,8 @@ export const censusDeclaredMembers = (
   readsReceiver: (body: ts.Node) => boolean,
   reachable: ProgramReachability
 ): DeclaredMemberCensus => {
-  const accessors = new Map<DeclaredMemberKey, { getter: DeclarationId | null; setter: DeclarationId | null }>()
-  const conflicted = new Set<DeclaredMemberKey>()
+  const accessors = new Map<DeclaredMemberKey, { getter: DeclarationId | null; setter: DeclarationId | null }[]>()
+  const dataImplemented = new Set<DeclaredMemberKey>()
   const receivers = new Set<DeclaredMemberKey>()
   const implemented = new Map<ts.PropertyName, ts.Symbol>()
 
@@ -990,13 +993,38 @@ export const censusDeclaredMembers = (
     const key = declaredMemberKeyOf(declared)
     const existing = accessors.get(key)
     if (existing === undefined) {
-      accessors.set(key, { getter, setter })
+      accessors.set(key, [{ getter, setter }])
       return
     }
-    // A second implementer of one declared member. Identical bodies are the
-    // same literal reached twice; different ones are two objects that cannot
-    // share one interned shape, and neither may be preferred over the other.
-    if (existing.getter !== getter || existing.setter !== setter) conflicted.add(key)
+    // Identical bodies are the same literal reached twice. Different ones are
+    // two objects that share one interned shape and back the member each in
+    // its own way -- neither may be preferred, so both are kept and the member
+    // becomes per-object (`StructuralAccessor.implementers`).
+    if (!existing.some((entry) => entry.getter === getter && entry.setter === setter)) existing.push({ getter, setter })
+  }
+
+  /**
+   * The declared member a literal's plain DATA member implements, without
+   * recording it as `declaredMemberImplementedBy`'s answer (that one is about
+   * accessor holders only).
+   *
+   * Counted because a data implementer is an implementer too: `{ active: true
+   * }` laid out as the same declared shape as `{ get active() { ... } }`
+   * shares that shape's one physical member, and handing it the other literal's
+   * getter as a static body read that getter for an object that never had one.
+   */
+  const declaredDataMemberOf = (literal: ts.ObjectLiteralExpression, name: ts.PropertyName): ts.Symbol | null => {
+    const own = checker.getSymbolAtLocation(name)
+    if (!own) return null
+    const contextual = checker.getContextualType(literal)
+    if (!contextual) return null
+    const declared = contextual.getProperties().find((candidate) => candidate.escapedName === own.escapedName)
+    if (!declared || declaredMemberKeyOf(declared) === declaredMemberKeyOf(own)) return null
+    return declared
+  }
+  const recordData = (literal: ts.ObjectLiteralExpression, name: ts.PropertyName): void => {
+    const declared = declaredDataMemberOf(literal, name)
+    if (declared) dataImplemented.add(declaredMemberKeyOf(declared))
   }
 
   /** The declared member this literal member implements, or `null`. */
@@ -1062,13 +1090,19 @@ export const censusDeclaredMembers = (
 
   const visitLiteral = (literal: ts.ObjectLiteralExpression): void => {
     for (const property of literal.properties) {
+      if (ts.isShorthandPropertyAssignment(property)) {
+        recordData(literal, property.name)
+        continue
+      }
       if (ts.isMethodDeclaration(property)) {
+        recordData(literal, property.name)
         if (!property.body || !readsReceiver(property.body)) continue
         const declared = declaredMemberOf(literal, property.name)
         if (declared) receivers.add(declaredMemberKeyOf(declared))
         continue
       }
       if (ts.isPropertyAssignment(property)) {
+        recordData(literal, property.name)
         // The ES5 spelling of the same store: a function VALUE placed in a
         // member the declaration spells receiver-free.
         if (!declaresReceiver(property.initializer)) continue
@@ -1116,9 +1150,22 @@ export const censusDeclaredMembers = (
   return {
     accessorBodiesOf: (symbol) => {
       const key = declaredMemberKeyOf(symbol)
-      if (conflicted.has(key)) return null
       const bodies = accessors.get(key)
-      return bodies === undefined ? null : { getter: bodies.getter, setter: bodies.setter }
+      if (bodies === undefined) return null
+      const [sole] = bodies
+      if (sole !== undefined && bodies.length === 1 && !dataImplemented.has(key)) return { getter: sole.getter, setter: sole.setter }
+      // Per-object. Every accessor implementer must answer a read: one with
+      // only a setter reads `undefined`, which the member's declared data
+      // type need not hold, so that member stays with the named refusal.
+      if (bodies.some((entry) => entry.getter === null)) return null
+      return {
+        getter: null,
+        setter: null,
+        implementers: [
+          ...bodies.map((entry) => ({ kind: 'accessor' as const, getter: entry.getter, setter: entry.setter })),
+          ...(dataImplemented.has(key) ? [{ kind: 'data' as const }] : [])
+        ]
+      }
     },
     implementationReadsReceiver: (symbol) => receivers.has(declaredMemberKeyOf(symbol)),
     declaredMemberImplementedBy: (name) => implemented.get(name) ?? null

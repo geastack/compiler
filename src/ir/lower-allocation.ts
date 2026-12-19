@@ -158,7 +158,14 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
       const objectArm = native ? null : soleNativeObjectArm(carrier, isNativeObject)
       if (!native && objectArm !== null) {
         const made = {
-          value: ctx.builder.allocateRecord(block, lineage, [], objectArm, operation.ordinaryObjectPrototype),
+          value: ctx.builder.allocateRecord(
+            block,
+            lineage,
+            [],
+            objectArm,
+            operation.ordinaryObjectPrototype,
+            operation.accessorImplementations
+          ),
           representation: objectArm
         }
         const widened = convertTo(ctx, block, lineage, made, representation, 'object-literal-arm')
@@ -184,7 +191,14 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
         return
       }
       const allocate = native
-        ? ctx.builder.allocateRecord(block, lineage, [], representation, operation.ordinaryObjectPrototype)
+        ? ctx.builder.allocateRecord(
+            block,
+            lineage,
+            [],
+            representation,
+            operation.ordinaryObjectPrototype,
+            operation.accessorImplementations
+          )
         : ctx.builder.allocateOrdinaryObject(block, lineage, representation, operation.ordinaryObjectPrototype)
       registerResult(ctx, operation, allocate)
       return

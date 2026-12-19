@@ -1105,11 +1105,13 @@ object-literal-beside-class-in-or-keeps-its-own-layout.runtime.ts.cpp 7893e13adf
 object-literal-empty-array-filled-through-untyped-computed-read.runtime.js.cpp a80b8cb338a7
 object-literal-es5-method-receiver.runtime.js.cpp d4a72a609036
 object-literal-getter-capture.ts.cpp f63f14f03eef
+object-literal-getter-for-interface-data-member.runtime.ts.cpp fbcc48a5d299
 object-literal-into-a-union-whose-arm-depends-on-a-runtime-field.runtime.ts.cpp 96f4ca090924
 object-literal-into-data-only-class-slot-is-a-plain-object.ts.cpp 067abe93d3b6
 object-literal-into-intersection-or-array-union.runtime.ts.cpp 502d562cf16b
 object-literal-into-union-with-tuple-and-array-arms.runtime.ts.cpp ab8c7b518e4f
 object-literal-out-of-order-states-its-order-once.runtime.ts.cpp 9f745094c147
+object-literal-per-object-accessor-implementers.runtime.ts.cpp 0e4579110333
 object-literal-slot-widened-by-a-write-through-an-unenumerated-parameter.runtime.ts.cpp dd2b74901ede
 object-literal-spreading-generic-rest-element.runtime.ts.cpp 3791c83a370b
 object-parameter-receives-record-or-class-state.runtime.ts.cpp 5ac7dd03eec2

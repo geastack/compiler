@@ -4,7 +4,7 @@ import { irValueId } from '../identity/ids.js'
 import { domSidecarReceiverCarriersOf } from '../representation/native-data-properties.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import type { ConstantLiteral } from '../semantics/model/operands.js'
-import type { SemanticTargetProof } from '../semantics/model/operations.js'
+import type { AllocatedAccessorImplementation, SemanticTargetProof } from '../semantics/model/operations.js'
 import type { HostMethodBinding } from '../semantics/host-methods.js'
 import type { UnboxedMethodAssumption } from '../projection/method-value-escapes.js'
 import type { CorrelatedSourceField, TypedComputedReadRecipe, TypedComputedWriteRecipe } from './typed-property-access.js'
@@ -409,7 +409,8 @@ export interface IrBodyBuilder {
     lineage: SemanticResultId,
     fields: readonly IrRecordFieldInit[],
     representation: Representation,
-    ordinaryObjectPrototype?: true
+    ordinaryObjectPrototype?: true,
+    accessorImplementations?: readonly AllocatedAccessorImplementation[]
   ) => IrValueId
   readonly allocateTemplateObject: (
     block: IrBlockId,
@@ -1110,14 +1111,22 @@ export const createIrBodyBuilder = (
     return result.id
   }
 
-  const allocateRecord: IrBodyBuilder['allocateRecord'] = (block, lineage, fields, representation, ordinaryObjectPrototype) => {
+  const allocateRecord: IrBodyBuilder['allocateRecord'] = (
+    block,
+    lineage,
+    fields,
+    representation,
+    ordinaryObjectPrototype,
+    accessorImplementations
+  ) => {
     const result = mintResult(representation)
     append(block, {
       kind: 'allocate-record',
       lineage,
       fields,
       result,
-      ...(ordinaryObjectPrototype === true ? { ordinaryObjectPrototype } : {})
+      ...(ordinaryObjectPrototype === true ? { ordinaryObjectPrototype } : {}),
+      ...(accessorImplementations !== undefined && accessorImplementations.length > 0 ? { accessorImplementations } : {})
     })
     return result.id
   }
