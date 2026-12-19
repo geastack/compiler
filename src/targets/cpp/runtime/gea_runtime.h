@@ -17064,6 +17064,14 @@ struct FlatPositionIndex {
     while (slots_[slot] != kEmpty) slot = (slot + 1) & mask;
     slots_[slot] = static_cast<std::uint32_t>(position);
   }
+  // Front deletes already unlinked the keys. Renumber in place when a
+  // rebuild would choose the same table size. Let a draining queue shrink.
+  bool shiftPrefix(std::size_t removed) {
+    if (count_ <= slots_.size() / 4) return false;
+    for (auto& slot : slots_)
+      if (slot != kEmpty) slot -= static_cast<std::uint32_t>(removed);
+    return true;
+  }
   /** Indexes positions [from, to). */
   template <typename KeyAt>
   void rebuild(std::size_t from, std::size_t to, KeyAt&& keyAt) {
@@ -17242,6 +17250,11 @@ class Map {
       entries_[found].second = std::move(value);
       return;
     }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    // Exhaust spare capacity before shifting, but never grow either vector
+    // just to retain a deleted prefix. Both vectors share the same size.
+    if (head_ && (serials_.size() == serials_.capacity() || entries_.size() == entries_.capacity())) dropDeadHead();
+#endif
     entries_.emplace_back(std::move(key), std::move(value));
     serials_.push_back(nextSerial_++);
     indexAppended();
@@ -17492,6 +17505,7 @@ class Map {
   void dropDeadHead() {
     entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(head_));
     serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    [[maybe_unused]] const auto removed = head_;
     head_ = 0;
     if constexpr (directable) {
       if (directOk_) {
@@ -17503,6 +17517,11 @@ class Map {
         return;
       }
     }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    if constexpr (indexable) {
+      if (index_.shiftPrefix(removed)) return;
+    }
+#endif
     rebuildIndex();
   }
 
@@ -17618,6 +17637,7 @@ class SetBoolItems {
  public:
   bool empty() const { return size_ == 0; }
   std::size_t size() const { return size_; }
+  constexpr std::size_t capacity() const { return 2; }
   void reserve(std::size_t) {}
   void clear() { size_ = 0; }
   void push_back(bool item) {
@@ -17706,6 +17726,11 @@ class Set {
       items_.reserve(4);
       serials_.reserve(4);
     }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    // Exhaust spare capacity before shifting, but never grow either vector
+    // just to retain a deleted prefix. Both vectors share the same size.
+    if (head_ && (serials_.size() == serials_.capacity() || items_.size() == items_.capacity())) dropDeadHead();
+#endif
     items_.push_back(std::move(key));
     serials_.push_back(nextSerial_++);
     if constexpr (indexable) {
@@ -17809,7 +17834,13 @@ class Set {
   void dropDeadHead() {
     items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(head_));
     serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    [[maybe_unused]] const auto removed = head_;
     head_ = 0;
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    if constexpr (indexable) {
+      if (index_.shiftPrefix(removed)) return;
+    }
+#endif
     rebuildIndex();
   }
 

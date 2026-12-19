@@ -3,6 +3,7 @@
 // shift of the whole storage per delete. Moves of an instrumented value count
 // the work, so the bound below holds however fast the machine is.
 #include "gea_runtime.h"
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -80,7 +81,40 @@ static std::vector<double> keysOf(const Map& map) {
 }
 
 int main() {
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+  // A full vector must reuse its deleted prefix before allocating. Exercise
+  // both a power-of-two boundary and a queue with some remaining capacity.
+  for (int count : {64, 1000}) {
+    gea::Map<double, double> map;
+    gea::Set<double> set;
+    for (int i = 0; i < count; ++i) {
+      map.set(i + 0.5, i);
+      set.add(i + 0.5);
+    }
+    // The embedded toolchains double capacity, leaving 0 or 24 spare
+    // positions respectively. The next append must reuse the original base.
+    const int period = std::bit_ceil(static_cast<unsigned>(count)) - count + 1;
+    const auto* entries = map.entries().data();
+    const auto* items = set.items().data();
+    for (int i = 0; i < count * 2; ++i) {
+      assert(map.remove(i + 0.5) && set.remove(i + 0.5));
+      map.set(count + i + 0.5, i);
+      set.add(count + i + 0.5);
+      assert(map.entries().data() == entries + (i + 1) % period);
+      assert(set.items().data() == items + (i + 1) % period);
+      assert(!map.has(i + 0.5) && !set.has(i + 0.5));
+    }
+    for (int i = 0; i < count; ++i) {
+      const auto key = count * 2 + i + 0.5;
+      assert(map.has(key) && set.has(key));
+      assert(map.entries()[i].first == key && set.items()[i] == key);
+    }
+  }
+  // With spare room the move bound below still applies.
+  constexpr int live = 513;
+#else
   constexpr int live = 1000;
+#endif
   constexpr int steps = 20000;
   gea::Map<std::string, Counted> queue;
   for (int key = 0; key < live; ++key) queue.set(std::to_string(key), Counted(key));
