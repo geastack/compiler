@@ -363,6 +363,51 @@ export const createRepresentationDeriver = (
   // cycle reached this far has no carrier-specific way to close and must not
   // be memoized as though its individual structural id were sound.
   let guardFired = 0
+  // Bumped by every change to the state a derivation reads and keeps -- a memo
+  // entry replaced or removed, the recursive equations and definitions, the
+  // date natives -- except a memo entry added for an id that had none, which
+  // `memoInsertedAt` records per id instead. The provisional frames are left
+  // out on purpose: each is added for an active frame and removed when that
+  // frame pops, so the set is empty at every top-level entry and exit and
+  // carries nothing from one answer to the next.
+  //
+  // A top-level answer (no frame active, nothing replaying) is a function of
+  // that state alone, so one computed while it did not change answers again
+  // until it does -- including the answers no memo keeps because a guard
+  // fired, which the emitter asks for once per conversion. A memo entry added
+  // later changes such an answer only if its computation looked that id up and
+  // missed: an id it found keeps the entry it found, and an id it never looked
+  // up is never read. So an answer records the ids it missed and stays current
+  // until one of them gains an entry. The conversion graph asks tens of
+  // millions of these while the memo is still growing, and invalidating every
+  // answer on each of those insertions re-derived the same unmemoized
+  // intersections hundreds of thousands of times.
+  let stateGeneration = 0
+  let memoInsertions = 0
+  const memoInsertedAt = new Map<StructuralTypeId, number>()
+  interface TopLevelAnswer {
+    readonly generation: number
+    insertions: number
+    readonly missed: readonly StructuralTypeId[]
+    readonly answer: Representation
+  }
+  const topLevelAnswers = new Map<StructuralTypeId, TopLevelAnswer>()
+  let missedIds: Set<StructuralTypeId> | null = null
+  const setMemo = (id: StructuralTypeId, representation: Representation): void => {
+    if (memo.has(id)) stateGeneration += 1
+    else {
+      memoInsertions += 1
+      memoInsertedAt.set(id, memoInsertions)
+    }
+    memo.set(id, representation)
+  }
+  const stillCurrent = (known: TopLevelAnswer): boolean => {
+    if (known.generation !== stateGeneration) return false
+    if (known.insertions === memoInsertions) return true
+    for (const id of known.missed) if ((memoInsertedAt.get(id) ?? 0) > known.insertions) return false
+    known.insertions = memoInsertions
+    return true
+  }
 
   const shapeOf = (id: StructuralTypeId): StructuralShape | null => types.get(id)?.shape ?? null
   const typedArrayBufferKindOf = (shape: Extract<StructuralShape, { kind: 'declared' }>): 'array-buffer' | 'shared-array-buffer' => {
@@ -601,6 +646,7 @@ export const createRepresentationDeriver = (
     }
     recursiveReferences.set(id, reference)
     recursiveBodyIds.set(id, source.bodyId)
+    stateGeneration += 1
     return reference
   }
 
@@ -624,7 +670,7 @@ export const createRepresentationDeriver = (
   /** Records `definition` as the body of `id`'s fixpoint when that body is another structural type. */
   const definedRecursiveContainer = (id: StructuralTypeId, definition: Representation): Representation => {
     const body = recursiveBodyIds.get(id)
-    if (body !== undefined && body !== id) memo.set(body, definition)
+    if (body !== undefined && body !== id) setMemo(body, definition)
     return definition
   }
 
@@ -726,10 +772,31 @@ export const createRepresentationDeriver = (
   }
 
   const derive = (id: StructuralTypeId): Representation => {
+    if (activePath.length !== 0 || replaying.size !== 0 || recursiveReplayReferences.size !== 0) return deriveInContext(id)
+    const known = topLevelAnswers.get(id)
+    if (known !== undefined && stillCurrent(known)) return known.answer
+    const generation = stateGeneration
+    const insertions = memoInsertions
+    const missed = new Set<StructuralTypeId>()
+    const outer = missedIds
+    missedIds = missed
+    let answer: Representation
+    try {
+      answer = deriveInContext(id)
+    } finally {
+      missedIds = outer
+    }
+    if (stateGeneration === generation && memoInsertions === insertions)
+      topLevelAnswers.set(id, { generation, insertions, missed: [...missed], answer })
+    return answer
+  }
+
+  const deriveInContext = (id: StructuralTypeId): Representation => {
     const replayReference = recursiveReplayReferences.get(id)
     if (replayReference) return replayReference
     const cached = memo.get(id)
     if (cached) return cached
+    missedIds?.add(id)
     if (active.has(id)) {
       const recursive = recursiveReferenceOf(id)
       if (recursive) return recursive
@@ -767,7 +834,10 @@ export const createRepresentationDeriver = (
       // this guard exists to refuse.
       const cyclic = shapeOf(id)
       if (cyclic?.kind === 'object' || cyclic?.kind === 'intersection') {
-        selfReferencedRecords.add(id)
+        if (!selfReferencedRecords.has(id)) {
+          selfReferencedRecords.add(id)
+          stateGeneration += 1
+        }
         return { kind: 'native-record-ref', shapeId: id, ownership: ownership.forShape(cyclic, id), native: null }
       }
       // A DECLARED name that cycles is the easiest case of all, and it only
@@ -812,7 +882,7 @@ export const createRepresentationDeriver = (
         // can re-enter from hundreds of fields.
         const before = guardFired
         const derived = deriveUnionShape(cyclic)
-        if (guardFired === before) memo.set(id, derived)
+        if (guardFired === before) setMemo(id, derived)
         return derived
       }
       guardFired += 1
@@ -846,9 +916,10 @@ export const createRepresentationDeriver = (
       // the provisional body answer. Do not let that partial answer survive a
       // fail-closed guard.
       memo.delete(id)
+      stateGeneration += 1
     }
     const closed = guardFired === before ? nameSelfReferencedRecord(id, closeRecursiveContainer(id, derived)) : derived
-    if (guardFired === before && !provisional) memo.set(id, closed)
+    if (guardFired === before && !provisional) setMemo(id, closed)
     return closed
   }
 
@@ -884,6 +955,7 @@ export const createRepresentationDeriver = (
     if (!selfReferencedRecords.has(id)) return closed
     if ((closed.kind !== 'record' && closed.kind !== 'record-with-index') || closed.ownership !== 'shared-refcount') return closed
     definitions.set(id, closed)
+    stateGeneration += 1
     return { kind: 'native-record-ref', shapeId: id, ownership: closed.ownership, native: null }
   }
 
@@ -1735,6 +1807,31 @@ export const createRepresentationDeriver = (
     return most
   }
 
+  // The one carrier the `declared` (interface) members of a nominal-class
+  // intersection agree on, when it is a class (or a union of classes) that
+  // descends from that class; otherwise null.
+  const descendingInterfaceCarrierOf = (
+    members: readonly StructuralTypeId[],
+    nominal: StructuralTypeId,
+    base: Extract<Representation, { kind: 'class-ref' }>
+  ): Representation | null => {
+    const descends = (carrier: Representation): boolean =>
+      carrier.kind === 'class-ref' && (carrier.declaration === base.declaration || carrier.ancestors.includes(base.declaration))
+    let chosen: Representation | null = null
+    for (const member of members) {
+      if (member === nominal || shapeOf(member)?.kind !== 'declared') continue
+      const carrier = derive(member)
+      const narrows =
+        carrier.kind === 'class-ref'
+          ? descends(carrier)
+          : carrier.kind === 'tagged-union' && carrier.arms.length > 0 && carrier.arms.every((arm) => descends(arm.value))
+      if (!narrows) continue
+      if (chosen !== null && representationKey(chosen) !== representationKey(carrier)) return null
+      chosen = carrier
+    }
+    return chosen
+  }
+
   const deriveIntersection = (id: StructuralTypeId, shape: Extract<StructuralShape, { kind: 'intersection' }>): Representation => {
     // A HOST'S OWN NAME outranks the structure it erases to.
     //
@@ -1970,7 +2067,17 @@ export const createRepresentationDeriver = (
           member === onlyNominal || nominal.includes(member) || isPrimitiveValueMember(member) || intersectionMemberShape(member) !== null
       )
     ) {
-      return derive(onlyNominal)
+      const classCarrier = derive(onlyNominal)
+      // An INTERFACE that extends the class, implemented only by classes that
+      // descend from it, narrows the value further: `Base & Variable`
+      // (`interface Variable extends Base { assign(...) }`, TSL's `this &
+      // ShaderVariable` receivers) holds exactly the implementers of
+      // `Variable`, whose carrier already names them. Taking the class instead
+      // left `assign` undeclared on the carrier, so it was read through the
+      // dynamic-property sidecar and called through nothing ("a dynamic call
+      // omitted argument 0").
+      const narrower = classCarrier.kind === 'class-ref' ? descendingInterfaceCarrierOf(substantive, onlyNominal, classCarrier) : null
+      return narrower ?? classCarrier
     }
     // A NATIVE REGULAR-EXPRESSION member carries the intersection for the
     // reason a nominal class does: `gea::runtime::regex::Pattern` is the one
@@ -2918,7 +3025,10 @@ export const createRepresentationDeriver = (
         // record does.
         const dateNative = date.forDeclaration(shape.declaration)
         if (dateNative !== null && shape.body) {
-          dateNatives.add(dateNative)
+          if (!dateNatives.has(dateNative)) {
+            dateNatives.add(dateNative)
+            stateGeneration += 1
+          }
           return { kind: 'native-record-ref', shapeId: shape.body, ownership: ownership.forShape(shape, id), native: dateNative }
         }
         // `RegExp`, `RegExpExecArray` and `RegExpMatchArray`, checked here for

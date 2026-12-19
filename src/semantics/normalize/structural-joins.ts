@@ -44,6 +44,9 @@ export const joinedCallableOf = (
   if (!pure) return null
   const calls: SignatureShape[] = []
   for (const member of members) {
+    // A member still being built (an open anchor: a method whose `this` parameter names the class it belongs
+    // to) has no shape to compare yet; decline, and the ordinary intersection merge takes the type.
+    if (table.isOpen(member)) return null
     const shape = table.get(member).shape
     const call = shape.kind === 'signature' && shape.construct.length === 0 ? shape.call[0] : undefined
     if (!call || shape.kind !== 'signature' || shape.call.length !== 1) return null

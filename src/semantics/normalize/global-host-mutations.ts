@@ -1135,6 +1135,34 @@ export const censusGlobalHostMutations = (
     const constraint = checker.getBaseConstraintOfType(type)
     return constraint && constraint !== type && (constraint.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 ? constraint : null
   }
+  // The authenticated native receivers are fixed for one census: their
+  // resolved symbols, declarations and declared types are computed once, not
+  // per question. `size` guards a caller that grows the set after the fact.
+  // A type's mayBeAuthenticatedNativeSurface answer is a pure relation of the
+  // checker: asked per expression, it was the same pair of relations for every
+  // expression of one type.
+  const mayBeAuthenticatedNativeSurfaceAnswers = new Map<ts.Type, boolean>()
+  let nativeReceiverFacts: {
+    readonly size: number
+    readonly symbols: ReadonlySet<ts.Symbol>
+    readonly declarations: ReadonlySet<ts.Declaration>
+    readonly declaredTypes: readonly ts.Type[]
+  } | null = null
+  const nativeReceiverFactsOf = (): NonNullable<typeof nativeReceiverFacts> => {
+    if (nativeReceiverFacts?.size === nativeReceiverSymbols.size) return nativeReceiverFacts
+    const symbols = new Set<ts.Symbol>()
+    const declarations = new Set<ts.Declaration>()
+    const declaredTypes: ts.Type[] = []
+    for (const candidate of nativeReceiverSymbols) {
+      for (const declaration of candidate.declarations ?? []) declarations.add(declaration)
+      const symbol = actualSymbol(candidate)
+      if (!symbol) continue
+      symbols.add(symbol)
+      declaredTypes.push(checker.getDeclaredTypeOfSymbol(symbol))
+    }
+    mayBeAuthenticatedNativeSurfaceAnswers.clear()
+    return (nativeReceiverFacts = { size: nativeReceiverSymbols.size, symbols, declarations, declaredTypes })
+  }
   const nativeResult = (type: ts.Type, location: ts.Node): boolean => {
     // `null`/`undefined` in the union is not the global object -- it is not
     // ANY object, native or otherwise -- so it must not force the whole union
@@ -1156,17 +1184,11 @@ export const censusGlobalHostMutations = (
     if (constraint) return nativeResult(constraint, location)
     const symbol = actualSymbol(type.aliasSymbol ?? type.getSymbol())
     const declaration = symbol ? identities.symbolDeclarationId(symbol, location) : null
-    if (
-      (declaration !== null && nativeReceiverDeclarations.has(declaration)) ||
-      (!!symbol && [...nativeReceiverSymbols].some((candidate) => actualSymbol(candidate) === symbol))
-    )
+    if ((declaration !== null && nativeReceiverDeclarations.has(declaration)) || (!!symbol && nativeReceiverFactsOf().symbols.has(symbol)))
       return true
     if (!symbol) return false
-    const declarations = new Set(symbol.declarations ?? [])
-    for (const authenticated of nativeReceiverSymbols) {
-      if ((authenticated.declarations ?? []).some((candidate) => declarations.has(candidate))) return true
-    }
-    return false
+    const authenticated = nativeReceiverFactsOf().declarations
+    return (symbol.declarations ?? []).some((candidate) => authenticated.has(candidate))
   }
   const objectResult = (type: ts.Type): boolean => {
     if (type.isUnion()) return type.types.every((member) => primitiveResult(member) || objectResult(member))
@@ -1205,12 +1227,14 @@ export const censusGlobalHostMutations = (
   }
   const mayBeAuthenticatedNativeSurface = (type: ts.Type): boolean => {
     if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0) return false
-    return [...nativeReceiverSymbols].some((candidate) => {
-      const symbol = actualSymbol(candidate)
-      if (!symbol) return false
-      const declared = checker.getDeclaredTypeOfSymbol(symbol)
-      return checker.isTypeAssignableTo(type, declared) || checker.isTypeAssignableTo(declared, type)
-    })
+    const { declaredTypes } = nativeReceiverFactsOf()
+    const known = mayBeAuthenticatedNativeSurfaceAnswers.get(type)
+    if (known !== undefined) return known
+    const answer = declaredTypes.some(
+      (declared) => checker.isTypeAssignableTo(type, declared) || checker.isTypeAssignableTo(declared, type)
+    )
+    mayBeAuthenticatedNativeSurfaceAnswers.set(type, answer)
+    return answer
   }
   const memberSymbolOf = (expression: ts.PropertyAccessExpression | ts.ElementAccessExpression): ts.Symbol | null => {
     if (ts.isPropertyAccessExpression(expression)) return actualSymbol(checker.getSymbolAtLocation(expression.name))
@@ -1923,7 +1947,22 @@ export const censusGlobalHostMutations = (
       seen.delete(binding)
     }
   }
-  const isIntrinsicSurface = (expression: ts.Expression, seen: ReadonlySet<ts.Node> = new Set(), byType = true): boolean => {
+  // Whether any value a binding can hold, through whole-binding writes and
+  // `.prototype` reads, is an intrinsic surface. Every test is a property of
+  // the node it is asked of, so the answer is reachability: one visited set
+  // for the whole walk, not a copy per path (which enumerated every simple
+  // path of the alias graph). A walk that found nothing proves nothing
+  // reachable from any binding it entered, so those bindings are skipped by
+  // later walks of the same kind.
+  const surfacelessBindings = [new Set<ts.Node>(), new Set<ts.Node>()]
+  const isIntrinsicSurface = (expression: ts.Expression, byType = true): boolean => {
+    const seen = new Set<ts.Node>()
+    if (surfaceFrom(expression, seen, byType)) return true
+    const surfaceless = surfacelessBindings[byType ? 1 : 0]!
+    for (const binding of seen) surfaceless.add(binding)
+    return false
+  }
+  const surfaceFrom = (expression: ts.Expression, seen: Set<ts.Node>, byType: boolean): boolean => {
     const current = unwrapErasedExpression(expression)
     if (hasFreshLiteralIdentity(current)) return false
     // A value that is always the program's own fresh allocation (a literal,
@@ -1941,16 +1980,15 @@ export const censusGlobalHostMutations = (
       const symbol = actualSymbol(checker.getSymbolAtLocation(current))
       if (symbol && hasStandardLibraryDeclaration(symbol)) return true
       const declaration = bindingOf(current)
-      if (!declaration || seen.has(declaration)) return false
-      const next = new Set(seen)
-      next.add(declaration)
+      if (!declaration || seen.has(declaration) || surfacelessBindings[byType ? 1 : 0]!.has(declaration)) return false
+      seen.add(declaration)
       return flow
         .writesToDeclaration(declaration)
         .filter((write) => flowSiteIsReachable(write.site) && write.slot === 'whole' && write.value !== null)
-        .some((write) => isIntrinsicSurface(write.value!, next, byType))
+        .some((write) => surfaceFrom(write.value!, seen, byType))
     }
     if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false
-    if (staticKeyOf(current) === 'prototype') return isIntrinsicSurface(current.expression, seen, byType)
+    if (staticKeyOf(current) === 'prototype') return surfaceFrom(current.expression, seen, byType)
     const symbol = memberSymbolOf(current)
     return isProvenGlobalObject(current.expression) && !!symbol && hasStandardLibraryDeclaration(symbol)
   }
@@ -2074,7 +2112,7 @@ export const censusGlobalHostMutations = (
   }
   const invalidateForSurfaceWrite = (receiver: ts.Expression, site: ts.Node): void => {
     if (allIntrinsicTrustInvalidated) return
-    if (isIntrinsicSurface(receiver, new Set(), false)) invalidateAllIntrinsicTrust(site)
+    if (isIntrinsicSurface(receiver, false)) invalidateAllIntrinsicTrust(site)
     else deferredSurfaceWrites.set(receiver, site)
   }
   /** A proven stock program symbol names no string-resolved member. Its
@@ -5582,6 +5620,27 @@ export const censusGlobalHostMutations = (
       if (descriptors.spreads.length > 0) addTerm(target, opaqueTerm)
     }
   }
+  // What a null-key selection through one source-containment term holds, per
+  // mode: one synthetic component that every contained value's deep selection
+  // flows into, as `deepOf` holds one per source. A selection crossing the
+  // term is then a flow out of it -- the same union of terms the walk over the
+  // term's values put on each target, built once rather than per selector.
+  const containmentComponents = new Map<AliasTerm, (Component | undefined)[]>()
+  const containmentOf = (term: AliasTerm & { readonly kind: 'source-containment' }, mode: SelectorMode): Component => {
+    let modes = containmentComponents.get(term)
+    if (!modes) containmentComponents.set(term, (modes = [undefined, undefined, undefined]))
+    const existing = modes[selectorModeSlot[mode]]
+    if (existing) return existing
+    const contained: Component = { out: noMembers, terms: null, propagatedTerms: 0 }
+    components.push(contained)
+    modes[selectorModeSlot[mode]] = contained
+    for (const value of mode === 'copied-reachable' ? term.ownValues : term.values) {
+      const source = value.component
+      if (!source) throw new Error('global-host mutation source containment was not condensed')
+      addSelector(source, null, contained, childModeOf(mode))
+    }
+    return contained
+  }
   const expandSelector = (selector: Selector, term: AliasTerm): void => {
     const target = selector.target
     if (term.kind === 'GLOBAL_TRUE') {
@@ -5603,13 +5662,7 @@ export const censusGlobalHostMutations = (
       return
     }
     if (term.kind === 'source-containment') {
-      if (selector.key === null) {
-        for (const value of selector.mode === 'copied-reachable' ? term.ownValues : term.values) {
-          const source = value.component
-          if (!source) throw new Error('global-host mutation source containment was not condensed')
-          addSelector(source, null, target, childModeOf(selector.mode))
-        }
-      }
+      if (selector.key === null) addFlow(containmentOf(term, selector.mode), target)
       return
     }
     if (term.kind === 'INHERITED_INTRINSIC_PROTOTYPE') {

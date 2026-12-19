@@ -644,6 +644,29 @@ const pathMappedSourceSpecifiers = (options: ts.CompilerOptions, host: ts.Module
  * was reported as not existing on `JSX.IntrinsicElements` -- an error about a
  * declaration this function had removed.
  */
+/**
+ * Whether a project declaration file augments a module (`declare module 'x'`
+ * inside a file that is itself a module).
+ *
+ * TypeScript merges an augmentation that reaches its interface through a
+ * re-export (`export * from './core/Object3D.js'` in the package entry) into a
+ * clone of that interface, and a later augmentation made directly in the
+ * defining module (a loader's own `declare module '../core/Object3D.js'`)
+ * clones the ORIGINAL again and replaces the first merge: every field the
+ * application declared through the entry disappears. Augmentations are merged
+ * in file order, so a project's augmenting declaration files are rooted after
+ * the program's own modules (whose augmentations are then already merged).
+ */
+const augmentsModule = (fileName: string): boolean => {
+  const text = ts.sys.readFile(fileName)
+  if (text === undefined || !/\bdeclare\s+module\s+['"]/.test(text)) return false
+  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false)
+  return (
+    ts.isExternalModule(file) &&
+    file.statements.some((statement) => ts.isModuleDeclaration(statement) && ts.isStringLiteral(statement.name))
+  )
+}
+
 const withoutShadowedAmbientModules = (
   file: ts.SourceFile,
   shadowed: ReadonlySet<string>,
@@ -1124,10 +1147,13 @@ const configuredProgram = (
   // `ProgramInput.statedModuleSet` for why a staged project's wildcard
   // `include` is not this application's module list.
   const projectFiles = input.statedModuleSet ? parsed.fileNames.filter(isDeclarationPath) : parsed.fileNames
+  // Augmenting declaration files last: see `augmentsModule`.
+  const augmenting = new Set(projectFiles.filter((name) => isDeclarationPath(name) && augmentsModule(name)))
   const rootNames = [
     ...new Set([
-      ...projectFiles,
+      ...projectFiles.filter((name) => !augmenting.has(name)),
       ...input.rootFileNames,
+      ...augmenting,
       ...(input.commonJsGlobals ? [...input.commonJsGlobals.values()].map((entry) => entry.declarationFileName) : [])
     ])
   ]

@@ -26428,6 +26428,21 @@ const createSession = (
         return known.instances
       }
       /**
+       * A `new` the construction domain cannot place still RUNS the
+       * constructor of the class it names and of each of its bases -- with a
+       * receiver and arguments nobody inventoried, not with none. Its frame
+       * entries are the placed constructions only, so without this a
+       * constructor reached solely through such a `new` read as never entered:
+       * its `this` and parameters held nothing, everything it built and stored
+       * looked unpublished, and a member called only on those objects had no
+       * callers -- so a condition over its locals folded and a reachable block
+       * was deleted.
+       */
+      const failOpaqueConstructorEntry = (owner: ts.Node): void => {
+        const holder = owner.parent
+        if (holder && (ts.isClassDeclaration(holder) || ts.isClassExpression(holder))) familyInstancesOf(holder, 'constructor-family-open')
+      }
+      /**
        * A value a getter returns is used wherever the getter is READ: every
        * access spelling its key on one of its class family's constructions,
        * from the instances outward like `setterStores`. A getter has no call
@@ -35499,6 +35514,7 @@ const createSession = (
           } else if (!joinStockSetForEachParameter(parameter, reference)) {
             if (isBody(owner) && directLexicalEntrySitesOf(owner) === null) need(closure(owner))
             const constructions = constructionSitesTargeting(owner)
+            if (ts.isConstructorDeclaration(owner)) failOpaqueConstructorEntry(owner)
             for (const site of constructions) joinCarried(frameQuery('frame-argument', site.call, owner, parameter))
             const guard = reference && parameterSwitchGuardOf(reference, owner)
             const truthGuards = reference ? entryTruthGuardsOf(reference, owner) : []
@@ -42452,6 +42468,7 @@ const createSession = (
             ts.isGetAccessorDeclaration(owner) ||
             ts.isSetAccessorDeclaration(owner)
           ) {
+            failOpaqueConstructorEntry(owner)
             for (const construction of constructionsOf(owner)) joinCarried(value(construction))
           } else if (isBody(owner)) {
             if (directLexicalEntrySitesOf(owner) === null) need(closure(owner))

@@ -31,6 +31,7 @@ import {
   cppRecordFieldKeyIsSymbol,
   cppRecordFieldPresenceName,
   cppRecordStructName,
+  cppRecursiveContainerName,
   cppStringLiteral,
   cppTypeOf
 } from './types.js'
@@ -93,6 +94,12 @@ interface JsonStructEntry {
    * would spell as an ordinary object.
    */
   readonly tuple: boolean
+  /**
+   * Fields no read fills and no writer names: an optional field of an
+   * interface family layout that only a family-mate declares and whose
+   * carrier has no JSON mapping (`jsonUnsupportedReason`'s record case).
+   */
+  readonly undecoded: ReadonlySet<string>
 }
 
 /**
@@ -120,15 +127,52 @@ interface JsonNullableUnionEntry {
   readonly payload: Representation
 }
 
-/** Every overload this program's JSON call sites require: record layouts, class writers, and the nullable-union pairs. */
+/**
+ * The JSON value kinds a document spells with distinct leading tokens. A union
+ * whose arms each hold a different one is a JSON value itself: the document's
+ * own token names the arm to decode into, so it needs no discriminator of ours.
+ */
+type JsonValueKind = 'string' | 'number' | 'boolean' | 'null' | 'array' | 'object'
+
+/**
+ * A union such as `string | number | boolean | JsonValue[] | JsonObject` (the
+ * JSON value type every typed document library declares). Written by its live
+ * arm; read by the token at the cursor.
+ */
+interface JsonValueUnionEntry {
+  readonly typeName: string
+  readonly arms: readonly { readonly index: number; readonly kind: JsonValueKind; readonly type: string }[]
+}
+
+/**
+ * The wrapper struct that closes one recursive container (`recursive-containers.ts`),
+ * which needs its own overload pair: the runtime's container templates name
+ * `Ref<ArrayObject<E>>` and `Dictionary<V>`, and neither is deduced from a
+ * `Ref` to the wrapper, so its write would otherwise reach the generic record
+ * route and print `{}`.
+ */
+interface JsonRecursiveContainerEntry {
+  readonly name: string
+  readonly container: 'dictionary' | 'array-object'
+}
+
+/** Every overload this program's JSON call sites require: record layouts, class writers, and the union and recursive-container pairs. */
 interface JsonCollected {
   readonly structs: Map<string, JsonStructEntry>
   readonly classes: Map<string, JsonClassEntry>
   readonly nullableUnions: Map<string, JsonNullableUnionEntry>
+  readonly valueUnions: Map<string, JsonValueUnionEntry>
+  readonly recursiveContainers: Map<string, JsonRecursiveContainerEntry>
 }
 
 /** A fresh, empty collector for one walk. */
-const emptyJsonCollected = (): JsonCollected => ({ structs: new Map(), classes: new Map(), nullableUnions: new Map() })
+const emptyJsonCollected = (): JsonCollected => ({
+  structs: new Map(),
+  classes: new Map(),
+  nullableUnions: new Map(),
+  valueUnions: new Map(),
+  recursiveContainers: new Map()
+})
 
 /**
  * What the JSON walk may consult beyond a representation itself.
@@ -144,12 +188,15 @@ interface JsonWorld {
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout> | null
   /** The class fields a reactive plugin stores as cells -- `null` when this build spells no cell at all. */
   readonly reactiveFields: ReadonlyMap<DeclarationId, ReadonlySet<string>> | null
+  /** The parse site's `CallOperation.jsonDecodeKeys`: which keys its asserted type declares in each family layout it reaches. */
+  readonly decodeKeys?: ReadonlyMap<string, ReadonlySet<string>>
 }
 
-const jsonWorldOf = (ctx: EmitContext): JsonWorld => ({
+const jsonWorldOf = (ctx: EmitContext, decodeKeys?: ReadonlyMap<string, ReadonlySet<string>>): JsonWorld => ({
   deriver: ctx.deriver,
   classes: ctx.classes,
-  reactiveFields: ctx.hosts.reactive.cell === null ? null : ctx.hosts.reactive.fields
+  reactiveFields: ctx.hosts.reactive.cell === null ? null : ctx.hosts.reactive.fields,
+  ...(decodeKeys ? { decodeKeys } : {})
 })
 
 /** One own data property a class writer serializes: its key, the struct member holding it, and that member's carrier. */
@@ -320,12 +367,14 @@ const classJsonUnsupportedReason = (
  */
 const renderJsonMemberWriter = <F extends { readonly key: string; readonly value: Representation }>(
   structName: string,
-  fields: readonly F[]
+  fields: readonly F[],
+  undecoded: ReadonlySet<string> = new Set()
 ): string => {
   const lines = [
     `inline bool gea_json_write_member(std::string& out, const ${structName}& value, const gea::PropertyKey& key, bool& first) {`
   ]
   for (const field of fields) {
+    if (undecoded.has(field.key)) continue
     const member = tailAwareFieldReadText(fields, field.key, 'value.')
     lines.push(`  if (key.text() == ${cppStringLiteral(field.key)}) {`)
     if (neverSerialized(field.value)) {
@@ -392,6 +441,91 @@ const renderJsonClassOverload = (entry: JsonClassEntry): string => {
   return `${renderJsonMemberWriter(entry.structName, entry.members)}\n\n${lines.join('\n')}`
 }
 
+/** The walk's stack entry for a recursive container, so its back edges stop where its definition is being collected. */
+const recursiveVisitKey = (type: StructuralTypeId): string => `recursive:${type}`
+
+/** The JSON token an arm's carrier spells, or `null` for a carrier with no single one. */
+const jsonValueKindOf = (representation: Representation): JsonValueKind | null => {
+  switch (representation.kind) {
+    case 'string':
+      return 'string'
+    case 'scalar':
+      return representation.domain === 'number' ? 'number' : representation.domain === 'boolean' ? 'boolean' : null
+    case 'null':
+      return 'null'
+    case 'array-object':
+      return 'array'
+    case 'dictionary':
+      return representation.key === 'string' ? 'object' : null
+    case 'native-record-ref':
+      if (representation.recursive?.role !== 'reference') return null
+      return representation.recursive.container === 'array-object'
+        ? 'array'
+        : representation.recursive.container === 'dictionary'
+          ? 'object'
+          : null
+    default:
+      return null
+  }
+}
+
+/** Each arm's JSON token, when every arm has one and no two share it; otherwise `null`. */
+const jsonValueArmsOf = (representation: Extract<Representation, { kind: 'tagged-union' }>): readonly JsonValueKind[] | null => {
+  const kinds: JsonValueKind[] = []
+  for (const arm of representation.arms) {
+    const kind = jsonValueKindOf(arm.value)
+    if (kind === null || kinds.includes(kind)) return null
+    kinds.push(kind)
+  }
+  return kinds.length >= 2 ? kinds : null
+}
+
+/** `jsonUnsupportedReason` for a union `jsonValueArmsOf` admits: every arm must itself serialize. */
+const jsonValueUnionReason = (
+  world: JsonWorld,
+  representation: Extract<Representation, { kind: 'tagged-union' }>,
+  kinds: readonly JsonValueKind[],
+  collected: JsonCollected,
+  visiting: ReadonlySet<string>,
+  direction: 'write' | 'read'
+): string | null => {
+  const typeName = cppTypeOf(representation)
+  const key = `union:${typeName}`
+  if (visiting.has(key) || collected.valueUnions.has(typeName)) return null
+  const stillVisiting = new Set(visiting)
+  stillVisiting.add(key)
+  for (const [index, arm] of representation.arms.entries()) {
+    const reason = jsonUnsupportedReason(world, arm.value, collected, stillVisiting, direction)
+    if (reason !== null) return `arm ${index} of a JSON value union: ${reason}`
+  }
+  collected.valueUnions.set(typeName, {
+    typeName,
+    arms: representation.arms.map((arm, index) => ({ index, kind: kinds[index] as JsonValueKind, type: cppTypeOf(arm.value) }))
+  })
+  return null
+}
+
+/** `jsonUnsupportedReason` for a recursive container's definition: its content must serialize, back edges included. */
+const recursiveContainerReason = (
+  world: JsonWorld,
+  type: StructuralTypeId,
+  container: 'dictionary' | 'array-object',
+  content: Representation,
+  collected: JsonCollected,
+  visiting: ReadonlySet<string>,
+  direction: 'write' | 'read'
+): string | null => {
+  const name = cppRecursiveContainerName(type)
+  const key = recursiveVisitKey(type)
+  if (visiting.has(key) || collected.recursiveContainers.has(name)) return null
+  const stillVisiting = new Set(visiting)
+  stillVisiting.add(key)
+  const reason = jsonUnsupportedReason(world, content, collected, stillVisiting, direction)
+  if (reason !== null) return reason
+  collected.recursiveContainers.set(name, { name, container })
+  return null
+}
+
 /**
  * Whether `representation` has a native `gea_json_write`/`gea_json_read`
  * mapping, and -- as a side effect -- every record struct reaching that
@@ -422,9 +556,20 @@ const jsonUnsupportedReason = (
     case 'dynamic':
       return null
     case 'dictionary':
-      return representation.key === 'string'
-        ? jsonUnsupportedReason(world, representation.value, collected, visiting, direction, inRecordPair)
-        : `representation "${representationKey(representation)}" has no native JSON.stringify/parse mapping`
+      if (representation.key !== 'string')
+        return `representation "${representationKey(representation)}" has no native JSON.stringify/parse mapping`
+      if (representation.recursive?.role === 'definition') {
+        return recursiveContainerReason(
+          world,
+          representation.recursive.type,
+          'dictionary',
+          representation.value,
+          collected,
+          visiting,
+          direction
+        )
+      }
+      return jsonUnsupportedReason(world, representation.value, collected, visiting, direction, inRecordPair)
     case 'optional':
       return representation.absence === 'null'
         ? jsonUnsupportedReason(world, representation.payload, collected, visiting, direction, inRecordPair)
@@ -449,9 +594,33 @@ const jsonUnsupportedReason = (
         ? null
         : `a "${representation.domain}" scalar has no JSON.stringify/parse mapping`
     case 'array-object':
+      if (representation.recursive?.role === 'definition') {
+        return recursiveContainerReason(
+          world,
+          representation.recursive.type,
+          'array-object',
+          representation.element,
+          collected,
+          visiting,
+          direction
+        )
+      }
       return jsonUnsupportedReason(world, representation.element, collected, visiting, direction, inRecordPair)
     case 'record':
     case 'native-record-ref': {
+      // A recursive container's back edge: its overloads are the definition's,
+      // collected where the walk entered it (or entering it now, from here).
+      if (representation.kind === 'native-record-ref' && representation.recursive?.role === 'reference') {
+        const { type, container } = representation.recursive
+        if (container !== 'dictionary' && container !== 'array-object') {
+          return `a recursive ${container} has no native JSON.stringify/parse mapping`
+        }
+        if (visiting.has(recursiveVisitKey(type)) || collected.recursiveContainers.has(cppRecursiveContainerName(type))) return null
+        const definition = world.deriver.derive(type)
+        return definition.kind === container && definition.recursive?.role === 'definition'
+          ? jsonUnsupportedReason(world, definition, collected, visiting, direction, inRecordPair)
+          : `no recursive container definition could be derived for ${type}`
+      }
       // A carrier whose struct the HOST declares has no compiler-emitted
       // layout at all (`records.ts` renders none when `native` is stated), so
       // the field-by-field overload pair below would name a type that does not
@@ -527,6 +696,8 @@ const jsonUnsupportedReason = (
       if (fields === null) return `no record layout could be derived for shape ${representation.shapeId}`
       const stillVisiting = new Set(visiting)
       stillVisiting.add(structName)
+      const declaredKeys = direction === 'read' ? world.decodeKeys?.get(representation.shapeId) : undefined
+      const undecoded = new Set<string>()
       for (const field of fields) {
         // An actual `T | undefined` field (as opposed to a bare `?` marker,
         // which `records.ts` documents as never producing an `optional`
@@ -538,6 +709,15 @@ const jsonUnsupportedReason = (
         const fieldRepresentation =
           field.value.kind === 'optional' && field.value.absence === 'undefined' ? field.value.payload : field.value
         const reason = jsonUnsupportedReason(world, fieldRepresentation, collected, stillVisiting, direction, true)
+        // A field only a family-mate of the asserted type declares is one no
+        // document typed as it carries; left absent, as the parsed object
+        // leaves it. Only where it would refuse, so every decode that renders
+        // today keeps reading every field it reads.
+        const absentable = !field.required || (field.value.kind === 'optional' && field.value.absence === 'undefined')
+        if (reason && declaredKeys !== undefined && !declaredKeys.has(field.key) && absentable) {
+          undecoded.add(field.key)
+          continue
+        }
         if (reason) return `field "${field.key}" of record "${structName}": ${reason}`
       }
       // Recorded only after every field resolved: a record that turns out to
@@ -546,11 +726,14 @@ const jsonUnsupportedReason = (
       const layout = representation.kind === 'record' ? representation : deriver.layoutOf(representation.shapeId as StructuralTypeId)
       const accessors = layout.kind === 'record' ? layout.accessors.filter((accessor) => !cppRecordFieldKeyIsSymbol(accessor.key)) : []
       const tuple = deriver.isTupleShape(representation.shapeId as StructuralTypeId)
-      collected.structs.set(structName, { structName, fields, accessors, tuple })
+      if (tuple && undecoded.size > 0) return `no positional decode leaves field "${[...undecoded][0]}" of tuple "${structName}" absent`
+      collected.structs.set(structName, { structName, fields, accessors, tuple, undecoded })
       return null
     }
     case 'tagged-union': {
       const arms = nullableUnionArmsOf(representation)
+      const valueArms = arms === null ? jsonValueArmsOf(representation) : null
+      if (valueArms !== null) return jsonValueUnionReason(world, representation, valueArms, collected, visiting, direction)
       if (arms === null) {
         return (
           'representation kind "tagged-union" has no native JSON.stringify/parse mapping unless its arms are one JSON-carrying type ' +
@@ -621,6 +804,62 @@ const renderJsonNullableUnionOverloads = (entry: JsonNullableUnionEntry): string
     `}`
   ]
   return `${write.join('\n')}\n\n${read.join('\n')}`
+}
+
+/**
+ * The pair for a union `jsonValueArmsOf` admits. The write is the live arm's
+ * own; the read asks the document which token comes next and decodes that arm,
+ * so a value the type cannot hold (a number where no arm is numeric) is skipped
+ * and leaves `out` as it was -- the shape-mismatch rule every generated reader follows.
+ */
+const renderJsonValueUnionOverloads = (entry: JsonValueUnionEntry): string => {
+  const write = [`inline void gea_json_write(std::string& out, const ${entry.typeName}& value) {`]
+  for (const arm of entry.arms) {
+    if (arm.kind !== 'null') write.push(`  if (value.is<${arm.index}>()) { gea_json_write(out, value.get<${arm.index}>()); return; }`)
+  }
+  write.push(`  out += "null";`, `}`)
+  const decode = (arm: JsonValueUnionEntry['arms'][number]): string =>
+    arm.kind === 'null'
+      ? `reader.consumeNull(); out = ${entry.typeName}::ofArm<${arm.index}>(${entry.typeName}::ArmType<${arm.index}>{}); return;`
+      : `${arm.type} gea_json_arm{}; gea_json_read(reader, gea_json_arm); out = ${entry.typeName}::ofArm<${arm.index}>(std::move(gea_json_arm)); return;`
+  const leading: Record<JsonValueKind, string> = {
+    string: `case '"':`,
+    number: `case '-': case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':`,
+    boolean: `case 't': case 'f':`,
+    null: `case 'n':`,
+    array: `case '[':`,
+    object: `case '{':`
+  }
+  const read = [`inline void gea_json_read(gea::json::Reader& reader, ${entry.typeName}& out) {`, `  switch (reader.peek()) {`]
+  for (const arm of entry.arms) read.push(`    ${leading[arm.kind]} { ${decode(arm)} }`)
+  read.push(`    default: break;`, `  }`, `  reader.skipValue();`, `}`)
+  return `${write.join('\n')}\n\n${read.join('\n')}`
+}
+
+/** The pair for one recursive container's wrapper: the base container's own, reached through the wrapper's `Base`. */
+const renderJsonRecursiveContainerOverloads = (entry: JsonRecursiveContainerEntry): string => {
+  const name = entry.name
+  if (entry.container === 'dictionary') {
+    return [
+      `inline void gea_json_write(std::string& out, const gea::Ref<${name}>& value) {`,
+      `  if (!value) { out += "null"; return; }`,
+      `  gea_json_write(out, static_cast<const ${name}::Base&>(*value));`,
+      `}`,
+      '',
+      `inline void gea_json_read(gea::json::Reader& reader, gea::Ref<${name}>& out) {`,
+      `  out = gea::makeRef<${name}>();`,
+      `  gea_json_read(reader, static_cast<${name}::Base&>(*out));`,
+      `}`
+    ].join('\n')
+  }
+  return [
+    `inline void gea_json_write(std::string& out, const gea::Ref<${name}>& value) {`,
+    `  if (!value) { out += "null"; return; }`,
+    `  gea_json_write(out, gea::Ref<${name}::Base>(value));`,
+    `}`,
+    '',
+    `inline void gea_json_read(gea::json::Reader& reader, gea::Ref<${name}>& out) { gea::json::readArrayInto(reader, out); }`
+  ].join('\n')
 }
 
 /**
@@ -801,7 +1040,8 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   // `isPlainAsciiKey` -- and a key the chain misses (an escaped spelling, a
   // space before the colon, a key this record does not declare) falls through
   // to the decoded chain below, which is what the reader always did.
-  const fastKeys = entry.fields.length > 0 && entry.fields.every((field) => isPlainAsciiKey(field.key))
+  const decoded = entry.fields.filter((field) => !entry.undecoded.has(field.key))
+  const fastKeys = decoded.length > 0 && decoded.every((field) => isPlainAsciiKey(field.key))
   // Both chains answer one question -- WHICH declared field this key names --
   // and the answer is an index into a single `switch` that holds each field's
   // read body exactly once. Rendering the body under every match spelled every
@@ -810,10 +1050,13 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   // record a JSON-backed store parses.
   readLines.push(`    int gea_json_which = -1;`)
   if (fastKeys) {
+    let firstFast = true
     entry.fields.forEach((field, at) => {
+      if (entry.undecoded.has(field.key)) return
       readLines.push(
-        `    ${at === 0 ? 'if' : 'else if'} (reader.keyIs(${cppStringLiteral(field.key)}, ${field.key.length})) gea_json_which = ${at};`
+        `    ${firstFast ? 'if' : 'else if'} (reader.keyIs(${cppStringLiteral(field.key)}, ${field.key.length})) gea_json_which = ${at};`
       )
+      firstFast = false
     })
     readLines.push(`    else {`)
   }
@@ -854,6 +1097,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   }
   for (const [index, field] of entry.fields.entries()) {
     writeAccessorsAt(index)
+    if (entry.undecoded.has(field.key)) continue
     if (field.value.kind === 'undefined') {
       // ECMA-262 25.5.2.5 omits a property whose value is `undefined`; one
       // that can hold nothing else is never written, and is still matched
@@ -937,6 +1181,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
     readLines.splice(opening, 0, `  bool gea_json_seen[${entry.fields.length}] = {};`, `  int gea_json_last = -1;`)
   }
   entry.fields.forEach((field, at) => {
+    if (entry.undecoded.has(field.key)) return
     readLines.push(`      case ${at}: {`)
     if (ordered)
       readLines.push(
@@ -960,13 +1205,14 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   writeLines.push(`  gea::json::writeNativeExpandoMembers(out, &value, ${nothingWritten});`)
   writeLines.push(`  out += '}';`)
   writeLines.push(`}`)
-  return `${renderJsonMemberWriter(entry.structName, entry.fields)}\n\n${writeLines.join('\n')}\n\n${readLines.join('\n')}`
+  return `${renderJsonMemberWriter(entry.structName, entry.fields, entry.undecoded)}\n\n${writeLines.join('\n')}\n\n${readLines.join('\n')}`
 }
 
 /** One `JSON.stringify`/`JSON.parse` call this program's IR reaches, and the representation that names what it stringifies (the argument) or decodes into (the asserted result). */
 interface JsonCallSite {
   readonly member: 'stringify' | 'parse'
   readonly representation: Representation
+  readonly decodeKeys?: ReadonlyMap<string, ReadonlySet<string>>
 }
 
 /**
@@ -1055,7 +1301,11 @@ const jsonRootsOf = (bodies: readonly IrBody[], layouts: RecordLayoutPolicy | un
             })
           }
         } else if (operation.result) {
-          sites.push({ member, representation: operation.result.representation })
+          sites.push({
+            member,
+            representation: operation.result.representation,
+            ...(operation.jsonDecodeKeys ? { decodeKeys: operation.jsonDecodeKeys } : {})
+          })
         }
       }
     }
@@ -1100,11 +1350,14 @@ export const renderJsonStructDeclarations = (
   const collected = emptyJsonCollected()
   const world: JsonWorld = { deriver, classes, reactiveFields: reactive.cell === null ? null : reactive.fields }
   for (const site of jsonRootsOf(bodies, layouts)) {
-    jsonUnsupportedReason(world, site.representation, collected, new Set(), site.member === 'stringify' ? 'write' : 'read')
+    const siteWorld: JsonWorld = site.decodeKeys ? { ...world, decodeKeys: site.decodeKeys } : world
+    jsonUnsupportedReason(siteWorld, site.representation, collected, new Set(), site.member === 'stringify' ? 'write' : 'read')
   }
   const names = [...collected.structs.keys()].sort()
   const classNames = [...collected.classes.keys()].sort()
   const unionNames = [...collected.nullableUnions.keys()].sort()
+  const valueUnionNames = [...collected.valueUnions.keys()].sort()
+  const recursiveNames = [...collected.recursiveContainers.keys()].sort()
   // A class writer names every member up its chain through the derived
   // struct, so each struct of the chain is one whose member types it reads.
   const classChainStructs = new Set<string>()
@@ -1125,7 +1378,7 @@ export const renderJsonStructDeclarations = (
   // refusal. Unconditional rather than only-when-recursive because the cost is
   // two lines per struct and the alternative is a second rule deciding when
   // they are needed.
-  const forwards = [...names, ...unionNames].flatMap((name) => [
+  const forwards = [...names, ...unionNames, ...valueUnionNames, ...recursiveNames.map((name) => `gea::Ref<${name}>`)].flatMap((name) => [
     `inline void gea_json_write(std::string& out, const ${name}& value);`,
     `inline void gea_json_read(gea::json::Reader& reader, ${name}& out);`
   ])
@@ -1135,7 +1388,11 @@ export const renderJsonStructDeclarations = (
     ...classForwards,
     ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry)),
     ...classNames.map((name) => renderJsonClassOverload(collected.classes.get(name) as JsonClassEntry)),
-    ...unionNames.map((name) => renderJsonNullableUnionOverloads(collected.nullableUnions.get(name) as JsonNullableUnionEntry))
+    ...unionNames.map((name) => renderJsonNullableUnionOverloads(collected.nullableUnions.get(name) as JsonNullableUnionEntry)),
+    ...valueUnionNames.map((name) => renderJsonValueUnionOverloads(collected.valueUnions.get(name) as JsonValueUnionEntry)),
+    ...recursiveNames.map((name) =>
+      renderJsonRecursiveContainerOverloads(collected.recursiveContainers.get(name) as JsonRecursiveContainerEntry)
+    )
   ]
   return { declarations, structNames: new Set([...names, ...classChainStructs]) }
 }
@@ -1425,7 +1682,13 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
     )
   }
   const resultRepresentation = operation.result.representation
-  const reason = jsonUnsupportedReason(jsonWorldOf(ctx), resultRepresentation, emptyJsonCollected(), new Set(), 'read')
+  const reason = jsonUnsupportedReason(
+    jsonWorldOf(ctx, operation.jsonDecodeKeys),
+    resultRepresentation,
+    emptyJsonCollected(),
+    new Set(),
+    'read'
+  )
   if (reason !== null)
     throw createCppEmitBlockedError('host-member-call:JSON.parse', `JSON.parse cannot decode natively into this asserted type: ${reason}`)
   const textOperand = operation.arguments[0] as IrOperand

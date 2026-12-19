@@ -17557,6 +17557,18 @@ const void* weakCollectionIdentity(const Key& key) {
 }
 
 /**
+ * A handle keys by the identity `operator==` compares (`mapRefKeyIdentity`):
+ * for a native view, the object it views. A class instance held at a
+ * structural type (`const key: object = instance`) is a view over that
+ * instance, and keying by the view's own address made `weakMap.get(key)` miss
+ * the entry `weakMap.set(instance, ...)` wrote, where `Map` and `===` agree.
+ */
+template <typename T>
+const void* weakCollectionIdentity(const Ref<T>& key) {
+  return detail::mapRefKeyIdentity(key);
+}
+
+/**
  * A function value keys by its function OBJECT: the shared
  * `FunctionObjectIdentity` every copy of one ECMAScript function holds, never
  * the thunk or environment pointers two distinct closures may share.
@@ -25839,6 +25851,17 @@ template <typename V>
 struct StringDictionaryEntry<gea::NumericDictionary<V>> {
   using type = V;
 };
+/**
+ * A recursive wrapper (`recursive-containers.ts`: `struct W final :
+ * Dictionary<V> { using Base = Dictionary<V>; }`, the name `JsonObject`
+ * holding `JsonValue` needs to close its own equation) is that dictionary
+ * under another name. Without this a boxed one had no property table: its
+ * keys read as none, and `JSON.stringify` printed `{}`.
+ */
+template <typename T>
+  requires requires { typename T::Base; } && (!std::is_same_v<T, typename T::Base>) && std::is_base_of_v<typename T::Base, T> &&
+           (!std::is_void_v<typename StringDictionaryEntry<typename T::Base>::type>)
+struct StringDictionaryEntry<T> : StringDictionaryEntry<typename T::Base> {};
 
 template <typename T>
 inline constexpr bool isNumericDictionaryTable = false;
@@ -28045,9 +28068,9 @@ const NativeArrayOps* nativeArrayOpsFor() {
  * preserves holes and length, and lets `DynamicCarrier<Element>::in` reject a
  * mismatched element by name rather than reinterpret its bytes.
  */
-template <typename Element>
-gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char* site) {
-  using Target = gea::Ref<ArrayObject<Element>>;
+template <typename Element, typename Storage = ArrayObject<Element>>
+gea::Ref<Storage> unboxDynamicArray(const Value& value, const char* site) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() != Value::Tag::Object || !value.isArrayPayload()) {
     std::fprintf(stderr, "gea: %s expected an Array\n", site);
     gea::detail::abortAfterFlush();
@@ -28058,7 +28081,7 @@ gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char*
     gea::detail::abortAfterFlush();
   } else {
     const std::size_t length = value.dynamicArrayLength(site);
-    auto result = gea::makeRef<ArrayObject<Element>>();
+    auto result = gea::makeRef<Storage>();
     // Append in order (a hole appends a hole) instead of
     // growing to `length` as all holes and then clearing each one -- the grow
     // allocated a flags vector the dense result never needed.
@@ -28077,16 +28100,16 @@ gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char*
  * (`convert`), for an element `DynamicCarrier` has no rule for: a record, which
  * only the compiler can tell from a class. Identity and holes as above.
  */
-template <typename Element, typename Convert>
-gea::Ref<ArrayObject<Element>> unboxDynamicArrayWith(const Value& value, const char* site, Convert&& convert) {
-  using Target = gea::Ref<ArrayObject<Element>>;
+template <typename Element, typename Storage = ArrayObject<Element>, typename Convert>
+gea::Ref<Storage> unboxDynamicArrayWith(const Value& value, const char* site, Convert&& convert) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() != Value::Tag::Object || !value.isArrayPayload()) {
     std::fprintf(stderr, "gea: %s expected an Array\n", site);
     gea::detail::abortAfterFlush();
   }
   if (value.payloadType() == payloadTypeTagFor<Target>()) return value.as<Target>();
   const std::size_t length = value.dynamicArrayLength(site);
-  auto result = gea::makeRef<ArrayObject<Element>>();
+  auto result = gea::makeRef<Storage>();
   result->reserve(length);  // append in order; see above
   for (std::size_t index = 0; index < length; index += 1) {
     Value element;
@@ -28116,11 +28139,14 @@ gea::Ref<Storage> emptyContainerAs(const Source& source, const char* site) {
  * holds the target dictionary is returned by identity; an ordinary dynamic
  * object (`Object.create(null)` read where the program declares a
  * `Record<string, V>`) is rebuilt from its own enumerable string-keyed data
- * properties, each checked through `DynamicCarrier<V>::in`.
+ * properties, each checked through `DynamicCarrier<V>::in`. `Storage` (and
+ * `unboxDynamicArray`'s) is the container's own struct: `Dictionary<V>`, or
+ * the wrapper that closes a recursive type (`JsonObject` holding `JsonValue`),
+ * which is that dictionary under its own name and payload tag.
  */
-template <typename V>
-gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* site) {
-  using Target = gea::Ref<Dictionary<V>>;
+template <typename V, typename Storage = Dictionary<V>>
+gea::Ref<Storage> unboxDynamicDictionary(const Value& value, const char* site) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() == Value::Tag::Object && value.payloadType() == payloadTypeTagFor<Target>()) return value.as<Target>();
   // An `any` Array, Map or native object read as an open `Document` is that
   // object, viewed (`gea::dictionary::aliasOf`): a document serializer hands every
@@ -28139,7 +28165,7 @@ gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* s
   if constexpr (!std::is_same_v<V, Value> && DynamicCarrier<V>::supported) {
     if (value.tag() == Value::Tag::Object && value.payloadType() == payloadTypeTagFor<gea::Ref<Dictionary<Value>>>()) {
       const auto& source = value.as<gea::Ref<Dictionary<Value>>>();
-      auto result = gea::makeRef<Dictionary<V>>();
+      auto result = gea::makeRef<Storage>();
       std::size_t index = 0;
       if (source) source->copyInto(*result, [&](const Value& entry) { return DynamicCarrier<V>::in(entry, index++); });
       return result;
@@ -28154,7 +28180,7 @@ gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* s
     std::fprintf(stderr, "gea: %s cannot convert this object's dynamic properties to the requested native carrier\n", site);
     gea::detail::abortAfterFlush();
   } else {
-    auto result = gea::makeRef<Dictionary<V>>();
+    auto result = gea::makeRef<Storage>();
     std::size_t index = 0;
     for (const auto& property : table->properties()) {
       if (property.key.isSymbol() || !property.descriptor.enumerable || property.descriptor.isAccessor()) continue;
@@ -55093,9 +55119,16 @@ inline void gea_json_read(gea::json::Reader& reader, gea::Dictionary<gea::Value>
 }
 
 /** A shape mismatch here (the document holds a non-array where `T` declares an array field) leaves `out` a valid, empty `ArrayObject` -- `consumeIf('[')` fails without moving the cursor, `skipValue()` then consumes whatever *is* there so the enclosing object's key loop stays in sync, and the field keeps its safe default rather than reading past a cursor `expect` would have frozen mid-document on. */
-template <typename Element>
-inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<Element>>& out) {
-  out = gea::makeRef<gea::ArrayObject<Element>>();
+namespace gea::json {
+/**
+ * The array decode below, into `Storage`: `ArrayObject<Element>` itself, or
+ * the wrapper that closes a recursive type (`JsonValue[]` inside
+ * `JsonValue`), which is that array under its own name -- `emit-json.ts`
+ * renders a wrapper's overload as a call to this.
+ */
+template <typename Storage>
+inline void readArrayInto(Reader& reader, gea::Ref<Storage>& out) {
+  out = gea::makeRef<Storage>();
   if (!reader.consumeIf('[')) {
     reader.skipValue();
     return;
@@ -55136,6 +55169,12 @@ inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<E
     if (reader.advanceArray()) continue;
     return;
   }
+}
+}  // namespace gea::json
+
+template <typename Element>
+inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<Element>>& out) {
+  gea::json::readArrayInto(reader, out);
 }
 
 /** A `record`/`native-record-ref` held by `shared_ptr`: allocates the pointee -- default-constructed, so a field this document's own text never mentions stays zero-initialized rather than reading uninitialized memory -- then reads into it by reference. The one place any such pointer differs from a bare struct's own generated overload. */

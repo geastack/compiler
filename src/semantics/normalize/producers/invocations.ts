@@ -93,6 +93,7 @@ import {
 import type { SignatureParameter } from '../../model/structural-types.js'
 import { impliedPatternArrayElementAt, isOverloadOmissibleParameter, parameterSlotTypeOf } from '../parameter-slot.js'
 import {
+  annotationStatesNothing,
   arrayFromCopyTypeAt,
   censusedTypeAt,
   isGlobalObjectConstructor,
@@ -2423,10 +2424,19 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       selectedSignature === null && ts.isCallExpression(node) ? structuralCallSignatures(context.table, calleeType) : null
     const carriedReturnType = carriedSignatures && structuralCallCompletionResult(context.table, carriedSignatures)
     const censusedCandidate = selectedSignature !== null ? selectedSignature.returnType : carriedReturnType
+    // A stated return that states nothing (`object`, `object | null`, `{}`) is
+    // one the return census replaces on the signature side
+    // (`annotationStatesNothing`): `function handle(r: object | null): object
+    // { if (!r) throw ...; return r }` over a `WebGLTexture | null` argument
+    // returns the texture. The call's own checker type is that same vacuous
+    // annotation, so it takes the signature's census answer exactly as an `any`
+    // does; otherwise the two were published disagreeing ("invocation result
+    // ... disagrees with selected return type").
+    const checkerStatesNothing =
+      publishesNothing(checkerResultType) ||
+      (selectedSignature !== null && annotationStatesNothing(context.checker, node, context.checker.getTypeAtLocation(node)))
     const censusedReturnType =
-      censusedCandidate !== null && !shortCircuit && publishesNothing(checkerResultType) && !publishesNothing(censusedCandidate)
-        ? censusedCandidate
-        : null
+      censusedCandidate !== null && !shortCircuit && checkerStatesNothing && !publishesNothing(censusedCandidate) ? censusedCandidate : null
     const undefinedResult =
       !shortCircuit && ts.isCallExpression(node) && context.voidCallReturnsUndefinedAt?.(node)
         ? context.table.intern({ kind: 'primitive', primitive: 'undefined' })

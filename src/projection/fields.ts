@@ -69,6 +69,13 @@ export const recordShapeLayoutsOf = (
     )
   )
   const fieldsOf = (shapeId: string): readonly RecordField[] | null => nativeFields.get(shapeId) ?? recordFieldsOfShape(deriver, shapeId)
+  type ClassSubtree = readonly {
+    readonly declaration: DeclarationId
+    readonly construct: CallableAbi | null
+    readonly instance: Representation | null
+  }[]
+  const subtrees = new Map<DeclarationId, ClassSubtree>()
+  let subtreeTableSize = classes.size
   return {
     forShape: (shapeId) => fieldsOf(shapeId),
     indexesForShape: (shapeId) => recordIndexesOfShape(deriver, shapeId),
@@ -80,6 +87,14 @@ export const recordShapeLayoutsOf = (
     classUninstantiable: (declaration) => classes.get(declaration)?.uninstantiable === true,
     classSubtreeOf: (declaration) => {
       if (!classes.has(declaration)) return null
+      // Asked once per field of every class-ref view, and each answer walks
+      // every class's base chain; the table does not change under one policy.
+      if (subtreeTableSize !== classes.size) {
+        subtrees.clear()
+        subtreeTableSize = classes.size
+      }
+      const known = subtrees.get(declaration)
+      if (known) return known
       const extendsIt = (candidate: DeclarationId): boolean => {
         const seen = new Set<DeclarationId>()
         for (
@@ -94,9 +109,11 @@ export const recordShapeLayoutsOf = (
       }
       // A class no evaluation reaches, or none can instantiate, is never the
       // class an existing instance was allocated as.
-      return [...classes.values()]
+      const subtree = [...classes.values()]
         .filter((layout) => layout.layoutOnly !== true && layout.uninstantiable !== true && extendsIt(layout.declaration))
         .map((layout) => ({ declaration: layout.declaration, construct: layout.construct, instance: layout.instance ?? null }))
+      subtrees.set(declaration, subtree)
+      return subtree
     },
     classMethodFor: (declaration, key) => {
       const member = classMemberOf(classes, declaration, key)

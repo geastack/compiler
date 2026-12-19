@@ -1,6 +1,6 @@
 import ts from '#typescript'
 import { isGlobalObjectConstructor, isStandardGlobalValue } from '../derived-expression-type.js'
-import type { ValueFlowIndex } from './model.js'
+import type { ValueFlowIndex, ValueWrite } from './model.js'
 import { unwrapErasedExpression } from '../producers/erasure.js'
 import { localBindingValuesOf } from './value-provenance.js'
 import {
@@ -136,11 +136,16 @@ interface CallableOwnerWriteIndex {
   readonly scriptScope: ClosedScriptScope | null
   readonly commonJs: SourceCommonJsExportIdentities | null
   /** Positions count every write in `flow.allWrites` order. */
-  readonly writesByOwner: ReadonlyMap<SourceCallableObject, readonly { readonly position: number; readonly access: PropertyWriteAccess }[]>
+  readonly writesByOwner: ReadonlyMap<SourceCallableObject, readonly OwnedPropertyWrite[]>
   /** The first filing of each distinct obligation, in scan order; `unique` keeps no other. */
   readonly obligations: readonly { readonly position: number; readonly requirement: IntrinsicProtocolRequirement }[]
 }
 type PropertyWriteAccess = ts.PropertyAccessExpression | ts.ElementAccessExpression
+interface OwnedPropertyWrite {
+  readonly position: number
+  readonly access: PropertyWriteAccess
+  readonly write: ValueWrite
+}
 
 const callableOwnerWriteIndexes = new WeakMap<ValueFlowIndex, Map<boolean, CallableOwnerWriteIndex>>()
 const callableOwnerWriteIndexOf = (checker: ts.TypeChecker, flow: ValueFlowIndex): CallableOwnerWriteIndex => {
@@ -154,7 +159,7 @@ const callableOwnerWriteIndexOf = (checker: ts.TypeChecker, flow: ValueFlowIndex
   const known = variants.get(capturing)
   if (known && known.checker === checker && known.ledger === ledger && known.scriptScope === scriptScope && known.commonJs === commonJs)
     return known
-  const writesByOwner = new Map<SourceCallableObject, { readonly position: number; readonly access: PropertyWriteAccess }[]>()
+  const writesByOwner = new Map<SourceCallableObject, OwnedPropertyWrite[]>()
   const obligations: { readonly position: number; readonly requirement: IntrinsicProtocolRequirement }[] = []
   const filed = new Map<ts.Node, Set<string>>()
   let position = 0
@@ -178,9 +183,61 @@ const callableOwnerWriteIndexOf = (checker: ts.TypeChecker, flow: ValueFlowIndex
     if (owner === null) continue
     let writes = writesByOwner.get(owner)
     if (!writes) writesByOwner.set(owner, (writes = []))
-    writes.push({ position, access })
+    writes.push({ position, access, write })
   }
   const index = { checker, ledger, capturing, scriptScope, commonJs, writesByOwner, obligations }
+  variants.set(capturing, index)
+  return index
+}
+
+/** Every exact `Reflect.set` installation's owner resolved once, filed by
+ * owner, as `CallableOwnerWriteIndex` files the property writes: a query
+ * replays the obligations the scan over all of a program's calls filed. */
+interface CallableReflectSetIndex {
+  readonly checker: ts.TypeChecker
+  readonly ledger: DeferredIntrinsicProtocolLedger | null
+  readonly scriptScope: ClosedScriptScope | null
+  readonly commonJs: SourceCommonJsExportIdentities | null
+  readonly setsByOwner: ReadonlyMap<SourceCallableObject, readonly SourceCallableDataWrite[]>
+  readonly obligations: readonly IntrinsicProtocolRequirement[]
+}
+const callableReflectSetIndexes = new WeakMap<ValueFlowIndex, Map<boolean, CallableReflectSetIndex>>()
+const callableReflectSetIndexOf = (checker: ts.TypeChecker, flow: ValueFlowIndex): CallableReflectSetIndex => {
+  const ledger = deferredIntrinsicProtocolLedgerOf(flow)
+  const capturing = ledger?.include([]) === true
+  const scriptScope = closedScriptScopeOf(flow)
+  const commonJs = sourceCommonJsExportIdentitiesOf(flow)
+  let variants = callableReflectSetIndexes.get(flow)
+  if (!variants) callableReflectSetIndexes.set(flow, (variants = new Map<boolean, CallableReflectSetIndex>()))
+  const known = variants.get(capturing)
+  if (known && known.checker === checker && known.ledger === ledger && known.scriptScope === scriptScope && known.commonJs === commonJs)
+    return known
+  const setsByOwner = new Map<SourceCallableObject, SourceCallableDataWrite[]>()
+  const obligations: IntrinsicProtocolRequirement[] = []
+  const filed = new Map<ts.Node, Set<string>>()
+  for (const site of flow.calls) {
+    if (!ts.isCallExpression(site.call)) continue
+    const write = sourceCallableReflectSetOf(checker, site.call)
+    if (!write) continue
+    let owner: SourceCallableObject | null
+    if (capturing && ledger) {
+      const resolved = captureAnswer(ledger, () => sourceCallableObjectOf(checker, flow, write.target))
+      owner = resolved.value
+      for (const requirement of resolved.requirements) {
+        let kinds = filed.get(requirement.location)
+        if (!kinds) filed.set(requirement.location, (kinds = new Set<string>()))
+        const kind = `${requirement.intrinsic}\0${intrinsicProtocolRequirementKind(requirement) ?? ''}`
+        if (kinds.has(kind)) continue
+        kinds.add(kind)
+        obligations.push(requirement)
+      }
+    } else owner = sourceCallableObjectOf(checker, flow, write.target)
+    if (owner === null) continue
+    let sets = setsByOwner.get(owner)
+    if (!sets) setsByOwner.set(owner, (sets = []))
+    sets.push(write)
+  }
+  const index = { checker, ledger, scriptScope, commonJs, setsByOwner, obligations }
   variants.set(capturing, index)
   return index
 }
@@ -325,21 +382,25 @@ export const sourceCallableOwnDataWriteOf = (
   if (!keys) inventory.set(root, (keys = new Map<string, readonly SourceCallableDataWrite[] | null>()))
   let writes = keys.get(key)
   if (writes === undefined) {
+    // The owners of all of the program's writes and installation calls are
+    // resolved once per flow; the obligations that resolution files in this
+    // query's capture are replayed, as a scan over every write and call filed them.
+    const owned = callableOwnerWriteIndexOf(checker, flow)
+    const sets = callableReflectSetIndexOf(checker, flow)
+    if (owned.capturing && owned.ledger) {
+      if (owned.obligations.length > 0) owned.ledger.include(owned.obligations.map(({ requirement }) => requirement))
+      if (sets.obligations.length > 0) owned.ledger.include(sets.obligations)
+    }
     const found: SourceCallableDataWrite[] = []
     let blocked = false
-    for (const write of flow.allWrites) {
-      const access = write.propertyAccess
-      if (!access || sourceCallableObjectOf(checker, flow, access.expression) !== root) continue
+    for (const { access, write } of owned.writesByOwner.get(root) ?? []) {
       const name = keyOf(access)
       if (name === null || name === '__proto__') blocked = true
       if (name !== key) continue
       if (!write.value || !['property-assignment', 'index-assignment'].includes(write.edge)) blocked = true
       else found.push({ site: write.site, target: access.expression, key, value: write.value, call: null })
     }
-    for (const site of flow.calls) {
-      if (!ts.isCallExpression(site.call)) continue
-      const write = sourceCallableReflectSetOf(checker, site.call)
-      if (!write || sourceCallableObjectOf(checker, flow, write.target) !== root) continue
+    for (const write of sets.setsByOwner.get(root) ?? []) {
       if (write.key === '__proto__') blocked = true
       if (write.key === key) found.push(write)
     }

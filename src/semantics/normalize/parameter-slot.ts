@@ -297,8 +297,19 @@ const restTupleElementTypeOf = (checker: ts.TypeChecker, elements: readonly ts.T
  */
 export const restParameterUnionOfTuplesElementTypeOf = (checker: ts.TypeChecker, declared: ts.Type): ts.Type | null => {
   if (!declared.isUnion()) return null
-  if (!declared.types.every((member) => checker.isTupleType(member))) return null
-  const elements = declared.types.flatMap((member) => checker.getTypeArguments(member as ts.TupleTypeReference))
+  // An open array arm says the same thing a tuple arm does, for every
+  // position: a conditional rest type distributed over a union of argument
+  // lists (`P extends T[] ? { [K in keyof P]: T } : [Named]` at `P = T[] |
+  // Named`) reaches here as `T[] | [Named]`. Leaving it out made the binding
+  // keep the raw union (a tagged union of two array carriers) while the ABI
+  // wrapped the whole union as one element -- the same disagreement the
+  // all-tuple case below exists to close.
+  if (!declared.types.every((member) => checker.isTupleType(member) || checker.isArrayType(member))) return null
+  const elements = declared.types.flatMap((member) =>
+    checker.isTupleType(member)
+      ? checker.getTypeArguments(member as ts.TupleTypeReference)
+      : [checker.getIndexTypeOfType(member, ts.IndexKind.Number) ?? checker.getNeverType()]
+  )
   if (elements.length === 0) return null
   const widest = widestOf(checker, elements)
   if (widest) return widest
@@ -421,7 +432,12 @@ export const restParameterArrayElementAt = (checker: ts.TypeChecker, identities:
  * fresh Array whatever static shapes describe it, and `packRestArguments`
  * has no convention for a discriminated rest slot.
  */
-export const restParameterUnionOfTuplesElementAt = (checker: ts.TypeChecker, identities: IdentityTable, node: ts.Node): ts.Type | null => {
+export const restParameterUnionOfTuplesElementAt = (
+  checker: ts.TypeChecker,
+  identities: IdentityTable,
+  node: ts.Node,
+  imageOf: (type: ts.Type) => ts.Type | null = () => null
+): ts.Type | null => {
   const declaration = restParameterDeclarationAt(checker, identities, node)
   // A REST parameter only, as `parameterOf` gates its own call on `flags.rest`:
   // a destructured ordinary parameter can also be typed as a union of tuples
@@ -430,7 +446,36 @@ export const restParameterUnionOfTuplesElementAt = (checker: ts.TypeChecker, ide
   // of arms -- collapsing it here made the binding an array while the ABI
   // kept the union, the same disagreement in the other direction.
   if (!declaration || declaration.dotDotDotToken === undefined) return null
-  return restParameterUnionOfTuplesElementTypeOf(checker, checker.getTypeAtLocation(declaration))
+  // Inside a monomorphized copy the declaration's own type is the open form
+  // (`Call<P>`, a deferred conditional), while the ABI's `parameterOf` reads the
+  // copy's instantiated signature (`Input[] | [Named]`). The copy's image is
+  // what the frame slot holds, so both sides collapse the same union.
+  const declared = checker.getTypeAtLocation(declaration)
+  return restParameterUnionOfTuplesElementTypeOf(checker, imageOf(declared) ?? declared)
+}
+
+/**
+ * The container a READ of an annotated rest parameter holds in a monomorphized
+ * copy whose image of the declared type differs from the open form: the
+ * array or tuple the copy closed it to.
+ *
+ * The checker types such a read with the conditional evaluated at the type
+ * parameter's constraint (`Call<P>` read as `Input[] | [Named]` in every copy),
+ * while the frame slot holds the copy's own container (`[{ a: Input }]` for
+ * `P = { a: Input }`), which `structural-parts.ts`'s `parameterOf` publishes.
+ * Answering the read from the image keeps the two in agreement.
+ */
+export const restParameterCopyImageAt = (
+  checker: ts.TypeChecker,
+  identities: IdentityTable,
+  node: ts.Node,
+  imageOf: (type: ts.Type) => ts.Type | null
+): ts.Type | null => {
+  if (!ts.isIdentifier(node)) return null
+  const declaration = restParameterDeclarationAt(checker, identities, node)
+  if (!declaration || declaration.dotDotDotToken === undefined || declaration.type === undefined) return null
+  const image = imageOf(checker.getTypeAtLocation(declaration))
+  return image && (checker.isArrayType(image) || checker.isTupleType(image)) ? image : null
 }
 
 /**

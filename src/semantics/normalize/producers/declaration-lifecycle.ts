@@ -278,6 +278,17 @@ export const createDeclarationLifecycleProducer = (context: ProducerContext): Fa
     return { kind: 'operations', operations, edges }
   }
 
+  // A re-exported module namespace (`import * as U from './u'; export { U }`)
+  // resolves to the namespace module's SourceFile, which has no position to
+  // type: the namespace object is typed at the name that re-exports it.
+  const namespaceNameOf = (exported: ts.Symbol): ts.ModuleExportName | null => {
+    for (const declaration of exported.declarations ?? []) {
+      if (ts.isExportSpecifier(declaration) || ts.isNamespaceExport(declaration) || ts.isNamespaceImport(declaration))
+        return declaration.name
+    }
+    return null
+  }
+
   const contributeExportDeclaration = (candidate: CensusCandidate, node: ts.ExportDeclaration): CandidateContribution => {
     if (node.isTypeOnly) return { kind: 'operations', operations: [], edges: [] }
 
@@ -304,6 +315,21 @@ export const createDeclarationLifecycleProducer = (context: ProducerContext): Fa
     const exportClause = node.exportClause
     if (!exportClause && !moduleSymbol) {
       return asBlocked(candidate.id, 'declaration-lifecycle', 'export * requires a resolved module to enumerate', null)
+    }
+
+    if (!exportClause && moduleSymbol) {
+      const untyped = context.checker.getExportsOfModule(moduleSymbol).find((exported) => {
+        const target = context.identities.declarationOfSymbol(exported)
+        return target !== null && ts.isSourceFile(target) && denotesValue(context.checker, exported) && namespaceNameOf(exported) === null
+      })
+      if (untyped) {
+        return asBlocked(
+          candidate.id,
+          'declaration-lifecycle',
+          `export * re-exports namespace "${untyped.getName()}" with no name to type it at`,
+          null
+        )
+      }
     }
 
     const operations: DeclarationLifecycleOperation[] = []
@@ -339,7 +365,8 @@ export const createDeclarationLifecycleProducer = (context: ProducerContext): Fa
         // (`context.types.valueTypeAt`, already the established path in
         // `allocations.ts`/`class-lifecycle.ts`) rather than the checker's
         // raw `getTypeOfSymbol`, which bypasses every producer census.
-        const valueType = context.types.valueTypeAt(targetDeclaration)
+        const namespaceName = ts.isSourceFile(targetDeclaration) ? namespaceNameOf(exported) : null
+        const valueType = namespaceName ? context.types.typeAt(namespaceName) : context.types.valueTypeAt(targetDeclaration)
         const linkId = mintOperationId(context.ordinals, source, 'declaration-lifecycle')
         const linkOperation = buildOperation(
           linkId,

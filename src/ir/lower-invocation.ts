@@ -39,7 +39,8 @@ import {
   type LoweringContext,
   convertTo,
   narrowedBindingRead,
-  convertOrDrift
+  convertOrDrift,
+  jsonDecodeKeysOf
 } from './lower-operands.js'
 import type { CallOperation, IrBlockId, IrOperand, IrRecordFieldInit } from './model.js'
 import {
@@ -1108,7 +1109,9 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
         ? nativeObjectDataSlotSchemasOf(ctx.graph).namedDataDefinitions.get(operation.id)
         : undefined,
       operation.checkedNativeArguments,
-      calleeRenderingOf(ctx.program.slots.input, operation) === 'template' ? operation.borrowedOwnKeyCall : undefined
+      calleeRenderingOf(ctx.program.slots.input, operation) === 'template' ? operation.borrowedOwnKeyCall : undefined,
+      undefined,
+      operation.resultDivergence.kind === 'json-parse-type-assertion' ? jsonDecodeKeysOf(ctx, operation) : undefined
     )
     if (namespaceShape !== null && namespaceLookup !== null && representation !== null) {
       if (namespaceShape.accessors.length > 0) throw new IrLoweringBlockedError('a builtin module namespace type declares accessors')

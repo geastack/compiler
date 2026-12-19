@@ -821,7 +821,7 @@ test('frontend replay restores source when a selected rewrite loses its intrinsi
     sourceOverlay: new Map([[file, original]]),
     sourceTransforms: [
       ({ fileName, text }) => {
-        if (fileName !== file) return null
+        if (resolve(fileName) !== file) return null
         attempts++
         return { protocolVersion: 1, text: text.replace('value = 7', 'value = 8'), protocols: [{ intrinsic: 'Object', member: 'assign' }] }
       }

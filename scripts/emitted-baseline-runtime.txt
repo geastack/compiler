@@ -73,7 +73,7 @@ arrow-contextual-this.runtime.ts.cpp 5328d5acfb03
 arrow-this-passed-and-used-as-receiver-keeps-this.runtime.ts.cpp 587fdf1e969f
 as-const-tuple-array-literal-for-of-destructuring.runtime.ts.cpp b34b1b54a0dc
 asserted-arm-into-interface-slot.ts.cpp f06309224656
-asserted-arrow-drops-optional-parameter-and-narrows-result.runtime.ts.cpp dc2678f63045
+asserted-arrow-drops-optional-parameter-and-narrows-result.runtime.ts.cpp c10ea39b3f12
 asserted-class-over-class-or-array-union-writes-the-class-arm.runtime.ts.cpp 3198e36a9bba
 asserted-record-into-class-union-argument.runtime.js.cpp eb6640730469
 asserted-subclass-over-base-class-member-uses-checked-downcast.runtime.ts.cpp 0a626f5edec1
@@ -176,7 +176,7 @@ callable-omitted-trailing-optional-parameter.ts.cpp a737ead23747
 callable-operand-coerces-to-its-source-text.runtime.js.cpp 6e6dbe91b8b3
 callable-own-mutation-guards.runtime.js.cpp 255272bb86c7
 callable-result-conversion.ts.cpp 1fd137584f3d
-callback-call-with-this-arg.ts.cpp 7f5bd250a832
+callback-call-with-this-arg.ts.cpp 07787d84e268
 calls-through-an-alias-are-callers.runtime.ts.cpp 3721dc9c5a8f
 captured-array-loop-takes-one-window.runtime.ts.cpp 99e9f02d5c18
 captured-cell-branch-assignment.ts.cpp f141b58ecc0d
@@ -287,7 +287,7 @@ computed-key-own-assignment-into-dictionary-field.runtime.js.cpp d934029e4f54
 computed-key-store-into-a-record-with-a-callback-field-installs-nothing-on-a-function.runtime.ts.cpp ac4e15098b61
 computed-key-store-into-typed-table-of-union-slots.runtime.js.cpp f21519bb9f2e
 computed-key-writes-do-not-taint-intrinsics.runtime.ts.cpp dd5df04f4898
-computed-literal-union-key-writes-past-member-type.runtime.ts.cpp 39395a63d5c9
+computed-literal-union-key-writes-past-member-type.runtime.ts.cpp 064cbdaafad4
 computed-method-value-called-with-its-receiver.ts.cpp ad124aa92ff5
 computed-overridden-method-value.runtime.js.cpp 79510016337c
 computed-read-reaches-a-prototype-accessor.runtime.js.cpp 99b5f3d21b4a
@@ -475,12 +475,13 @@ evolving-array-push-union.runtime.js.cpp 18811e3f0234
 evolving-array-push.runtime.js.cpp f85bb227b987
 evolving-let-assigned-an-any-catch-binding-holds-the-thrown-value.runtime.ts.cpp f08b2b30394a
 evolving-let-null-initializer.runtime.ts.cpp 33f75b56d662
-evolving-let-object-literal-hint.runtime.ts.cpp c3c857eba2c1
+evolving-let-object-literal-hint.runtime.ts.cpp a6d883b4ea65
 evolving-let-without-initializer-keeps-flow-union.runtime.ts.cpp efeacb4a0413
 exact-arm-projection-mismatch.ts.cpp 14a2531ceefd
 exact-arm-projection.ts.cpp 2cbdbc08e85a
 explicit-never-array.ts.cpp 4239905bbc41
 explicit-this-call-guarded-against-boxed-shadow.runtime.ts.cpp 6425af660c70
+export-star-reexported-namespace.runtime.ts.cpp 9e2da16eda06
 extra-call-arguments.ts.cpp 5596eb486f53
 extracted-union-method-keeps-dynamic-receiver.runtime.ts.cpp f77226a7729c
 factory-closure-default-parameter-called-through-any.runtime.js.cpp f7f6317381c9
@@ -493,7 +494,7 @@ field-view-optional-member-present-reads-and-stores-in-place.runtime.js.cpp 8bb9
 filled-array-drops-spent-hole-flags.runtime.ts.cpp 46e9dd4962c2
 filter-under-a-type-guard-narrows-its-element.ts.cpp 824c9d6e26f1
 filtered-options-document-viewed-with-a-promise-or-document-field.runtime.ts.cpp 744dc4d826a8
-find-with-document-callback-over-typed-statements.runtime.ts.cpp 802f21279973
+find-with-document-callback-over-typed-statements.runtime.ts.cpp a8e3e06c9f7f
 finite-destructuring-abrupt-phase.runtime.ts.cpp f4a21aba45b6
 finite-key-read-off-a-dynamic-receiver-roots-only-its-keys.runtime.ts.cpp 0fc333f0c0c1
 fixed-data-definition.js.cpp ee1ab06479a7
@@ -749,6 +750,7 @@ interface-slot-written-only-by-classes-keeps-identity.runtime.ts.cpp 1bf85cc0653
 interface-union-this-typed-method-field.ts.cpp a7fdabb00745
 interface-with-several-implementors.ts.cpp 1f220a4932c8
 interleaved-buffer-to-json-shares-array-buffers.runtime.js.cpp 24ff164f93c4
+intersection-class-interface-receiver.runtime.ts.cpp 3d3480d0985a
 intersection-field-reduces-absence-and-subclass.runtime.ts.cpp 3d5dde7cc7f3
 intersection-of-union-substitution.ts.cpp 5e9697874e84
 intrinsic-callback-parameter-wider-than-element.ts.cpp e26fc9ed8d29
@@ -765,6 +767,7 @@ iterator-protocol-preserves-logical-receiver.runtime.ts.cpp fe3dd31f42ec
 iterator-result-arm-read-off-done.runtime.ts.cpp 4fdb4f3d6a8e
 iterator-result-literal-into-promise-of-union.runtime.ts.cpp 6a97e3b48358
 iterator-view-captures-next-and-reads-return-at-close.runtime.ts.cpp 10172e12faac
+joined-callable-open-anchor-this-intersection.runtime.ts.cpp b9f02cc28d0e
 js-constructor-with-statics.js.cpp 906a8f6adb1a
 js-field-seeded-null-holds-every-later-write.runtime.js.cpp 78c5e9ac28a7
 jsdoc-asserted-class-method.runtime.js.cpp fc6d25d832f2
@@ -773,15 +776,19 @@ jsdoc-object-or-string-optional-param-takes-boolean.runtime.js.cpp 76f7da907fb7
 jsdoc-optional-parameter.runtime.js.cpp c75b5494affe
 jsdoc-unresolved-array-field-takes-its-typed-writes.runtime.js.cpp 2e3a394c2920
 json-discriminated-record-union.runtime.ts.cpp acf6b73983dd
+json-open-object-field-spread-into-record.runtime.ts.cpp 89f4b2587e15
 json-parse-any-array-into-declared-record-element.runtime.ts.cpp 8da4cc8aae76
 json-parse-as-a-value.ts.cpp bdf46788c942
+json-parse-base-of-open-sub-interface.runtime.ts.cpp 80ba328e6a7c
 json-parse-of-stringify-result-that-may-be-undefined.runtime.ts.cpp c8661d4fb8ed
 json-parse-reviver.runtime.ts.cpp 15f2478af43a
+json-parse-sub-interface-open-field-decodes.runtime.ts.cpp 3b0f49fa216c
 json-reader-dispatch.ts.cpp ed866c82311f
 json-stringify-class-own-fields.ts.cpp 4cddddb7cf31
 json-stringify-class-with-to-json.ts.cpp a8e5efe8b93f
 json-stringify-of-undefined-is-undefined.runtime.ts.cpp fda13be2d062
 json-stringify-record-with-dynamic-dictionary-field.runtime.ts.cpp c0aad49f5f6f
+json-stringify-recursive-json-value.runtime.ts.cpp 8423ecbb21d6
 json-stringify-replacer.ts.cpp 9f8ed5fd106d
 json-stringify-tuples-are-arrays.ts.cpp 59d135329def
 jsx-arm-text-reads-nullable-row.tsx.cpp 28234dbeb596
@@ -1121,6 +1128,7 @@ object-values-of-mixed-field-record.ts.cpp 9fdf7a2fa37e
 object-values-reads-fields-nothing-else-spells.runtime.ts.cpp fd65203bd2c4
 observed-indexed-absence-kept-in-a-store-a-comparison-and-instanceof.runtime.js.cpp 220e6676186e
 odd-divisor-remainder-skips-the-zero-check.runtime.ts.cpp 7c989e161ca0
+opaque-construction-enters-constructor.runtime.ts.cpp a75056acfea3
 open-document-adopted-into-record-key-order.runtime.ts.cpp 31f64dc35824
 open-document-boxed-arm-into-document-field-is-viewed.runtime.ts.cpp 9083d33644b1
 open-document-narrowed-array-into-document-field-is-viewed.runtime.ts.cpp 435140169215
@@ -1174,6 +1182,7 @@ override-field-family-takes-fresh-literals.runtime.ts.cpp 66fbff032f67
 override-field-stored-by-the-base-constructor-keeps-the-wider-record.runtime.ts.cpp ba1538fcc010
 override-field-with-a-wider-record-keeps-identity.runtime.ts.cpp b75579ebdeb7
 override-field-with-a-wider-record-type-keeps-its-fields.runtime.ts.cpp b1a5b33bfb4f
+override-reads-parameter-root-overload-omits.runtime.ts.cpp 3a837aea164d
 own-keys-declared-order.runtime.js.cpp 916e90e2e8f6
 own-shadow-guarded-method-call.runtime.ts.cpp 54499ea963c4
 owned-formal.ts.cpp 674d36d59678
@@ -1195,7 +1204,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 29ac1f43326c
+printer-drift.txt b0022fd513f9
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1276,6 +1285,7 @@ recursive-derived-parameter-access.runtime.js.cpp 47289c02d0a5
 recursive-field-view-preserves-link.runtime.ts.cpp adc0dc1c1b01
 recursive-function-declarations-share-one-environment.runtime.ts.cpp f50a38d3f1be
 recursive-jsdoc-typedef.runtime.js.cpp 9b6fce61d5b3
+recursive-json-object-nullish-empty-default.runtime.ts.cpp 009276dd0d88
 recursive-map-alias-nested-three-levels.runtime.ts.cpp 728413a9a1d1
 recursive-union-alias.ts.cpp 70a761b98941
 reduce-over-an-any-array-seeded-with-a-literal-returns-the-literal.runtime.ts.cpp 8c4cf85fc40c
@@ -1302,6 +1312,7 @@ repeated-construction.ts.cpp 512226f83845
 repeated-field-reads-reuse-the-first-read.runtime.ts.cpp 96de1ed106bc
 repeated-union-selection-reuses-the-dominating-one.runtime.ts.cpp a1947b18f2d0
 rest-array-of-any-spread-into-a-null-absent-parameter.runtime.ts.cpp dc577b078473
+rest-conditional-array-or-tuple-arms.runtime.ts.cpp a07b0a089e7c
 rest-forwarding-spread-argument.ts.cpp 314777777637
 rest-method-viewed-as-a-record-field-on-a-class-with-runtime-keyed-writes.runtime.ts.cpp cc0ecd31f7c1
 rest-parameter-rebase.ts.cpp 749eb8d7d071
@@ -1383,6 +1394,7 @@ stale-narrowed-union-read-beside-a-document-view-arm.runtime.ts.cpp 50f50c066e39
 state-machine-writes-state-through-a-server-private-record-with-typed-options.runtime.ts.cpp 3901959ecbaf
 stated-iterable-field-narrowed-to-writer-array.runtime.ts.cpp bfe7ec2cb355
 stated-map-field-keyed-by-an-any-expression-keeps-its-stated-key.runtime.ts.cpp 28eded23b621
+stated-object-return-takes-census-result.runtime.ts.cpp 0ee0400d378d
 stated-open-union-preserves-closed-arms.ts.cpp 17a7157bab8d
 stated-return-is-not-evidence-for-a-consumed-local.runtime.ts.cpp 41c86d05f2a5
 stated-unknown-array-parameter-refused-in-a-later-round.runtime.ts.cpp ed661ddafd5a
@@ -1525,7 +1537,7 @@ unbound-native-method-absence-transport.runtime.ts.cpp d11107879fc8
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 26caea253a29
-uncertified.txt 08141dde5898
+uncertified.txt 863e89370369
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp 319fb9416fee
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 3c8de88a2404
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec
@@ -1573,6 +1585,7 @@ untyped-map-into-document-or-unknown-map-parameter.runtime.ts.cpp 44b333dcf2fa
 untyped-map-returned-as-typed-map.runtime.ts.cpp 4e6224b9b140
 untyped-parameter-called-with-a-subclass-then-its-base-holds-the-base.runtime.js.cpp e9d07c47e4cf
 unused-subclass-is-pruned.ts.cpp 0ad01066274a
+vacuous-return-keeps-statement-over-unknown-census.runtime.ts.cpp 7dc59cad61f9
 value-record-literal-union.ts.cpp 35280af81d4a
 view-boxed-into-a-constructed-frame-reads-back-as-the-viewed-record.runtime.ts.cpp eb408b74a28d
 view-read-of-a-key-only-a-dynamic-write-installed.runtime.ts.cpp b4e24801799a

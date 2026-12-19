@@ -404,6 +404,40 @@ export const createMutableFieldResolver = (
     values.forEach(include)
     return members.size === 1 ? [...members][0]! : table.intern({ kind: 'union', members: [...members] })
   }
+  // Every object literal of the stated modules, by the plain property names it
+  // assigns. One walk per module set answers what each untyped key question
+  // otherwise re-walked the whole program for.
+  const literalsByAssignedName = new WeakMap<
+    NonNullable<ReturnType<typeof statedModuleSetOf>>,
+    ReadonlyMap<string, readonly ts.ObjectLiteralExpression[]>
+  >()
+  const literalsAssigningName = (
+    moduleSet: NonNullable<ReturnType<typeof statedModuleSetOf>>,
+    key: string
+  ): readonly ts.ObjectLiteralExpression[] => {
+    let byName = literalsByAssignedName.get(moduleSet)
+    if (!byName) {
+      const index = new Map<string, ts.ObjectLiteralExpression[]>()
+      const visit = (n: ts.Node): void => {
+        if (
+          ts.isPropertyAssignment(n) &&
+          (ts.isIdentifier(n.name) || ts.isStringLiteralLike(n.name)) &&
+          ts.isObjectLiteralExpression(n.parent)
+        ) {
+          const literals = index.get(n.name.text)
+          if (literals) literals.push(n.parent)
+          else index.set(n.name.text, [n.parent])
+        }
+        ts.forEachChild(n, visit)
+      }
+      for (const file of moduleSet.files) {
+        if (file.isDeclarationFile) continue
+        for (const stmt of moduleSet.reachable ? moduleSet.reachable.statementsOf(file) : file.statements) visit(stmt)
+      }
+      literalsByAssignedName.set(moduleSet, (byName = index))
+    }
+    return byName.get(key) ?? []
+  }
   const unenteredMethodPropCache = new WeakMap<ts.FunctionExpression, boolean>()
   let unenteredMethodPropIndex: {
     readonly readsByName: ReadonlyMap<string, readonly ts.PropertyAccessExpression[]>
@@ -1466,37 +1500,18 @@ export const createMutableFieldResolver = (
                 if (rawShape?.kind === 'primitive' && rawShape.primitive === 'any') {
                   const moduleSet = flow ? statedModuleSetOf(flow) : null
                   if (moduleSet !== null && expectedKeys.size > 0) {
-                    let uniqueOwnerShape = true
-                    const checkKeyShape = (n: ts.Node): void => {
-                      if (!uniqueOwnerShape) return
-                      if (
-                        ts.isPropertyAssignment(n) &&
-                        (ts.isIdentifier(n.name) || ts.isStringLiteralLike(n.name)) &&
-                        n.name.text === key &&
-                        ts.isObjectLiteralExpression(n.parent)
-                      ) {
-                        const props = n.parent.properties
-                        if (
-                          props.length !== expectedKeys.size ||
-                          !props.every(
-                            (p) =>
-                              ts.isPropertyAssignment(p) &&
-                              (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
-                              expectedKeys.has(p.name.text)
-                          )
-                        ) {
-                          uniqueOwnerShape = false
-                          return
-                        }
-                      }
-                      ts.forEachChild(n, checkKeyShape)
-                    }
-                    for (const file of moduleSet.files) {
-                      if (file.isDeclarationFile) continue
-                      const stmts = moduleSet.reachable ? moduleSet.reachable.statementsOf(file) : file.statements
-                      for (const stmt of stmts) checkKeyShape(stmt)
-                      if (!uniqueOwnerShape) break
-                    }
+                    const uniqueOwnerShape = literalsAssigningName(moduleSet, key).every((literal) => {
+                      const props = literal.properties
+                      return (
+                        props.length === expectedKeys.size &&
+                        props.every(
+                          (p) =>
+                            ts.isPropertyAssignment(p) &&
+                            (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
+                            expectedKeys.has(p.name.text)
+                        )
+                      )
+                    })
                     if (uniqueOwnerShape) return true
                   }
                 }
