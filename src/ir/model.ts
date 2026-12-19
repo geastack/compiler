@@ -1230,6 +1230,12 @@ export interface AllocateRecordOperation extends IrOperationBase {
   readonly ordinaryObjectPrototype?: true
   readonly kind: 'allocate-record'
   readonly fields: readonly IrRecordFieldInit[]
+  /**
+   * Which implementer this object is for each per-object accessor member of
+   * its record (`RecordAccessor.implementers`); the target installs that
+   * implementer's entry points and refuses an allocation that names none.
+   */
+  readonly accessorImplementations?: readonly import('../semantics/model/operations.js').AllocatedAccessorImplementation[]
   readonly result: IrResult
   /**
    * An empty literal nothing writes, retains or compares by identity

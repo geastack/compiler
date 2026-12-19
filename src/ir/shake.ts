@@ -3,7 +3,14 @@ import { isRegionId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import type { ClassField, ClassLayout } from '../projection/classes.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
-import { isOpenDocument, representationKey, walkRepresentation, type CallableAbi, type Representation } from '../representation/model.js'
+import {
+  bodiesOfRecordAccessor,
+  isOpenDocument,
+  representationKey,
+  walkRepresentation,
+  type CallableAbi,
+  type Representation
+} from '../representation/model.js'
 import { restForwards } from '../conversion/record-view.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { classAllocationDomainOf } from './class-allocation-domain.js'
@@ -1270,10 +1277,7 @@ const accessorBodiesOf = (representation: Representation, deriver: Representatio
   const resolved =
     representation.kind === 'native-record-ref' ? deriver.layoutOf(representation.shapeId as StructuralTypeId) : representation
   if (resolved.kind !== 'record') return []
-  return resolved.accessors.flatMap((accessor) => [
-    ...(accessor.getter ? [accessor.getter] : []),
-    ...(accessor.setter ? [accessor.setter] : [])
-  ])
+  return resolved.accessors.flatMap(bodiesOfRecordAccessor)
 }
 
 /** Rebuild one body from the operations its slice kept. Blocks and terminators are untouched; only the sequences shrink. */

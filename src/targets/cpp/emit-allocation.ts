@@ -29,7 +29,15 @@ import {
   spreadIndexedRecordReceiverOf,
   spreadSourceCarrierKeyOf
 } from '../../ir/certify/carrier-keys.js'
-import { createCppEmitBlockedError, defineValue, internTemplateObject, operandText, type EmitContext } from './emit-context.js'
+import {
+  createCppEmitBlockedError,
+  defineValue,
+  internTemplateObject,
+  operandText,
+  cppThunkName,
+  type EmitContext
+} from './emit-context.js'
+import { isPerObjectAccessor, perObjectAccessorAllocationLines, perObjectReceiverStruct } from './record-accessor-slots.js'
 import { memberAccessOperator } from './emit-carrier-members.js'
 import {
   cppArrayExtensionStructName,
@@ -317,7 +325,7 @@ export const emitAllocateRecord = (ctx: EmitContext, lines: string[], operation:
       )
   }
   emitFieldInits(ctx, lines, name, representation, representation.ownership, operation.fields)
-  emitAccessorEnvironments(ctx, lines, name, representation, representation.ownership)
+  emitAccessorEnvironments(ctx, lines, name, representation, representation.ownership, structName, operation.accessorImplementations)
 }
 
 /**
@@ -338,7 +346,9 @@ const emitAccessorEnvironments = (
   lines: string[],
   receiverName: string,
   representation: Representation,
-  ownership: Ownership
+  ownership: Ownership,
+  structName: string,
+  chosen: AllocateRecordOperation['accessorImplementations']
 ): void => {
   const accessors =
     representation.kind === 'record'
@@ -348,6 +358,26 @@ const emitAccessorEnvironments = (
         : []
   const member = memberAccessOperator(ownership)
   for (const accessor of accessors) {
+    if (isPerObjectAccessor(accessor)) {
+      lines.push(
+        ...perObjectAccessorAllocationLines(perObjectReceiverStruct(representation, structName), accessor, receiverName, chosen, {
+          abiOf: (body) => ctx.abiOfCallable(body),
+          thunkName: (body) => cppThunkName(body),
+          packedEnvironment: (body) => {
+            const admission = ctx.captures.of(body)
+            if (admission.kind === 'none') return null
+            if (admission.kind === 'refused') {
+              throw createCppEmitBlockedError(
+                `capture:accessor:${accessor.key}`,
+                `an implementer of "${accessor.key}" captures a cell this allocation cannot transport: ${admission.reason}`
+              )
+            }
+            return packedEnvironmentText(ctx, lines, body, admission)
+          }
+        })
+      )
+      continue
+    }
     for (const half of ['getter', 'setter'] as const) {
       const body = half === 'getter' ? accessor.getter : accessor.setter
       if (body === null) continue

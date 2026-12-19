@@ -147,7 +147,37 @@ export interface RecordAccessor {
    * Absent where no own-key order is stated (a class's prototype accessors).
    */
   readonly precedingFields?: number
+  /**
+   * Present when each OBJECT says how it backs this member
+   * (`StructuralAccessor.implementers`): every allocation names one
+   * implementer, the record carries that implementer's entry points and
+   * environment, and a read or write dispatches through them
+   * (`targets/cpp/record-accessor-slots.ts`). `getter` and `setter` are
+   * `null` whenever this is present, so a consumer that knows only the static
+   * form finds no body to call rather than one object's body for another.
+   */
+  readonly implementers?: readonly RecordAccessorImplementer[]
 }
+
+/** One way an allocation backs a per-object record accessor: its own bodies, or a plain data property. */
+export type RecordAccessorImplementer =
+  { readonly kind: 'accessor'; readonly getter: FunctionId | null; readonly setter: FunctionId | null } | { readonly kind: 'data' }
+
+/** Every body a record accessor can run: its static halves and each per-object implementer's. */
+export const bodiesOfRecordAccessor = (accessor: RecordAccessor): readonly FunctionId[] => [
+  ...(accessor.getter ? [accessor.getter] : []),
+  ...(accessor.setter ? [accessor.setter] : []),
+  ...(accessor.implementers ?? []).flatMap((implementer) =>
+    implementer.kind === 'data'
+      ? []
+      : [...(implementer.getter ? [implementer.getter] : []), ...(implementer.setter ? [implementer.setter] : [])]
+  )
+]
+
+const accessorImplementersKey = (accessor: RecordAccessor): string =>
+  accessor.implementers === undefined
+    ? ''
+    : `{${accessor.implementers.map((entry) => (entry.kind === 'data' ? 'data' : `${entry.getter ?? '-'}/${entry.setter ?? '-'}`)).join('|')}}`
 
 export type RecordIndexKey = 'string' | 'number' | 'symbol'
 
@@ -1193,7 +1223,7 @@ const buildRepresentationKey = (representation: Representation): string => {
         .map((field) => `${field.key}${field.required ? '' : '?'}:${nestedKey(field.value)}`)
         .join(
           ','
-        )};${representation.accessors.map((accessor) => `${accessor.key}=${accessor.getter ?? '-'}/${accessor.setter ?? '-'}`).join(',')})`
+        )};${representation.accessors.map((accessor) => `${accessor.key}=${accessor.getter ?? '-'}/${accessor.setter ?? '-'}${accessorImplementersKey(accessor)}`).join(',')})`
     case 'record-with-index':
       return `record-with-index(${representation.shapeId},${representation.ownership},${representation.fields
         .map((field) => `${field.key}${field.required ? '' : '?'}:${nestedKey(field.value)}`)

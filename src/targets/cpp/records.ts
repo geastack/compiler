@@ -22,6 +22,14 @@ import { lazyArrowFieldPlansForClass } from './class-layout.js'
 import type { ReactiveCellPlan } from './host/host-members.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import type { RecordAccessor, RecordField, RecordIndexSidecar, Representation, CallableAbi } from '../../representation/model.js'
+import {
+  isPerObjectAccessor,
+  perObjectAccessorDataMembers,
+  perObjectAccessorMemberLines,
+  perObjectAccessorReadText,
+  perObjectAccessorWritable,
+  perObjectAccessorWriteText
+} from './record-accessor-slots.js'
 import { representationKey, walkRepresentation, ownershipOf } from '../../representation/model.js'
 import { isPrivateNameKey } from '../../semantics/model/structural-types.js'
 import { dynamicFieldAbsencePolicy } from '../../representation/field-descriptor-policy.js'
@@ -2617,14 +2625,31 @@ const renderFieldDispatcher = (
     const setEnvironment = environmentOf('setter', accessor.setter, '')
     const descriptorGetEnvironment = environmentOf('getter', accessor.getter, 'gea_self->')
     const descriptorSetEnvironment = environmentOf('setter', accessor.setter, 'gea_self->')
-    const getText = (receiver: string, environment: string): string | null =>
-      accessor.getter === null
-        ? 'gea::Value()'
-        : accessorBoxedText(accessor, structName, `${cppBodyName(accessor.getter)}(${environment}${receiver})`)
+    // A per-object member answers through the struct's own dispatcher
+    // (`record-accessor-slots.ts`), whatever implementer this object is.
+    const perObject = isPerObjectAccessor(accessor)
+    const hasGetter = perObject || accessor.getter !== null
+    const canWrite = perObject ? perObjectAccessorWritable(accessor) : accessor.setter !== null
+    const getCall = (receiver: string, environment: string): string | null =>
+      perObject
+        ? perObjectAccessorReadText(structName, accessor, receiver)
+        : accessor.getter === null
+          ? null
+          : `${cppBodyName(accessor.getter)}(${environment}${receiver})`
+    const setCall = (receiver: string, value: string, environment: string): string | null =>
+      perObject
+        ? perObjectAccessorWriteText(structName, accessor, receiver, value)
+        : accessor.setter === null
+          ? null
+          : `${cppBodyName(accessor.setter)}(${environment}${receiver}, ${value})`
+    const getText = (receiver: string, environment: string): string | null => {
+      const call = getCall(receiver, environment)
+      return call === null ? 'gea::Value()' : accessorBoxedText(accessor, structName, call)
+    }
     const setText = (receiver: string, written: string, environment: string): string | null => {
-      if (accessor.setter === null) return null
+      if (!canWrite) return null
       const unboxed = accessorUnboxText(accessor, structName, written)
-      return unboxed === null ? null : `${cppBodyName(accessor.setter)}(${environment}${receiver}, ${unboxed})`
+      return unboxed === null ? null : setCall(receiver, unboxed, environment)
     }
     const read = getText(selfText, getEnvironment)
     reads.push(
@@ -2632,8 +2657,10 @@ const renderFieldDispatcher = (
         ? `    if (gea_name == ${literal}) ${refuseFieldText(structName, accessor.key)}`
         : `    if (gea_name == ${literal}) { if (!${presence}) return false; gea_out = ${read}; return true; }`
     )
-    const native = nativeAccessorAccessOf(accessor, layouts?.accessorAbiFor)
-    const getterCall = accessor.getter === null ? '' : `${cppBodyName(accessor.getter)}(${getEnvironment}${selfText})`
+    const native = perObject
+      ? { read: { value: accessor.value, voidResult: false }, write: canWrite ? { value: accessor.value } : null }
+      : nativeAccessorAccessOf(accessor, layouts?.accessorAbiFor)
+    const getterCall = getCall(selfText, getEnvironment) ?? ''
     const nativeRead =
       native.read !== null
         ? `    if (gea_name == ${literal}) { if (!${presence} || ` +
@@ -2645,10 +2672,10 @@ const renderFieldDispatcher = (
       nativeReadsByKey.set(accessor.key, nativeRead)
     }
     const nativeWrite =
-      native.write !== null && accessor.setter !== null
+      native.write !== null && canWrite
         ? `    if (gea_name == ${literal}) { if (!${presence}) return false; std::optional<${cppTypeOf(native.write.value)}> gea_native_value; ` +
           `if (!gea_value.read${nativeFieldPolicyTemplate(native.write.value)}(gea_native_value)) return false; ` +
-          `${cppBodyName(accessor.setter)}(${setEnvironment}${selfText}, *gea_native_value); return true; }`
+          `${setCall(selfText, '*gea_native_value', setEnvironment)}; return true; }`
         : `    if (gea_name == ${literal}) return false;`
     if (fieldOperations === undefined || fieldOperations.get(accessor.key)?.has('native-write')) {
       nativeFieldWrites.push(nativeWrite)
@@ -2659,7 +2686,7 @@ const renderFieldDispatcher = (
     // getter from then on.
     const write = setText(selfText, 'gea_value', setEnvironment)
     writes.push(
-      accessor.setter === null
+      !canWrite
         ? `    if (gea_name == ${literal}) return false;`
         : write === null
           ? `    if (gea_name == ${literal}) ${refuseFieldText(structName, accessor.key)}`
@@ -2668,10 +2695,10 @@ const renderFieldDispatcher = (
     const descriptorGet = getText('gea_self', descriptorGetEnvironment)
     const descriptorSet = setText('gea_self', 'gea_written', descriptorSetEnvironment)
     const halves = [
-      ...(accessor.getter !== null && descriptorGet !== null
+      ...(hasGetter && descriptorGet !== null
         ? [`gea_out.hasGet = true; gea_out.get = [gea_self = ${selfText}](const gea::Value&) { return ${descriptorGet}; };`]
         : []),
-      ...(accessor.setter !== null && descriptorSet !== null
+      ...(canWrite && descriptorSet !== null
         ? [
             `gea_out.hasSet = true; gea_out.set = [gea_self = ${selfText}](const gea::Value&, const gea::Value& gea_written) { ${descriptorSet}; };`
           ]
@@ -3972,6 +3999,10 @@ const renderStructDefinition = (
   // this struct never has to name, or be ordered after, the environment struct
   // of a body it merely carries state for.
   for (const accessor of layout.accessors) {
+    if (isPerObjectAccessor(accessor)) {
+      lines.push(...perObjectAccessorMemberLines(structName, accessor))
+      continue
+    }
     for (const half of ['getter', 'setter'] as const) {
       const body = half === 'getter' ? accessor.getter : accessor.setter
       if (body === null || !accessorCarriesEnvironment(body)) continue
@@ -4046,7 +4077,10 @@ const renderStructDefinition = (
     // same question of the whole block (gea_runtime.h), so a struct whose only
     // ref-reaching fields moved to the tail still reports `supported` truthfully.
     ...(tailFields.size > 0 ? [`gea::detail::TraceEdges<gea::RecordTail<${tailStructName}>>::supported`] : []),
-    ...layout.indexes.map((index) => `gea::detail::TraceEdges<decltype(${cppRecordIndexSidecarNameFor(index, layout.indexes)})>::supported`)
+    ...layout.indexes.map(
+      (index) => `gea::detail::TraceEdges<decltype(${cppRecordIndexSidecarNameFor(index, layout.indexes)})>::supported`
+    ),
+    ...perObjectAccessorDataMembers(layout.accessors).map((member) => `gea::detail::TraceEdges<decltype(${member})>::supported`)
   ]
   // `geaTraceRefs`'s only caller is `gea::detail::traceRefs`'s `if constexpr
   // (supported)` -- reachable only when SOME field here traces to a ref, which
@@ -4080,6 +4114,7 @@ const renderStructDefinition = (
     if (tailFields.size > 0) lines.push(`    gea::detail::traceRefs(value.${cppRecordTailMemberName}, visitor);`)
     for (const index of layout.indexes)
       lines.push(`    gea::detail::traceRefs(value.${cppRecordIndexSidecarNameFor(index, layout.indexes)}, visitor);`)
+    for (const member of perObjectAccessorDataMembers(layout.accessors)) lines.push(`    gea::detail::traceRefs(value.${member}, visitor);`)
     lines.push('    return {};')
     lines.push('  }')
   }

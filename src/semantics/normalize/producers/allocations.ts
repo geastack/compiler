@@ -29,9 +29,20 @@ import { isDynamicIterationSource } from './protocol.js'
 import { iteratorMethodSymbolOf } from './iteration-yield.js'
 import type { SemanticEdge } from '../../model/edges.js'
 import { sharedPrimitiveDomainOf } from '../../model/primitive-domain.js'
-import { symbolPropertyKeyText, type StructuralMember, type StructuralShape } from '../../model/structural-types.js'
+import {
+  symbolPropertyKeyText,
+  type StructuralAccessor,
+  type StructuralMember,
+  type StructuralShape
+} from '../../model/structural-types.js'
 import { normalCompletion, pureEffects, type OperandSource, type SemanticOperand } from '../../model/operands.js'
-import type { AllocationOperation, BindingOperation, ConversionRoleTarget, PropertyOperation } from '../../model/operations.js'
+import type {
+  AllocatedAccessorImplementation,
+  AllocationOperation,
+  BindingOperation,
+  ConversionRoleTarget,
+  PropertyOperation
+} from '../../model/operations.js'
 
 type AllocationNode =
   | ts.ObjectLiteralExpression
@@ -63,6 +74,58 @@ const objectLiteralFieldTypeOf = (context: ProducerContext, receiverType: Struct
   const shape = unwrappedStructuralShape(context, receiverType)
   if (!shape || shape.kind !== 'object') return null
   return shape.members.find((member) => structuralMemberKeyText(member) === key)?.type ?? null
+}
+
+/** The accessor backing a statically keyed member of the allocated shape, or `null` for a data member or none. */
+const accessorMemberOf = (context: ProducerContext, receiverType: StructuralTypeId, key: string): StructuralAccessor | null => {
+  const shape = unwrappedStructuralShape(context, receiverType)
+  if (!shape || shape.kind !== 'object') return null
+  return shape.members.find((member) => structuralMemberKeyText(member) === key)?.accessor ?? null
+}
+
+/**
+ * Which implementer this literal is, for every per-object accessor member of
+ * the shape it allocates (`StructuralAccessor.implementers`): its own getter
+ * or setter's declaration names an accessor implementer, a statically keyed
+ * data member names the data one. A member the literal backs neither way is
+ * left out, and the target refuses the allocation by name rather than leave
+ * a slot unset.
+ */
+const accessorImplementationsOf = (
+  context: ProducerContext,
+  node: ts.ObjectLiteralExpression,
+  shapeType: StructuralTypeId
+): readonly AllocatedAccessorImplementation[] => {
+  const shape = unwrappedStructuralShape(context, shapeType)
+  if (!shape || shape.kind !== 'object') return []
+  const chosen: AllocatedAccessorImplementation[] = []
+  for (const member of shape.members) {
+    const implementers = member.accessor?.implementers
+    if (implementers === undefined) continue
+    const key = structuralMemberKeyText(member)
+    // The LAST definition of a key wins (`{ a: 1, get a() {} }` is an
+    // accessor), so the literal is walked from the end.
+    for (const property of [...node.properties].reverse()) {
+      if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) {
+        const own = context.identities.declarationIdOf(property)
+        const implementer = implementers.findIndex(
+          (candidate) => candidate.kind === 'accessor' && (candidate.getter === own || candidate.setter === own)
+        )
+        if (implementer < 0) continue
+        chosen.push({ key, implementer })
+        break
+      }
+      if (
+        (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property) || ts.isMethodDeclaration(property)) &&
+        keyTextOf(property.name) === key
+      ) {
+        const implementer = implementers.findIndex((candidate) => candidate.kind === 'data')
+        if (implementer >= 0) chosen.push({ key, implementer })
+        break
+      }
+    }
+  }
+  return chosen
 }
 
 /** The concrete element slot each ordinary array-literal operand enters. */
@@ -404,7 +467,14 @@ const definePropertiesOf = (
       const named =
         shape !== null &&
         shape.kind === 'object' &&
-        shape.members.some((member) => member.accessor?.getter === own || member.accessor?.setter === own)
+        shape.members.some(
+          (member) =>
+            member.accessor?.getter === own ||
+            member.accessor?.setter === own ||
+            (member.accessor?.implementers ?? []).some(
+              (implementer) => implementer.kind === 'accessor' && (implementer.getter === own || implementer.setter === own)
+            )
+        )
       if (!named) {
         return {
           blocked:
@@ -445,6 +515,22 @@ const definePropertiesOf = (
     ]
     const fieldType =
       key.operand.source.kind === 'constant' ? objectLiteralFieldTypeOf(context, receiverType, key.operand.source.text) : null
+    // A data property installed onto a member the allocated shape backs with
+    // an accessor. Only a per-object member that admits a data implementer
+    // has storage for it; a static accessor's body belongs to some other
+    // literal, and reading this object would run that body instead of
+    // returning the value stored here.
+    if (key.operand.source.kind === 'constant') {
+      const keyText = key.operand.source.text
+      const backing = accessorMemberOf(context, receiverType, keyText)
+      if (backing !== null && !(backing.implementers ?? []).some((implementer) => implementer.kind === 'data')) {
+        return {
+          blocked:
+            `an object literal data property "${keyText}" is installed onto a member its allocated shape backs with another ` +
+            "object's accessor; reading it would run that body instead of the stored value"
+        }
+      }
+    }
     operations.push({
       id,
       family: 'property',
@@ -889,6 +975,7 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
       ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) ? constructibleAssertionShapeOf(context, node) : null
     const shape = constructibleShape ?? (isCallableNode(node) ? context.types.valueTypeAt(node) : context.types.typeAt(node))
 
+    const accessorImplementations = ts.isObjectLiteralExpression(node) ? accessorImplementationsOf(context, node, shape) : []
     const operation: AllocationOperation = {
       id: operationIdentity,
       family: 'allocation',
@@ -928,6 +1015,7 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
         ? { ordinaryObjectPrototype: true as const }
         : {}),
       ...(allocated === 'array-literal' ? { conversionRoles: arrayLiteralElementRolesOf(context, shape, operands) } : {}),
+      ...(accessorImplementations.length > 0 ? { accessorImplementations } : {}),
       ...(isBodyLevelFunctionDeclaration(node) ? { hoistedFunctionInitialization: true } : {}),
       operands,
       results: [mintResult(operationIdentity, 'value', shape)],

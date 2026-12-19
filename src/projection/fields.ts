@@ -1,5 +1,6 @@
 import type { DeclarationId, FunctionId, StructuralTypeId } from '../identity/ids.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
+import { bodiesOfRecordAccessor } from '../representation/model.js'
 import type { CallableAbi, RecordAccessor, RecordField, RecordIndexSidecar, Representation } from '../representation/model.js'
 import { walkRepresentation } from '../representation/model.js'
 import { classDynamicMethodShadowOf, classPresentMethodArmsOf, methodCopyHeldBy } from './dispatch.js'
@@ -385,12 +386,14 @@ export const propertyReadResultRepresentationOf = (
 ): Representation | null => {
   const carrier = receiver.kind === 'optional' ? receiver.payload : receiver
   const site = carrier.kind === 'class-ref' ? classMemberOf(classes, carrier.declaration, key) : null
-  const getter =
-    site?.kind === 'accessor'
-      ? site.accessor.getter
-      : carrier.kind === 'record' || carrier.kind === 'native-record-ref'
-        ? recordAccessorsOfShape(deriver, carrier.shapeId)?.find((accessor) => accessor.key === key)?.getter
-        : null
+  const recordAccessor =
+    site === null && (carrier.kind === 'record' || carrier.kind === 'native-record-ref')
+      ? recordAccessorsOfShape(deriver, carrier.shapeId)?.find((accessor) => accessor.key === key)
+      : undefined
+  // A per-object member reads through its record's dispatcher, which yields
+  // the member's own value carrier whichever implementer answers.
+  if (recordAccessor?.implementers !== undefined) return recordAccessor.value
+  const getter = site?.kind === 'accessor' ? site.accessor.getter : (recordAccessor?.getter ?? null)
   if (getter) return abis.get(getter)?.result ?? null
   if (site?.kind === 'accessor' || site?.kind === 'method') return null
   // Host records own their read protocol; a described field does not prove
@@ -657,10 +660,7 @@ export const recordAccessorBodiesOf = (
   const accessorBodies = new Set<FunctionId>()
   const visited = new Set<Representation>()
   const record = (accessors: readonly RecordAccessor[]): void => {
-    for (const accessor of accessors) {
-      if (accessor.getter) accessorBodies.add(accessor.getter)
-      if (accessor.setter) accessorBodies.add(accessor.setter)
-    }
+    for (const accessor of accessors) for (const body of bodiesOfRecordAccessor(accessor)) accessorBodies.add(body)
   }
   for (const representation of representations) {
     for (const found of walkRepresentation(representation, visited)) {

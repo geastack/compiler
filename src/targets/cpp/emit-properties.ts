@@ -82,8 +82,16 @@ import {
   tailAwareFieldWriteText,
   tailAwareFieldReadText,
   declaredFieldCreationText,
-  staticKeyOrderText
+  staticKeyOrderText,
+  cppStructNameOf
 } from './records.js'
+import {
+  isPerObjectAccessor,
+  perObjectAccessorDefineDataText,
+  perObjectAccessorReadText,
+  perObjectAccessorWriteText,
+  perObjectReceiverStruct
+} from './record-accessor-slots.js'
 import { tracksKeyOrder } from './key-order-tracking.js'
 import { recordLayoutOfShapeId } from '../../projection/fields.js'
 import { classFieldAccessorArmsOf } from '../../projection/dispatch.js'
@@ -470,6 +478,10 @@ export const accessorEnvironmentArguments = (
   const member = `${receiverText}${ownershipOf(receiver) === 'owned' ? '.' : '->'}${cppRecordAccessorEnvironmentName(key, half)}`
   return [storedEnvironmentText(body, member)]
 }
+
+/** The per-object accessor (`RecordAccessor.implementers`) a record receiver backs `key` with, or `null`. */
+const perObjectAccessorOf = (ctx: EmitContext, receiver: Representation, key: string): RecordAccessor | null =>
+  recordAccessorsFor(ctx, receiver)?.find((entry) => entry.key === key && isPerObjectAccessor(entry)) ?? null
 
 const recordAccessorBody = (ctx: EmitContext, receiver: IrOperand, key: string, half: 'getter' | 'setter'): FunctionId | null => {
   const accessors = recordAccessorsFor(ctx, receiver.representation)
@@ -953,6 +965,15 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   }
   if (declaredHostMethodRead(ctx, operation)) return
   const accessorKey = ctx.staticKeyTexts.get(operation.key.value)
+  const perObject = accessorKey === undefined ? null : perObjectAccessorOf(ctx, operation.receiver.representation, accessorKey)
+  if (perObject !== null) {
+    const representation = operation.receiver.representation
+    const struct = perObjectReceiverStruct(representation, cppStructNameOf(representation))
+    lines.push(
+      `${defineValue(ctx, operation.result)} = ${perObjectAccessorReadText(struct, perObject, operandText(ctx, operation.receiver))};`
+    )
+    return
+  }
   const getter = accessorKey === undefined ? null : recordAccessorBody(ctx, operation.receiver, accessorKey, 'getter')
   if (getter !== null) {
     const receiverText = operandText(ctx, operation.receiver)
@@ -2712,6 +2733,47 @@ const emitFieldStoreLines = (
       lines.push(
         `gea::host::throwRuntimeError("TypeError", ${cppStringLiteral(`Cannot set property ${fieldName}, which has only a getter`)});`
       )
+    }
+    if (operation.result) defineValueAlias(ctx, operation.result, receiverText)
+    return
+  }
+  const perObject = classSetter === null ? perObjectAccessorOf(ctx, operation.receiver.representation, fieldName) : null
+  if (perObject !== null) {
+    const representation = operation.receiver.representation
+    const struct = perObjectReceiverStruct(representation, cppStructNameOf(representation))
+    const converted = alignedValueText(
+      ctx,
+      'emit-properties.ts:per-object-accessor',
+      operation.value.representation,
+      perObject.value,
+      rawValueText
+    )
+    if (converted === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(operation.value.representation)}->${representationKey(perObject.value)}`,
+        `writes "${fieldName}" as a ${shortCarrierText(operation.value.representation)} into a per-object accessor member held as ` +
+          `${shortCarrierText(perObject.value)}, and no conversion is installed between them`
+      )
+    }
+    if (operation.kind === 'set') {
+      const write = perObjectAccessorWriteText(struct, perObject, receiverText, converted)
+      if (write !== null) lines.push(`${write};`)
+      else if (operation.strict)
+        lines.push(
+          `gea::host::throwRuntimeError("TypeError", ${cppStringLiteral(`Cannot set property ${fieldName}, which has only a getter`)});`
+        )
+    } else {
+      // Only the literal's own CreateDataPropertyOrThrow: a definition with
+      // any other attributes would need the member's attribute cell to become
+      // per-object too.
+      const { writable, enumerable, configurable } = operation.attributes
+      if (!writable || !enumerable || !configurable) {
+        throw createCppEmitBlockedError(
+          'property-access:record:per-object-accessor:define',
+          `defining "${fieldName}" with restricted attributes over a per-object accessor member is not rendered`
+        )
+      }
+      lines.push(perObjectAccessorDefineDataText(perObject, receiverText, converted))
     }
     if (operation.result) defineValueAlias(ctx, operation.result, receiverText)
     return
