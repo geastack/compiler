@@ -100,7 +100,7 @@ const spreadConventionAt = (checker: ts.TypeChecker, call: ts.CallExpression | t
     const declaration = parameter.valueDeclaration
     return declaration !== undefined && ts.isParameter(declaration) && declaration.dotDotDotToken !== undefined
   })
-  return { restFrom: written >= 0 ? written : (implicitArgumentsSlotOf(signature)?.ordinal ?? null) }
+  return { restFrom: written >= 0 ? written : (implicitArgumentsSlotOf(signature, checker)?.ordinal ?? null) }
 }
 
 /** The fixed position a numeric element read names, or `null` for a position only known at run time. */

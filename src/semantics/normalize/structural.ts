@@ -1227,7 +1227,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       if (!isArgumentsObjectIdentifier(node, this.checker)) return null
       const owner = enclosingArgumentsFunction(node)
       const signature = owner ? this.checker.getSignatureFromDeclaration(owner) : undefined
-      const slot = signature ? implicitArgumentsSlotOf(signature) : null
+      const slot = signature ? implicitArgumentsSlotOf(signature, this.checker) : null
       if (!signature || !slot) return null
       // The ABI and arguments allocation already use this signature's sealed
       // phantom slot. Publish that same carrier at the expression, so indexed

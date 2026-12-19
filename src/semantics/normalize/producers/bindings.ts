@@ -197,7 +197,7 @@ export const argumentsObjectValueAt = (
   const fn = enclosingArgumentsFunction(node)
   if (!fn) return null
   const signature = context.checker.getSignatureFromDeclaration(fn)
-  const phantom = signature ? implicitArgumentsSlotOf(signature) : null
+  const phantom = signature ? implicitArgumentsSlotOf(signature, context.checker) : null
   if (!phantom) return null
 
   // Read the same slot as the callable ABI. The signature mapper owns the

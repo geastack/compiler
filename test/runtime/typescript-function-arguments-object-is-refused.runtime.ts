@@ -1,15 +1,18 @@
-//! expect-refusal: the `arguments` object of a function whose signature carries no implicit rest frame
+//! expect-refusal: the `arguments` object of a function whose signature carries no arguments frame
+//! expect-refusal: the `arguments` frame of a TypeScript function whose callers are not all closed and typed
 
-// A TypeScript function's signature has no implicit rest frame for
-// `arguments` (only a JavaScript one does), so its callers pass the declared
-// parameters and nothing records the list -- or the count -- they passed.
-// `arguments[i]` is that list before any default applies, so it is refused by
-// name rather than read as an undeclared cell.
-class Pair {
-  last: number
-  constructor(first: number, second: number = 0) {
-    this.last = arguments.length > 1 ? (arguments[arguments.length - 1] as number) : first + second
-  }
+// A TypeScript function reading `arguments` takes a trailing frame of the
+// arguments its callers pass -- unless it declares a rest parameter, which
+// already packs that tail, and then the object has no frame to read. And the
+// frame is typed by its callers, so a function that escapes into a table
+// whose calls this compiler cannot enumerate has no type for it: both stay
+// refused at the site rather than boxing the frame.
+function last(first: number, ...rest: number[]): number {
+  return arguments.length > 1 ? (rest[rest.length - 1] ?? first) : first
 }
-console.log('last', new Pair(1, 7).last, new Pair(4).last)
+function escaped(first: number, second?: number): number {
+  return arguments.length + first + (second ?? 0)
+}
+const table: { [key: string]: (first: number, second?: number) => number } = { escaped }
+console.log('last', last(1, 2, 3), table['escaped']?.(1))
 export {}
