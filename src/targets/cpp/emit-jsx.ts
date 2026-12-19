@@ -115,6 +115,121 @@ export const emitElement = (ctx: EmitContext, lines: string[], operation: Elemen
  * would silently drop the rest of the block, so it falls through to `prop` and
  * is refused there by name.
  */
+const styleRecordOf = (ctx: EmitContext, representation: Representation) =>
+  representation.kind === 'record'
+    ? { ownership: representation.ownership, fields: representation.fields }
+    : representation.kind === 'native-record-ref'
+      ? { ownership: representation.ownership, fields: recordFieldsOfShape(ctx.deriver, representation.shapeId) }
+      : null
+
+const hasStyleRecordArm = (ctx: EmitContext, representation: Representation): boolean => {
+  if (representation.kind === 'optional') {
+    return styleRecordOf(ctx, representation.payload) !== null || hasStyleRecordArm(ctx, representation.payload)
+  }
+  if (representation.kind === 'tagged-union') {
+    return representation.arms.some((arm) => styleRecordOf(ctx, arm.value) !== null || hasStyleRecordArm(ctx, arm.value))
+  }
+  return false
+}
+
+const collectStyleRecordKeys = (ctx: EmitContext, representation: Representation, out: string[], seen: Set<string>): void => {
+  const record = styleRecordOf(ctx, representation)
+  if (record && record.fields) {
+    for (const field of record.fields) {
+      if (seen.has(field.key)) continue
+      seen.add(field.key)
+      out.push(field.key)
+    }
+    return
+  }
+  if (representation.kind === 'optional') {
+    collectStyleRecordKeys(ctx, representation.payload, out, seen)
+    return
+  }
+  if (representation.kind === 'tagged-union') {
+    for (const arm of representation.arms) collectStyleRecordKeys(ctx, arm.value, out, seen)
+  }
+}
+
+const emitStyleValueStatements = (
+  ctx: EmitContext,
+  lines: string[],
+  node: string,
+  key: string,
+  valueExpr: string,
+  representation: Representation,
+  allKeys: readonly string[],
+  clearMissing: boolean,
+  depth = 0
+): void => {
+  const record = styleRecordOf(ctx, representation)
+  if (record && record.fields) {
+    const receiver = `${valueExpr}${memberAccessOperator(record.ownership)}`
+    const present = new Set<string>()
+    for (const field of record.fields) {
+      present.add(field.key)
+      const property = cppStringLiteral(cssPropertyName(field.key))
+      if (clearMissing && (field.value.kind === 'undefined' || field.value.kind === 'null')) {
+        lines.push(`gea::jsx::styleProperty(${node}, ${key}, ${property}, std::string{});`)
+        continue
+      }
+      lines.push(`gea::jsx::styleProperty(${node}, ${key}, ${property}, ${tailAwareFieldReadText(record.fields, field.key, receiver)});`)
+    }
+    if (clearMissing) {
+      for (const styleKey of allKeys) {
+        if (present.has(styleKey)) continue
+        const property = cppStringLiteral(cssPropertyName(styleKey))
+        lines.push(`gea::jsx::styleProperty(${node}, ${key}, ${property}, std::string{});`)
+      }
+    }
+    return
+  }
+  if (representation.kind === 'optional') {
+    const payloadVar = `__gea_style_opt_${depth}`
+    lines.push(`if (${valueExpr}.has_value()) {`)
+    lines.push(`  const auto& ${payloadVar} = *${valueExpr};`)
+    const inner: string[] = []
+    emitStyleValueStatements(ctx, inner, node, key, payloadVar, representation.payload, allKeys, clearMissing, depth + 1)
+    for (const line of inner) lines.push(`  ${line}`)
+    if (clearMissing && allKeys.length > 0) {
+      lines.push('} else {')
+      for (const styleKey of allKeys) {
+        const property = cppStringLiteral(cssPropertyName(styleKey))
+        lines.push(`  gea::jsx::styleProperty(${node}, ${key}, ${property}, std::string{});`)
+      }
+    }
+    lines.push('}')
+    return
+  }
+  if (representation.kind === 'tagged-union') {
+    lines.push(`switch (${valueExpr}.index()) {`)
+    for (let index = 0; index < representation.arms.length; index++) {
+      const arm = representation.arms[index]
+      if (!arm) continue
+      const armVar = `__gea_style_arm_${depth}_${index}`
+      lines.push(`  case ${index}: {`)
+      lines.push(`    const auto& ${armVar} = ${valueExpr}.template get<${index}>();`)
+      const inner: string[] = []
+      emitStyleValueStatements(ctx, inner, node, key, armVar, arm.value, allKeys, clearMissing, depth + 1)
+      for (const line of inner) lines.push(`    ${line}`)
+      lines.push('    break;')
+      lines.push('  }')
+    }
+    lines.push('}')
+    return
+  }
+  if (representation.kind === 'undefined' || representation.kind === 'null') {
+    if (clearMissing) {
+      for (const styleKey of allKeys) {
+        const property = cppStringLiteral(cssPropertyName(styleKey))
+        lines.push(`gea::jsx::styleProperty(${node}, ${key}, ${property}, std::string{});`)
+      }
+    }
+    return
+  }
+  lines.push(`gea::jsx::prop(${node}, ${key}, ${valueExpr});`)
+}
+
 export const emitElementProp = (ctx: EmitContext, lines: string[], operation: ElementPropOperation): void => {
   const node = operandText(ctx, operation.node)
   const key = operandText(ctx, operation.key)
@@ -133,12 +248,7 @@ export const emitElementProp = (ctx: EmitContext, lines: string[], operation: El
   // structural table rather than on the carrier. `recordFieldsOfShape` reads
   // them back from the one authority that owns them. Missing this second
   // carrier sent 17 JSX programs into `prop`'s static_assert.
-  const styled =
-    value.kind === 'record'
-      ? { ownership: value.ownership, fields: value.fields }
-      : value.kind === 'native-record-ref'
-        ? { ownership: value.ownership, fields: recordFieldsOfShape(ctx.deriver, value.shapeId) }
-        : null
+  const styled = styleRecordOf(ctx, value)
   const styleFields = styled?.fields ?? null
   // A style literal whose whole lineage is this prop (`classTableRootsOf`)
   // had its allocation and stores withheld: its members are written from the
@@ -189,6 +299,27 @@ export const emitElementProp = (ctx: EmitContext, lines: string[], operation: El
       // struct itself, so a direct member read is ill-formed for exactly those fields.
       lines.push(`gea::jsx::styleProperty(${node}, ${key}, ${property}, ${tailAwareFieldReadText(styleFields, field.key, receiver)});`)
     }
+    return
+  }
+  if (hasStyleRecordArm(ctx, value)) {
+    const allKeys: string[] = []
+    collectStyleRecordKeys(ctx, value, allKeys, new Set())
+    const computed = reactiveThunkPlan(ctx, node, operation.value, (rep) => hasStyleRecordArm(ctx, rep))
+    if (computed) {
+      const body: string[] = []
+      emitStyleValueStatements(ctx, body, '__gea_node', '__gea_key', '__gea_style', value, allKeys, true)
+      const applier = `[__gea_key = std::string(${key})](auto& __gea_node, const auto& __gea_style) { ${body.join(' ')} }`
+      lines.push(
+        ...reactiveApplyBlock(`gea::jsx::reactiveStyleObjectApply(${node}, ${computed.thunk}, ${applier})`, computed.subscriptions)
+      )
+      return
+    }
+    lines.push('{')
+    lines.push(`  const auto& __gea_style = ${operandText(ctx, operation.value)};`)
+    const body: string[] = []
+    emitStyleValueStatements(ctx, body, node, key, '__gea_style', value, allKeys, false)
+    for (const line of body) lines.push(`  ${line}`)
+    lines.push('}')
     return
   }
   // A candidate class table's own lines were withheld (see
