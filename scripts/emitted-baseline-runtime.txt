@@ -1207,7 +1207,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt b0022fd513f9
+printer-drift.txt 45576e6c69de
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1561,6 +1561,7 @@ union-of-tuples-array-pattern.ts.cpp e55947c65e3e
 union-of-tuples-indexed-past-the-shorter-tuple.runtime.ts.cpp b3fdaec05eeb
 union-of-tuples-nested-array-pattern.ts.cpp dcf92cde12af
 union-primitive-value-of.runtime.ts.cpp cfeaa9c46053
+union-receiver-call-with-an-unknown-returning-arm.runtime.ts.cpp cba470d89cc5
 union-scalar-arm-index-read.runtime.ts.cpp 6487d6584b4e
 union-store-over-an-overridden-method-lands-in-its-slot.runtime.ts.cpp 3815e3f9a40a
 union-tostring-dispatches-through-an-overriding-subclass.runtime.ts.cpp aa2d90c121d8

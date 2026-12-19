@@ -2435,8 +2435,16 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     const checkerStatesNothing =
       publishesNothing(checkerResultType) ||
       (selectedSignature !== null && annotationStatesNothing(context.checker, node, context.checker.getTypeAtLocation(node)))
+    // Two spellings of "nothing stated" are still one answer: `must(Object,
+    // value)` infers its result as the global `Object` interface, which the
+    // call's node reads as `unknown` and the selected signature returns as
+    // `any`. The signature is the frame the call is made through, so its
+    // vacuous answer is the one published.
+    const vacuousAgreement = selectedSignature !== null && publishesNothing(checkerResultType)
     const censusedReturnType =
-      censusedCandidate !== null && !shortCircuit && checkerStatesNothing && !publishesNothing(censusedCandidate) ? censusedCandidate : null
+      censusedCandidate !== null && !shortCircuit && checkerStatesNothing && (!publishesNothing(censusedCandidate) || vacuousAgreement)
+        ? censusedCandidate
+        : null
     const undefinedResult =
       !shortCircuit && ts.isCallExpression(node) && context.voidCallReturnsUndefinedAt?.(node)
         ? context.table.intern({ kind: 'primitive', primitive: 'undefined' })

@@ -165,7 +165,17 @@ export const createStructuralCallResultResolver = (
     const calls = structuralCallSignatures(table, read(explicitThis ? node.expression.expression : node.expression))
     pending.delete(node)
     if (!calls) return null
-    if (!explicitThis) return calls.length > 1 ? structuralCallCompletionResult(table, calls) : null
+    if (!explicitThis) {
+      // An arm that itself returns `any` or `unknown` absorbs every other
+      // arm's result, so the join states nothing the checker's own `unknown`
+      // does not -- and publishing `undefined | unknown` beside a selected
+      // signature returning `unknown` was two answers for one call.
+      const vacuous = calls.some((call) => {
+        const result = table.get(call.result).shape
+        return result.kind === 'primitive' && (result.primitive === 'any' || result.primitive === 'unknown')
+      })
+      return calls.length > 1 && !vacuous ? structuralCallCompletionResult(table, calls) : null
+    }
     const members = calls.map((call) => {
       const result = table.get(call.result).shape
       return result.kind === 'primitive' && result.primitive === 'void'
