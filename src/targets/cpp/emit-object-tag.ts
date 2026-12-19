@@ -73,7 +73,17 @@ export const objectTagExpression = (rep: Representation, value: string, ctx?: Em
     return rep.native === null ? tag('Object') : null
   }
   if (rep.kind === 'keyed-collection')
-    return tag('Object', { map: 'Map', set: 'Set', 'weak-map': 'WeakMap', 'weak-set': 'WeakSet' }[rep.family])
+    return tag(
+      'Object',
+      {
+        map: 'Map',
+        set: 'Set',
+        'weak-map': 'WeakMap',
+        'weak-set': 'WeakSet',
+        'weak-ref': 'WeakRef',
+        'finalization-registry': 'FinalizationRegistry'
+      }[rep.family]
+    )
   const binaryTag = binaryToStringTagText(rep)
   if (binaryTag !== null) return `gea::objectTag(${value}, "Object", ${binaryTag})`
   switch (rep.kind) {

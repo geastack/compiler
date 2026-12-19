@@ -575,7 +575,7 @@ export interface PrototypeMethodRead {
    */
   readonly mixedUnionCarrier?: Extract<Representation, { kind: 'tagged-union' }>
   readonly mixedUnionArms?: readonly (PrototypeMethodRead | null)[]
-  readonly collectionFamily?: 'map' | 'set' | 'weak-map' | 'weak-set'
+  readonly collectionFamily?: 'map' | 'set' | 'weak-map' | 'weak-set' | 'weak-ref' | 'finalization-registry'
   /**
    * The receiver's own key and value carriers, for a `'keyed-collection'`
    * read and never for any other.

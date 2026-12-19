@@ -2891,8 +2891,66 @@ export const cppKeyedCollectionConstructorProtocols: readonly string[] = [
   'MapConstructor',
   'SetConstructor',
   'WeakMapConstructor',
-  'WeakSetConstructor'
+  'WeakSetConstructor',
+  'WeakRefConstructor',
+  'FinalizationRegistryConstructor'
 ]
+
+/**
+ * `new WeakRef(target)` and `new FinalizationRegistry(cleanup)` (ECMA-262 26.1.1.1, 26.2.1.1): each
+ * takes exactly one argument, which is required -- a WeakRef needs an object to observe, and a
+ * registry a callable to run -- and both throw a TypeError in JavaScript without it. The checker
+ * already refuses the missing argument, so a call reaching here without one is refused by name.
+ */
+const emitWeakTargetHolderConstruct = (
+  ctx: EmitContext,
+  lines: string[],
+  operation: ConstructOperation,
+  result: Extract<Representation, { kind: 'keyed-collection' }>,
+  target: string,
+  name: string
+): void => {
+  const site = result.family === 'weak-ref' ? 'WeakRef' : 'FinalizationRegistry'
+  const argument = operation.arguments[0]
+  if (!argument || operation.arguments.length !== 1) {
+    throw createCppEmitBlockedError(
+      `call-abi:construct:${site}`,
+      `constructs a ${site} from ${operation.arguments.length} arguments; ECMA-262 gives it exactly one`
+    )
+  }
+  const text = operandText(ctx, argument)
+  if (result.family === 'weak-ref') {
+    const stored = operationConversionText(ctx, operation, 'collection-seed', argument.representation, result.key, text)
+    if (stored === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(argument.representation)}->${representationKey(result.key)}`,
+        `a WeakRef target carried as "${representationKey(argument.representation)}" has no conversion into the WeakRef's own "${representationKey(result.key)}"`
+      )
+    }
+    return void lines.push(`${name} = gea::makeRef<${target}>(${stored});`)
+  }
+  const abi = callableObjectAbi(argument.representation)
+  if (!abi || abi.restFrom !== null || abi.receiver !== null || abi.parameters.length > 1) {
+    throw createCppEmitBlockedError(
+      'host-invocation:FinalizationRegistry.cleanup',
+      'a FinalizationRegistry cleanup must be a callback with a fixed native call frame of at most one parameter and no this'
+    )
+  }
+  const held = cppTypeOf(result.key)
+  const parameter = abi.parameters[0]
+  let call = 'gea_cleanup.call()'
+  if (parameter) {
+    const converted = operationConversionText(ctx, operation, 'prototype-callback', result.key, parameter.value, 'gea_held')
+    if (converted === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(result.key)}->${representationKey(parameter.value)}`,
+        'a FinalizationRegistry held value has no conversion into its cleanup callback parameter'
+      )
+    }
+    call = `gea_cleanup.call(${converted})`
+  }
+  lines.push(`${name} = gea::makeRef<${target}>([gea_cleanup = ${text}](const ${held}& gea_held) mutable { ${call}; });`)
+}
 
 const emitKeyedCollectionConstruct = (
   ctx: EmitContext,
@@ -2911,6 +2969,9 @@ const emitKeyedCollectionConstruct = (
   const target = cppTypeOf({ ...result, ownership: 'owned' })
   const name = defineValue(ctx, operation.result)
   const argument = operation.arguments[0]
+  if (result.family === 'weak-ref' || result.family === 'finalization-registry') {
+    return emitWeakTargetHolderConstruct(ctx, lines, operation, result, target, name)
+  }
   if (!argument) {
     lines.push(`${name} = gea::makeRef<${target}>();`)
     return

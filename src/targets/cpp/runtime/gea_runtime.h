@@ -17741,6 +17741,167 @@ inline const gea::Ref<WeakSet<K>>& weakSetAdd(const gea::Ref<WeakSet<K>>& set, c
   return set;
 }
 
+/**
+ * The target half of `WeakRef` and `FinalizationRegistry` (ECMA-262 26.1, 26.2): an object
+ * observed without being kept alive. Unlike a weak collection's key, which only has to answer
+ * identity, a target has to be handed BACK (`deref`), so it holds the runtime's real weak handle
+ * per object carrier, and one per arm for a union of object carriers
+ * (`WeakRef<Texture | RenderTarget>`). A carrier with no object behind it cannot be observed
+ * weakly; the compiler admits only reference carriers here, so the primary template is never
+ * instantiated.
+ */
+namespace detail {
+inline std::vector<std::shared_ptr<const void>>& keptObjects();
+}  // namespace detail
+
+template <typename T>
+struct WeakTarget;
+
+template <typename X>
+struct WeakTarget<Ref<X>> {
+  WeakTarget() = default;
+  explicit WeakTarget(const Ref<X>& target) : weak_(target) {}
+  bool expired() const { return weak_.expired(); }
+  Optional<Ref<X>> deref() const {
+    Ref<X> strong = weak_.lock();
+    if (!strong) return Optional<Ref<X>>();
+    return Optional<Ref<X>>(std::move(strong));
+  }
+  /** AddToKeptObjects (9.10.3): the target outlives the current job. */
+  void keepDuringJob() const {
+    Ref<X> strong = weak_.lock();
+    if (strong) detail::keptObjects().push_back(std::make_shared<Ref<X>>(std::move(strong)));
+  }
+
+ private:
+  WeakRef<X> weak_;
+};
+
+template <typename... Arms>
+struct WeakTarget<TaggedUnion<Arms...>> {
+  WeakTarget() = default;
+  explicit WeakTarget(const TaggedUnion<Arms...>& target) : index_(target.index()) {
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((target.template is<Indices>() ? (std::get<Indices>(arms_) = WeakTarget<Arms>(target.template get<Indices>()), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+  }
+  bool expired() const {
+    bool result = true;
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (result = std::get<Indices>(arms_).expired(), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+    return result;
+  }
+  void keepDuringJob() const {
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (std::get<Indices>(arms_).keepDuringJob(), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+  }
+  Optional<TaggedUnion<Arms...>> deref() const {
+    Optional<TaggedUnion<Arms...>> result;
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (derefArm<Indices>(result), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+    return result;
+  }
+
+ private:
+  template <std::size_t Index>
+  void derefArm(Optional<TaggedUnion<Arms...>>& result) const {
+    auto arm = std::get<Index>(arms_).deref();
+    if (arm.has_value()) result = Optional<TaggedUnion<Arms...>>(TaggedUnion<Arms...>::template ofArm<Index>(*arm));
+  }
+  std::size_t index_ = 0;
+  std::tuple<WeakTarget<Arms>...> arms_;
+};
+
+/** `WeakRef` (ECMA-262 26.1): one target, observed; `deref` answers it while something else keeps it alive. */
+template <typename T>
+class JsWeakRef {
+ public:
+  virtual void gea_ref_address_anchor() {}
+  explicit JsWeakRef(const T& target) : target_(target) { target_.keepDuringJob(); }
+  Optional<T> deref() const {
+    target_.keepDuringJob();
+    return target_.deref();
+  }
+
+ private:
+  WeakTarget<T> target_;
+};
+
+/**
+ * `FinalizationRegistry` (ECMA-262 26.2): targets observed weakly, each with a held value kept
+ * strongly, and a cleanup callback run with the held value once its target is gone.
+ *
+ * Objects here die the moment their last owner lets go, so there is no collector to hook. The
+ * registry instead checks its cells whenever the program next uses it (`register`/`unregister`)
+ * and runs the cleanup for every cell whose target has died. ECMA-262 26.2 promises neither when
+ * nor whether a cleanup runs (9.13 CleanupFinalizationRegistry is host-scheduled), so this is a
+ * conforming schedule, and the cells of dead targets do not pile up while the registry is in use.
+ */
+template <typename H>
+class FinalizationRegistry {
+ public:
+  virtual void gea_ref_address_anchor() {}
+  explicit FinalizationRegistry(std::function<void(const H&)> cleanup) : cleanup_(std::move(cleanup)) {}
+
+  template <typename Target>
+  void registerTarget(const Target& target, const H& held) {
+    sweep();
+    cells_.push_back(Cell{std::make_shared<Probe<Target>>(target), held, nullptr});
+  }
+
+  template <typename Target, typename Token>
+  void registerTarget(const Target& target, const H& held, const Token& token) {
+    sweep();
+    cells_.push_back(Cell{std::make_shared<Probe<Target>>(target), held, weakCollectionIdentity(token)});
+  }
+
+  template <typename Token>
+  bool unregister(const Token& token) {
+    sweep();
+    const void* identity = weakCollectionIdentity(token);
+    const std::size_t before = cells_.size();
+    std::erase_if(cells_, [&](const Cell& cell) { return cell.token != nullptr && cell.token == identity; });
+    return cells_.size() != before;
+  }
+
+ private:
+  struct ProbeBase {
+    virtual ~ProbeBase() = default;
+    virtual bool expired() const = 0;
+  };
+  template <typename Target>
+  struct Probe final : ProbeBase {
+    explicit Probe(const Target& target) : target(target) {}
+    bool expired() const override { return target.expired(); }
+    WeakTarget<Target> target;
+  };
+  struct Cell {
+    std::shared_ptr<ProbeBase> probe;
+    H held;
+    const void* token;
+  };
+
+  void sweep() {
+    std::vector<H> dead;
+    for (auto cell = cells_.begin(); cell != cells_.end();) {
+      if (!cell->probe->expired()) {
+        ++cell;
+        continue;
+      }
+      dead.push_back(std::move(cell->held));
+      cell = cells_.erase(cell);
+    }
+    // After the cells are settled: a cleanup may register or unregister on this same registry.
+    for (const H& held : dead) cleanup_(held);
+  }
+
+  std::function<void(const H&)> cleanup_;
+  std::vector<Cell> cells_;
+};
+
 /** A storage snapshot, not an ECMAScript Array identity: no holes, no length define/delete/truncation rule, just the elements a compiler-internal pass captured in order -- `ArrayObject` needs its own hole bookkeeping, this does not. */
 template <typename E>
 class NativeSequence {
@@ -19048,9 +19209,27 @@ inline int& hostCallbackDepth() {
   return depth;
 }
 
+/**
+ * ECMA-262 9.9 [[KeptAlive]]: a `WeakRef`'s target, from `new WeakRef` and every `deref`
+ * (26.1.1.1 step 4, 26.1.3.2 / 9.10.3 AddToKeptObjects), stays alive until the current job ends,
+ * so a program can read a target twice in one job and get the same object. Held here and
+ * dropped when the outermost `HostCallbackScope` closes -- every drain loop and host dispatch
+ * holds one, so that is the end of a job. Keeping them longer than the job is allowed (nothing
+ * promises a target dies); dropping them earlier is not.
+ */
+inline std::vector<std::shared_ptr<const void>>& keptObjects() {
+  GEA_REALM_LOCAL(std::vector<std::shared_ptr<const void>>, kept, {});
+  return kept;
+}
+
 struct HostCallbackScope {
   HostCallbackScope() { ++hostCallbackDepth(); }
-  ~HostCallbackScope() { --hostCallbackDepth(); }
+  ~HostCallbackScope() {
+    if (--hostCallbackDepth() == 0 && !keptObjects().empty()) {
+      std::vector<std::shared_ptr<const void>> released;
+      released.swap(keptObjects());
+    }
+  }
   HostCallbackScope(const HostCallbackScope&) = delete;
   HostCallbackScope& operator=(const HostCallbackScope&) = delete;
 };

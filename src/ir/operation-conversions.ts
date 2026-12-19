@@ -498,6 +498,18 @@ export const operationConversionInputsOf = (
       const source = operation.arguments[0]?.representation
       if (source) seed(source)
     }
+    // `new WeakRef(target)` stores its one argument as the target carrier; `new FinalizationRegistry(cleanup)`
+    // calls its callback with a held value, so the held carrier enters the callback's first parameter.
+    if (target.kind === 'keyed-collection' && target.family === 'weak-ref') {
+      const source = operation.arguments[0]?.representation
+      if (source) add('collection-seed', source, target.key)
+    }
+    if (target.kind === 'keyed-collection' && target.family === 'finalization-registry') {
+      const callback = operation.arguments[0]
+      const abi = callback && abiOfCallee(callback.representation)
+      const parameter = abi?.parameters[0]
+      if (parameter) add('prototype-callback', target.key, parameter.value)
+    }
   }
   if (
     operation.kind === 'construct' &&

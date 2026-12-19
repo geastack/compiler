@@ -1597,6 +1597,8 @@ view-union-slot-into-tagged-view-union-parameter.runtime.ts.cpp c49ab3909237
 virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp 4c721d002ff5
 virtual-parameter-widening.ts.cpp b6e25b765651
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
+weak-ref-and-finalization-registry.runtime.ts.cpp 52f3202fb8d4
+weak-ref-target-death-and-cleanup.runtime.ts.cpp 0dc32b96c04f
 wide-family-assign-walks-a-step-table.runtime.ts.cpp 38212faee4a1
 wide-offset-rounds-past-two-to-the-53.runtime.ts.cpp 8b23e0b0834d
 wide-optional-options-spread-prefix-keys.runtime.ts.cpp 96032cf4c479
