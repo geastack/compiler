@@ -18,6 +18,13 @@ export class KeySet<K extends object> {
   /** Bit `n` is word `(n >>> 5) - #base`, bit `n & 31`. */
   #words = new Uint32Array(0)
   #base = 0
+  /** One past the highest word any key has set: the words above it are slack. */
+  #top = 0
+
+  /** Words allocated, slack included. */
+  get capacity(): number {
+    return this.#words.length
+  }
 
   has(key: K): boolean {
     const number = keyNumbers.get(key)
@@ -33,17 +40,26 @@ export class KeySet<K extends object> {
     if (this.#words.length === 0) {
       this.#words = new Uint32Array(8)
       this.#base = word
+      this.#top = word
     } else if (word < this.#base || word >= this.#base + this.#words.length) {
-      const end = Math.max(this.#base + this.#words.length, word + 1)
-      const base = Math.min(this.#base, word)
-      // Grown by half again past what is needed, so a set filled in rising
-      // number order -- the common case, numbers being handed out as asked --
-      // copies its words a logarithmic number of times.
-      const words = new Uint32Array(end - base + ((end - base) >>> 1))
-      words.set(this.#words, this.#base - base)
+      // Sized from the span the keys occupy, never from the old capacity: the
+      // slack is not held, and sizing from it compounded half again on every
+      // step below the base -- a set met in falling number order grew 1.5x per
+      // word, and one Copper Hollow build asked V8 for a 32 GB buffer.
+      const low = Math.min(this.#base, word)
+      const high = Math.max(this.#top, word + 1)
+      // Grown by half again past what is needed, on the side the set grew
+      // toward, so a set filled in rising or falling number order copies its
+      // words a logarithmic number of times. Numbers start at 0.
+      const slack = (high - low) >>> 1
+      const falling = word < this.#base
+      const base = falling ? Math.max(0, low - slack) : low
+      const words = new Uint32Array(high - base + (falling ? 0 : slack))
+      words.set(this.#words.subarray(0, this.#top - this.#base), this.#base - base)
       this.#words = words
       this.#base = base
     }
+    if (word >= this.#top) this.#top = word + 1
     this.#words[word - this.#base]! |= 1 << (number & 31)
   }
 
@@ -57,6 +73,7 @@ export class KeySet<K extends object> {
   clear(): void {
     this.#words = new Uint32Array(0)
     this.#base = 0
+    this.#top = 0
   }
 }
 
