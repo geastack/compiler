@@ -1430,6 +1430,29 @@ test('call and bind preserve unsafe explicit receiver provenance', () => {
   `)
 })
 
+test('reflective reads and member-only parameters do not put the global object into data', () => {
+  const probes = `
+    interface Process {}
+    declare var hostProcess: Process
+    interface Host { process?: { argv?: string[] }; location?: { search?: string } }
+    function select(host: Host): boolean {
+      if (host.process?.argv?.includes('--flag')) return true
+      return (host.location?.search ?? '') !== ''
+    }
+    export const selected = select(globalThis)
+    export const proc: unknown = Reflect.get(globalThis, 'process')
+    export const hasLocation = Reflect.has(globalThis, 'location')
+    declare const opaque: unknown
+    ;(opaque as any).method()
+  `
+  assert.ok(!globalHostMutationTaintOf(probes).has('*'), [...globalHostMutationTaintOf(probes)].join(','))
+  // A parameter whose body hands it on is an escape, as is a reader that was
+  // replaced: neither is a read of the global object any more.
+  const handedOn = probes.replace("if (host.process?.argv?.includes('--flag')) return true", 'escapeHost(host)')
+  assert.ok(globalHostMutationTaintOf(`declare function escapeHost(value: unknown): void\n${handedOn}`).has('*'))
+  assert.ok(globalHostMutationTaintOf(`${probes}\n;(Reflect as any).get = (target: unknown) => target`).has('*'))
+})
+
 test('a genuinely opaque method receiver remains fail-closed', () => {
   assertWildcardHostTaint(`
     declare const opaque: unknown
