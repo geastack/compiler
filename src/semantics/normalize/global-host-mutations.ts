@@ -1059,6 +1059,42 @@ export const censusGlobalHostMutations = (
     const path = authenticatedIntrinsicOverwriteOf(node)
     if (path) intrinsicOverwrites.add(path)
   }
+  // The reflective READERS: each answers a fact about, or a member of, its
+  // first argument and writes nothing to it. A target handed to one is read
+  // exactly as `target[key]` reads it, which `benignGlobalPosition` already
+  // admits, so the global object passed there has not escaped into data.
+  const readerPaths: ReadonlySet<string> = new Set([
+    'Reflect.get',
+    'Reflect.has',
+    'Reflect.getOwnPropertyDescriptor',
+    'Object.getOwnPropertyDescriptor',
+    'Object.hasOwn'
+  ])
+  const readerOverwrites = new Set<string>()
+  for (const node of nodes) {
+    if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || !isDirectAssignmentTarget(node)) continue
+    const key = staticKeyOf(node)
+    if (key === null) continue
+    for (const constructor of constructorFactsOf(node.expression)) {
+      const path = `${constructor.name}.${key}`
+      if (readerPaths.has(path)) readerOverwrites.add(path)
+    }
+  }
+  /** Whether `expression` is an authenticated, never-overwritten intrinsic reflective reader. */
+  const isIntrinsicReader = (expression: ts.Expression): boolean => {
+    const current = unwrapErasedExpression(expression)
+    if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false
+    const key = staticKeyOf(current)
+    const owner = unwrapErasedExpression(current.expression)
+    if (key === null || !ts.isIdentifier(owner) || (owner.text !== 'Object' && owner.text !== 'Reflect')) return false
+    const path = `${owner.text}.${key}`
+    if (!readerPaths.has(path) || readerOverwrites.has(path)) return false
+    if (!isStandardLibrarySymbol(checker.getSymbolAtLocation(owner))) return false
+    const memberSymbol = ts.isPropertyAccessExpression(current)
+      ? checker.getSymbolAtLocation(current.name)
+      : checker.getPropertyOfType(checker.getTypeAtLocation(owner), key)
+    return isStandardLibrarySymbol(memberSymbol)
+  }
   const intrinsicMutatorOf = (expression: ts.Expression): MutatorPath | null => {
     const path = authenticatedIntrinsicMutatorOf(expression)
     if (!path) return null
@@ -6011,7 +6047,50 @@ export const censusGlobalHostMutations = (
     if (ts.isCallExpression(parent) && parent.arguments[0] === node && directMutator(parent.expression) !== null) {
       return benignGlobalPosition(parent, seen)
     }
+    // The TARGET of a reflective reader -- `Reflect.get(globalThis, 'process')`,
+    // how a library probes for a host global without naming it -- is read the
+    // way `globalThis[key]` reads it (the member position above): the call
+    // answers a member or a fact, never the object itself.
+    if (ts.isCallExpression(parent) && parent.arguments[0] === node && isIntrinsicReader(parent.expression)) return true
+    // An ARGUMENT bound to a source function's own plain parameter, which the
+    // body only reads members of (`select(globalThis)` probing
+    // `host.process?.argv`), goes no further than that parameter's uses: the
+    // object escapes there exactly when one of them is not itself benign.
+    if (ts.isCallExpression(parent) && parent.expression !== node) return parameterKeepsGlobalOutOfData(parent, node, seen)
     return false
+  }
+  const parameterKeepsGlobalOutOfData = (call: ts.CallExpression, argument: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+    const index = call.arguments.indexOf(argument)
+    if (index < 0 || call.arguments.slice(0, index + 1).some(ts.isSpreadElement)) return false
+    const callee = unwrapErasedExpression(call.expression)
+    if (!ts.isIdentifier(callee)) return false
+    const symbol = checker.getSymbolAtLocation(callee)
+    const declaration = symbol?.valueDeclaration
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body) return false
+    // An overloaded function has no single body this call is known to enter.
+    if ((symbol.declarations ?? []).length !== 1) return false
+    const parameter = declaration.parameters[index]
+    if (!parameter || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return false
+    const parameterSymbol = checker.getSymbolAtLocation(parameter.name)
+    if (!parameterSymbol) return false
+    if (seen.has(parameterSymbol)) return true
+    seen.add(parameterSymbol)
+    const name = parameter.name.text
+    let clean = true
+    const visit = (node: ts.Node): void => {
+      if (!clean) return
+      if (ts.isIdentifier(node) && node.text === name && node !== parameter.name && checker.getSymbolAtLocation(node) === parameterSymbol) {
+        // A write rebinds the parameter: what it held afterwards is not the
+        // argument, but the read before it was -- refuse rather than order them.
+        if (isDirectAssignmentTarget(node) || !benignGlobalPosition(node, seen)) {
+          clean = false
+          return
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(declaration.body)
+    return clean
   }
   const bindingKeepsGlobalOutOfData = (declaration: ts.VariableDeclaration, seen: Set<ts.Symbol>): boolean => {
     // A binding PATTERN extracts members into fresh bindings; the object
