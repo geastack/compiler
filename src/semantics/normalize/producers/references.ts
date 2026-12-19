@@ -39,6 +39,7 @@ import type { UnresolvableNameCensus } from '../unresolvable-names.js'
 import { argumentsObjectValueAt } from './bindings.js'
 import { calleeAwareTypeAt, dynamicSpreadSourceTypeOf, isAssignmentOperatorKind } from './shared.js'
 import { enumMemberReference } from './enums.js'
+import { globalBindingMayBeReplaced } from '../host-mutation-keys.js'
 
 export const literalConstantOf = (expression: ts.Expression): { text: string; literal: ConstantLiteral } | null => {
   if (ts.isStringLiteralLike(expression)) return { text: expression.text, literal: 'string' }
@@ -737,7 +738,7 @@ const buildReference = (
   if (
     declaration !== null &&
     (context.hostSingletonBindings.has(declaration) || context.hostNamespaceBindings.has(declaration)) &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(declaration))
+    globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration)
   ) {
     return {
       kind: 'blocked',
@@ -760,7 +761,7 @@ const buildReference = (
     declaration !== null &&
     symbol?.valueDeclaration !== undefined &&
     isScriptGlobalObjectPropertyDeclaration(symbol.valueDeclaration) &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(declaration))
+    globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration)
   ) {
     return {
       kind: 'blocked',
