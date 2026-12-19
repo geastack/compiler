@@ -808,7 +808,7 @@ export type Representation =
    */
   | {
       readonly kind: 'keyed-collection'
-      readonly family: 'map' | 'set' | 'weak-map' | 'weak-set'
+      readonly family: 'map' | 'set' | 'weak-map' | 'weak-set' | 'weak-ref' | 'finalization-registry'
       readonly key: Representation
       /** The payload carrier for the two map families; `null` for the two set families, which store keys only. */
       readonly value: Representation | null

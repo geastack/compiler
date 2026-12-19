@@ -884,6 +884,57 @@ const returnedReceiverText = (
   return `gea::refStaticCast<${cppTypeOf(published)}::element_type>(${text})`
 }
 
+/**
+ * `WeakRef.prototype.deref` and `FinalizationRegistry.prototype.register`/`unregister`
+ * (ECMA-262 26.1.3.2, 26.2.3.2-3). A target and an unregister token are observed by identity in
+ * their own carrier, never converted: converting an object into the declared `T` could rebuild it
+ * as a different object, which would observe the wrong thing. Only the held value is stored.
+ */
+const weakTargetHolderCallText = (
+  ctx: EmitContext,
+  carrier: Extract<Representation, { kind: 'keyed-collection' }>,
+  member: string,
+  receiverText: string,
+  args: readonly IrOperand[],
+  result: IrResult | null,
+  operation: CallOperation
+): string => {
+  const site = carrier.family === 'weak-ref' ? 'WeakRef' : 'FinalizationRegistry'
+  const refuse = (reason: string): never => {
+    throw createCppEmitBlockedError(`host-invocation:${site}.prototype.${member}`, reason)
+  }
+  if (carrier.family === 'weak-ref') {
+    if (member !== 'deref' || args.length !== 0)
+      return refuse(`"${site}.prototype.${member}" with ${args.length} argument(s) is not deref()`)
+    const invocation = `${receiverText}->deref()`
+    if (!result || result.representation.kind === 'void') return invocation
+    const source: Representation = { kind: 'optional', payload: carrier.key, absence: 'undefined' }
+    const converted = operationConversionText(ctx, operation, 'prototype-result', source, result.representation, invocation)
+    if (converted === null) return refuse('WeakRef.prototype.deref has no conversion from its target carrier to the published call result')
+    return converted
+  }
+  if (member === 'unregister') {
+    const token = args[0]
+    if (!token || args.length !== 1) return refuse('FinalizationRegistry.prototype.unregister takes exactly one token')
+    if (!hasReferenceIdentity(token.representation)) return refuse('an unregister token must be an object (ECMA-262 26.2.3.3 step 3)')
+    return `${receiverText}->unregister(${operandText(ctx, token)})`
+  }
+  if (member !== 'register' || args.length < 2 || args.length > 3)
+    return refuse('FinalizationRegistry.prototype.register takes a target, a held value and an optional token')
+  const [target, held, token] = args as readonly [IrOperand, IrOperand, IrOperand | undefined]
+  if (!hasReferenceIdentity(target.representation))
+    return refuse('a FinalizationRegistry target must be an object (ECMA-262 26.2.3.2 step 3)')
+  if (token && !hasReferenceIdentity(token.representation))
+    return refuse('an unregister token must be an object (ECMA-262 26.2.3.2 step 5)')
+  const heldText = operationConversionText(ctx, operation, 'prototype-argument', held.representation, carrier.key, operandText(ctx, held))
+  if (heldText === null)
+    return refuse(
+      `a held value carried as "${representationKey(held.representation)}" has no conversion into "${representationKey(carrier.key)}"`
+    )
+  const tokenText = token ? `, ${operandText(ctx, token)}` : ''
+  return `${receiverText}->registerTarget(${operandText(ctx, target)}, ${heldText}${tokenText})`
+}
+
 const keyedCollectionCallText = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'keyed-collection' }>,
@@ -894,6 +945,9 @@ const keyedCollectionCallText = (
   operation: CallOperation
 ): string => {
   const family = carrier.family
+  if (family === 'weak-ref' || family === 'finalization-registry') {
+    return weakTargetHolderCallText(ctx, carrier, member, receiverText, args, result, operation)
+  }
   if (member === 'forEach' && (family === 'map' || family === 'set')) {
     const callback = args[0]
     const abi = callback && callableObjectAbi(callback.representation)

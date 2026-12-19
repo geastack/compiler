@@ -1341,7 +1341,11 @@ export const cppTypeOf = (representation: Representation, ownership: Ownership |
             ? 'gea::Set'
             : representation.family === 'weak-map'
               ? 'gea::WeakMap'
-              : 'gea::WeakSet'
+              : representation.family === 'weak-set'
+                ? 'gea::WeakSet'
+                : representation.family === 'weak-ref'
+                  ? 'gea::JsWeakRef'
+                  : 'gea::FinalizationRegistry'
       const key = cppTypeOf(representation.key)
       const arguments_ = representation.value === null ? key : `${key}, ${cppTypeOf(representation.value)}`
       return cppOwnershipWrap(ownership ?? representation.ownership, `${template}<${arguments_}>`)

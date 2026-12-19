@@ -215,11 +215,23 @@ const strongMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'del
 const strongSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete', 'clear', 'forEach'])
 const weakMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete'])
 const weakSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete'])
+const weakRefMethods: ReadonlySet<string> = new Set(['deref'])
+const finalizationRegistryMethods: ReadonlySet<string> = new Set(['register', 'unregister'])
 
-export type KeyedCollectionFamilyTag = 'map' | 'set' | 'weak-map' | 'weak-set'
+export type KeyedCollectionFamilyTag = 'map' | 'set' | 'weak-map' | 'weak-set' | 'weak-ref' | 'finalization-registry'
 
 export const keyedCollectionPrototypeMethods = (family: KeyedCollectionFamilyTag): ReadonlySet<string> =>
-  family === 'map' ? strongMapMethods : family === 'set' ? strongSetMethods : family === 'weak-map' ? weakMapMethods : weakSetMethods
+  family === 'map'
+    ? strongMapMethods
+    : family === 'set'
+      ? strongSetMethods
+      : family === 'weak-map'
+        ? weakMapMethods
+        : family === 'weak-set'
+          ? weakSetMethods
+          : family === 'weak-ref'
+            ? weakRefMethods
+            : finalizationRegistryMethods
 
 /** The first three callback arguments supplied by the strong collection. */
 export const keyedCollectionForEachArguments = (
@@ -252,7 +264,9 @@ export const keyedCollectionIntrinsicMembers: Readonly<Record<KeyedCollectionFam
     'values'
   ]),
   'weak-map': new Set(['delete', 'get', 'has', 'set']),
-  'weak-set': new Set(['add', 'delete', 'has'])
+  'weak-set': new Set(['add', 'delete', 'has']),
+  'weak-ref': new Set(['deref']),
+  'finalization-registry': new Set(['register', 'unregister'])
 }
 
 /** Native inheritance cannot be mistaken for an expando-table miss. */

@@ -29,6 +29,17 @@ export const nativePrototypeConversionInputsOf = (
       if (abi.receiver) add('prototype-callback', operation.arguments[1]?.representation ?? { kind: 'undefined' }, abi.receiver)
       continue
     }
+    if (carrier.family === 'weak-ref') {
+      if (claim.member === 'deref' && operation.result && operation.result.representation.kind !== 'void')
+        add('prototype-result', { kind: 'optional', payload: carrier.key, absence: 'undefined' }, operation.result.representation)
+      continue
+    }
+    if (carrier.family === 'finalization-registry') {
+      // The target and the unregister token are observed by identity, never stored as a carrier: only the held value is.
+      const held = operation.arguments[1]
+      if (claim.member === 'register' && held) add('prototype-argument', held.representation, carrier.key)
+      continue
+    }
     const expected = claim.member === 'set' ? 2 : ['clear', 'entries', 'keys', 'values'].includes(claim.member) ? 0 : 1
     if (operation.arguments.length !== expected) continue
     for (const [index, argument] of operation.arguments.entries()) {

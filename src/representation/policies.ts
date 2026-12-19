@@ -305,7 +305,7 @@ export const defaultGeneratorDeclarationPolicy: GeneratorDeclarationPolicy = {
 }
 
 /** The four keyed-collection families the language declares -- see `Representation`'s `keyed-collection` arm. */
-export type KeyedCollectionFamily = 'map' | 'set' | 'weak-map' | 'weak-set'
+export type KeyedCollectionFamily = 'map' | 'set' | 'weak-map' | 'weak-set' | 'weak-ref' | 'finalization-registry'
 
 /**
  * Which declared types are the standard library's own `Map`/`Set`/`WeakMap`/

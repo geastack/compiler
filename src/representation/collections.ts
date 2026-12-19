@@ -152,7 +152,7 @@ export const deriveKeyedCollection = (
   // key carried by value (a `double`, a `std::string`) has no pointer to
   // compare and would silently become an ordinary equality map wearing the
   // weak name. See `gea::WeakMap` in `runtime/gea_runtime.h`.
-  if ((family === 'weak-map' || family === 'weak-set') && !hasReferenceIdentity(key)) {
+  if ((family === 'weak-map' || family === 'weak-set' || family === 'weak-ref') && !hasReferenceIdentity(key)) {
     return unresolved(
       `a ${family} key carried as "${representationKey(key)}" has no reference identity; ECMA-262 24.3/24.4 admit only ` +
         'objects as weak keys, and this runtime compares a weak key by pointer'
