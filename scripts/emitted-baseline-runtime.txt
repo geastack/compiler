@@ -820,6 +820,7 @@ jsx-shared-store-forty-methods.tsx.cpp 2061d596f583
 jsx-stateless-component.tsx.cpp 247b421de75b
 jsx-store-field-of-mapped-literals-app-shape.tsx.cpp 0c22d980f7e6
 jsx-store-field-of-mapped-literals-is-one-record.tsx.cpp acaef207d67f
+jsx-ternary-style-object.tsx.cpp 120821eb4375
 jsx-text-reads-store-through-helper-call.tsx.cpp d0b9ffd89092
 jump-threading.ts.cpp e91fd0d24489
 key-order-cases.ts.cpp 961f34c2a391

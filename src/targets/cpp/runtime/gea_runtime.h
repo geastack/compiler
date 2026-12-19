@@ -52476,6 +52476,16 @@ ViewUpdate reactiveStyleApply(Node& node, const std::string& key, const std::str
   }};
 }
 
+template <typename Node, typename Thunk, typename Applier>
+ViewUpdate reactiveStyleObjectApply(Node& node, Thunk thunk, Applier apply) {
+  apply(node, thunk.call());
+  auto alive = detail::nodeLiveToken(node);
+  return {[node, thunk, apply, alive]() mutable {
+    if (!*alive) return;
+    apply(node, detail::callOwned(thunk));
+  }};
+}
+
 /**
  * The same, for the emitter's own spelling: the property name is a string
  * literal, so the apply keeps a pointer to it rather than a heap copy -- 24
