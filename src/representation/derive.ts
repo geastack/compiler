@@ -1086,9 +1086,15 @@ export const createRepresentationDeriver = (
    * Refused, deliberately, where the join would be a guess rather than a
    * widening: a declared receiver or a rest parameter (either makes the frames
    * genuinely different rather than merely differently-typed), results that
-   * disagree, and any position some overload does not declare -- differing
-   * ARITY is an optionality question `widestSubsumingAbi` already answers, and
-   * two answers to it here is the duplication this refactor exists to remove.
+   * disagree, and a position some overload omits while another requires it.
+   * A position every declaring overload marks optional joins: the omitting
+   * overloads' callers bind `undefined` there, which the optional slots hold.
+   * That is the shape the typed array constructors' `new (length)`, `new
+   * (buffer, byteOffset?, length?)` and `new (array)` take, where position 0
+   * disagrees too, so `widestSubsumingAbi`'s subsumption cannot answer it.
+   *
+   * Construct signatures join the same way: a constructor value satisfies
+   * every form, so its `[[Construct]]` receives the union at each position.
    */
   const unionJoinedAbi = (signatures: readonly SignatureShape[]): CallableAbi | null => {
     if (signatures.length < 2) return null
@@ -1099,14 +1105,20 @@ export const createRepresentationDeriver = (
     if (!firstResult) return null
     const resultKey = representationKey(firstResult)
     if (results.some((result) => representationKey(result) !== resultKey)) return null
-    const arity = signatures[0]?.parameters.length ?? 0
-    if (signatures.some((signature) => signature.parameters.length !== arity)) return null
+    // A position only some overloads declare is one the others' callers
+    // omit, which binds `undefined`. That fits the joined slot only where
+    // every overload declaring the position declares it optional, so its slot
+    // already holds `undefined`; a required position some overload lacks is
+    // a frame the shorter overload's callers could not fill.
+    const arity = Math.max(...signatures.map((signature) => signature.parameters.length))
     const parameters: AbiParameter[] = []
     for (let position = 0; position < arity; position += 1) {
       const slots: StructuralTypeId[] = []
+      const omitted = signatures.some((signature) => signature.parameters[position] === undefined)
       for (const signature of signatures) {
         const own = signature.parameters[position]
-        if (own === undefined) return null
+        if (own === undefined) continue
+        if (omitted && !own.optional) return null
         if (!slots.includes(own.slot)) slots.push(own.slot)
       }
       const sole = slots[0]
@@ -2764,7 +2776,7 @@ export const createRepresentationDeriver = (
       // as an unproven callable is called through its own. A value that is both
       // callable and constructable keeps both conventions, because `Number(x)`
       // and `new Number(x)` do genuinely different things.
-      const shared = sharedAbiOf(shape.construct, 'construct')
+      const shared = sharedAbiOf(shape.construct, 'construct', true)
       if (typeof shared === 'string') return unresolved(shared)
       // `[[Construct]]` MANUFACTURES its receiver -- ECMA-262 10.2.2 creates
       // the object from the constructor's `prototype` and only then enters the

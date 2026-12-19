@@ -312,6 +312,7 @@ constant-key-reads-cache-the-table-layout.runtime.ts.cpp 149473f4f182
 constant-key-table-reads-follow-every-table.runtime.ts.cpp e6bda608532c
 constant-table-repeated-negative.ts.cpp 147631783ce8
 constant-table.ts.cpp 01c9fca7da61
+construct-overloads-join-into-one-convention.runtime.ts.cpp bb841d92088d
 construction-only-field-alias.runtime.ts.cpp 9deea40ceaf1
 constructor-alias-installed-members-class.runtime.js.cpp a8a1381d8dbf
 constructor-alias-installed-members.runtime.js.cpp b94dd4926c10
