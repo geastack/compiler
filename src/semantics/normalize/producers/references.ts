@@ -320,6 +320,21 @@ export const citeExpressionResult = (
   const owner = completing ?? real
 
   const family = completing ? ('property' as OperationFamily) : familyOf(owner, facts.namespacePaths)
+  // `import.meta.url` never reaches here: `import-meta-url-transform.ts`
+  // rewrites it to the module's own `file:` URL. Every other read of
+  // `import.meta` is host-defined (ECMA-262 16.2.1.6.4 HostGetImportMetaProperties)
+  // and a native build's host defines nothing else, so it is refused by name.
+  if (!family && ts.isMetaProperty(real) && real.keywordToken === ts.SyntaxKind.ImportKeyword) {
+    const member = ts.isPropertyAccessExpression(real.parent) && real.parent.expression === real ? real.parent.name.text : null
+    return {
+      kind: 'unmodelled',
+      reason:
+        member === null
+          ? '`import.meta` as an object is host-defined, and a native build provides only `import.meta.url`'
+          : `\`import.meta.${member}\` is host-defined, not ECMAScript (a bundler extension such as a build-time file glob), ` +
+            'and a native build provides only `import.meta.url`'
+    }
+  }
   if (!family) {
     return {
       kind: 'unmodelled',
