@@ -311,6 +311,11 @@ const nativeCursorIteratorOf = (
   // point, which is itself a string -- hence `iterator(string)`, an element
   // carrier equal to the source's own.
   if (source.kind === 'string') return sequenceIterator({ kind: 'string' })
+  // A typed array's walk (ECMA-262 23.2.3.37) yields one Number per index,
+  // whatever the element width: `targets/cpp/emit-iterator.ts` reads each
+  // index into that Number. Bare only -- an absent typed array keeps its
+  // unclaimed `optional(typed-array)` key.
+  if (derived.kind === 'typed-array') return sequenceIterator({ kind: 'scalar', domain: 'number' })
   // A sum of Arrays (`seeds: string[] | HostAddress[]` in a constructor) -- or of Arrays and Sets (`isSuperset`'s rebound
   // `string[] | Set<string>`) -- walks whichever arm is live by that arm's
   // own storage walk. The element carrier is the iterator record's declared element --
@@ -413,6 +418,12 @@ const patternSourceSnapshotOf = (
   if (!base) return null
   const source = deriver.derive(base.type)
   if (source.kind === 'string') return { kind: 'array-object', element: { kind: 'string' }, ownership: 'shared-refcount', extension: null }
+  // A typed array yields one Number per index (ECMA-262 23.2.3.37), and the
+  // snapshot is the same range copy `[...view]` builds. Its reads have no
+  // effects a later position could observe, so reading every index up front
+  // differs from the lazy walk only in work, never in values.
+  if (source.kind === 'typed-array')
+    return { kind: 'array-object', element: { kind: 'scalar', domain: 'number' }, ownership: 'shared-refcount', extension: null }
   // A `RegExpExecArray` (`const [, major, minor = '0'] = re.exec(text)`) is the third source the same argument admits: its
   // capture slots are storage the runtime already holds, and a snapshot of
   // them can run no user code. The element is `optional(string)` and not the

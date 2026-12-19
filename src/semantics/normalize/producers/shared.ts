@@ -1451,6 +1451,7 @@ export const hasNativeIterationCursor = (context: ProducerContext, type: Structu
     isNativeIterableSetType(context, type) ||
     isNativeIterableMapType(context, type) ||
     isNativeIterableStringType(context, type) ||
+    isTypedArraySpreadSource(context, type) ||
     isGeneratorType(context, type) ||
     isNativeMapIteratorType(context, type) ||
     isFixedArityTupleType(context, type) ||

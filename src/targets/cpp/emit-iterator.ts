@@ -690,6 +690,22 @@ export const emitGetIterator = (ctx: EmitContext, lines: string[], operation: Ge
     lines.push(`${cursorName} = ${cppTypeOf(representation)}(${sourceText()});`)
     return
   }
+  // A typed array's own iteration (ECMA-262 23.2.3.37 `%TypedArray%.prototype
+  // .values`) is an Array Iterator over the view: one Number per index, the
+  // index and the view's length re-read at every step (23.1.5.1), so a write
+  // or a shrinking buffer under the loop is observed rather than snapshotted.
+  // The cursor is `iterator(number)` (`representation/publish.ts`), and the
+  // per-step reader is `gea::Iterator`'s entry-reader constructor.
+  if (target.kind === 'typed-array' && !absent) {
+    const cursorName = defineValue(ctx, operation.result)
+    lines.push(
+      `${cursorName} = ${cppTypeOf(representation)}(std::function<bool(std::size_t, double&)>(` +
+        `[gea_view = ${sourceText()}](std::size_t gea_index, double& gea_out) -> bool { ` +
+        `if (!gea_view || gea_index >= gea_view->size()) return false; ` +
+        `gea_out = static_cast<double>((*gea_view)[gea_index]); return true; }));`
+    )
+    return
+  }
   // A source that IS a cursor -- a `Generator<T, ...>`, carried as
   // `iterator(T)` (`representation/derive.ts`) -- is its own iterator record:
   // ECMA-262 27.5.1.2 `%GeneratorPrototype%[@@iterator]` returns `this`. So the
