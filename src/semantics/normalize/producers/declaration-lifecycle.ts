@@ -236,10 +236,13 @@ export const createDeclarationLifecycleProducer = (context: ProducerContext): Fa
     const moduleSymbol = moduleSymbolOf(context.checker, node.moduleSpecifier)
     const moduleDeclaration = moduleSymbol ? context.identities.declarationOfSymbol(moduleSymbol) : null
     if (!moduleDeclaration) {
+      // Named, because the usual cause is a non-script import (`import './x.css'`)
+      // that neither the module graph lists nor an ambient declaration types.
       return asBlocked(
         candidate.id,
         'declaration-lifecycle',
-        'import module specifier did not resolve to a checker module declaration',
+        `import module specifier did not resolve to a checker module declaration: '${node.moduleSpecifier.text}'` +
+          (node.importClause ? '' : ' (a side-effect import has a module only when the module graph lists it or a declaration names it)'),
         null
       )
     }
