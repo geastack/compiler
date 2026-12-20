@@ -75,3 +75,19 @@ The existing WebGL type-realization test currently fails linking with
 in a minimal TypeScript program with no imports. The new Apple resolution test
 checks native registration and certification, but does not conceal that separate
 link failure.
+
+## Native module URLs
+
+A native build gives `import.meta.url` a virtual file URL. For example,
+`src/main.ts` under the project config directory becomes
+`file:///project/src/main.ts`. Without a project config the first entry's
+directory supplies the root. Outside that root the compiler uses
+`file:///external/<directory digest>/<filename>` so modules with the same
+filename can remain distinct without revealing parent directory names.
+Moving an external dependency relative to the project can change its digest.
+
+These URLs identify modules. They do not locate the build machine's files
+on the target. Use an explicit runtime resource location for filesystem I/O.
+The emitted-code gate hashes the same portable URL the binary receives.
+This keeps a checkout relocation from moving the baseline while still
+detecting accidental emission of an absolute checkout path.

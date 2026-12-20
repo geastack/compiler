@@ -58,7 +58,7 @@ import { publishRepresentations } from './representation/publish.js'
 import { valueRecordTypesOf } from './representation/value-records.js'
 import { createAmbientTypeRealizationTransform, type AmbientTypeRealization } from './semantics/ambient-type-realization-transform.js'
 import { declarationOverlayTransform } from './semantics/declaration-overlay-transform.js'
-import { importMetaUrlTransform } from './semantics/import-meta-url-transform.js'
+import { createImportMetaUrlTransform } from './semantics/import-meta-url-transform.js'
 import { createSubclassMemberOverlayTransform, type DeclarerReader } from './semantics/subclass-member-overlay-transform.js'
 import { aliasThisFieldDeclarationTransform } from './semantics/alias-this-field-declaration-transform.js'
 import { definePropertySourceTransform } from './semantics/define-property-source-transform.js'
@@ -428,9 +428,10 @@ const ambientTypeRealizationsOf = (plugins: readonly PluginInstance[]): Readonly
 export const sourceTransformsFor = (
   plugins: readonly PluginInstance[],
   rootFileNames: readonly string[],
-  dynamicFallback = false
+  dynamicFallback = false,
+  projectFileName?: string | null
 ): readonly SourceTransform[] => [
-  importMetaUrlTransform,
+  createImportMetaUrlTransform(projectFileName ?? rootFileNames[0]),
   // Authenticate the capture's original module prefix before class rewrites
   // insert declarations into it. The final ledger still owns intrinsic integrity.
   capturedObjectAssignSourceTransform,
@@ -769,7 +770,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     hostPropertySetters,
     hostHandleGetterResults,
     hostNullableHandleGetterBackings,
-    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback)
+    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback, request.projectFileName)
   })
   // The frontend's host-protocol census reaches the deriver as a policy rather
   // than as a table the deriver reads: `derive.ts` may not know what a JSX
