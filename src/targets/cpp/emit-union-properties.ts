@@ -61,7 +61,7 @@ import {
   constructorViewFieldFor
 } from './class-properties/emit-class-properties.js'
 import { overriddenMethodValueText, publishedMethodCopyOf } from './class-properties/computed-method-value.js'
-import { constructorValueDispatchTypedMemberText, propertyKeyText } from './emit-dynamic-properties.js'
+import { callableOwnFactText, constructorValueDispatchTypedMemberText, propertyKeyText } from './emit-dynamic-properties.js'
 import { toStringTextOver, type ToStringLayouts } from './emit-tostring.js'
 import { hostUnionGetterOf } from '../../ir/host-template-conversions.js'
 import { fillHostTemplate, hostMemberOf } from './host/host-members.js'
@@ -239,6 +239,8 @@ const armRuntimeFieldText = (
   if (arm.kind === 'null' || arm.kind === 'undefined') {
     return `gea::host::throwGetPropertyOfNullish<${cppTypeOf(published)}>("${arm.kind}")`
   }
+  const callableFact = callableOwnFactText(ctx, operation, () => armExprText, arm.kind, key)
+  if (callableFact !== null) return callableFact
   const hostGetter = hostUnionGetterOf(ctx.hosts, arm, key, published)
   if (hostGetter !== null) {
     const text = fillHostTemplate(hostGetter.emit, armExprText, [])

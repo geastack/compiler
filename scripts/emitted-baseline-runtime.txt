@@ -186,6 +186,7 @@ callable-omitted-trailing-optional-parameter.ts.cpp a737ead23747
 callable-operand-coerces-to-its-source-text.runtime.js.cpp 6e6dbe91b8b3
 callable-own-mutation-guards.runtime.js.cpp 255272bb86c7
 callable-result-conversion.ts.cpp 1fd137584f3d
+callable-union-facts.runtime.ts.cpp 5c349b13b3bc
 callback-call-with-this-arg.ts.cpp 07787d84e268
 calls-through-an-alias-are-callers.runtime.ts.cpp 3721dc9c5a8f
 captured-array-loop-takes-one-window.runtime.ts.cpp 99e9f02d5c18
@@ -1476,6 +1477,7 @@ string-raw-tagged-template-into-regexp.runtime.ts.cpp 6bc5e64749cd
 string-shared-layout.ts.cpp 645b4b7ef4b6
 string-store-reads-its-own-target.runtime.js.cpp c77dd5ae554a
 string-template-store-reads-its-own-target.runtime.ts.cpp 784fb94c4286
+subclass-array-member-name.runtime.ts.cpp 6fef889c49de
 subclass-default-options-view-reads-assigned-default.runtime.js.cpp 02af9e4601da
 subclass-member-overlay-layout.runtime.js.cpp 1aa2a818aaf2
 subclass-overlay-presence-storage.js.cpp 0ef775d01906
