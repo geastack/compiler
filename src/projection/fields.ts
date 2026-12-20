@@ -12,6 +12,7 @@ import {
   virtualDispatchKey
 } from './dispatch.js'
 import { abiOfCallee } from './callee.js'
+import { classToPrimitiveBlocker } from './coercions.js'
 import type { RecordLayoutPolicy } from '../representation/policies.js'
 import { dynamicFieldAbsencePolicy } from '../representation/field-descriptor-policy.js'
 import type { ClassAccessor, ClassField, ClassFieldOwnership, ClassLayout, ClassMethod } from './classes.js'
@@ -63,6 +64,7 @@ export type RecordShapeLayouts = Required<
     | 'classMethodFor'
     | 'classExpandoFor'
     | 'classDirectMethodFor'
+    | 'classToPrimitiveBlockerFor'
   >
 >
 
@@ -129,6 +131,7 @@ export const recordShapeLayoutsOf = (
       const member = classMemberOf(classes, declaration, key)
       return member?.kind === 'method' && member.method.callable !== null
     },
+    classToPrimitiveBlockerFor: (declaration, hint) => classToPrimitiveBlocker(classes, declaration, hint),
     // Whether a direct body call is SOUND, which is a different question from
     // whether the member exists: a key some subclass overrides dispatches
     // through the family's slot, and calling the resolved body outright would
