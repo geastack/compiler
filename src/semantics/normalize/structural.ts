@@ -102,6 +102,7 @@ import {
   isGlobalObjectInterface,
   isGlobalObjectMember,
   isHostMethodPresenceTest,
+  isOpenTypeForm,
   isStandardInterfaceType,
   isLibArrayBufferViewType,
   isUnusableEvidence,
@@ -3659,7 +3660,26 @@ class StructuralView extends StructuralViewInputs {
     // A class reached only as a field type has no constructor event to publish
     // its base's storage. Intern that checker-authenticated ancestry here so
     // the final carrier closure can resolve it without flattening inheritance.
-    if (type.isClassOrInterface()) for (const base of this.checker.getBaseTypes(type)) this.typeOf(base)
+    // A concrete reference to a generic class is not itself a declaration.
+    // getBaseTypes answers on its target, in terms of that target's type
+    // parameters. Only a closed answer is also a base of the concrete copy.
+    if (type.isClassOrInterface()) {
+      for (const base of this.checker.getBaseTypes(type)) this.typeOf(base)
+    } else {
+      const target = (type as ts.TypeReference).target
+      const parameters = target?.typeParameters
+      const owner = declared.declarationNode
+      if (parameters?.length && ts.isClassLike(owner)) {
+        const heritage = owner.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)
+        // A type literal such as Base<{ field: T }> carries no type arguments
+        // of its own. Check the parameter bindings in the written heritage too.
+        const mentionsParameter = (node: ts.Node): boolean =>
+          (ts.isIdentifier(node) && parameters.some((parameter) => parameter.symbol === this.checker.getSymbolAtLocation(node))) ||
+          ts.forEachChild(node, mentionsParameter) === true
+        if (heritage && !mentionsParameter(heritage))
+          for (const base of this.checker.getBaseTypes(target)) if (!isOpenTypeForm(base)) this.typeOf(base)
+      }
+    }
     const nativeCollection = this.nativeCollectionBaseOf(type)
     const nativeError = kind === 'class-instance' ? this.nativeErrorBaseOf(type) : null
     const nativePromise = kind === 'class-instance' ? this.nativeCollectionBaseOf(type, nativePromiseNames) : null
