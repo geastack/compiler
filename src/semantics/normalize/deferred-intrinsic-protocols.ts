@@ -480,6 +480,10 @@ export const intrinsicReplayAcceptance = (failed: readonly IntrinsicProtocolRequ
     readonly byText: Map<string, SiteIndex>
     readonly reversibleByText: Map<string, ReversibleSites>
   }
+  // TypeScript parses a SourceFile with forward slashes, then installs the
+  // resolver's file name on the checked file. A retry asks about the parsed
+  // file before that step, including when a Windows resolver used backslashes.
+  const replayFileKey = (file: ts.SourceFile): string => file.fileName.replaceAll('\\', '/')
   const rejectedByFile = new Map<string, FileSites>()
   const replayTextByFile = new WeakMap<ts.SourceFile, ReplayText | null>()
   const indexedReplayFiles = new WeakSet<ts.SourceFile>()
@@ -524,8 +528,9 @@ export const intrinsicReplayAcceptance = (failed: readonly IntrinsicProtocolRequ
   for (const requirement of failed) {
     if (!comparable(requirement)) continue
     const file = requirement.location.getSourceFile()
-    let sites = rejectedByFile.get(file.fileName)
-    if (!sites) rejectedByFile.set(file.fileName, (sites = { fallback: new Map(), byText: new Map(), reversibleByText: new Map() }))
+    const key = replayFileKey(file)
+    let sites = rejectedByFile.get(key)
+    if (!sites) rejectedByFile.set(key, (sites = { fallback: new Map(), byText: new Map(), reversibleByText: new Map() }))
     const kind = kindOf(requirement)
     remember(sites.fallback, fallbackKey(requirement, file), requirement, kind)
     if (requirement.transformedCaptureMarker !== undefined || ts.isSourceFile(requirement.location)) continue
@@ -554,13 +559,13 @@ export const intrinsicReplayAcceptance = (failed: readonly IntrinsicProtocolRequ
     const node = requirement.location
     if (requirement.transformedCaptureMarker !== undefined) {
       const file = node.getSourceFile()
-      const kinds = rejectedByFile.get(file.fileName)?.fallback.get(fallbackKey(requirement, file))?.get(requirement.intrinsic)
+      const kinds = rejectedByFile.get(replayFileKey(file))?.fallback.get(fallbackKey(requirement, file))?.get(requirement.intrinsic)
       return kinds === undefined || !kinds.has(kindOf(requirement))
     }
     let protocols = sitesByNode.get(node)
     if (protocols === undefined) {
       const file = node.getSourceFile()
-      const sites = rejectedByFile.get(file.fileName)
+      const sites = rejectedByFile.get(replayFileKey(file))
       let exact = exactByFile.get(file)
       if (exact === undefined) {
         exact = sites?.byText.get(file.text) ?? null

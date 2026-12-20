@@ -3,6 +3,7 @@ import test from 'node:test'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 import { nodeOfOperation } from '../../identity/ids.js'
+import { borrowedBuiltinCallBindSourceTransformWithProtocols } from '../borrowed-builtin-call-bind-source-transform.js'
 import { runFrontend } from '../frontend.js'
 import { attachSourceNativeGlobals } from '../host-declaration-provenance.js'
 import { linkTransformedCapture } from '../source-transform-capture.js'
@@ -146,6 +147,40 @@ test('intrinsic replay keeps unaffected sites distinct after reversing a linked 
   assert.equal(accepts(receipt(restored.members[0]!)), false, 'the initializer overlaps the edited range')
   assert.equal(accepts(receipt(restored.members[1]!)), true, 'the other member read is untouched')
   assert.equal(accepts(receipt(parse(`${input} extra();`).reads[1]!)), false, 'unmatched prepared text remains conservative')
+})
+
+test('intrinsic replay revokes a source transform across Windows resolver and parser paths', () => {
+  const entry = 'C:/app/entry.ts'
+  const dependency = 'C:\\app\\borrow.ts'
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, noLib: true, types: [] }
+  const host = ts.createCompilerHost(options)
+  host.resolveModuleNameLiterals = (imports) =>
+    imports.map(() => ({ resolvedModule: { resolvedFileName: dependency, extension: ts.Extension.Ts } }))
+  host.getSourceFile = (name, version) =>
+    ts.createSourceFile(
+      name,
+      name === entry ? "import './borrow.js'" : 'export const has = (value: object) => Object.hasOwn(value, "x")',
+      version,
+      true
+    )
+  const program = ts.createProgram([entry], options, host)
+  const checked = program.getSourceFile(dependency)!
+  const source = 'export const has = (value: object) => Object.prototype.hasOwnProperty.call(value, "x")'
+  const parsed = ts.createSourceFile(dependency, source, ts.ScriptTarget.ESNext, true)
+  assert.equal(checked.fileName, dependency)
+  assert.equal(parsed.fileName, 'C:/app/borrow.ts')
+
+  const requirements = (location: ts.SourceFile): IntrinsicProtocolRequirement[] => [
+    { intrinsic: 'Object', member: 'hasOwn', location },
+    { intrinsic: 'Object', prototypeKeys: { names: ['hasOwnProperty'] }, location },
+    { intrinsic: 'Function', prototypeKeys: { names: ['call'] }, location },
+    { intrinsic: 'Object', callableOwnKeys: { prototypeMember: 'hasOwnProperty', keys: { names: ['call'] } }, location }
+  ]
+  const accepts = intrinsicReplayAcceptance(requirements(checked))!
+  assert.ok(requirements(parsed).every((requirement) => !accepts(requirement)))
+  assert.ok(accepts({ intrinsic: 'Object', member: 'assign', location: parsed }))
+  const other = ts.createSourceFile('C:/other/borrow.ts', source, ts.ScriptTarget.ESNext, true)
+  assert.ok(requirements(other).every(accepts))
 })
 
 test('intrinsic replay distinguishes repeated source sites in identical prepared text', () => {
@@ -807,6 +842,38 @@ test('a rejected receipt triggers inference fallback and remains visible if the 
     return true
   })
   assert.equal(mandatory.requirements[0]?.member, 'assign')
+})
+
+test('frontend replay restores a borrowed own query in a resolved dependency if Object.hasOwn is replaced', () => {
+  const entry = resolve('test/fixtures/replay-entry.ts')
+  const dependency = resolve('test/fixtures/replay-borrow.ts')
+  const source = `Object.hasOwn = () => false
+    export const has = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key)`
+  let rewrites = 0
+  const result = runFrontend({
+    rootFileNames: [entry],
+    projectFileName: null,
+    statedModuleSet: true,
+    producers: installedProducers(() => []),
+    moduleResolution: new Map([[entry, new Map([['./borrow.js', dependency]])]]),
+    sourceOverlay: new Map([
+      [entry, "import { has } from './borrow.js'; export const value = has({ kept: 1 }, 'kept')"],
+      [dependency, source]
+    ]),
+    sourceTransforms: [
+      (input) => {
+        const rewrite = borrowedBuiltinCallBindSourceTransformWithProtocols(input)
+        if (rewrite) rewrites++
+        return rewrite
+      }
+    ]
+  })
+  assert.ok(rewrites >= 2)
+  assert.deepEqual(result.checkerDiagnostics, [])
+  const spellings = [...result.graph.operations.values()].map((operation) => result.textOfNode(nodeOfOperation(operation.id)))
+  assert.ok(spellings.some((text) => text?.includes('Object.prototype.hasOwnProperty.call(value, key)')))
+  assert.ok(spellings.some((text) => text?.includes('Object.hasOwn = () => false')))
+  assert.ok(!spellings.some((text) => text?.includes('Object.hasOwn(')))
 })
 
 test('frontend replay restores source when a selected rewrite loses its intrinsic', () => {
