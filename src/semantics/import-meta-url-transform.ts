@@ -1,22 +1,32 @@
-import { pathToFileURL } from 'node:url'
+import { createHash } from 'node:crypto'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SourceTransform } from './source-transform-protocol.js'
 
 /**
- * `import.meta.url` as the module's own `file:` URL, spelled as a string
- * literal.
- *
- * A compiled program has no module loader to ask at run time, and the value
- * is fixed the moment the module is chosen: it names the source file, which
- * the compiler holds. So the honest native answer is the constant -- the same
- * one a bundler writes -- and nothing downstream needs to model `import.meta`
- * at all. Only the exact `import.meta.url` read is rewritten; strings,
- * template text and comments are skipped so a mention inside them stays as
- * written.
+ * Native modules have no source tree at run time. Give the program one
+ * virtual root, shared by every imported module, before either the emitted
+ * gate or the linker sees the literal. Keep the gate sensitive to path leaks.
  */
-export const importMetaUrlTransform: SourceTransform = ({ fileName, text }) => {
+export const createImportMetaUrlTransform = (projectOrEntry: string | undefined): SourceTransform => {
+  const root = projectOrEntry ? dirname(resolve(projectOrEntry)) : process.cwd()
+  return function importMetaUrlTransform({ fileName, text }) {
+    if (!text.includes('import.meta.url')) return null
+    const path = relative(root, fileName)
+    // A symlinked dependency or a sibling project can be outside the root.
+    // Avoid publishing its parent directories or aliasing same-named files.
+    const url =
+      isAbsolute(path) || path === '..' || path.startsWith('..' + sep)
+        ? 'file:///external/' +
+          createHash('sha256').update(dirname(path).split(sep).join('/')).digest('hex') +
+          '/' +
+          encodeURIComponent(basename(fileName))
+        : 'file:///project/' + path.split(sep).map(encodeURIComponent).join('/')
+    return replaceModuleUrl(text, JSON.stringify(url))
+  }
+}
+
+const replaceModuleUrl = (text: string, literal: string): string | null => {
   const needle = 'import.meta.url'
-  if (!text.includes(needle)) return null
-  const literal = JSON.stringify(pathToFileURL(fileName).href)
   const isIdentifierChar = (code: number): boolean =>
     (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 36 || code === 95
   let out = ''
