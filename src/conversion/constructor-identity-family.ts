@@ -24,22 +24,33 @@ import type { RecordLayoutPolicy } from '../representation/policies.js'
 export interface ConstructorIdentityFamilyPlan {
   readonly target: Extract<Representation, { kind: 'constructor-family' }>
   /** Each class the identity can be, and whether its construct thunk must be upcast into the family's result. */
-  readonly members: readonly { readonly declaration: DeclarationId; readonly upcast: boolean }[]
+  readonly members: readonly { readonly declaration: DeclarationId; readonly upcast: boolean; readonly prefix: boolean }[]
 }
 
 /** One family member's construct entry into the family carrier -- see `constructorIdentityFamilyPlan`. */
 const memberEntryOf = (
   target: Extract<Representation, { kind: 'constructor-family' }>,
   candidate: { readonly declaration: DeclarationId; readonly construct: CallableAbi | null }
-): { declaration: DeclarationId; upcast: boolean } | null => {
+): ConstructorIdentityFamilyPlan['members'][number] | null => {
   const result = target.abi.result
   if (result.kind !== 'class-ref' || candidate.construct === null) return null
   const built = candidate.construct.result
   if (built.kind !== 'class-ref' || built.ownership !== result.ownership) return null
   const same = representationKey(built) === representationKey(result)
   if (!same && !built.ancestors.includes(result.declaration)) return null
-  if (abiKey({ ...candidate.construct, result }) !== abiKey(target.abi)) return null
-  return { declaration: candidate.declaration, upcast: !same }
+  const count = candidate.construct.parameters.length
+  const prefix = count < target.abi.parameters.length
+  if (
+    prefix &&
+    (candidate.construct.restFrom !== null ||
+      target.abi.restFrom !== null ||
+      candidate.construct.argumentsFrame ||
+      target.abi.argumentsFrame)
+  )
+    return null
+  const expected = prefix ? { ...target.abi, parameters: target.abi.parameters.slice(0, count) } : target.abi
+  if (abiKey({ ...candidate.construct, result }) !== abiKey(expected)) return null
+  return { declaration: candidate.declaration, upcast: !same, prefix }
 }
 
 /**
@@ -64,7 +75,7 @@ export const constructorDispatchFamilyPlan = (
 ): ConstructorIdentityFamilyPlan | null => {
   if (source.kind !== 'constructor-value-dispatch' || target.kind !== 'constructor-family') return null
   if (target.abi.receiver !== null || target.abi.result.kind !== 'class-ref' || target.members.length === 0) return null
-  const members: { declaration: DeclarationId; upcast: boolean }[] = []
+  const members: ConstructorIdentityFamilyPlan['members'][number][] = []
   for (const member of target.members) {
     const candidate = layouts.classSubtreeOf?.(member)?.find((entry) => entry.declaration === member)
     if (candidate === undefined) return null
@@ -84,7 +95,7 @@ export const constructorIdentityFamilyPlan = (
   if (target.abi.receiver !== null || target.abi.result.kind !== 'class-ref') return null
   const subtree = layouts.classSubtreeOf?.(source.declaration) ?? null
   if (subtree === null || subtree.length === 0) return null
-  const members: { declaration: DeclarationId; upcast: boolean }[] = []
+  const members: ConstructorIdentityFamilyPlan['members'][number][] = []
   for (const candidate of subtree) {
     if (!target.members.includes(candidate.declaration)) return null
     const entry = memberEntryOf(target, candidate)

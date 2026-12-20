@@ -136,6 +136,23 @@ const sourceClassFamilyWalk = (
   return [...roots].some((root) => !family.has(root)) ? null : family
 }
 
+/** A constructor can be selected even when its result cannot be proven to
+ * retain the allocated instance. A generic factory's result can be a type
+ * parameter, so inspecting only the result symbol misses its real callers.
+ * These sources can invalidate a closed family, never prove a construction. */
+export const opaqueConstructionMaySelectFamily = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  call: ts.NewExpression,
+  family: ReadonlyMap<SourceClass, ts.InterfaceType>
+): boolean => {
+  const selected = sourceConstructorSelectionsOf(checker, flow, call.expression)
+  if (selected?.some((owner) => family.has(owner))) return true
+  if (sourceConstructorPromisedClassesOf(checker, flow, call.expression).some((owner) => family.has(owner))) return true
+  const type = checker.getTypeAtLocation(call)
+  return (type.isUnion() ? type.types : [type]).some((value) => value.isClassOrInterface() && family.has(classDeclarationOf(value)!))
+}
+
 /** Constructor/field receiver uses exist even when no code names a method on
  * the constructed object. Enumerate them and every construction that can
  * select a class in the source family before a caller tries to prove that a
@@ -189,13 +206,7 @@ const collectOwnedClassReceiverInventory = (
       // this exact nominal family.
       constructionFacts.push({ ...construction, familyProjection })
     } else {
-      const type = checker.getTypeAtLocation(call)
-      const alternatives = type.isUnion() ? type.types : [type]
-      if (
-        !alternatives.some((value) => value.isClassOrInterface() && family.has(declarationOf(value)!)) &&
-        !sourceConstructorPromisedClassesOf(checker, flow, call.expression).some((owner) => family.has(owner))
-      )
-        continue
+      if (!opaqueConstructionMaySelectFamily(checker, flow, call, family)) continue
       // An opaque constructor promising this family cannot be silently
       // omitted from its allocation inventory.
       return refuse('opaque-construction', call.getText().slice(0, 60))

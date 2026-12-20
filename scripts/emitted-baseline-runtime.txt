@@ -330,6 +330,7 @@ constructor-alias-installed-members.runtime.js.cpp 8943718c1207
 constructor-carried-by-abi-reads-its-properties.runtime.ts.cpp 75ef7dcf4251
 constructor-dispatch-copy-from-a-plain-record-into-inferred-fields.runtime.js.cpp 1f2e38820c69
 constructor-dispatch-into-typed-parameters-with-uniform-table.runtime.js.cpp 952d277d08cc
+constructor-family-arrow-default.runtime.ts.cpp 2e2ad9395f97
 constructor-family-into-narrower-constructor-type.runtime.ts.cpp ec19ded7a958
 constructor-family-into-open-constructor-type.runtime.ts.cpp 071ccc37920d
 constructor-function-absent-option-or-default-field.runtime.js.cpp 208574b8c49e

@@ -49,7 +49,7 @@ import {
 } from './member-call-forwarding.js'
 import { sourceClassCallableMemberPlanOf, sourceClassDataMemberPlanOf, sourceClassKeyReadPlanOf } from './source-class-data.js'
 import { stridedArrayOf, stridedArrayReadOf, type StridedArray } from './strided-array.js'
-import { sourceClassFamilyOf } from './owned-class-receivers.js'
+import { opaqueConstructionMaySelectFamily, sourceClassFamilyOf } from './owned-class-receivers.js'
 import { intrinsicDataDefinitionTargetOf, type IntrinsicDataDefinitionPlan } from './intrinsic-data-definition.js'
 import { isSourceDescriptorDefinitionCandidate, sourceDescriptorOwnProtocolOf } from './source-descriptor-protocol.js'
 import {
@@ -17134,9 +17134,8 @@ const createSession = (
    * class member's instances are `constructionsOf` its family, and that list
    * is complete only while none of these names a family class: `new Owner()`
    * after `Owner.prototype.take = replacement` is an Owner the domain refused,
-   * not a non-Owner. Only the stated instance type can say which class such a
-   * site names; a site typed `any` names none, and the class value's own
-   * closure (the family inventory) already says it flows into no table.
+   * not a non-Owner. A generic result may name no class directly, even
+   * when the actual constructor inputs identify the entire family.
    */
   let opaqueConstructions: readonly ts.NewExpression[] | null = null
   const opaqueConstructionsOf = (): readonly ts.NewExpression[] => {
@@ -26430,8 +26429,7 @@ const createSession = (
             for (const owner of family.keys()) for (const instance of constructionsOf(owner)) instances.add(instance)
             const opaque: ts.NewExpression[] = []
             for (const call of opaqueConstructionsOf()) {
-              const declarations = checker.getTypeAtLocation(call).getSymbol()?.declarations ?? []
-              if (declarations.some((declaration) => family.has(declaration as SourceClass))) opaque.push(call)
+              if (opaqueConstructionMaySelectFamily(checker, flow, call, family)) opaque.push(call)
             }
             known = { instances: [...instances], opaque }
           }
