@@ -1608,6 +1608,7 @@ uniform-tuple-widened-to-a-plain-array-keeps-array-identity.runtime.ts.cpp 6d222
 union-absent-arm-equals-nullable-reference.runtime.ts.cpp 112eb6889af6
 union-arm-rest-method-packs-fixed-interface-arguments.runtime.ts.cpp 23b817d24133
 union-array-arm-own-property.runtime.ts.cpp efbec7452323
+union-array-slice.runtime.ts.cpp 276febf22c24
 union-key-borrowed-name-scan.runtime.ts.cpp 9e22b7e2e73d
 union-member-absent-on-promise-arm.ts.cpp add27780766a
 union-method-absent-on-one-arm-discarded.ts.cpp ee6f350afe47
@@ -1654,6 +1655,7 @@ view-target-member-store-takes-the-plain-member.runtime.ts.cpp 6bb7b9a332a8
 view-union-slot-into-tagged-view-union-parameter.runtime.ts.cpp c49ab3909237
 virtual-call-through-a-base-whose-override-narrows-unknown.ts.cpp 4c721d002ff5
 virtual-parameter-widening.ts.cpp b6e25b765651
+virtual-setter-argument.runtime.ts.cpp 7515ca763ed6
 void-call-stored-into-union.ts.cpp b3e7ef67d60c
 weak-ref-and-finalization-registry.runtime.ts.cpp 52f3202fb8d4
 weak-ref-target-death-and-cleanup.runtime.ts.cpp d4d47e4a381c
