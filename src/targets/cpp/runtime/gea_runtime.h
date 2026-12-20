@@ -9893,6 +9893,32 @@ struct ConstructorUpcast<ConstructorObject<Result(Arguments...)>, SourceConstruc
     return Result(SourceConstruct(environment, std::forward<Arguments>(arguments)...));
   }
 };
+
+/**
+ * One member of a constructor family invoked with the family's argument list.
+ * A derived class stored into its base's constructor slot may declare fewer
+ * parameters than the base -- TypeScript admits the store, and ECMA-262 hands a
+ * function only the arguments it names -- so the member's own thunk takes the
+ * leading arguments and the rest are dropped. A member declaring MORE than the
+ * family passes is not a member the family could construct.
+ */
+template <auto Construct>
+struct ConstructPrefix;
+
+template <typename Result, typename... Parameters, Result (*Construct)(void*, Parameters...)>
+struct ConstructPrefix<Construct> {
+  template <typename... Arguments>
+  static Result construct(void* environment, Arguments&&... arguments) {
+    static_assert(sizeof...(Parameters) <= sizeof...(Arguments), "a constructor family member declares more parameters than the family passes");
+    return take(environment, std::forward_as_tuple(std::forward<Arguments>(arguments)...), std::make_index_sequence<sizeof...(Parameters)>{});
+  }
+
+ private:
+  template <typename Tuple, std::size_t... Index>
+  static Result take(void* environment, Tuple&& arguments, std::index_sequence<Index...>) {
+    return Construct(environment, std::get<Index>(std::move(arguments))...);
+  }
+};
 }  // namespace detail
 
 /**

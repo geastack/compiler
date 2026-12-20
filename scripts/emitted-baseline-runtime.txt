@@ -1227,7 +1227,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 5fdc0165daf3
+printer-drift.txt 47ba7db7d450
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
@@ -1464,6 +1464,7 @@ subclass-member-overlay-layout.runtime.js.cpp 1aa2a818aaf2
 subclass-overlay-presence-storage.js.cpp 0ef775d01906
 subclass-overlay-receiver-storage.js.cpp aa5627ae965e
 subclass-overlay-unused-storage.js.cpp 45230b4fe5a6
+subclass-with-fewer-parameters-through-never-rest-construct-slot.runtime.ts.cpp 37358b2270d6
 super-accessor-read-with-overriding-subclass.runtime.ts.cpp 3dbd375823b0
 super-call-returning-this-under-a-shadow-guard-keeps-its-receiver.runtime.ts.cpp ee6f6855c4c7
 super-constructor-opaque-argument.runtime.js.cpp 5ca25fc98855
