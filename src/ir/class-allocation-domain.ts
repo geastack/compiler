@@ -1,6 +1,6 @@
 import type { DeclarationId, FunctionId, IrValueId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
-import { classLayoutOfCopy, type ClassLayout } from '../projection/classes.js'
+import { classLayoutOfCopy, classLayoutsConstructedBy, constructTargetNamesConstructorOf, type ClassLayout } from '../projection/classes.js'
 import { classFamilyOverridesOf, extendsClass } from '../projection/dispatch.js'
 import { classMemberOf } from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
@@ -20,16 +20,24 @@ export const classAllocationDomainOf = (
   flow: Pick<NativeCallableFlow, 'dynamicReceiverValues'>
 ): ReadonlySet<DeclarationId> => {
   const allocations = new Set<DeclarationId>()
-  const constructorOwners = new Map<FunctionId, DeclarationId[]>()
-  for (const [declaration, layout] of classes)
-    if (layout.constructor !== null) {
-      const owners = constructorOwners.get(layout.constructor) ?? []
-      owners.push(declaration)
-      constructorOwners.set(layout.constructor, owners)
-    }
   const addClass = (declaration: DeclarationId): void => {
     const layout = classLayoutOfCopy(classes, declaration)
     if (layout) allocations.add(layout.declaration)
+  }
+  const addConstructedBy = (constructor: FunctionId, callee: Representation): void => {
+    for (const owner of classLayoutsConstructedBy(classes, constructor)) allocations.add(owner.declaration)
+    // The target may name the source constructor while the layout holds
+    // a specialized body. Only this site's constructor family identifies
+    // which copies it can allocate. Use the same target check as native
+    // construction so a sibling layout cannot enter on a shared root alone.
+    const alternatives = callee.kind === 'tagged-union' ? callee.arms.map((arm) => arm.value) : [callee]
+    for (const alternative of alternatives) {
+      if (alternative.kind !== 'constructor-family') continue
+      for (const member of alternative.members) {
+        const layout = classLayoutOfCopy(classes, member)
+        if (layout && constructTargetNamesConstructorOf(layout, constructor)) allocations.add(layout.declaration)
+      }
+    }
   }
   // An unknown observer can recover every constructor along an instance's
   // prototype chain, including a bodyless base declaration's constructor --
@@ -106,7 +114,7 @@ export const classAllocationDomainOf = (
                 : null
           if (targets !== null)
             for (const target of targets)
-              if (target.kind === 'function') for (const owner of constructorOwners.get(target.functionId) ?? []) addClass(owner)
+              if (target.kind === 'function') addConstructedBy(target.functionId, operation.callee.representation)
               else addClass(target.classDeclaration)
           else if (operation.callee.representation.kind === 'constructor-family')
             for (const member of operation.callee.representation.members) addClass(member)

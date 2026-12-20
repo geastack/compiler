@@ -1407,6 +1407,7 @@ sparse-record-layout-family-base-view-and-dynamic.runtime.ts.cpp 72c8ae02505d
 sparse-record-layout-rebuilt-from-dynamic.runtime.ts.cpp a91034cf101f
 sparse-record-layout-tail-never-allocated.runtime.ts.cpp 65fd7ce295e2
 sparse-record-layout-tail-spread-populated.runtime.ts.cpp 02efbbb15256
+specialized-constructor-allocation-domain.runtime.ts.cpp 4e48e652fc76
 split-copy-this-listener-into-emitter-slot.runtime.ts.cpp b89ae3e9f94a
 split-cursor-to-array-into-declared-element.runtime.ts.cpp 046356eaa009
 split-generic-class-iterator-method-through-for-of.runtime.ts.cpp f7b078c879bf
