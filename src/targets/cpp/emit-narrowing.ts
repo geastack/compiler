@@ -3743,6 +3743,11 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   if (from.result.kind === 'void' || to.result.kind === 'void') return null
   const invocationOf = (member: DeclarationId): string =>
     `${cppConstructThunkName(member)}(gea_environment${actuals.map((actual) => `, ${actual}`).join('')})`
+  // A derived member may declare fewer parameters than the family's joined
+  // convention (TypeScript admits storing it into its base's slot); its own
+  // thunk takes the leading arguments (`gea::detail::ConstructPrefix`).
+  const prefixInvocationOf = (member: DeclarationId): string =>
+    `gea::detail::ConstructPrefix<&${cppConstructThunkName(member)}>::construct(gea_environment${actuals.map((actual) => `, ${actual}`).join('')})`
   const resultType = cppResultTypeOf(to.result)
   let body: string
   const [sole] = members
@@ -3764,7 +3769,7 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
     if (to.result.kind !== 'class-ref') return null
     const arms = members.map(
       (member) =>
-        `if (gea_class == &gea::nativeClassMethodDeclaration<${cppClassName(member)}>) return ${resultType}(${invocationOf(member)}); `
+        `if (gea_class == &gea::nativeClassMethodDeclaration<${cppClassName(member)}>) return ${resultType}(${prefixInvocationOf(member)}); `
     )
     body =
       `const void* gea_class = static_cast<gea::NativeClassMethodState*>(gea_environment)->declaration; ${arms.join('')}` +
