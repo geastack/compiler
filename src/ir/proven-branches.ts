@@ -354,6 +354,17 @@ export const pruneProvenBranches = (
       const truth = semantic.get(operation.lineage)
       if (truth !== undefined) facts.set(operation.result.id, truth)
     }
+    const presentHostTypeof = (operand: IrOperand): boolean => {
+      const typeOf = definitions.get(operand.value)
+      if (typeOf?.kind !== 'compute' || typeOf.form !== 'typeof' || typeOf.operands[0] === undefined) return false
+      const read = definitions.get(typeOf.operands[0].value)
+      const storage = read?.kind === 'binding-read' ? normalResults?.placements.get(read.declaration)?.storage : undefined
+      return storage?.kind === 'host-constant' || storage?.kind === 'host-namespace'
+    }
+    const undefinedName = (operand: IrOperand): boolean => {
+      const constant = definitions.get(operand.value)
+      return constant?.kind === 'constant' && constant.literal === 'string' && constant.text === 'undefined'
+    }
     for (const operation of operations) {
       if (operation.kind !== 'compute' || operation.form !== 'equality') continue
       const [left, right] = operation.operands
@@ -363,7 +374,9 @@ export const pruneProvenBranches = (
         if (nullish(left) && nullish(right)) facts.set(operation.result.id, operation.operator === '==')
       } else if (
         (operation.operator === '===' || operation.operator === '!==') &&
-        disjointCarriers(left.representation, right.representation)
+        (disjointCarriers(left.representation, right.representation) ||
+          (presentHostTypeof(left) && undefinedName(right)) ||
+          (presentHostTypeof(right) && undefinedName(left)))
       ) {
         facts.set(operation.result.id, operation.operator === '!==')
       }
