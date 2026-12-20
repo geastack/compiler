@@ -3681,7 +3681,10 @@ export const resultAdaptedCallableText = (
  * reads its position, past the end the `undefined` an omitted argument is,
  * exactly as `emit-callable-view.ts`'s rest unpacking does for a function.
  * A formal that cannot hold `undefined` gets the checked read, which throws
- * rather than inventing a value.
+ * rather than inventing a value. A class whose constructor reads its own
+ * `arguments` takes, after its formals, the frame of every argument passed
+ * (`argumentsFrame: 'actual'`): that is the slot's list itself, whose length
+ * is the count the construction passed.
  */
 const constructorDispatchAdapterText = (source: Representation, target: Representation, text: string): string | null => {
   if (source.kind !== 'constructor-family' || target.kind !== 'constructor-value-dispatch') return null
@@ -3689,7 +3692,10 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   if (members.length === 0) return null
   const from = source.abi
   const to = target.abi
-  if (from.receiver !== null || to.receiver !== null || from.restFrom !== null) return null
+  if (from.receiver !== null || to.receiver !== null) return null
+  const frame = from.restFrom === null ? null : from.parameters[from.restFrom]
+  if (from.restFrom !== null && (from.argumentsFrame !== 'actual' || to.restFrom === null || from.restFrom !== from.parameters.length - 1))
+    return null
   const formals = to.parameters.map((parameter, index) => `${cppAbiParameterType(parameter)} gea_argument_${index}`)
   const actuals: string[] = []
   if (to.restFrom !== null) {
@@ -3697,7 +3703,7 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
     if (to.restFrom !== 0 || to.parameters.length !== 1 || rest?.kind !== 'array-object' || rest.ownership !== 'shared-refcount')
       return null
     if (rest.recursive !== undefined) return null
-    for (const [index, slot] of from.parameters.entries()) {
+    for (const [index, slot] of from.parameters.slice(0, from.restFrom ?? from.parameters.length).entries()) {
       const stored = `gea_argument_0->readElementAt(${index})`
       const present = samePhysicalCarrier(rest.element, slot.value)
         ? stored
@@ -3709,6 +3715,12 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
           ? present
           : `((gea_argument_0.get() != nullptr && gea_argument_0->hasElementValue(${index})) ? ${present} : ${absent})`
       )
+    }
+    if (frame !== null && frame !== undefined) {
+      const list = `(gea_argument_0.get() != nullptr ? gea_argument_0 : gea::arrayOf<${cppTypeOf(rest.element)}>({}))`
+      const passed = samePhysicalCarrier(rest, frame.value) ? list : tryCandidateText(() => convertedValueText(rest, frame.value, list))
+      if (passed === null) return null
+      actuals.push(passed)
     }
   }
   if (to.restFrom === null && from.parameters.slice(to.parameters.length).some((parameter) => cppUndefinedIn(parameter.value) === null))
