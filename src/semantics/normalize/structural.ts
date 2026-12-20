@@ -120,7 +120,7 @@ import { createLayoutTypeResolver } from './structural-layout-type.js'
 import { emptyParameterBindingCensus, parameterCensusForCopy, type ParameterBindingCensus } from './parameter-bindings.js'
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { bagShapeOfType, bagShapeTypeAt, emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
-import { indexedAccessMemberTypes } from './structural-indexed-access.js'
+import { declaredIndexValueOf, indexedAccessMemberTypes } from './structural-indexed-access.js'
 import { joinedCallableOf } from './structural-joins.js'
 import {
   censusFreshDictionaryStorage,
@@ -4554,6 +4554,13 @@ class StructuralView extends StructuralViewInputs {
           type,
           element.optional || element.rest ? this.table.intern({ kind: 'union', members: [element.type, absent] }) : element.type
         )
+      }
+      // Partial<Record<keyof T & string, V>> exposes a deferred
+      // Record<...>[string] even when the mapped record already has a
+      // concrete string index. It needs no substitution to identify V.
+      if (objectType === access.objectType && indexType === access.indexType && (objectType.flags & ts.TypeFlags.Object) !== 0) {
+        const indexed = declaredIndexValueOf(this.checker, objectType, indexType)
+        if (indexed && indexed !== type) return this.remember(type, this.typeOf(indexed))
       }
       const substituted =
         objectType === access.objectType && indexType === access.indexType

@@ -625,6 +625,7 @@ generic-key-index-parameter.ts.cpp 209a585ba1b0
 generic-map-subclass-any-copy-does-not-fold-into-array-copy.runtime.ts.cpp 3ed1f1ff5c6e
 generic-map-subclass-any-copy-entries-through-the-copy-union.runtime.ts.cpp 6c6f3d306a7e
 generic-map-subclass-any-copy-initializes-its-map.runtime.ts.cpp f21a06110b00
+generic-mapped-index-construct.runtime.ts.cpp b9433f7dcf22
 generic-method-at-two-type-arguments.ts.cpp 5c1f01512a38
 generic-method-default-type-parameter.ts.cpp c2bb098c8a0b
 generic-method-explicit-type-argument-only-in-rest.runtime.ts.cpp 29e4bea66346
@@ -1310,6 +1311,7 @@ record-union-converts-every-live-arm.runtime.ts.cpp 9ceb9e7b4f8e
 record-view-reads-grown-sidecar.runtime.ts.cpp c75fe0b01250
 record-with-assigned-sidecar-keys-viewed-as-wider-shape.runtime.ts.cpp 56abccc29d8b
 recursion-group-unobserved-member-elides-identity-header.runtime.ts.cpp 85b96ca19f70
+recursive-alias-nullable-field.runtime.ts.cpp ac7c5a0d5f51
 recursive-alias-through-generic-copy.ts.cpp 2dca99909a5c
 recursive-array-and-dictionary-wrappers-trace-each-other.runtime.ts.cpp c76dac1c4a50
 recursive-callable-alias.ts.cpp 52108e2e0573

@@ -164,14 +164,17 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
   // names the same values as A | B | C | undefined | null. Keeping the inner
   // union as an arm hides one absence from carrier selection and gives the
   // same type different identities depending on how inference grouped it.
-  // Expand only known union shapes. Open anchors remain references; following
-  // an object/class member here would change the type rather than normalize it.
+  // A recursive alias reserves a declared id before filling its body. Once
+  // filled, that union participates just like a direct one: adding undefined
+  // to a nullable alias must keep both absence tags visible. Open anchors
+  // and references inside object/class members or containers remain intact.
   const canonicalShape = (shape: StructuralShape): StructuralShape => {
     if (shape.kind !== 'union') return shape
     const members = new Set<StructuralTypeId>()
     const expanding = new Set<StructuralTypeId>()
     const visit = (id: StructuralTypeId): void => {
-      const member = byId.get(id)
+      const anchor = byId.get(id)
+      const member = anchor?.kind === 'declared' && anchor.body !== null ? byId.get(anchor.body) : anchor
       if (member?.kind !== 'union' || expanding.has(id)) {
         members.add(id)
         return
