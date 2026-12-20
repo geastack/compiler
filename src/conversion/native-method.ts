@@ -73,14 +73,29 @@ const resultNarrowingOf = (from: CallableAbi, to: CallableAbi): NativeResultNarr
   const receiver = from.receiver
   const source = from.result
   const target = to.result
-  return receiver !== null &&
-    receiver.kind === 'class-ref' &&
-    source.kind === 'class-ref' &&
-    target.kind === 'class-ref' &&
-    representationKey(source) === representationKey(receiver) &&
-    source.ownership === 'shared-refcount' &&
-    target.ownership === source.ownership &&
-    target.ancestors.includes(source.declaration)
+  if (
+    receiver === null ||
+    source.kind !== 'class-ref' ||
+    target.kind !== 'class-ref' ||
+    source.ownership !== 'shared-refcount' ||
+    target.ownership !== source.ownership ||
+    !target.ancestors.includes(source.declaration)
+  )
+    return null
+  if (representationKey(source) === representationKey(receiver)) return { source, target }
+  // An inherited method can restrict its receiver to the subclasses that
+  // satisfy an interface (`this: this & Writable`). Its physical result is
+  // still the declaring base. The same checked result projection applies
+  // when this subclass is one of the owner's admitted receiver alternatives.
+  if (receiver.kind !== 'tagged-union') return null
+  const arms = receiverArmsOf(receiver)
+  if (!arms.some((arm) => representationKey(arm) === representationKey(target))) return null
+  return arms.every(
+    (arm) =>
+      arm.kind === 'class-ref' &&
+      arm.ownership === source.ownership &&
+      (arm.declaration === source.declaration || arm.ancestors.includes(source.declaration))
+  )
     ? { source, target }
     : null
 }

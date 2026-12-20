@@ -1001,6 +1001,7 @@ native-implicit-arguments-elements.runtime.js.cpp 13e051c86b3e
 native-implicit-arguments-union.runtime.js.cpp 2e0906b2a820
 native-indexed-union.ts.cpp 85bbb3f3245e
 native-inherited-number-storage.runtime.ts.cpp a1e1809dad85
+native-inherited-self-union.runtime.ts.cpp e5fcbf48c8e7
 native-logical-receiver-supported-entries.runtime.ts.cpp 36fde1373e8d
 native-method-get-before-argument-effects.runtime.ts.cpp f6f17a774c89
 native-method-own-override.runtime.ts.cpp d35f9f7af941
