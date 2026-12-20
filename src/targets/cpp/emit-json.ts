@@ -70,8 +70,14 @@ import { armAt, armIs } from './emit-union-properties.js'
  * inside an array position `undefined` -- like a hole -- writes and reads as
  * `null`, which `gea_runtime.h`'s array template owns, not this file.
  *
+ * A `.toJSON()` override is honoured on both sides of that split: a class
+ * whose `toJSON` is known statically writes its result natively, and in a
+ * program that may hold such an object anywhere (`jsonMayAskToJsonOf`) the
+ * dynamic writer asks every object it visits (`gea::json::replaceWithToJSON`).
+ * Every other program keeps the writer that never asks.
+ *
  * Not implemented, disclosed rather than silently wrong (this port's
- * risks.md): a `.toJSON()` override, `replacer`/`space`/`reviver`, and cycle
+ * risks.md): `replacer`/`space`/`reviver`, and cycle
  * detection -- a self-referential *value* recurses until the stack overflows,
  * where node raises a `TypeError`.
  */
@@ -361,11 +367,25 @@ const classJsonUnsupportedReason = (
 }
 
 /**
+ * One `"key":value` member whose value is dynamic. Only the runtime knows,
+ * once the value's `toJSON` has answered, whether it has a JSON form at all,
+ * so it writes the member or omits it (`gea::json::writeJsonMember`) and
+ * reports which; `first` is the flag that answer updates.
+ */
+const dynamicJsonMemberText = (key: string, value: string, first: string): string =>
+  `if (gea::json::writeJsonMember(out, ${key}, ${value}, ${first})) ${first} = false;`
+
+/** `dynamicJsonMemberText` for a key known now, whose `"key":` is escaped here rather than on every write. */
+const staticDynamicJsonMemberText = (key: string, value: string, first: string): string =>
+  `if (gea::json::writeJsonMember(out, ${jsonKeyLiteral(key)}, ${cppStringLiteral(key)}, ${value}, ${first})) ${first} = false;`
+
+/**
  * Runtime key ordering selects a field, while its value retains its native carrier.
  * Generic in the field so each caller's own field array is read as itself, never
  * converted to a narrower element carrier.
  */
 const renderJsonMemberWriter = <F extends { readonly key: string; readonly value: Representation }>(
+  asksToJson: boolean,
   structName: string,
   fields: readonly F[],
   undecoded: ReadonlySet<string> = new Set()
@@ -379,6 +399,10 @@ const renderJsonMemberWriter = <F extends { readonly key: string; readonly value
     lines.push(`  if (key.text() == ${cppStringLiteral(field.key)}) {`)
     if (neverSerialized(field.value)) {
       lines.push('    return true;', '  }')
+      continue
+    }
+    if (asksToJson && field.value.kind === 'dynamic') {
+      lines.push(`    ${dynamicJsonMemberText('key.text()', member, 'first')}`, '    return true;', '  }')
       continue
     }
     const arms = nullableUnionArmsOf(field.value)
@@ -403,7 +427,7 @@ const renderJsonMemberWriter = <F extends { readonly key: string; readonly value
  * is omitted exactly as the record writer omits one. Write-only: nothing in a
  * document decodes into a class.
  */
-const renderJsonClassOverload = (entry: JsonClassEntry): string => {
+const renderJsonClassOverload = (entry: JsonClassEntry, asksToJson: boolean): string => {
   const lines = [
     `inline void gea_json_write(std::string& out, const ${entry.structName}& value) {`,
     `  out += '{';`,
@@ -427,6 +451,10 @@ const renderJsonClassOverload = (entry: JsonClassEntry): string => {
         : member.value.kind === 'optional'
           ? null
           : field
+    if (asksToJson && member.value.kind === 'dynamic') {
+      lines.push(`  if (${owned}) ${staticDynamicJsonMemberText(member.key, field, 'gea_json_first')}`)
+      continue
+    }
     lines.push(`  if (${owned}${guard}) {`)
     lines.push(`    if (!gea_json_first) out += ',';`)
     lines.push(`    out += ${keyLiteral};`)
@@ -438,7 +466,7 @@ const renderJsonClassOverload = (entry: JsonClassEntry): string => {
   lines.push(`  gea::json::writeNativeExpandoMembers(out, &value, gea_json_first);`)
   lines.push(`  out += '}';`)
   lines.push(`}`)
-  return `${renderJsonMemberWriter(entry.structName, entry.members)}\n\n${lines.join('\n')}`
+  return `${renderJsonMemberWriter(asksToJson, entry.structName, entry.members)}\n\n${lines.join('\n')}`
 }
 
 /** The walk's stack entry for a recursive container, so its back edges stop where its definition is being collected. */
@@ -725,6 +753,10 @@ const jsonUnsupportedReason = (
       // `collected.structs.has(structName)` short-circuit could mistake for done.
       const layout = representation.kind === 'record' ? representation : deriver.layoutOf(representation.shapeId as StructuralTypeId)
       const accessors = layout.kind === 'record' ? layout.accessors.filter((accessor) => !cppRecordFieldKeyIsSymbol(accessor.key)) : []
+      // SerializeJSONProperty calls what `get toJSON()` returns in place of the
+      // record, which the dynamic writer does and this struct's writer does not.
+      if (direction === 'write' && accessors.some((accessor) => accessor.key === 'toJSON'))
+        return `record "${structName}" answers toJSON through an accessor`
       const tuple = deriver.isTupleShape(representation.shapeId as StructuralTypeId)
       if (tuple && undecoded.size > 0) return `no positional decode leaves field "${[...undecoded][0]}" of tuple "${structName}" absent`
       collected.structs.set(structName, { structName, fields, accessors, tuple, undecoded })
@@ -980,14 +1012,14 @@ const renderJsonTupleOverloads = (entry: JsonStructEntry): string => {
   return `${writeLines.join('\n')}\n\n${readLines.join('\n')}`
 }
 
-const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
+const renderJsonRecordOverloads = (entry: JsonStructEntry, asksToJson: boolean): string => {
   if (entry.tuple) return renderJsonTupleOverloads(entry)
   // Whether the object's first property is known at GENERATION time. It is,
   // until a field that ECMA-262 25.5.2.2 may omit is reached -- and for a record
   // with no such field (every record in the corpus) the whole `gea_json_first`
   // bookkeeping disappears and each separator is folded into the key literal.
   const omittable = (field: JsonStructEntry['fields'][number]): boolean => {
-    if (!field.required) return true
+    if (!field.required || (asksToJson && field.value.kind === 'dynamic')) return true
     const arms = nullableUnionArmsOf(field.value)
     if (arms !== null && arms.undefinedIndex !== -1) return true
     return field.value.kind === 'optional' && field.value.absence === 'undefined'
@@ -1083,6 +1115,10 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
         `    if (!value.gea_readOwnField(gea::PropertyKey::string(${cppStringLiteral(accessor.key)}), gea_json_member)) ` +
           `gea::host::throwRuntimeError("TypeError", "JSON.stringify could not read the accessor ${accessor.key}");`
       )
+      if (asksToJson) {
+        writeLines.push(`    ${staticDynamicJsonMemberText(accessor.key, 'gea_json_member', 'gea_json_first')}`, `  }`)
+        continue
+      }
       writeLines.push(
         `    const auto gea_json_member_tag = gea_json_member.tag();`,
         `    if (gea_json_member_tag != gea::Value::Tag::Undefined && gea_json_member_tag != gea::Value::Tag::Function && gea_json_member_tag != gea::Value::Tag::Symbol) {`,
@@ -1135,7 +1171,9 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
     if (alwaysWritten && staticFirst !== null) staticFirst = false
     else if (alwaysWritten) writeLines.push(`  if (!gea_json_first) out += ',';`)
     if (!field.required) writeLines.push(`  if (value.${cppRecordFieldPresenceName(field.key)}) {`)
-    if (undefinedArmIndex !== null) {
+    if (asksToJson && field.value.kind === 'dynamic') {
+      writeLines.push(`  ${staticDynamicJsonMemberText(field.key, member, 'gea_json_first')}`)
+    } else if (undefinedArmIndex !== null) {
       writeLines.push(`  if (!${member}.is<${undefinedArmIndex}>()) {`)
       writeLines.push(`    if (!gea_json_first) out += ',';`)
       writeLines.push(`    out += ${keyLiteral};`)
@@ -1205,7 +1243,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   writeLines.push(`  gea::json::writeNativeExpandoMembers(out, &value, ${nothingWritten});`)
   writeLines.push(`  out += '}';`)
   writeLines.push(`}`)
-  return `${renderJsonMemberWriter(entry.structName, entry.fields, entry.undecoded)}\n\n${writeLines.join('\n')}\n\n${readLines.join('\n')}`
+  return `${renderJsonMemberWriter(asksToJson, entry.structName, entry.fields, entry.undecoded)}\n\n${writeLines.join('\n')}\n\n${readLines.join('\n')}`
 }
 
 /** One `JSON.stringify`/`JSON.parse` call this program's IR reaches, and the representation that names what it stringifies (the argument) or decodes into (the asserted result). */
@@ -1334,7 +1372,8 @@ export const renderJsonStructDeclarations = (
   deriver: RepresentationDeriver,
   layouts: RecordLayoutPolicy | undefined,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
-  reactive: { readonly cell: string | null; readonly fields: ReadonlyMap<DeclarationId, ReadonlySet<string>> }
+  reactive: { readonly cell: string | null; readonly fields: ReadonlyMap<DeclarationId, ReadonlySet<string>> },
+  asksToJson = false
 ): {
   readonly declarations: readonly string[]
   /**
@@ -1386,8 +1425,8 @@ export const renderJsonStructDeclarations = (
   const declarations = [
     ...forwards,
     ...classForwards,
-    ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry)),
-    ...classNames.map((name) => renderJsonClassOverload(collected.classes.get(name) as JsonClassEntry)),
+    ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry, asksToJson)),
+    ...classNames.map((name) => renderJsonClassOverload(collected.classes.get(name) as JsonClassEntry, asksToJson)),
     ...unionNames.map((name) => renderJsonNullableUnionOverloads(collected.nullableUnions.get(name) as JsonNullableUnionEntry)),
     ...valueUnionNames.map((name) => renderJsonValueUnionOverloads(collected.valueUnions.get(name) as JsonValueUnionEntry)),
     ...recursiveNames.map((name) =>
@@ -1495,10 +1534,19 @@ const absentWhenUnserializableText = (ctx: EmitContext, operation: CallOperation
   const writeText = (value: string): string =>
     `std::string gea_json_out; gea_json_write(gea_json_out, ${value}); return ${resultType}(std::move(gea_json_out));`
   const representation = argument.representation
+  const payload = optionalStringifyArgumentPayloadOf(operation)
+  // A present value is written through its payload's own overload, which a
+  // class with a `toJSON` method does not have: its writer would have to call
+  // the method first, as the bare-class root does.
+  if (payload !== null && classToJsonOf(ctx.layouts, payload) !== null) {
+    throw createCppEmitBlockedError(
+      'host-member-call:JSON.stringify',
+      'JSON.stringify of a class instance or undefined, where the class declares toJSON(), is not supported'
+    )
+  }
   // An optional whose payload has a native writer is the payload's document
   // or `undefined`; asked first, because the optional carrier itself has no
   // mapping and the data-tree refusal below would otherwise read it as one.
-  const payload = optionalStringifyArgumentPayloadOf(operation)
   if (payload !== null && jsonUnsupportedReason(jsonWorldOf(ctx), payload, emptyJsonCollected(), new Set(), 'write') === null) {
     return `[&]() -> ${resultType} { const auto& gea_json_value = ${operandText(ctx, argument)}; if (!gea_json_value.has_value()) return ${resultType}(); ${writeText('*gea_json_value')} }()`
   }
@@ -1509,6 +1557,16 @@ const absentWhenUnserializableText = (ctx: EmitContext, operation: CallOperation
   if (unsupported !== null) refuseBoxingProvenDataTree(ctx, operation, unsupported)
   const dynamicText =
     representation.kind === 'dynamic' ? operandText(ctx, argument) : unsupported !== null ? boxedJsonArgumentText(ctx, argument) : null
+  // In a program whose writer asks for `toJSON`, whether a dynamic value has a
+  // JSON form is known only after that call, so the writer answers it rather
+  // than the value's own tag.
+  if (dynamicText !== null && ctx.hosts.jsonAsksToJson === true) {
+    return (
+      `[&]() -> ${resultType} { std::string gea_json_out; ` +
+      `if (!gea::json::writeJsonProperty(gea_json_out, ${dynamicText}, std::string())) return ${resultType}(); ` +
+      `return ${resultType}(std::move(gea_json_out)); }()`
+    )
+  }
   if (dynamicText !== null) {
     return (
       `[&]() -> ${resultType} { const gea::Value& gea_json_value = ${dynamicText}; const auto gea_json_tag = gea_json_value.tag(); ` +
@@ -1553,12 +1611,25 @@ const nullishReplacerStringifyText = (ctx: EmitContext, operation: CallOperation
   const replacer = operation.arguments[1]
   if (replacer === undefined || (replacer.representation.kind !== 'null' && replacer.representation.kind !== 'undefined')) return null
   const space = operation.arguments[2]
+  const spaceBinding = space === undefined ? '' : `const auto& __gea_space = ${operandText(ctx, space)}; `
+  const laidOut = (text: string): string =>
+    space === undefined ? text : `gea::json::indentCompact(${text}, ${jsonGapText(space.representation, '__gea_space')})`
+  // A dynamic root whose `toJSON` answers with no JSON form has no text at all
+  // (ECMA-262 25.5.2.1), which the writer reports and the gap must not lay out.
+  const result = operation.result?.representation
+  if (ctx.hosts.jsonAsksToJson === true && operation.arguments[0]?.representation.kind === 'dynamic') {
+    if (result?.kind !== 'optional' || result.absence !== 'undefined')
+      return `([&]() { ${spaceBinding}return ${laidOut(`gea::json::stringifyToString(${valueText}, false)`)}; })()`
+    const resultType = cppTypeOf(result)
+    return (
+      `([&]() -> ${resultType} { ${spaceBinding}std::string gea_json_out; ` +
+      `if (!gea::json::writeJsonProperty(gea_json_out, ${valueText}, std::string())) return ${resultType}(); ` +
+      `return ${resultType}(${laidOut('std::move(gea_json_out)')}); })()`
+    )
+  }
   const compact = `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${valueText}); return gea_json_out; }()`
   if (space === undefined) return compact
-  return (
-    `([&]() { const auto& __gea_space = ${operandText(ctx, space)}; ` +
-    `return gea::json::indentCompact(${compact}, ${jsonGapText(space.representation, '__gea_space')}); })()`
-  )
+  return `([&]() { ${spaceBinding}return ${laidOut(compact)}; })()`
 }
 
 export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', operation: CallOperation): string => {
@@ -1582,12 +1653,14 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
         )
       }
       const replaced = `${cppBodyName(toJson.callable)}(${operandText(ctx, argument)})`
+      if (toJson.result.kind === 'dynamic') return `gea::json::stringifyToString(${replaced}, true)`
       return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${replaced}); return gea_json_out; }()`
     }
     const reason = jsonUnsupportedReason(jsonWorldOf(ctx), argument.representation, emptyJsonCollected(), new Set(), 'write')
     if (reason !== null) {
       refuseBoxingProvenDataTree(ctx, operation, reason)
       const boxed = operation.arguments.length === 1 ? boxedJsonArgumentText(ctx, argument) : null
+      if (boxed !== null && ctx.hosts.jsonAsksToJson === true) return `gea::json::stringifyToString(${boxed}, false)`
       if (boxed !== null) return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${boxed}); return gea_json_out; }()`
       throw createCppEmitBlockedError(
         'host-member-call:JSON.stringify',

@@ -376,6 +376,8 @@ const publishedChildrenOf = (
         ...visible(layout.nativeStorage.fields).map((field) => field.value),
         ...layout.staticFields.flatMap((field) => (field.representation ? [field.representation] : [])),
         ...(raw?.kind === 'record' ? visible(raw.accessors).map((accessor) => accessor.value) : []),
+        // A class getter is not in the instance shape (`ClassAccessor`), so its carrier publishes what it returns.
+        ...visible(layout.accessors).flatMap((accessor) => (accessor.representation ? [accessor.representation] : [])),
         ...(raw?.kind === 'record-with-index' ? raw.indexes.map((index) => index.value) : [])
       ]
     }

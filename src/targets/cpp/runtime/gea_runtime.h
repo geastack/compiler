@@ -15535,6 +15535,11 @@ class Dictionary {
   bool hasNativePropertyOverlay() const { return nativeOverlay_; }
   void noteNativePropertyOverlay() { nativeOverlay_ = true; }
   bool hasStoredKey(std::string_view key) const { return (first_ && first_->first == key) || findPosition(key) != npos; }
+  /**
+   * False only when `read(key)` answers `undefined` for certain: a table with
+   * no view, alias or overlay that stores no such key. Builds no answer.
+   */
+  bool mayRead(std::string_view key) const { return view_ || alias() != nullptr || nativeOverlay_ || hasStoredKey(key); }
   const void* identity() const { return view_ ? view_->identity() : static_cast<const void*>(this); }
   Ref<void> viewAnchor() const { return view_ ? view_->anchor() : Ref<void>(); }
   bool dynamicViewValue(Value& out) const;
@@ -22475,6 +22480,14 @@ class Value {
   /** Native Set identity recorded before an explicitly dynamic payload is erased. */
   bool isSetPayload() const { return metadata_->set; }
 
+  /**
+   * Whether `getProperty` answers a read of any key from this box. False for
+   * an opaque native object -- a Set, a RegExp, a host handle -- whose members
+   * no table names, where a read is refused instead; a caller that only asks
+   * an optional question of every object it visits checks this first.
+   */
+  bool answersPropertyReads() const;
+
   /** A JSON/dynamic object payload whose own property table remains available after boxing. */
   /**
    * A native struct payload answering through its generated field table -- a
@@ -22552,6 +22565,13 @@ class Value {
    */
   bool readDeclaredField(const PropertyKey& key, Value& out) const;
   Value getLiteralProperty(const PropertyKey& key, detail::LiteralReadCache& cache) const;
+  /**
+   * Whether `getLiteralProperty(key, cache)` is certain to answer `undefined`,
+   * decided without building an answer: a plain Document table that stores no
+   * such key, or an Array once `cache` has learned its prototype holds none,
+   * while no object has an expando. False means only "not known here".
+   */
+  bool literalReadMisses(const PropertyKey& key, const detail::LiteralReadCache& cache) const;
   bool reflectSet(const PropertyKey& key, const Value& value, const Value& receiver);
   bool ownDescriptor(const PropertyKey& key, PropertyDescriptor& out) const;
   std::vector<PropertyKey> ownPropertyKeys() const;
@@ -22804,6 +22824,8 @@ class Value {
    */
   Value callAsFunction(const std::vector<Value>& arguments) const;
   Value callWithReceiver(const Value& receiver, const std::vector<Value>& arguments) const;
+  /** The same call over `count` arguments the caller already holds, so a fixed argument list needs no vector. */
+  Value callWithReceiver(const Value& receiver, const Value* arguments, std::size_t count) const;
   Value callWithReceiver(const NativeCallReceiver& receiver, const std::vector<Value>& arguments) const;
   /** Function.prototype.toString for a boxed callable, through the source fact its erased call table retained. */
   std::string functionSourceText() const;
@@ -30779,6 +30801,17 @@ inline const DynamicObject *findNativeExpando(const void *address) {
   return found != entries.end() && !found->second.owner.expired() ? found->second.table.get() : nullptr;
 }
 
+/**
+ * Whether any object holds an expando. While none does, `expandoFor(anchor,
+ * false)` is null for every anchor, so a read that only asks whether one
+ * exists need not build the anchor, which costs a call and a reference.
+ */
+inline bool anyNativeExpando() {
+  GEA_PARALLEL_SIDE_TABLE
+  const NativeExpandoMap* entries = nativeExpandosCell;
+  return entries != nullptr && !entries->empty();
+}
+
 inline gea::Ref<DynamicObject> expandoFor(const gea::Ref<void>& payload, bool create) {
   GEA_PARALLEL_SIDE_TABLE
   const void* address = payload.get();
@@ -34206,9 +34239,24 @@ const NativeDocumentOps* nativeDocumentOpsFor();
 
 }  // namespace detail
 
+// A program that may hold an object answering `toJSON` defines
+// `GEA_JSON_ASKS_TO_JSON` (see `jsonMayAskToJsonOf`), and its JSON writer asks
+// every object it reaches. A program that may not keeps the writer that never
+// asks. The asking writer lives in an inline namespace, so the two never share
+// a mangled name when units of both kinds link into one binary.
+#ifdef GEA_JSON_ASKS_TO_JSON
+#define GEA_JSON_WRITER_OPEN inline namespace asks_to_json {
+#define GEA_JSON_WRITER_CLOSE }
+#else
+#define GEA_JSON_WRITER_OPEN
+#define GEA_JSON_WRITER_CLOSE
+#endif
+
 namespace json {
+GEA_JSON_WRITER_OPEN
 template <typename Source>
 void writeNativeViewSource(std::string& out, const gea::Ref<void>& source);
+GEA_JSON_WRITER_CLOSE
 }
 
 namespace record {
@@ -36454,6 +36502,12 @@ inline Value Value::callAsFunction(const std::vector<Value>& arguments) const {
 
 inline Value Value::callWithReceiver(const Value& receiver, const std::vector<Value>& arguments) const {
   if (proxy_) return dynamicProxyCall(*this, receiver, arguments);
+  return callWithReceiver(receiver, arguments.data(), arguments.size());
+}
+
+inline Value Value::callWithReceiver(const Value& receiver, const Value* arguments, std::size_t count) const {
+  // An `apply` trap receives the arguments as an array, which is built here.
+  if (proxy_) return dynamicProxyCall(*this, receiver, std::vector<Value>(arguments, arguments + count));
   if (tag_ != Tag::Function) gea::host::throwRuntimeError("TypeError", "Value is not a function");
   // `metadata_->calls` now exists (with `call == nullptr`) for a reflectable
   // but not dynamically-invocable callable (see `HasCallableFacts` /
@@ -36464,17 +36518,15 @@ inline Value Value::callWithReceiver(const Value& receiver, const std::vector<Va
   // list. Prepending it would make an arguments-frame pack observe one extra
   // argument, including on a detached method reached through a descriptor.
   if (metadata_->calls->callWithNativeReceiver != nullptr)
-    return metadata_->calls->callWithNativeReceiver(
-        payload(), NativeCallReceiver::fromValue(receiver), arguments.data(), arguments.size(), receivesThis_);
+    return metadata_->calls->callWithNativeReceiver(payload(), NativeCallReceiver::fromValue(receiver), arguments, count, receivesThis_);
   if (!receivesThis_) {
-    if (metadata_->calls->callWithReceiver != nullptr)
-      return metadata_->calls->callWithReceiver(payload(), receiver, arguments.data(), arguments.size());
-    return metadata_->calls->call(payload(), arguments.data(), arguments.size());
+    if (metadata_->calls->callWithReceiver != nullptr) return metadata_->calls->callWithReceiver(payload(), receiver, arguments, count);
+    return metadata_->calls->call(payload(), arguments, count);
   }
   std::vector<Value> frame;
-  frame.reserve(arguments.size() + 1);
+  frame.reserve(count + 1);
   frame.push_back(receiver);
-  frame.insert(frame.end(), arguments.begin(), arguments.end());
+  frame.insert(frame.end(), arguments, arguments + count);
   return metadata_->calls->call(payload(), frame.data(), frame.size());
 }
 
@@ -36946,6 +36998,22 @@ inline bool Value::readDeclaredField(const PropertyKey& key, Value& out) const {
   return metadata_->fields->read(payload(), key, out);
 }
 
+inline bool Value::literalReadMisses(const PropertyKey& key, const detail::LiteralReadCache& cache) const {
+  // The conditions under which `getLiteralProperty` reaches its Document and
+  // Array arms: a box its view hook answers for is asked as that view.
+  if (proxy_ || dynamic_ || tag_ != Tag::Object || key.isSymbol()) return false;
+  if (metadata_->nativeViewValue != nullptr) {
+    Value viewed;
+    if (nativeViewValue(viewed)) return viewed.literalReadMisses(key, cache);
+  }
+  if (metadata_->payloadType == detail::payloadTypeTagFor<gea::Ref<gea::Dictionary<gea::Value>>>()) {
+    const gea::Ref<gea::Dictionary<gea::Value>>& dictionary = as<gea::Ref<gea::Dictionary<gea::Value>>>();
+    return dictionary && !dictionary->mayRead(key.text());
+  }
+  return metadata_->fields == nullptr && metadata_->elements != nullptr && cache.arrayAbsent.load(std::memory_order_relaxed) == 1 &&
+         !detail::anyNativeExpando();
+}
+
 inline Value Value::getLiteralProperty(const PropertyKey& key, detail::LiteralReadCache& cache) const {
   constexpr auto relaxed = std::memory_order_relaxed;
   // A type this site has already seen answer from its declared fields: the
@@ -37279,6 +37347,19 @@ inline bool Value::hasProperty(const PropertyKey& key) const {
   }
   if (tag_ == Tag::Object || tag_ == Tag::Function) detail::refuseOpaquePropertyAccess("a property test", key);
   return false;
+}
+
+// The arms of `getProperty` that answer whatever the key, before its refusal.
+inline bool Value::answersPropertyReads() const {
+  if (metadata_->nativeViewValue != nullptr) {
+    Value viewed;
+    if (nativeViewValue(viewed)) return viewed.answersPropertyReads();
+  }
+  if (proxy_ || dynamic_ || tag_ != Tag::Object) return true;
+  if (metadata_->fields != nullptr || metadata_->elements != nullptr || metadata_->map) return true;
+  if (metadata_->payloadType == detail::payloadTypeTagFor<gea::Ref<gea::Dictionary<gea::Value>>>()) return true;
+  detail::BoxedByteBlockBrand brand;
+  return detail::boxedByteBlockBrand(*this, brand);
 }
 
 inline std::vector<std::string> Value::ownEnumerableStringKeys() const {
@@ -55178,6 +55259,7 @@ inline constexpr std::size_t shortArrayCapacity = 4;
 
 }  // namespace gea::json
 
+GEA_JSON_WRITER_OPEN
 inline void gea_json_write(std::string& out, std::nullptr_t) { out += "null"; }
 // `undefined` written where JSON gives it a spelling at all -- an array
 // element, as `null`. A record member that can only hold `undefined` is
@@ -55346,6 +55428,7 @@ inline void gea_json_write(std::string& out, const std::string& value) {
 /** String literals decay to `const char*`; keep overload resolution from selecting the Boolean writer. */
 inline void gea_json_write(std::string& out, const char* value) { gea_json_write(out, std::string(value)); }
 
+#ifndef GEA_JSON_ASKS_TO_JSON
 /** JSON over a value whose source type is genuinely dynamic (`any`, `unknown`, or unasserted JSON.parse). */
 inline void gea_json_write(std::string& out, const gea::Value& value) {
   switch (value.tag()) {
@@ -55397,8 +55480,205 @@ inline void gea_json_write(std::string& out, const gea::Value& value) {
   }
   out += '}';
 }
+#else
+inline void gea_json_write(std::string& out, const gea::Value& value);
 
+GEA_JSON_WRITER_CLOSE
 namespace gea::json {
+GEA_JSON_WRITER_OPEN
+
+/**
+ * The key a value is serialized under, which `toJSON` receives: a member's
+ * name, or an element's index. The text is built only when `toJSON` is
+ * called, so a miss costs no string.
+ */
+struct JsonKey {
+  static constexpr std::size_t kNamed = static_cast<std::size_t>(-1);
+  std::string_view name;
+  std::size_t index = kNamed;
+  JsonKey(std::string_view named) : name(named) {}
+  JsonKey(const std::string& named) : name(named) {}
+  static JsonKey element(std::size_t at) {
+    JsonKey key{std::string_view()};
+    key.index = at;
+    return key;
+  }
+  std::string text() const { return index == kNamed ? std::string(name) : std::to_string(index); }
+};
+
+inline bool writeJsonMember(std::string& out, const std::string& key, const gea::Value& member, bool first);
+inline bool writeJsonProperty(std::string& out, const gea::Value& value, JsonKey key);
+
+/**
+ * ECMA-262 25.5.2.2 SerializeJSONProperty steps 2-3 for a dynamic value: an
+ * object answering `toJSON` is serialized as what that method returns when
+ * called with the property's key. Returns that answer, or nothing when
+ * `value` itself is serialized.
+ *
+ * Any box that cannot answer a read (`answersPropertyReads`) is a Set, a
+ * RegExp, an Error or a host handle: no prototype of those holds `toJSON`, and
+ * this runtime keeps no own property of theirs a read could find, so it is not
+ * asked. A Date is asked, and only a miss falls back to the intrinsic
+ * `Date.prototype.toJSON`, which its box does not expose as a property: the ISO
+ * string, or `null` for a time value that is not finite.
+ */
+inline std::optional<gea::Value> replaceWithToJSON(const gea::Value& value, JsonKey key) {
+  if (value.tag() != gea::Value::Tag::Object) return std::nullopt;
+  // A Document and an Array, most of a parsed tree, always answer a read.
+  const bool tree = value.isDynamicDictionaryPayload() || value.isArrayPayload();
+  const bool date = !tree && gea::host::instanceOfDate(value);
+  static const gea::PropertyKey toJSON = gea::PropertyKey::string("toJSON");
+  if (tree || date || value.answersPropertyReads()) {
+    // The literal-keyed read a serializer's hook probe takes: it remembers a
+    // miss per type, and every object the writer reaches is asked.
+    static gea::detail::LiteralReadCache cache;
+    // A parsed tree is mostly tables and Arrays, and nearly every one misses.
+    if (tree && value.literalReadMisses(toJSON, cache)) return std::nullopt;
+    const gea::Value method = value.getLiteralProperty(toJSON, cache);
+    if (method.tag() == gea::Value::Tag::Function) {
+      const gea::Value argument = gea::Value::box(gea::Value::Tag::String, key.text());
+      return method.callWithReceiver(value, &argument, 1);
+    }
+    // A Date whose own `toJSON` shadows the intrinsic one with a value that is
+    // not callable is serialized as an object, like any other.
+    if (date && (method.tag() != gea::Value::Tag::Undefined || gea::runtime::object::hasOwnProperty(value, toJSON))) return std::nullopt;
+  }
+  if (!date) return std::nullopt;
+  const double time = value.as<gea::Ref<gea::runtime::Date>>()->getTime();
+  return std::isfinite(time) ? gea::Value::box(gea::Value::Tag::String, gea::runtime::date::toIsoString(time))
+                             : gea::Value::box(gea::Value::Tag::Null, nullptr);
+}
+
+[[gnu::noinline]] inline bool writeJsonObject(std::string& out, const gea::Value& serialized);
+
+/**
+ * SerializeJSONProperty from step 4 on: `serialized` is what remains once
+ * `toJSON` answered, and is not asked again -- its members are. False when it
+ * has no JSON form (`undefined`, a function, a symbol): an object member is
+ * then omitted, and an array element or the top level writes `null`.
+ *
+ * Kept apart from `writeJsonObject` so the leaves, most of what a document
+ * holds, are written inline at their member or element rather than through
+ * the object writer's frame.
+ */
+inline bool writeJsonValue(std::string& out, const gea::Value& serialized) {
+  switch (serialized.tag()) {
+    case gea::Value::Tag::Undefined:
+    case gea::Value::Tag::Function:
+    case gea::Value::Tag::Symbol:
+      return false;
+    case gea::Value::Tag::Null:
+      out += "null";
+      return true;
+    case gea::Value::Tag::Boolean:
+      ::gea_json_write(out, serialized.as<bool>());
+      return true;
+    case gea::Value::Tag::Number:
+      ::gea_json_write(out, serialized.as<double>());
+      return true;
+    case gea::Value::Tag::String:
+      ::gea_json_write(out, serialized.as<std::string>());
+      return true;
+    case gea::Value::Tag::BigInt:
+      gea::host::throwRuntimeError("TypeError", "Do not know how to serialize a BigInt");
+    case gea::Value::Tag::Object:
+      break;
+  }
+  return writeJsonObject(out, serialized);
+}
+
+/** SerializeJSONProperty for a dynamic value read under `key`. */
+inline bool writeJsonProperty(std::string& out, const gea::Value& value, JsonKey key) {
+  if (value.tag() != gea::Value::Tag::Object) return writeJsonValue(out, value);
+  // `value` may be the caller's variable or field, and a toJSON reached
+  // through one of its members may reassign that while the rest are unread.
+  const gea::Value held = value;
+  const std::optional<gea::Value> replaced = replaceWithToJSON(held, key);
+  return replaced ? writeJsonValue(out, *replaced) : writeJsonObject(out, held);
+}
+
+/** One array element, keyed by its index; an element with no JSON form writes `null`. */
+inline void writeJsonElement(std::string& out, const gea::Value& element, std::size_t index) {
+  if (!writeJsonProperty(out, element, JsonKey::element(index))) out += "null";
+}
+
+/** An object or array `toJSON` did not replace, with every member asked in turn. */
+[[gnu::noinline]] inline bool writeJsonObject(std::string& out, const gea::Value& serialized) {
+  if (serialized.isArrayPayload()) {
+    static const gea::PropertyKey lengthKey = gea::PropertyKey::string("length");
+    const gea::Value length = serialized.getProperty(lengthKey);
+    const std::size_t count = length.tag() == gea::Value::Tag::Number ? static_cast<std::size_t>(length.as<double>()) : 0;
+    out += '[';
+    for (std::size_t index = 0; index < count; ++index) {
+      if (index != 0) out += ',';
+      // A numeric key reads the element without printing and reparsing the index.
+      writeJsonElement(out, serialized.getProperty(gea::arrayIndexedKey(index)), index);
+    }
+    out += ']';
+    return true;
+  }
+  out += '{';
+  bool first = true;
+  for (const std::string& key : serialized.ownEnumerableStringKeys()) {
+    if (writeJsonMember(out, key, serialized.getProperty(gea::PropertyKey::string(key)), first)) first = false;
+  }
+  out += '}';
+  return true;
+}
+
+/**
+ * The text of a top-level value whose static type promises a string. Only a
+ * `toJSON` answer can take that promise back, and the caller already holds a
+ * `std::string`, so that answer is refused rather than written as `null`.
+ * `answered` is whether the value is already a `toJSON` answer, which is not
+ * asked again.
+ */
+inline std::string stringifyToString(const gea::Value& value, bool answered) {
+  std::string out;
+  if (!(answered ? writeJsonValue(out, value) : writeJsonProperty(out, value, std::string_view())))
+    gea::host::throwRuntimeError("TypeError", "JSON.stringify of a value whose toJSON returned no JSON value is not supported here");
+  return out;
+}
+
+/**
+ * One object member, `"key":value`, unless the value has no JSON form, in
+ * which case nothing is written. Whether it has one is known only after
+ * `toJSON` ran, so the separator and key are written first and taken back on
+ * a miss. `first` is whether nothing has been written inside the braces yet.
+ */
+inline bool writeJsonMember(std::string& out, const std::string& key, const gea::Value& member, bool first) {
+  const std::size_t mark = out.size();
+  if (!first) out += ',';
+  ::gea_json_write(out, key);
+  out += ':';
+  if (writeJsonProperty(out, member, key)) return true;
+  out.resize(mark);
+  return false;
+}
+
+/** `writeJsonMember` for a key known when the program was compiled: `written` is its `"key":`, escaped then. */
+inline bool writeJsonMember(std::string& out, std::string_view written, std::string_view key, const gea::Value& member, bool first) {
+  const std::size_t mark = out.size();
+  if (!first) out += ',';
+  out += written;
+  if (writeJsonProperty(out, member, key)) return true;
+  out.resize(mark);
+  return false;
+}
+
+GEA_JSON_WRITER_CLOSE
+}  // namespace gea::json
+GEA_JSON_WRITER_OPEN
+
+/** JSON over a value whose source type is genuinely dynamic (`any`, `unknown`, or unasserted JSON.parse). */
+inline void gea_json_write(std::string& out, const gea::Value& value) {
+  if (!gea::json::writeJsonProperty(out, value, std::string_view())) out += "null";
+}
+#endif
+
+GEA_JSON_WRITER_CLOSE
+namespace gea::json {
+GEA_JSON_WRITER_OPEN
 
 /**
  * The members a native record's dynamic-property sidecar adds to its JSON
@@ -55430,6 +55710,7 @@ inline void writeNativeExpandoMembers(std::string& out, const void* address, boo
       gea::host::throwRuntimeError("TypeError", "JSON.stringify of a native record whose dynamic properties include an array index is not supported");
     if (descriptor->isAccessor())
       gea::host::throwRuntimeError("TypeError", "JSON.stringify of a native record whose dynamic properties include an accessor is not supported");
+#ifndef GEA_JSON_ASKS_TO_JSON
     const gea::Value member = descriptor->dataValue();
     if (member.tag() == gea::Value::Tag::Undefined || member.tag() == gea::Value::Tag::Function ||
         member.tag() == gea::Value::Tag::Symbol) continue;
@@ -55438,10 +55719,15 @@ inline void writeNativeExpandoMembers(std::string& out, const void* address, boo
     out += ':';
     ::gea_json_write(out, member);
     first = false;
+#else
+    if (writeJsonMember(out, key.text(), descriptor->dataValue(), first)) first = false;
+#endif
   }
 }
 
+GEA_JSON_WRITER_CLOSE
 }  // namespace gea::json
+GEA_JSON_WRITER_OPEN
 
 /** A Document/Record string dictionary is already JSON's ordinary object shape. */
 inline void gea_json_write(std::string& out, const gea::Dictionary<gea::Value>& table) {
@@ -55456,6 +55742,7 @@ inline void gea_json_write(std::string& out, const gea::Dictionary<gea::Value>& 
   // `EnumerableOwnPropertyNames`, so a non-enumerable property is absent from
   // the text exactly as an undefined-valued one is.
   for (const std::string& key : table.enumerableKeys()) {
+#ifndef GEA_JSON_ASKS_TO_JSON
     const gea::Value member = table.read(key);
     if (member.tag() == gea::Value::Tag::Undefined || member.tag() == gea::Value::Tag::Function ||
         member.tag() == gea::Value::Tag::Symbol) continue;
@@ -55464,11 +55751,16 @@ inline void gea_json_write(std::string& out, const gea::Dictionary<gea::Value>& 
     out += ':';
     gea_json_write(out, member);
     first = false;
+#else
+    if (gea::json::writeJsonMember(out, key, table.read(key), first)) first = false;
+#endif
   }
   out += '}';
 }
 
+GEA_JSON_WRITER_CLOSE
 namespace gea::json {
+GEA_JSON_WRITER_OPEN
 inline bool writeDocumentJSONOverride(std::string& out, const Ref<void>& owner, const gea::detail::NativeDocumentOps* operations) {
   Value method;
   if (!operations->read(owner, PropertyKey::string("toJSON"), method) || method.tag() != Value::Tag::Function) return false;
@@ -55477,12 +55769,26 @@ inline bool writeDocumentJSONOverride(std::string& out, const Ref<void>& owner, 
   receiver.held = owner;
   receiver.boxObject = operations->observe;
   const auto value = method.callWithReceiver(receiver, std::vector<Value>{Value::box(Value::Tag::String, std::string())});
+#ifndef GEA_JSON_ASKS_TO_JSON
   ::gea_json_write(out, value);
   return true;
+#else
+  if (!writeJsonValue(out, value)) out += "null";
+  return true;
+#endif
 }
+GEA_JSON_WRITER_CLOSE
 }
+GEA_JSON_WRITER_OPEN
 
-inline void gea_json_write(std::string& out, const gea::Ref<gea::Dictionary<gea::Value>>& table) {
+inline void gea_json_write(std::string& out, const gea::Ref<gea::Dictionary<gea::Value>>& written) {
+#ifdef GEA_JSON_ASKS_TO_JSON
+  // A toJSON reached through a member may reassign the variable or field the
+  // table was read from, dropping its last other reference mid-walk.
+  const gea::Ref<gea::Dictionary<gea::Value>> table = written;
+#else
+  const gea::Ref<gea::Dictionary<gea::Value>>& table = written;
+#endif
   if (table) {
     const auto* owner = table->nativeOwner();
     const auto held = owner == nullptr ? gea::Ref<void>(table) : owner->held;
@@ -55509,6 +55815,11 @@ inline void gea_json_write(std::string& out, const gea::Dictionary<T>& table) {
   out += '{';
   bool first = true;
   for (const std::string& key : table.enumerableKeys()) {
+#ifdef GEA_JSON_ASKS_TO_JSON
+    // SerializeJSONObject (ECMA-262 25.5.2.4) Gets each listed key afresh: a
+    // key an earlier member's toJSON deleted reads undefined and is omitted.
+    if (!table.hasOwn(key)) continue;
+#endif
     if (!first) out += ',';
     gea_json_write(out, key);
     out += ':';
@@ -55518,7 +55829,9 @@ inline void gea_json_write(std::string& out, const gea::Dictionary<T>& table) {
   out += '}';
 }
 
+GEA_JSON_WRITER_CLOSE
 namespace gea::json {
+GEA_JSON_WRITER_OPEN
 
 /** ECMA-262 JSON.stringify's numeric and string `space` normalization. */
 inline std::string indentGap(double value) {
@@ -55610,7 +55923,13 @@ bool writeJsonReplaced(
     const Replacer& replacer,
     const std::string& gap,
     std::size_t depth) {
+#ifndef GEA_JSON_ASKS_TO_JSON
   gea::Value value = replacer(holder, key, holder.getProperty(gea::PropertyKey::string(key)));
+#else
+  gea::Value read = holder.getProperty(gea::PropertyKey::string(key));
+  const std::optional<gea::Value> replaced = replaceWithToJSON(read, key);
+  gea::Value value = replacer(holder, key, replaced ? *replaced : read);
+#endif
   switch (value.tag()) {
     case gea::Value::Tag::Undefined:
     case gea::Value::Tag::Function:
@@ -55731,23 +56050,67 @@ gea::Value parseWithReviver(const std::string& text, const Reviver& reviver) {
   return internalizeJsonProperty(root, "", reviver);
 }
 
+/**
+ * Sizes `out` for the rest of an array of `count` elements once the first is
+ * written, by what that element cost from `opened`, where it began.
+ *
+ * The count is known here -- unlike on the decoding side, where
+ * `gea::json::elementCapacityEstimate` has to guess it -- so this is an
+ * estimate only in the per-element WIDTH, and for an array typed `T[]` the
+ * elements are alike. Without it the output string is grown from empty by
+ * append, which for a ten-thousand-string document reallocates and copies a
+ * buffer on its way up to 300 KB, every call. A hand-written baseline for
+ * stringifying a string array reserves once and
+ * reuses the buffer; this is the half of that a serializer can do for itself.
+ */
+inline void reserveForElements(std::string& out, std::size_t opened, std::size_t count) {
+  // A first element far wider than the rest (a 10 MB toJSON answer ahead of
+  // 100k numbers) would otherwise reserve terabytes. Every later element
+  // writes at least a value and its comma, so at 64 bytes each the reserve
+  // stays within 32 times the real output; past that, append grows it.
+  constexpr std::size_t widest = 64;
+  if (count < 2) return;
+  const std::size_t width = out.size() - opened + 1;  // with its comma
+  out.reserve(out.size() + (width < widest ? width : widest) * (count - 1) + 1);  // and the `]`
+}
+
+GEA_JSON_WRITER_CLOSE
 }  // namespace gea::json
+GEA_JSON_WRITER_OPEN
 
 /** An Array position: a hole and a stored `undefined` both serialize as `null` -- ECMA-262's own rule for an array, and the one JSON position `undefined` has any spelling at all (an *object property* holding `undefined` is omitted instead -- `emit-json.ts`'s generated struct writer does that, not this template, because only it knows which member is which). */
 template <typename Element>
 inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Element>>& array) {
+#ifdef GEA_JSON_ASKS_TO_JSON
+  // SerializeJSONArray (ECMA-262 25.5.2.5) reads the length once and Gets each
+  // index afresh: a toJSON reached through an element may delete, refill or
+  // append elements, and an append may move `cells`. So no storage fact
+  // outlives one element, and each element is copied out before it is written.
+  // Scalars and strings cannot reach a toJSON and keep the cached loop below.
+  if constexpr (!(std::is_arithmetic_v<Element> || std::is_same_v<Element, std::string>)) {
+    // A toJSON may also drop every other reference to the array.
+    const gea::Ref<gea::ArrayObject<Element>> held = array;
+    out += '[';
+    const std::size_t opened = out.size();
+    const std::size_t count = held->size();
+    for (std::size_t index = 0; index < count; ++index) {
+      if (index != 0) out += ',';
+      if (index < held->size() && held->present(index) && !held->elementIsUndefined(index)) {
+        const Element value = held->readElement(index);
+        // A dynamic element is asked for `toJSON` under its index, as a member is under its key.
+        if constexpr (std::is_same_v<Element, gea::Value>) gea::json::writeJsonElement(out, value, index);
+        else gea_json_write(out, value);
+      } else {
+        out += "null";
+      }
+      if (index == 0) gea::json::reserveForElements(out, opened, count);
+    }
+    out += ']';
+    return;
+  }
+#endif
   out += '[';
   bool first = true;
-  // What the first element cost to write sizes the buffer for the rest.
-  //
-  // The count is known here -- unlike on the decoding side, where
-  // `gea::json::elementCapacityEstimate` has to guess it -- so this is an
-  // estimate only in the per-element WIDTH, and for an array typed `T[]` the
-  // elements are alike. Without it the output string is grown from empty by
-  // append, which for a ten-thousand-string document reallocates and copies a
-  // buffer on its way up to 300 KB, every call. A hand-written baseline for
-  // stringifying a string array reserves once and
-  // reuses the buffer; this is the half of that a serializer can do for itself.
   const std::size_t opened = out.size();
   const std::size_t count = array->size();
   // The array's own storage facts are read ONCE, ahead of the loop. Nothing
@@ -55768,10 +56131,7 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Ele
     } else {
       out += "null";
     }
-    if (first && count > 1) {
-      const std::size_t each = out.size() - opened;
-      out.reserve(out.size() + each * (count - 1) + 2);
-    }
+    if (first) gea::json::reserveForElements(out, opened, count);
     first = false;
   }
   out += ']';
@@ -55788,7 +56148,14 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Ele
  * pointer shares, so it lives here once instead of once per generated struct.
  */
 template <typename Pointee>
-inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& pointee) {
+inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& written) {
+#ifdef GEA_JSON_ASKS_TO_JSON
+  // A toJSON reached through a member may reassign the variable or field the
+  // pointee was read from, dropping its last other reference mid-walk.
+  const gea::Ref<Pointee> pointee = written;
+#else
+  const gea::Ref<Pointee>& pointee = written;
+#endif
   if (const auto* document = gea::record::documentViewRoute(gea::Ref<void>(pointee))) {
     if (gea::json::writeDocumentJSONOverride(out, document->held, document->document)) return;
     out += '{';
@@ -55868,7 +56235,9 @@ inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& pointee) {
   gea_json_write(out, *pointee);
 }
 
+GEA_JSON_WRITER_CLOSE
 namespace gea::json {
+GEA_JSON_WRITER_OPEN
 template <typename Source>
 void writeNativeViewSource(std::string& out, const gea::Ref<void>& source) {
   if constexpr (requires(const Source& value) { gea_json_write(out, value); }) {
@@ -55877,6 +56246,7 @@ void writeNativeViewSource(std::string& out, const gea::Ref<void>& source) {
     gea::host::throwRuntimeError("TypeError", "a native view's source has no typed JSON writer");
   }
 }
+GEA_JSON_WRITER_CLOSE
 }
 
 inline void gea_json_read(gea::json::Reader& reader, double& out) { out = reader.readNumberField(); }
