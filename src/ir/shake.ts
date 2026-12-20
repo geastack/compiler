@@ -13,8 +13,10 @@ import {
 } from '../representation/model.js'
 import { restForwards } from '../conversion/record-view.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
+import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import { classAllocationDomainOf } from './class-allocation-domain.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
+import { nativeFieldViewCitationsOf } from './native-field-view-facts.js'
 import {
   allOperationsOf,
   type AllocateRecordOperation,
@@ -82,8 +84,9 @@ import { hostTemplateMemberOf } from './host-template-conversions.js'
  *   the entry calls the module bodies in order and a construction calls the
  *   initializers, neither through an operation this pass can see;
  * - every method, accessor and static member any class layout names whose key
- *   something still spells, because a member is reached by dispatch through a
- *   receiver rather than by an allocation citing it;
+ *   a kept operation or its structural method adapter still spells, because a
+ *   member is reached by dispatch through a receiver rather than by an
+ *   allocation citing it;
  * - the constructor and instance field initializers of every class something
  *   can still CONSTRUCT -- see `ConstructionDemand`, which is also what decides
  *   whether the class gets a `[[Construct]]` rendered at all;
@@ -1469,6 +1472,29 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   // holds it.
   const slicedAtCells = new Map<FunctionId | RegionId, number>()
   const memberKey = memberKeyInterner()
+  // A class-to-record view reads each bound method when it builds the
+  // adapter, even an optional method the consumer never calls. Its name is
+  // spelled by the conversion recipe alone. Follow only kept citations and
+  // use the same receiver scope as a direct read, including derived overrides.
+  const citedConversions = new Set<string>()
+  const admitViewMethods = (operations: ReadonlySet<IrOperation>): void => {
+    const conversions = input.conversions
+    if (!conversions) return
+    for (const operation of operations) {
+      for (const id of nativeFieldViewCitationsOf(operation)) {
+        if (citedConversions.has(id)) continue
+        const node = conversions.nodeById(id)
+        if (!node) continue
+        for (const child of recipeClosureOf([node], conversions.nodeById).values()) {
+          if (citedConversions.has(child.id)) continue
+          citedConversions.add(child.id)
+          if (!('materializer' in child.capability)) continue
+          const view = child.capability.materializer.recordView
+          if (view) for (const method of view.methods) liveKeys.add(memberKey(method.declaration, method.key))
+        }
+      }
+    }
+  }
   for (let owner = queue.pop(); owner !== undefined; owner = queue.pop()) {
     if (slicedAtCells.get(owner) === liveCells.size) continue
     slicedAtCells.set(owner, liveCells.size)
@@ -1482,11 +1508,10 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
         liveCells.add(cell)
         freshCells.push(cell)
       }
-      for (const key of slice.spelledKeys) {
-        if (liveKeys.has(key)) continue
-        liveKeys.add(key)
-        freshKeys = true
-      }
+      const priorKeys = liveKeys.size
+      for (const key of slice.spelledKeys) liveKeys.add(key)
+      admitViewMethods(slice.kept)
+      if (liveKeys.size !== priorKeys) freshKeys = true
       for (const scope of [
         ...slice.fieldHazardScopes,
         ...jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)

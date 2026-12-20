@@ -1478,6 +1478,7 @@ string-raw-tagged-template-into-regexp.runtime.ts.cpp 6bc5e64749cd
 string-shared-layout.ts.cpp 645b4b7ef4b6
 string-store-reads-its-own-target.runtime.js.cpp c77dd5ae554a
 string-template-store-reads-its-own-target.runtime.ts.cpp 784fb94c4286
+structural-view-method-liveness.runtime.ts.cpp ad8146a97ae0
 subclass-array-member-name.runtime.ts.cpp 6fef889c49de
 subclass-default-options-view-reads-assigned-default.runtime.js.cpp 02af9e4601da
 subclass-member-overlay-layout.runtime.js.cpp 1aa2a818aaf2
