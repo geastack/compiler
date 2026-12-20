@@ -6003,7 +6003,7 @@ class StructuralView extends StructuralViewInputs {
 
   /**
    * The implementation signature behind a call-signature set that is one
-   * overloaded SOURCE function or method -- two or more signatures, every one
+   * overloaded SOURCE function or method -- every signature
    * declared by a body-less overload or the body of the same symbol, in a
    * source file -- or `null` for any other callable type. An ambient overload
    * set (`document.createElement`) has no body to be the value and keeps the
@@ -6013,7 +6013,20 @@ class StructuralView extends StructuralViewInputs {
     callSignatures: readonly ts.Signature[],
     constructSignatures: readonly ts.Signature[]
   ): ts.Signature | null {
-    if (callSignatures.length < 2 || constructSignatures.length > 0) return null
+    const first = callSignatures[0]
+    if (!first || constructSignatures.length > 0) return null
+    if (callSignatures.length === 1) {
+      // One public generic overload still has a separate physical function.
+      // Its own T (and e.g. Hint<T>) has no filling at a first-class read.
+      // Only replace the open declaration signature, never an instantiated
+      // call or a generic implementation whose copy still needs its T.
+      const declaration = first.getDeclaration()
+      if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body || declaration.getSourceFile().isDeclarationFile)
+        return null
+      if (!first.getTypeParameters()?.length || this.checker.getSignatureFromDeclaration(declaration) !== first) return null
+      const implementation = implementationSignatureOf(this.checker, declaration)
+      return implementation?.getTypeParameters()?.length ? null : implementation
+    }
     let symbol: ts.Symbol | undefined
     for (const signature of callSignatures) {
       const declaration = signature.getDeclaration()
@@ -6024,8 +6037,7 @@ class StructuralView extends StructuralViewInputs {
       if (!owner || (symbol !== undefined && owner !== symbol)) return null
       symbol = owner
     }
-    const first = callSignatures[0]?.getDeclaration()
-    return first ? implementationSignatureOf(this.checker, first) : null
+    return implementationSignatureOf(this.checker, first.getDeclaration())
   }
 
   private stockArrayPushMemberTypeAt(node: ts.PropertyAccessExpression): ts.Type | null {
