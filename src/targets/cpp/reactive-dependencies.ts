@@ -778,6 +778,50 @@ const closeOverCalls = (
   return grown
 }
 
+/**
+ * Whether a value of this carrier is, or can be, rendered nodes: a node, a
+ * list of them, or a choice that may be one. A boxed value may be anything,
+ * so it counts as nodes and keeps the narrowing below.
+ */
+const carriesNodes = (representation: Representation): boolean => {
+  switch (representation.kind) {
+    case 'native-handle':
+    case 'dynamic':
+      return true
+    case 'native-record-ref':
+      return representation.native === 'gea::embedded::ui::NodeHandle'
+    case 'array-object':
+      return carriesNodes(representation.element)
+    case 'optional':
+      return carriesNodes(representation.payload)
+    case 'tagged-union':
+      return representation.arms.some((arm) => carriesNodes(arm.value))
+    default:
+      return false
+  }
+}
+
+/**
+ * The bodies that compute DATA: every `return` carries a value and none of
+ * them carries nodes. A getter such as `get pinViews() { return this.pins.map(
+ * ...) }` is one; a component body or a JSX helper is not.
+ */
+const dataBodiesOf = (bodies: readonly IrBody[]): ReadonlySet<FunctionId | RegionId> => {
+  const data = new Set<FunctionId | RegionId>()
+  for (const body of bodies) {
+    let returns = 0
+    let nodes = false
+    for (const block of body.blocks.values()) {
+      const terminator = block.terminator
+      if (terminator.kind !== 'return') continue
+      if (terminator.value === null || carriesNodes(terminator.value.representation)) nodes = true
+      returns += 1
+    }
+    if (returns > 0 && !nodes) data.add(body.sourceOwner)
+  }
+  return data
+}
+
 export const reactiveDependenciesOfBodies = (
   bodies: readonly IrBody[],
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
@@ -842,6 +886,7 @@ export const reactiveDependenciesOfBodies = (
   }
 
   const bound = (edge: CallEdge): boolean => !edge.lifted
+  const dataBodies = dataBodiesOf(bodies)
   const all = closeOverCalls(direct, calls, results, callers, () => true, nameable, reactive)
   // `get speaking() { return this.phase === 'speaking' }` has no branch of
   // its own. When its result selects a subtree here, its reads are structural
@@ -895,7 +940,14 @@ export const reactiveDependenciesOfBodies = (
         continue
       }
       if (!bound(call)) continue
-      for (const dependency of structural.get(call.callee) ?? []) {
+      // A callee that computes data, not nodes, has no binding of its own
+      // downstream: what it returns is consumed HERE, so every read behind it
+      // stays on this node. `{store.pinViews.map(pin => <Pin .../>)}`, where
+      // `get pinViews()` maps a store array into row records: the rows read
+      // fresh records, so with only branch reads kept the list subscribed to
+      // nothing and rendered once.
+      const carriedFrom = dataBodies.has(call.callee) ? all : structural
+      for (const dependency of carriedFrom.get(call.callee) ?? []) {
         const carried = throughCall(dependency, call, reading, reactive, (declaration) => nameable(owner, declaration))
         if (!carried) continue
         const token = tokenOf(carried)

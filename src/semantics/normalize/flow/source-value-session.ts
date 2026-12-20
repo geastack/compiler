@@ -26381,6 +26381,23 @@ const createSession = (
         return true
       }
       /**
+       * The read-side twin of `storeRunsSetters`: a plain read of `key` on a
+       * construction whose family declares it as an accessor runs that
+       * accessor's GETTER with this construction as its receiver, so the
+       * receiver continues at every `this` in each getter body -- what a
+       * member call does with its own frame. Without it the walk stopped at
+       * the read: `get cur() { return this.w1 }` left `this.w1` out of the
+       * construction's key uses, the record in `w1` never reached
+       * `getterReturns`, and `h.cur.sweep = true` was no write to it -- so a
+       * later `h.w1.sweep ? ...` was decided from the initializer alone.
+       */
+      const readRunsGetters = (root: ts.NewExpression, key: string): boolean => {
+        const plan = familyReadOf(root, key)
+        if (plan === null) return false
+        for (const getter of plan.getters) for (const reference of flow.receiverReferencesToDeclaration(getter)) joinUse(root, reference)
+        return true
+      }
+      /**
        * Every value a setter's parameter receives: the right-hand side of each
        * store that runs the setter -- a store to its key on a construction of
        * its class's family. A setter has no call sites, so `callersOf` names
@@ -26468,7 +26485,12 @@ const createSession = (
         const instances = familyInstancesOf(holder, 'getter-family-open')
         if (instances === null) return
         for (const instance of instances)
-          for (const fact of read(closure(instance))) {
+          for (const held of read(closure(instance))) {
+            // The receiver walk publishes a read as its marker
+            // (`readMarker`), never the access itself: testing the fact's
+            // own kind found no read, and a getter's result reached none of
+            // the places it is used.
+            const fact = readsByMarker.get(held) ?? held
             if (!ts.isPropertyAccessExpression(fact) && !ts.isElementAccessExpression(fact)) continue
             if (writesByAccess.has(fact) || !keysOf(fact).includes(key)) continue
             joinUse(root, fact)
@@ -34194,7 +34216,7 @@ const createSession = (
                 )
               )
                 return true
-              if (!stored && !mutated && familyReadOf(held, key) !== null) return true
+              if (!stored && !mutated && readRunsGetters(held, key)) return true
               if (!stored && !mutated && (lacksSourceConstructorKey(held, key, parent) || nativeConstructionLacksKey(held, key, parent)))
                 return true
               if (stored && dataStoreOf(held, key)) return true
