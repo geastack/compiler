@@ -192,6 +192,7 @@ calls-through-an-alias-are-callers.runtime.ts.cpp 3721dc9c5a8f
 captured-array-loop-takes-one-window.runtime.ts.cpp 99e9f02d5c18
 captured-cell-branch-assignment.ts.cpp f141b58ecc0d
 captured-let-assigned-on-either-branch-has-one-cell.runtime.ts.cpp 7f0707e8ea63
+captured-result-across-branch.runtime.ts.cpp 2f4eec5631cc
 captured-slot-alias.runtime.ts.cpp 2e7e0a9d2490
 caught-non-instance-into-class-parameter-propagates.runtime.ts.cpp 5b08cbeeffdc
 census-typed-maps-into-document-parameter-stay-native.runtime.ts.cpp 2342fcf267f4
