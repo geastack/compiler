@@ -831,6 +831,7 @@ json-reader-dispatch.ts.cpp ed866c82311f
 json-scalar-union-containers.runtime.ts.cpp 11a9700bc2a5
 json-stringify-class-own-fields.ts.cpp 4cddddb7cf31
 json-stringify-class-with-to-json.ts.cpp a8e5efe8b93f
+json-stringify-null-record.runtime.ts.cpp e47d921c6358
 json-stringify-of-undefined-is-undefined.runtime.ts.cpp fda13be2d062
 json-stringify-record-with-dynamic-dictionary-field.runtime.ts.cpp c0aad49f5f6f
 json-stringify-recursive-json-value.runtime.ts.cpp 878390b998ae
