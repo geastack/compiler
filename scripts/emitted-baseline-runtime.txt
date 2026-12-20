@@ -1522,6 +1522,7 @@ type-query-snapshots.ts.cpp 7df957bc82ec
 typed-array-buffer-into-array-buffer-like.ts.cpp deb22d825adb
 typed-array-byte-offsets.runtime.ts.cpp 761f30a6c3a0
 typed-array-construct-from-boxed-array-or-length.runtime.js.cpp f8fec3d65d01
+typed-array-constructor-into-construct-slot.runtime.ts.cpp c43ce149b0ed
 typed-array-copy-loop.ts.cpp c6e47430d1a8
 typed-array-dense-offsets.ts.cpp 071a7d8c5e28
 typed-array-for-of-and-array-pattern.runtime.ts.cpp d7505abcbb6c

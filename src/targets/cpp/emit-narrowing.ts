@@ -6,6 +6,7 @@ import { NATIVE_REFERENCE_ABSENCE, nativeReferenceAbsenceOf } from '../../conver
 import { isNativeError } from './error-types.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { physicalCarrierKey, samePhysicalCarrier } from '../../representation/physical-carrier.js'
+import { typedArrayConstructedBy, typedArrayConstructFormals, typedArrayConstructionText } from './typed-array-constructor-value.js'
 import type { NativeSelectionHelper } from './native-selection-helpers.js'
 import { cppRecordIndexSidecarName, tailAwareFieldReadText, tailAwareFieldWriteText, tailFieldsOf } from './records.js'
 import {
@@ -3783,6 +3784,47 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   )
 }
 
+/**
+ * A standard typed-array constructor stored into a construct-signature slot
+ * (`typeClass: new (length: number) => TypedArray = Float32Array`): the
+ * slot's entry is a captureless function that runs the constructor's own
+ * overload resolution on the argument it is handed
+ * (`typed-array-constructor-value.ts`) and converts the instance into the
+ * slot's result. The environment is null -- the constructor has no class
+ * evaluation to carry -- so a slot holding it is never mistaken for a
+ * program class's. An argument whose overload cannot be decided, or a result
+ * with no installed conversion, refuses the whole store.
+ */
+export const typedArrayConstructorAdapterText = (source: Representation, target: Representation, text: string): string | null => {
+  // `wide ? Uint32Array : Uint16Array` read where no slot types it: a native
+  // sum of handles, each its own constructor. The arm the sum holds picks the
+  // entry; every arm must adapt or the store is refused.
+  if (source.kind === 'tagged-union') {
+    if (source.arms.length === 0) return null
+    const arms: string[] = []
+    for (const [index, arm] of source.arms.entries()) {
+      const adapted = typedArrayConstructorAdapterText(arm.value, target, `gea_typed_constructor.get<${index}>()`)
+      if (adapted === null) return null
+      arms.push(index === source.arms.length - 1 ? `return ${adapted};` : `if (gea_typed_constructor.is<${index}>()) return ${adapted};`)
+    }
+    return `([&]() -> ${cppTypeOf(target)} { const auto& gea_typed_constructor = ${text}; ${arms.join(' ')} }())`
+  }
+  const built = typedArrayConstructedBy(source)
+  if (built === null || target.kind !== 'constructor-value-dispatch') return null
+  const abi = target.abi
+  const construction = typedArrayConstructionText(built, abi)
+  if (construction === null) return null
+  const result = samePhysicalCarrier(built, abi.result)
+    ? construction
+    : tryCandidateText(() => convertedValueText(built, abi.result, construction))
+  if (result === null) return null
+  return (
+    `${cppTypeOf(target)}{+[](void*${typedArrayConstructFormals(abi)
+      .map((formal) => `, ${formal}`)
+      .join('')}) -> ` + `${cppResultTypeOf(abi.result)} { return ${result}; }, nullptr}`
+  )
+}
+
 /** Whether a class reaches a construct-signature slot through `constructorDispatchAdapterText`. Exported so `conversions.ts` asks the identical question the render answers. */
 export const adaptsConstructorIntoDispatch = (source: Representation, target: Representation): boolean =>
   source.kind === 'constructor-family' &&
@@ -5026,6 +5068,10 @@ export const conversionChain: readonly ConversionStep[] = [
         `gea_to.environment = gea_from.environment; gea_to.environmentOwner = gea_from.environmentOwner; return gea_to; }(${text})`
       )
     }
+  },
+  {
+    id: 'typed-array-constructor-adapter',
+    apply: (source, target, text) => claimed(typedArrayConstructorAdapterText(source, target, text))
   },
   {
     id: 'constructor-dispatch-adapter',
