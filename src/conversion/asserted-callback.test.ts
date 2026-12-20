@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { DeclarationId, StructuralTypeId } from '../identity/ids.js'
+import type { Representation } from '../representation/model.js'
+import { defaultRecordLayoutPolicy } from '../representation/policies.js'
+import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
+import { emptyCaptureIndex } from '../targets/cpp/emit-context.js'
+import { recipeText, type ConversionSite } from '../targets/cpp/emit-narrowing.js'
+import { createConversionNodes } from './nodes.js'
+import { recipeClosureOf } from './recipe-closure.js'
+
+const item: Representation = {
+  kind: 'class-ref',
+  declaration: 'item' as DeclarationId,
+  shapeId: 'item',
+  ancestors: [],
+  ownership: 'shared-refcount'
+}
+const context: Representation = { ...item, declaration: 'context' as DeclarationId, shapeId: 'context' }
+const args: Representation = { kind: 'array-object', element: item, ownership: 'shared-refcount', extension: null }
+const callback = (value: Representation, result: Representation): Extract<Representation, { kind: 'function-value-dispatch' }> => ({
+  kind: 'function-value-dispatch',
+  abi: { parameters: [{ value, passing: 'by-value', ownership: 'shared-refcount' }], receiver: null, restFrom: null, result }
+})
+const held = callback(context, item)
+const positional = callback(args, { kind: 'optional', payload: item, absence: 'undefined' })
+const unionOf = (...values: Representation[]): Representation => ({
+  kind: 'tagged-union',
+  arms: values.map((value, index) => ({
+    value,
+    tag: String(index),
+    semanticType: String(index) as StructuralTypeId,
+    runtimeDiscriminator: { kind: 'unverifiable-callable' }
+  }))
+})
+
+test('a checked callback union recovers only the exact ignored-argument adapter and cites its new frame', () => {
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  assert.equal(conversions.nodeFor(held, positional).capability.kind, 'never')
+  const node = conversions.assertedUnionFor(unionOf(held, positional), positional, false)
+  assert.ok(node?.capability.kind === 'static')
+  const recovery = node.capability.materializer.assertedCallbacks
+  assert.equal(recovery?.length, 1)
+  const plan = recovery?.[0]
+  assert.ok(plan)
+  assert.equal(plan.index, 0)
+  const closure = recipeClosureOf([node], conversions.nodeById)
+  assert.ok(closure.has(plan.store.id))
+  assert.ok(closure.has(plan.read.id))
+  assert.equal(plan.read.source, plan.store.source)
+  assert.equal(plan.read.target, positional)
+  assert.ok(plan.read.source.kind === 'function-value-dispatch')
+  assert.equal(plan.read.source.abi.parameters.length, 0)
+  const site: ConversionSite = {
+    conversions,
+    layouts: defaultRecordLayoutPolicy,
+    classes: new Map(),
+    captures: emptyCaptureIndex,
+    functionFacts: new Map(),
+    printerDrift: [],
+    owner: 'asserted-callback',
+    conversionIsCertified: (id) => closure.has(id)
+  }
+  const rendered = recipeText(site, node, 'get_callback()')
+  assert.equal(rendered?.split('get_callback()').length, 2)
+  assert.ok(rendered?.includes('::recorded<&Held::dropArguments>()'))
+  assert.ok(rendered?.includes('unhomedUnionArm'))
+  assert.equal(rendered?.includes('.length'), false)
+  assert.equal(recipeText({ ...site, conversionIsCertified: (id) => id !== plan.store.id }, node, 'value'), null)
+  assert.equal(conversions.nodeFor(held, positional).capability.kind, 'never')
+})
+
+test('an unchecked receiver, rest slot or incompatible result cannot inherit a zero-argument conversion', () => {
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  for (const other of [
+    { ...held, abi: { ...held.abi, receiver: context } },
+    { ...held, abi: { ...held.abi, restFrom: 0 } },
+    { ...held, abi: { ...held.abi, argumentsFrame: 'actual' as const, restFrom: 0 } },
+    { ...held, abi: { ...held.abi, result: context } }
+  ]) {
+    const node = conversions.assertedUnionFor(unionOf(other, positional), positional, false)
+    assert.ok(node?.capability.kind === 'static')
+    assert.equal(node.capability.materializer.assertedCallbacks, undefined)
+  }
+})

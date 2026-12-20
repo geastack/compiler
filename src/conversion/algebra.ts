@@ -112,6 +112,8 @@ export interface MaterializerContract {
   readonly checkedNativeFieldRead?: { readonly checked: ConversionNode }
   /** An asserted record's per-class origin loads (`nodes.ts`'s `assertedViewFor`). */
   readonly assertedView?: import('./nodes.js').AssertedViewPlan
+  /** A callback stored by dropping every argument can still answer another fixed frame. */
+  readonly assertedCallbacks?: readonly import('./nodes.js').AssertedCallback[]
   /**
    * The materializer loads ONE arm of a sum: `guarded-load` reads the arm a
    * tag test selected, `native-sum` the alternative a native selection chose.

@@ -1673,3 +1673,4 @@ widened-field-in-arithmetic-and-locals.runtime.js.cpp 9b9766125fa4
 wider-options-record-into-nullable-narrower-options.runtime.ts.cpp 3567c2c32d18
 window-element-binding-borrows-its-cell.runtime.ts.cpp 0a586446afff
 worker-module-realms.ts.cpp 7309a7a741ba
+zero-argument-callback-through-union.runtime.ts.cpp 8b4dbee1eab9

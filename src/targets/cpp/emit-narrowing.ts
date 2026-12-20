@@ -54,6 +54,8 @@ import {
   ASSERTED_UNION_COPY_MATERIALIZER,
   FRAME_ARGUMENT_UNION_MATERIALIZER,
   ASSERTED_VIEW_MATERIALIZER,
+  type AssertedCallback,
+  droppedCallbackSourceOf,
   type AssertedViewPlan,
   EXACT_ARM_MATERIALIZER,
   FAMILY_MEMBER_VIEW_MATERIALIZER,
@@ -1639,6 +1641,27 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
       const inner = widenedStoreText(arm.value, written, text)
       if (inner !== null) return `${cppTypeOf(held)}::ofArm<${armIndex}>(${inner})`
       continue
+    }
+    // Keep an ignored argument frame separable from a result widening. For
+    // example, a () => Derived stored as (context: Context) => Base can still
+    // be used through a sibling (items: Item[]) => Base arm. Widen its result
+    // at zero arity, then let the ordinary dropArguments constructor store
+    // that exact callable for a later checked read.
+    const zero = droppedCallbackSourceOf(arm.value)
+    if (zero !== null && held.arms.some((other) => other !== arm && other.value.kind === 'function-value-dispatch')) {
+      const from = callableObjectAbi(written)
+      if (
+        from &&
+        from.parameters.length === 0 &&
+        from.restFrom === null &&
+        from.receiver === null &&
+        from.argumentsFrame === undefined &&
+        !from.overloadJoined &&
+        representationKey(from.result) !== representationKey(zero.abi.result)
+      ) {
+        const widened = widensResultIntoArm(written, zero) ? `${cppTypeOf(zero)}{${text}}` : resultAdaptedCallableText(written, zero, text)
+        if (widened !== null) return `${cppTypeOf(held)}::ofArm<${armIndex}>(${widened})`
+      }
     }
     // A CALLABLE reaches an arm the same way it reaches a plain slot: through
     // one of `gea::CallableObject`'s own implicit converting constructors,
@@ -3523,6 +3546,43 @@ const dynamicArrayRebuildText = (arm: Representation, target: Representation, te
 }
 
 /**
+ * Only the fixed zero-argument converting constructor stores this exact
+ * source in its environment. Its record, unlike a folded thunk address or
+ * Function.length, authenticates that fact. Read the packed Function itself
+ * so the next certified adapter retains the original identity and metadata.
+ */
+const assertedCallbackText = (
+  ctx: ConversionSite,
+  plan: AssertedCallback,
+  held: Representation,
+  target: Representation,
+  slot: string
+): string | null => {
+  const { store, read, index } = plan
+  const source = droppedCallbackSourceOf(held)
+  if (
+    !source ||
+    representationKey(store.source) !== representationKey(source) ||
+    representationKey(store.target) !== representationKey(held) ||
+    representationKey(read.source) !== representationKey(source) ||
+    representationKey(read.target) !== representationKey(target) ||
+    ctx.conversions.nodeById(store.id) !== store ||
+    ctx.conversions.nodeById(read.id) !== read ||
+    (ctx.conversionIsCertified && !ctx.conversionIsCertified(store.id))
+  )
+    return null
+  const adapted = recipeText(ctx, read, 'gea_original')
+  if (adapted === null) return null
+  const result = cppTypeOf(target)
+  return (
+    `[](const ${cppTypeOf(held)}& gea_held) -> ${result} { using Held = ${cppTypeOf(held)}; ` +
+    `if (gea_held.record != Held::recorded<&Held::dropArguments>().record || !gea_held.environment) ` +
+    `return gea::host::unhomedUnionArm<${result}>(${index}); ` +
+    `const auto& gea_original = *static_cast<const ${cppTypeOf(source)}*>(gea_held.environment); return ${adapted}; }(${slot})`
+  )
+}
+
+/**
  * `nodes.ts`'s `assertedUnionFor`, rendered: the live arm is dispatched on, never
  * assumed. An arm with a conversion into the target converts; an `Array<any>`
  * arm is rebuilt element-wise (`dynamicArrayRebuildText`) only where
@@ -3535,7 +3595,8 @@ export const assertedUnionText = (
   target: Representation,
   text: string,
   copyAllowed: boolean,
-  frameArgument = false
+  frameArgument = false,
+  callbacks?: { readonly site: ConversionSite; readonly plans: readonly AssertedCallback[] }
 ): string | null => {
   // An absent-capable union: the absence converts as its own constant, the
   // present payload dispatches per arm below.
@@ -3543,7 +3604,7 @@ export const assertedUnionText = (
     const payload = source.payload
     return tryCandidateText(() =>
       evaluatedOnceText(text, (operand) => {
-        const present = assertedUnionText(payload, target, `(*${operand})`, copyAllowed, frameArgument)
+        const present = assertedUnionText(payload, target, `(*${operand})`, copyAllowed, frameArgument, callbacks)
         const absent = convertedValueText(
           absenceRepresentationOf(source.absence),
           target,
@@ -3573,6 +3634,15 @@ export const assertedUnionText = (
           (copyAllowed ? dynamicArrayRebuildText(arm.value, target, slot) : null)
         )
       })
+      if (callbacks) {
+        for (const plan of callbacks.plans) {
+          const arm = source.arms[plan.index]
+          if (!arm) return null
+          const home = assertedCallbackText(callbacks.site, plan, arm.value, target, `${operand}.get<${plan.index}>()`)
+          if (home === null) return null
+          homes[plan.index] = home
+        }
+      }
       if (homes.every((home) => home === null)) return null
       let result = `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${operand}.index())`
       for (let index = homes.length - 1; index >= 0; index -= 1) {
@@ -6201,10 +6271,21 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
         `${cppTypeOf(node.target)}(static_cast<const ${cppTypeOf(node.target)}&>(*(${text})))`
       : `${cppTypeOf(node.target)}(${text})`
   // The census's asserted-union dispatch (`nodes.ts`'s `assertedUnionFor`).
-  if (node.capability.kind === 'static' && node.capability.materializer.id === ASSERTED_UNION_MATERIALIZER)
-    return assertedUnionText(node.source, node.target, text, false)
-  if (node.capability.kind === 'static' && node.capability.materializer.id === ASSERTED_UNION_COPY_MATERIALIZER)
-    return assertedUnionText(node.source, node.target, text, true)
+  if (
+    node.capability.kind === 'static' &&
+    (node.capability.materializer.id === ASSERTED_UNION_MATERIALIZER ||
+      node.capability.materializer.id === ASSERTED_UNION_COPY_MATERIALIZER)
+  ) {
+    const { id, assertedCallbacks } = node.capability.materializer
+    return assertedUnionText(
+      node.source,
+      node.target,
+      text,
+      id === ASSERTED_UNION_COPY_MATERIALIZER,
+      false,
+      assertedCallbacks && { site: ctx, plans: assertedCallbacks }
+    )
+  }
   if (node.capability.kind === 'static' && node.capability.materializer.id === FRAME_ARGUMENT_UNION_MATERIALIZER)
     return assertedUnionText(node.source, node.target, text, false, true)
   // The census's asserted record-to-class view (`nodes.ts`'s `assertedViewFor`).

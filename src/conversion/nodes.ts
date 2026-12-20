@@ -23,6 +23,7 @@ import { nativeLogicalReceiverRecipeOf } from './native-logical-receiver.js'
 import { abiOfCallee } from '../projection/callee.js'
 import { dynamicWrapperDependenciesOf, dynamicWrapperPlanOf } from './dynamic-wrapper.js'
 import { nativeSumPayloadCapabilityMatches } from './native-sum.js'
+import { nativeCallableIdentityTransportMatches, nativeCallablePrefixAdapterMatches } from './native-callable-adapter.js'
 
 const containsSharedStructuralRecord = (value: Representation): boolean => {
   if (value.kind === 'optional') return containsSharedStructuralRecord(value.payload)
@@ -1180,6 +1181,27 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       return transfersNativeStorage(capability)
     }
     const union = source.kind === 'optional' ? source.payload : source
+    // A () => R can occupy several otherwise incompatible function arms.
+    // The chosen arm describes the slot, not the original body. Keep a
+    // checked route through the actual zero-argument source only when both
+    // that store and its new call frame have native identity-preserving
+    // recipes. The runtime adapter record must authenticate the store.
+    const callbacks: AssertedCallback[] = []
+    if (mode !== 'frame-argument' && union.kind === 'tagged-union' && fixedCallback(target)) {
+      for (const [index, { value: held }] of union.arms.entries()) {
+        const zero = droppedCallbackSourceOf(held)
+        if (!zero || nodeFor(held, target).capability.kind !== 'never') continue
+        const store = nodeFor(zero, held)
+        const read = nodeFor(zero, target)
+        if (
+          nativeCallablePrefixAdapterMatches(zero, held, store) &&
+          (read.capability.kind === 'identity' || nativeCallableIdentityTransportMatches(zero, target, read)) &&
+          transfersNativeStorage(read.capability) &&
+          recipeIsMaterializableWithoutPriorSourceGuard(read, nodeById)
+        )
+          callbacks.push({ index, store, read })
+      }
+    }
     const native =
       union.kind === 'tagged-union' &&
       union.arms.every((arm) => homeIsNative(arm.value)) &&
@@ -1203,7 +1225,10 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
               : mode === 'frame-argument'
                 ? 'static:frame-argument-union'
                 : 'static:asserted-union',
-          allocates: copyAllowed,
+          allocates: copyAllowed || callbacks.length > 0,
+          ...(callbacks.length > 0
+            ? { assertedCallbacks: callbacks, dependencies: callbacks.flatMap(({ store, read }) => [store, read]) }
+            : {}),
           ...(native ? { nativeFieldProtocol: 'unused' as const } : {})
         }
       }
@@ -1534,6 +1559,25 @@ const isArmViewPair = (source: Representation, target: Representation): boolean 
 
 /** The materializer id every asserted-union node carries; the printer dispatches its recipe on it. */
 export const ASSERTED_UNION_MATERIALIZER = 'gea::host::assertedUnion'
+
+const fixedCallback = (value: Representation): value is Extract<Representation, { kind: 'function-value-dispatch' }> =>
+  value.kind === 'function-value-dispatch' &&
+  value.abi.receiver === null &&
+  value.abi.restFrom === null &&
+  value.abi.argumentsFrame === undefined &&
+  value.abi.overloadJoined === undefined
+
+/** The exact fixed, receiver-free source the all-arguments-dropped constructor can store. */
+export const droppedCallbackSourceOf = (value: Representation): Extract<Representation, { kind: 'function-value-dispatch' }> | null =>
+  fixedCallback(value) && value.abi.parameters.length > 0
+    ? { kind: 'function-value-dispatch', abi: { ...value.abi, parameters: [] } }
+    : null
+
+export interface AssertedCallback {
+  readonly index: number
+  readonly store: ConversionNode
+  readonly read: ConversionNode
+}
 
 /** The asserted-union node that may rebuild an `Array<any>` arm as a copy. */
 export const ASSERTED_UNION_COPY_MATERIALIZER = 'gea::host::assertedUnionCopy'
