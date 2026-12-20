@@ -55,6 +55,7 @@ array-into-iterable-unknown-parameter.runtime.ts.cpp ee3edb5920b1
 array-is-array-narrowed-readonly-tuple-index-is-its-element.runtime.ts.cpp f5cc62ff0074
 array-isarray-guard-on-a-typed-readonly-array.runtime.ts.cpp 5b604282631d
 array-isarray-identity-conditional.ts.cpp 64b612e8fb55
+array-literal-argument-into-unknown-array.runtime.ts.cpp 7107645354e7
 array-literal-asserted-narrower-keeps-its-own-elements.runtime.ts.cpp 91f519e92dcf
 array-logical-receiver-with-dynamic-this.runtime.ts.cpp 5ebba3e75c80
 array-loop-that-resizes-keeps-its-length-live.runtime.ts.cpp c1d6bbb233d6
@@ -1222,7 +1223,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 5c3ad4688079
+printer-drift.txt 9a609b008dfc
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
