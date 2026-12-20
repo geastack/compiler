@@ -28,6 +28,7 @@ import {
   functionReturnsUnsharedArray,
   readOnlyArrayArgumentAt,
   unsharedArrayResultBodyOf,
+  unsharedArrayArgument,
   type ArgumentFormalOf
 } from '../unshared-array-result.js'
 import {
@@ -729,16 +730,23 @@ const readOnlyArrayArgumentsOf = (
   args: readonly ts.Expression[],
   operands: readonly SemanticOperand[]
 ): readonly SemanticOperand[] => {
-  if (!ts.isCallExpression(node) || args.some(ts.isSpreadElement)) return operands
+  if (ts.isTaggedTemplateExpression(node) || args.some(ts.isSpreadElement)) return operands
   const formalOf = argumentFormalOf(context)
   return operands.map((entry) => {
     const argument = entry.role === 'argument' ? args[entry.ordinal] : undefined
     if (!argument) return entry
-    const readonly = readOnlyArrayArgumentAt(context.checker, argument, formalOf)
+    const unshared = unsharedArrayArgument(context.checker, argument)
+    if (!ts.isCallExpression(node)) return unshared ? { ...entry, unsharedFreshArray: true as const } : entry
+    const readonly = !unshared && readOnlyArrayArgumentAt(context.checker, argument, formalOf)
     const shape = context.table.reusable(entry.type) && !context.table.isOpen(entry.type) ? context.table.get(entry.type).shape : null
     const guarded = shape?.kind === 'union' && context.hasArrayGuardAt?.(argument) === true
-    if (!readonly && !guarded) return entry
-    return { ...entry, ...(readonly && { readOnlyArrayArgument: true as const }), ...(guarded && { guardedArrayArgument: true as const }) }
+    if (!unshared && !readonly && !guarded) return entry
+    return {
+      ...entry,
+      ...(unshared && { unsharedFreshArray: true as const }),
+      ...(readonly && { readOnlyArrayArgument: true as const }),
+      ...(guarded && { guardedArrayArgument: true as const })
+    }
   })
 }
 

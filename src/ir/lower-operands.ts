@@ -18,6 +18,7 @@ import {
 } from '../conversion/algebra.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
 import { nativeSumLeavesOf } from '../conversion/native-sum.js'
+import { boxRetainsValue } from '../conversion/boxed-value.js'
 import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
 import { narrowingReachesTarget } from '../conversion/build.js'
 import { nativeCallableSourceOf } from './native-callable-argument.js'
@@ -1489,7 +1490,7 @@ const unsharedOperandArrayEntry = (
 
 const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {
   const capability = element.capability
-  if (capability.kind === 'identity') return true
+  if (capability.kind === 'identity' || boxRetainsValue(element)) return true
   if (capability.kind !== 'atom' && capability.kind !== 'static') return false
   return !capability.materializer.allocates && recipeIsMaterializableWithoutPriorSourceGuard(element, resolve)
 }
