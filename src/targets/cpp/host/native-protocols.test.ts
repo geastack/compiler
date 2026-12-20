@@ -70,7 +70,7 @@ const preDerivationHandList: readonly string[] = [
 ]
 
 /**
- * The only two protocols `cppNativeProtocolsOf` claims beyond the hand list --
+ * The text codec entries in this list come from
  * `TextEncoder`/`TextDecoder`'s own native carrier strings, keyed by
  * `coreNativeTypes`'s spelling because `coreHostMembers` states real member
  * rows for both (`gea::runtime::textcodec::TextEncoder.encoding`, `.encode`,
@@ -92,6 +92,7 @@ const extraBeyondHandList: readonly string[] = [
   // The `Proxy` global postdates the hand list: `emit-proxy.ts` builds it
   // natively (`allocate-proxy`) and names its constructor protocol itself.
   'ProxyConstructor@1',
+  // The hand list also predates native support for WeakRef and FinalizationRegistry.
   'WeakRefConstructor@1',
   'FinalizationRegistryConstructor@1'
 ]
