@@ -10,6 +10,7 @@ import type { CallOperation, IrOperand, IrResult } from '../../../ir/model.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import { dictionaryKeyDomainOf, representationKey } from '../../../representation/model.js'
 import { hasReferenceIdentity } from '../../../representation/collections.js'
+import { unionSliceResultOf } from '../../../ir/host-template-conversions.js'
 import { promiseThenResultOf } from '../../../ir/promise-reaction-conversions.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
 import { alignedValueText, callableObjectAbi, readOnlyMapViewText } from '../emit-narrowing.js'
@@ -1485,9 +1486,9 @@ const renderPrototypeMethodCall = (
       )
     }
     const resultType = operation.result === null ? 'void' : cppTypeOf(operation.result.representation)
-    // A DISCARDED result and an absent arm together are the one combination
-    // whose branches cannot agree on a type by themselves. The absent arm's
-    // `throwAbsentUnionMember<void>` is `void` -- there is no result cell for
+    // A discarded result and an absent arm cannot agree on a type by
+    // themselves. The absent arm's `throwAbsentUnionMember<void>` is
+    // `void` -- there is no result cell for
     // it to be instantiated at -- while a live arm still evaluates to whatever
     // its own method returns, and `Array.prototype.push` returns a number even
     // when nobody reads it. C++'s conditional operator has no common type for
@@ -1499,9 +1500,11 @@ const renderPrototypeMethodCall = (
     //
     // Discarding both sides explicitly is what the statement already means --
     // 13.3.6.1 throws on the absent arm and 23.1.3.20 returns a length nobody
-    // reads on the live one -- and it is applied only when an arm really is
-    // absent, so a union whose arms all answer keeps the text it had.
-    const discardedWithAbsentArm = operation.result === null && arms.some((armRead) => armRead === null)
+    // reads on the live one. Discarded slices also have different C++
+    // result types even when every arm implements the method.
+    const discardBranches =
+      (operation.result === null || operation.result.representation.kind === 'void') &&
+      (read.member === 'slice' || arms.some((armRead) => armRead === null))
     const branches = arms.map((armRead, index) => {
       const armCarrier = carrier.arms[index]?.value
       if (armRead === null) {
@@ -1520,7 +1523,18 @@ const renderPrototypeMethodCall = (
           `a mixed-union arm's "${read.member}" renders as a native scalar call, which has no per-arm spelling here`
         )
       }
-      if (discardedWithAbsentArm) return `(void)(${text})`
+      if (discardBranches) return `(void)(${text})`
+      if (read.member === 'slice' && armCarrier !== undefined && operation.result !== null) {
+        const source = unionSliceResultOf(armRead.arrayCarrier ?? armCarrier)
+        const target = operation.result.representation
+        const converted = operationConversionText(ctx, operation, 'prototype-result', source, target, text)
+        if (converted === null)
+          throw createCppEmitBlockedError(
+            'host-invocation:union.slice',
+            `a slice arm cannot convert "${representationKey(source)}" to "${representationKey(target)}"`
+          )
+        return converted
+      }
       // A primitive's `valueOf` answers the primitive itself, so each arm's
       // answer is that arm's own carrier and lands in its arm of the result --
       // the arms of `number | string` have no common C++ type to meet in.

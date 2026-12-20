@@ -238,6 +238,17 @@ const arrayFromElementOf = (
   return undefinedValue
 }
 
+/**
+ * The native slice of an Array arm returns a fresh plain array of its own
+ * element type. An extension sidecar on the receiver stays there. Each arm
+ * must enter the published result as a whole, including when a type
+ * assertion selected a single array type for a union receiver.
+ */
+export const unionSliceResultOf = (carrier: Representation): Representation =>
+  carrier.kind === 'array-object'
+    ? { kind: 'array-object', element: carrier.element, ownership: 'shared-refcount', extension: null }
+    : carrier
+
 /** Internal template stores and callback arguments, independent of the ambient callable ABI. */
 export const hostTemplateConversionInputsOf = (
   operation: CallOperation,
@@ -258,6 +269,12 @@ export const hostTemplateConversionInputsOf = (
   for (const claim of nativePrototypeCallClaimsOf(operation, definitionOf, classes, deriver) ?? []) {
     const carrier = claim.carrier
     const member = claim.member
+    if (member === 'slice' && result && result.kind !== 'void') {
+      const read = definitionOf(operation.callee.value)
+      const receiver = read?.kind === 'get' ? read.receiver.representation : null
+      const source = receiver?.kind === 'optional' ? receiver.payload : receiver
+      if (source?.kind === 'tagged-union') add('prototype-result', unionSliceResultOf(carrier), result)
+    }
     if (carrier.kind === 'array-object') {
       const element = carrier.element
       if (member === 'push' || member === 'unshift') {
@@ -373,7 +390,7 @@ export const hostTemplateConversionInputsOf = (
       const source = read?.kind === 'get' ? read.receiver.representation : null
       if (source?.kind === 'tagged-union') add('prototype-result', carrier, result)
     }
-    if (carrier.kind === 'typed-array' && result) {
+    if (carrier.kind === 'typed-array' && member !== 'slice' && result) {
       const read = definitionOf(operation.callee.value)
       const source = read?.kind === 'get' ? read.receiver.representation : null
       if (source?.kind === 'tagged-union')
