@@ -727,6 +727,7 @@ inferred-polymorphic-this.js.cpp b16705c65b11
 inherited-class-family-field-projection.runtime.js.cpp 52c806b06a1b
 inherited-generic-base-method-through-derived-copy.runtime.ts.cpp a9fbbbec1487
 inherited-synthetic-overlay-slot.runtime.js.cpp e19fd163d5ac
+inline-callback-union-invocation.runtime.ts.cpp 5b214ecc3648
 inline-native-method-logical-receiver.runtime.ts.cpp 4bc7dba93270
 instance-constructor-name-names-the-allocating-class.runtime.ts.cpp ace568503a0c
 instance-reparented-onto-field-less-subclass.ts.cpp 181fe1759bb2

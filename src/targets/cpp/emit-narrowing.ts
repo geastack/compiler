@@ -56,6 +56,7 @@ import {
   ASSERTED_VIEW_MATERIALIZER,
   type AssertedCallback,
   droppedCallbackSourceOf,
+  needsCallableArmDispatch,
   type AssertedViewPlan,
   EXACT_ARM_MATERIALIZER,
   FAMILY_MEMBER_VIEW_MATERIALIZER,
@@ -378,7 +379,11 @@ const taggedUnionArmText = (
   const unhomedRecordArm =
     target.kind === 'class-ref' &&
     union.arms.some((arm, index) => arm.value.kind === 'native-record-ref' && !candidates.some((candidate) => candidate.index === index))
-  if (last && unhomedRecordArm) {
+  // The checked census recipe handles callback adapters. A nested narrowing
+  // without such a recipe must still test the final possible arm before it
+  // reads the payload. A Function tag cannot tell two call frames apart.
+  const unhomedCallableArm = candidates.length < union.arms.length && needsCallableArmDispatch(union, target)
+  if (last && (unhomedRecordArm || unhomedCallableArm)) {
     let result = `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${text}.index())`
     for (const entry of [...candidates].reverse()) result = `${text}.is<${entry.index}>() ? ${entry.text} : (${result})`
     return `(${result})`

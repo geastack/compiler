@@ -6,6 +6,7 @@ import { defaultRecordLayoutPolicy } from '../representation/policies.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
 import { emptyCaptureIndex } from '../targets/cpp/emit-context.js'
 import { recipeText, type ConversionSite } from '../targets/cpp/emit-narrowing.js'
+import type { ConversionNode } from './algebra.js'
 import { createConversionNodes } from './nodes.js'
 import { recipeClosureOf } from './recipe-closure.js'
 
@@ -20,7 +21,12 @@ const context: Representation = { ...item, declaration: 'context' as Declaration
 const args: Representation = { kind: 'array-object', element: item, ownership: 'shared-refcount', extension: null }
 const callback = (value: Representation, result: Representation): Extract<Representation, { kind: 'function-value-dispatch' }> => ({
   kind: 'function-value-dispatch',
-  abi: { parameters: [{ value, passing: 'by-value', ownership: 'shared-refcount' }], receiver: null, restFrom: null, result }
+  abi: {
+    parameters: [{ value, passing: 'by-value', ownership: value.kind === 'undefined' ? 'owned' : 'shared-refcount' }],
+    receiver: null,
+    restFrom: null,
+    result
+  }
 })
 const held = callback(context, item)
 const positional = callback(args, { kind: 'optional', payload: item, absence: 'undefined' })
@@ -30,7 +36,7 @@ const unionOf = (...values: Representation[]): Representation => ({
     value,
     tag: String(index),
     semanticType: String(index) as StructuralTypeId,
-    runtimeDiscriminator: { kind: 'unverifiable-callable' }
+    runtimeDiscriminator: { kind: value.kind === 'function-value-dispatch' ? 'unverifiable-callable' : 'carrier' }
   }))
 })
 
@@ -82,4 +88,37 @@ test('an unchecked receiver, rest slot or incompatible result cannot inherit a z
     assert.ok(node?.capability.kind === 'static')
     assert.equal(node.capability.materializer.assertedCallbacks, undefined)
   }
+})
+
+test('a direct binding or property read cannot identify a callback by its requested frame', () => {
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const source = unionOf(held, positional, callback({ kind: 'undefined' }, item))
+  const expected = conversions.assertedUnionFor(source, positional, false)
+  assert.ok(expected?.capability.kind === 'static')
+  const render = (node: ConversionNode): string | null => {
+    const closure = recipeClosureOf([node], conversions.nodeById)
+    const site: ConversionSite = {
+      conversions,
+      layouts: defaultRecordLayoutPolicy,
+      classes: new Map(),
+      captures: emptyCaptureIndex,
+      functionFacts: new Map(),
+      printerDrift: [],
+      owner: 'inline-callback',
+      conversionIsCertified: (id) => closure.has(id)
+    }
+    return recipeText(site, node, 'get_callback()')
+  }
+  for (const node of [conversions.nodeFor(source, positional), conversions.fieldReadFor(source, positional)]) {
+    assert.deepEqual(node.capability, expected.capability)
+    const rendered = render(node)
+    assert.ok(rendered?.includes('::recorded<&Held::dropArguments>()'))
+    assert.ok(rendered?.includes('.is<2>()'))
+    assert.equal(rendered?.split('get_callback()').length, 2)
+  }
+  // Even the underlying narrowing operation must not read the last
+  // candidate unconditionally when a live arm has no valid conversion.
+  const nested = render(conversions.nodeFor(unionOf({ kind: 'null' }, source), positional))
+  assert.ok(nested?.includes('.is<2>()'))
+  assert.ok(nested?.includes('unhomedUnionArm'))
 })
