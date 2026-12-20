@@ -807,6 +807,7 @@ json-parse-sub-interface-open-field-decodes.runtime.ts.cpp 3b0f49fa216c
 json-reader-dispatch.ts.cpp ed866c82311f
 json-stringify-class-own-fields.ts.cpp 4cddddb7cf31
 json-stringify-class-with-to-json.ts.cpp a8e5efe8b93f
+json-stringify-null-record.runtime.ts.cpp c996d6f65a47
 json-stringify-of-undefined-is-undefined.runtime.ts.cpp fda13be2d062
 json-stringify-record-with-dynamic-dictionary-field.runtime.ts.cpp c0aad49f5f6f
 json-stringify-recursive-json-value.runtime.ts.cpp 8423ecbb21d6
