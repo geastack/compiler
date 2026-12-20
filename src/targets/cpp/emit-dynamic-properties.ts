@@ -51,6 +51,7 @@ import { classStaticFieldStorageKeysOf, classMemberOf } from './class-layout.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
 import { classConstructorStaticMemberTextFor, computedClassPrototypeMethodText } from './class-properties/emit-class-properties.js'
 import { hostMemberOf } from './host/host-members.js'
+import { typedArrayConstructorProtocol, typedArrayConstructorStateText } from './typed-array-constructor-value.js'
 import { cppRegExpNativeTypes } from './regexp-types.js'
 import {
   nativeCallableDataMaterializerText,
@@ -1202,6 +1203,16 @@ export const constructorValueDispatchTypedMemberText = (
 ): string | null => {
   if (receiver.kind !== 'constructor-value-dispatch' || published.kind === 'dynamic') return null
   const arms: string[] = []
+  if (key === 'BYTES_PER_ELEMENT' && published.kind === 'scalar' && published.domain === 'number') {
+    const result = receiver.abi.result
+    for (const value of result.kind === 'tagged-union' ? result.arms.map((arm) => arm.value) : [result]) {
+      if (value.kind !== 'typed-array') continue
+      const property = hostMemberOf(ctx.hosts.members, typedArrayConstructorProtocol(value.element), key)
+      if (property?.kind !== 'property' || property.emit === null) return null
+      arms.push(`if (gea_constructor.environment == ${typedArrayConstructorStateText(value.element)}) return ${property.emit}; `)
+    }
+  }
+  const intrinsicArms = arms.length
   for (const layout of nativeConstructorPropertyClassesOf(receiver, ctx.classes, key, published) ?? []) {
     if (layout.construct === null) continue
     const family: Representation = { kind: 'constructor-family', members: [layout.declaration], abi: layout.construct }
@@ -1233,7 +1244,8 @@ export const constructorValueDispatchTypedMemberText = (
     `([&](const auto& gea_constructor) -> ${cppTypeOf(published)} { gea::Value gea_own; ` +
     `if (gea::constructorOwnProperty(gea_constructor, ${keyText}, gea_own)) ` +
     refuse(`"${key}" was written onto a constructor whose typed read has no conversion from an own property`) +
-    ` const void* gea_class = gea::constructorClassDeclaration(gea_constructor); ${arms.join('')}` +
+    (intrinsicArms === arms.length ? ' ' : ' const void* gea_class = gea::constructorClassDeclaration(gea_constructor); ') +
+    arms.join('') +
     refuse(`the class this constructor evaluates declares no static "${key}"`) +
     ` })(${receiverText})`
   )

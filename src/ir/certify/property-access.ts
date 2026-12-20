@@ -9,7 +9,7 @@ import { checkedHostMethodArgumentCarrier, hostMemberOf, hostNumericIndexReadOf 
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import { recordIndexForKeyCarrier, representationKey, type RecordField, type Representation } from '../../representation/model.js'
 import { hasNativeNumericIndexArms, isNullableStringIndexRead } from '../../representation/numeric-index.js'
-import { nativeIntrinsicMemberOf } from '../../representation/prototype-domains.js'
+import { nativeIntrinsicMemberOf, unsupportedTypedArrayMethod } from '../../representation/prototype-domains.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
 import type { RepresentationEvidence, SealedRepresentationPlan } from '../../representation/plan.js'
 import { classPrototypeMemberIsPresent, symbolKeyedMemberIsDeclared } from '../../projection/class-property-presence.js'
@@ -832,6 +832,17 @@ const accessDemandOf = (operation: AccessOperation, ctx: CertifyContext): readon
     semanticOp.normalResult === 'undefined' &&
     semanticOp.operands.some((operand) => operand.role === 'key' && operand.source.kind === 'constant' && operand.source.text === keyText)
   const demand: CapabilityDemand = { key: `property-access:${receiverKey}:${access.method}:${access.computed}` }
+  // The generic property capability cannot implement an inherited method
+  // with an expando lookup. Refuse before minting the certificate, even if
+  // every arm admits the same generic Get capability.
+  if (
+    operation.kind === 'get' &&
+    keyText !== null &&
+    !normalAbsence &&
+    (representation.kind === 'typed-array' || taggedUnionArmsAreAllTypedArrays(representation)) &&
+    unsupportedTypedArrayMethod(keyText)
+  )
+    return [{ ...demand, verdict: 'unsupported', detail: `a "get" of "${keyText}" requires a native TypedArray method recipe` }]
   if (operation.kind !== 'get' || computed || keyText === null || normalAbsence) return [demand]
   const unionGetters: CapabilityDemand[] =
     ctx.hosts === undefined

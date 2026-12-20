@@ -1,7 +1,7 @@
 import { enclosingArgumentsFunction, implicitArgumentsSlotOf, isBodiedSignatureDeclaration } from '../implicit-arguments.js'
 export { argumentsObjectPhantomOrdinalAt, isArgumentsObjectIdentifier } from '../implicit-arguments.js'
 import ts from '#typescript'
-import { nativeSidecarLogicalLocalTypeAt } from './properties.js'
+import { inferredPropertyLocalTypeAt } from './properties.js'
 import { isUnresolvableModuleAmbient } from '../../ambient.js'
 import {
   operationId,
@@ -720,7 +720,7 @@ const contributeVariableDeclaration = (
 
   const { mutable, temporalDeadZone } = bindingKindOf(node)
   const initializer = node.initializer
-  const nativeLocal = nativeSidecarLogicalLocalTypeAt(context, node)
+  const nativeLocal = inferredPropertyLocalTypeAt(context, node)
   const loopValueResult = initializer ? null : forOfLoopVariableNextResult(node, context)
 
   const operands: SemanticOperand[] = []

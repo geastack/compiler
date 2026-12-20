@@ -1,7 +1,7 @@
 import { isObjectTagCalleePart } from './object-tag.js'
 import { isRecordOrNullish, logicalMergeTypeOf } from './logical-merge-type.js'
 import { returnedObjectTestsMemberSnapshotAbsence } from '../flow/value-provenance.js'
-import { isDomSidecarNativeCarrier } from '../../../representation/native-data-properties.js'
+import { isDomSidecarNativeCarrier, typedArrayTagNames } from '../../../representation/native-data-properties.js'
 import { contributeIntrinsicAccessorGetter } from './intrinsic-accessor-getter.js'
 import { isIntrinsicAccessorGetterPart } from '../intrinsic-accessor-getter.js'
 import ts from '#typescript'
@@ -965,6 +965,40 @@ const nullableStringReadTypeOf = (context: ProducerContext, node: AccessNode): S
   return context.table.intern({ kind: 'union', members: [string, undefinedType] })
 }
 
+// The library types Object.constructor as Function even when every
+// possible receiver has a known intrinsic constructor. An outer construct
+// signature supplies a requested ABI only. Each real handle still has to
+// convert to that ABI in the certified field read. Otherwise publish the
+// intrinsic handles themselves (for example, in an identity comparison).
+const typedArrayConstructorRead = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
+  if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'constructor' || intentOf(node).kind !== 'get') return null
+  const outer = outermostErasureOf(node)
+  const requested = outer !== node && context.checker.getTypeAtLocation(outer).getConstructSignatures().length > 0
+  const taint = context.globalHostMutationTaint
+  if (taint.has('*') || keySetTouches(taint.surfaceKeys, { names: ['constructor'] })) return null
+  const receiver = context.types.typeAt(node.expression)
+  const shape = context.table.get(receiver).shape
+  const members = shape.kind === 'union' ? shape.members : [receiver]
+  const constructors = new Set<StructuralTypeId>()
+  for (const member of members) {
+    const type = context.table.get(member).shape
+    if (type.kind !== 'declared') return null
+    const element = context.typedArrayElements.get(type.declaration)
+    if (!element) return null
+    // An extending interface can share this element layout without sharing
+    // its built-in constructor. Check the actual declaration identity.
+    const name = typedArrayTagNames[element]
+    const instance = context.checker.resolveName(name, undefined, ts.SymbolFlags.Interface, false)
+    if (!instance || context.identities.symbolDeclarationId(instance, node) !== type.declaration) return null
+    if (requested) continue
+    const source = context.checker.resolveName(name, undefined, ts.SymbolFlags.Value, false)
+    if (!source) return null
+    constructors.add(context.types.typeOf(context.checker.getTypeOfSymbol(source)))
+  }
+  if (requested && members.length) return context.types.typeAt(outer)
+  return constructors.size > 1 ? context.table.intern({ kind: 'union', members: [...constructors] }) : ([...constructors][0] ?? null)
+}
+
 const propertyValueTypeAt = (
   context: ProducerContext,
   node: AccessNode,
@@ -977,6 +1011,8 @@ const propertyValueTypeAt = (
       ? undefinedType
       : context.table.intern({ kind: 'union', members: [nativeSidecar.payload, undefinedType] })
   if (normalReadIsAbsent(context, node)) return undefinedType
+  const typedConstructor = typedArrayConstructorRead(context, node)
+  if (typedConstructor !== null) return typedConstructor
   const stringRead = nullableStringReadTypeOf(context, node)
   if (stringRead !== null) return stringRead
   if (isHostMethodPresenceRead(context, node)) return context.table.intern({ kind: 'primitive', primitive: 'boolean' })
@@ -1676,8 +1712,30 @@ export const propertyExpressionValueTypeAt = (context: ProducerContext, node: Ac
     : valueType
 }
 
+/** An inferred immutable binding gets the physical result of its initializer.
+ * The library's broad Function type would otherwise box a constructor handle
+ * between a proven Get and its identity comparison. */
+export const inferredPropertyLocalTypeAt = (
+  context: ProducerContext,
+  node: ts.Identifier | ts.VariableDeclaration
+): StructuralTypeId | null => {
+  const known = ts.isVariableDeclaration(node) ? node : context.checker.getSymbolAtLocation(node)?.valueDeclaration
+  if (!known || !ts.isVariableDeclaration(known) || !known.initializer) return null
+  if (
+    ts.isPropertyAccessExpression(known.initializer) &&
+    known.initializer.name.text === 'constructor' &&
+    !ts.isOptionalChain(known.initializer) &&
+    known.type === undefined &&
+    ts.isVariableDeclarationList(known.parent) &&
+    (known.parent.flags & ts.NodeFlags.Const) !== 0 &&
+    ts.getJSDocType(known) === undefined
+  )
+    return typedArrayConstructorRead(context, known.initializer)
+  return nativeSidecarLogicalLocalTypeAt(context, node)
+}
+
 /** Reuse the certified descriptor result for an inferred local with one writer. */
-export const nativeSidecarLogicalLocalTypeAt = (
+const nativeSidecarLogicalLocalTypeAt = (
   context: ProducerContext,
   node: ts.Identifier | ts.VariableDeclaration
 ): StructuralTypeId | null => {
@@ -1897,7 +1955,7 @@ const buildOperations = (
       sidecarWriteReceiver ??
       ordinaryDataWriteReceiver ??
       ordinaryDataRead?.receiverProjection ??
-      (ts.isIdentifier(receiverExpression) ? nativeSidecarLogicalLocalTypeAt(context, receiverExpression) : null) ??
+      (ts.isIdentifier(receiverExpression) ? inferredPropertyLocalTypeAt(context, receiverExpression) : null) ??
       context.types.typeAt(receiverExpression))
   const reflectedReceiverType = (() => {
     if (!reflectedStringReadProof?.excludedReceiverTypes?.length) return null

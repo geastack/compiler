@@ -20,6 +20,8 @@ import {
   isPrimitiveValueShape
 } from './intersection.js'
 import { callbackOverloadJoinedAbi, widestSubsumingAbi } from './host-abi.js'
+import { typedArrayTagNames } from './native-data-properties.js'
+import { typedArrayUnionOnly } from './host-templates.js'
 import { primitiveCarrier, storedCarrier, unresolved } from './primitives.js'
 import { createUnionDeriver } from './union.js'
 import { deriveKeyedCollection } from './collections.js'
@@ -2780,6 +2782,46 @@ export const createRepresentationDeriver = (
     return declared?.kind === 'array' && isNeverType(declared.element)
   }
 
+  // A number[] or a typed array satisfies the ArrayLike<number> overload
+  // without being a record with a numeric sidecar. Passing its own native
+  // reference keeps the original object live until construction (including
+  // mutations during evaluation of later arguments). The constructor alone
+  // makes a copy. No array-to-record conversion is valid in general.
+  const typedArraySourceAbi = (abi: CallableAbi, signatures: readonly SignatureShape[]): CallableAbi => {
+    if (abi.result.kind !== 'typed-array' && !typedArrayUnionOnly(abi.result)) return abi
+    const first = abi.parameters[0]
+    if (!first || abi.restFrom !== null) return abi
+    const arrayLike = signatures.find((signature) => {
+      const slot = signature.parameters[0]?.slot
+      if (!slot) return false
+      const shape = intersectionMemberShape(slot)
+      if (!shape || shape.members.length !== 1 || shape.index.length !== 1) return false
+      const length = shape.members[0]
+      const index = shape.index[0]
+      if (!length || length.optional || length.accessor || recordFieldKeyOf(length.key) !== 'length' || index?.key !== 'number')
+        return false
+      const numeric = (id: StructuralTypeId): boolean => {
+        const type = shapeOf(id)
+        return type?.kind === 'primitive' && type.primitive === 'number'
+      }
+      return numeric(length.type) && numeric(index.value)
+    })?.parameters[0]?.slot
+    if (!arrayLike) return abi
+    const arms: TaggedUnionArm[] = first.value.kind === 'tagged-union' ? [...first.value.arms] : []
+    const include = (value: Representation): void => {
+      if (arms.some((arm) => representationKey(arm.value) === representationKey(value))) return
+      arms.push({ tag: String(arms.length), value, semanticType: arrayLike, runtimeDiscriminator: { kind: 'carrier' } })
+    }
+    if (!arms.length) include(first.value)
+    include({ kind: 'array-object', element: { kind: 'scalar', domain: 'number' }, ownership: 'shared-refcount', extension: null })
+    for (const element of Object.keys(typedArrayTagNames) as (keyof typeof typedArrayTagNames)[]) {
+      include({ kind: 'typed-array', element, buffer: 'array-buffer', ownership: 'shared-refcount' })
+    }
+    const value: Representation = { kind: 'tagged-union', arms }
+    const mode = ownership.forParameter(value)
+    return { ...abi, parameters: [{ value, ownership: mode, passing: passingOf(value, mode) }, ...abi.parameters.slice(1)] }
+  }
+
   const deriveSignature = (shape: Extract<StructuralShape, { kind: 'signature' }>, physical = false): Representation => {
     if (shape.construct.length > 0) {
       // A construct signature with no class anchor -- `new () => Component` --
@@ -2808,7 +2850,7 @@ export const createRepresentationDeriver = (
       // that view (`{ ...sealed }` in `ir/lower.ts`) boxed the view as its
       // original, which the exact `CallableAbi` read then refused.
       const constructAbi: CallableAbi = shared.receiver === null ? shared : { ...shared, receiver: null }
-      if (shape.call.length === 0) return { kind: 'constructor-value-dispatch', abi: constructAbi }
+      if (shape.call.length === 0) return { kind: 'constructor-value-dispatch', abi: typedArraySourceAbi(constructAbi, shape.construct) }
       const callAbi = sharedAbiOf(shape.call, 'overload', true)
       return typeof callAbi === 'string'
         ? unresolved(callAbi)

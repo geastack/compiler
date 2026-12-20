@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import { nativeSidecarLogicalLocalTypeAt } from './properties.js'
+import { inferredPropertyLocalTypeAt } from './properties.js'
 import { genericClassAliasTargetSymbol } from '../../class-alias.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
 import { enclosingCallIfCallee, flowNarrowsType, unwrapErasedExpression } from './erasure.js'
@@ -640,7 +640,7 @@ const buildReference = (
   const type =
     (truthyCallable ? context.types.typeOf(truthyCallable) : null) ??
     (exactRead ? context.table.intern({ kind: 'primitive', primitive: exactRead }) : null) ??
-    (ts.isIdentifier(node) ? nativeSidecarLogicalLocalTypeAt(context, node) : null) ??
+    (ts.isIdentifier(node) ? inferredPropertyLocalTypeAt(context, node) : null) ??
     // An annotated alias (`const A: Ctor = Cls`) reads the class's own constructor object: the annotation types
     // the alias for the checker, but no cell holds a structural construct signature.
     (aliasedClass && annotatedAliasOf(namedSymbol)

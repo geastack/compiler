@@ -205,6 +205,40 @@ export const numberPrototypeMethods: ReadonlySet<string> = new Set(['toFixed', '
 export const dictionaryPrototypeMethods: ReadonlySet<string> = new Set(['hasOwnProperty'])
 export const iteratorPrototypeMethods: ReadonlySet<string> = new Set(['next', 'return', 'throw'])
 export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set(['set', 'subarray', 'slice', 'fill', 'toString', 'toBase64'])
+// The expando table contains own properties only. All inherited TypedArray
+// methods must stay out of it, including those with no native call recipe.
+// Otherwise a union arm reads undefined and adapts it to a callable.
+const typedArrayInheritedMethods: ReadonlySet<string> = new Set([
+  ...typedArrayPrototypeMethods,
+  'at',
+  'copyWithin',
+  'entries',
+  'every',
+  'filter',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'forEach',
+  'includes',
+  'indexOf',
+  'join',
+  'keys',
+  'lastIndexOf',
+  'map',
+  'reduce',
+  'reduceRight',
+  'reverse',
+  'some',
+  'sort',
+  'toLocaleString',
+  'toReversed',
+  'toSorted',
+  'values',
+  'with'
+])
+export const unsupportedTypedArrayMethod = (name: string): boolean =>
+  typedArrayInheritedMethods.has(name) && !typedArrayPrototypeMethods.has(name)
 export const dataViewPrototypeMethods: ReadonlySet<string> = new Set([
   ...['get', 'set'].flatMap((operation) =>
     ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64'].map((type) => `${operation}${type}`)
@@ -273,6 +307,7 @@ export const keyedCollectionIntrinsicMembers: Readonly<Record<KeyedCollectionFam
 export const nativeInheritedMemberOf = (value: Representation, key: string): boolean => {
   const native = value.kind === 'class-ref' ? value.nativeBase : value
   if (native === undefined) return false
+  if (native.kind === 'typed-array') return key === 'constructor' || typedArrayInheritedMethods.has(key)
   if (native.kind === 'keyed-collection') return keyedCollectionIntrinsicMembers[native.family].has(key)
   return native.kind === 'promise' && promisePrototypeMethods.has(key)
 }
@@ -282,11 +317,7 @@ export const nativeIntrinsicMemberOf = (value: Representation, key: string): boo
   if (nativeInheritedMemberOf(value, key)) return true
   if (value.kind === 'array-object') return key === 'length' || canonicalIndexLiteral(key) !== null || arrayPrototypeMethods.has(key)
   if (value.kind === 'typed-array')
-    return (
-      canonicalIndexLiteral(key) !== null ||
-      typedArrayPrototypeMethods.has(key) ||
-      ['buffer', 'byteLength', 'byteOffset', 'length', 'BYTES_PER_ELEMENT'].includes(key)
-    )
+    return canonicalIndexLiteral(key) !== null || ['buffer', 'byteLength', 'byteOffset', 'length', 'BYTES_PER_ELEMENT'].includes(key)
   if (value.kind === 'array-buffer' || value.kind === 'shared-array-buffer')
     return [
       'byteLength',

@@ -18,6 +18,7 @@ import {
 } from './emit-context.js'
 import { cppAbiParameterType, cppRecordFieldName, cppRecordFieldPresenceName, cppScalarType, cppStringLiteral, cppTypeOf } from './types.js'
 import { recordFieldsOfShape } from '../../projection/fields.js'
+import { typedArrayConstructorValueText } from './typed-array-constructor-value.js'
 
 /** Builtin `@@toStringTag` values carried directly by the binary-view family. */
 export const binaryToStringTagText = (representation: Representation): string | null => {
@@ -28,6 +29,7 @@ export const binaryToStringTagText = (representation: Representation): string | 
 /** Render the native load selected by the shared data-property schema. */
 export const nativeDataPropertyText = (receiver: string, representation: Representation, property: NativeDataProperty): string | null => {
   if (property.kind === 'to-string-tag') return cppStringLiteral(property.tag)
+  if (property.kind === 'typed-array-constructor') return typedArrayConstructorValueText(property.result)
   if (property.kind === 'length') {
     if (representation.kind === 'string') return `static_cast<double>(gea::runtime::string::utf16Length(${receiver}))`
     if (representation.kind === 'array-object' || representation.kind === 'typed-array') return `${receiver}->length()`
@@ -599,7 +601,13 @@ const booleanArgumentText = (ctx: EmitContext, argument: IrOperand, member: stri
  * on that same line: an index is about an element and these are about the
  * block, and the block is what this file is about.
  */
-export const typedArrayBufferMembers: ReadonlySet<string> = new Set<string>(['buffer', 'byteLength', 'byteOffset', 'BYTES_PER_ELEMENT'])
+export const typedArrayBufferMembers: ReadonlySet<string> = new Set<string>([
+  'buffer',
+  'byteLength',
+  'byteOffset',
+  'BYTES_PER_ELEMENT',
+  'constructor'
+])
 
 /** `%TypedArray%.prototype` methods this file renders, which defer at the `[[Get]]` and fuse with the call. */
 

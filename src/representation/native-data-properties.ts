@@ -32,7 +32,7 @@ export const domSidecarReceiverCarriersOf = (receiver: Representation): Readonly
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const string: Representation = { kind: 'string' }
 
-const typedArrayTagNames: Readonly<Record<Extract<Representation, { kind: 'typed-array' }>['element'], string>> = {
+export const typedArrayTagNames: Readonly<Record<Extract<Representation, { kind: 'typed-array' }>['element'], string>> = {
   int8: 'Int8Array',
   uint8: 'Uint8Array',
   'uint8-clamped': 'Uint8ClampedArray',
@@ -54,7 +54,10 @@ export const binaryToStringTagOf = (value: Representation): string | null => {
 }
 
 export type NativeDataProperty =
-  | { readonly kind: 'length' | 'byte-length' | 'byte-offset' | 'element-width' | 'buffer'; readonly result: Representation }
+  | {
+      readonly kind: 'length' | 'byte-length' | 'byte-offset' | 'element-width' | 'buffer' | 'typed-array-constructor'
+      readonly result: Representation
+    }
   | { readonly kind: 'to-string-tag'; readonly result: Representation; readonly tag: string }
 
 /** Physical native data properties, before adaptation into a Get's published result. */
@@ -80,6 +83,19 @@ export const nativeDataPropertyOf = (
         result: standardBufferCarrier(value.kind === 'typed-array' ? value.buffer : 'array-buffer', 'shared-refcount')
       }
     if (value.kind === 'typed-array' && key === 'BYTES_PER_ELEMENT') return { kind: 'element-width', result: number }
+    if (value.kind === 'typed-array' && key === 'constructor')
+      return {
+        kind: 'typed-array-constructor',
+        result: {
+          kind: 'native-handle',
+          native: null,
+          protocol: typedArrayTagNames[value.element] + 'Constructor',
+          version: 1,
+          bases: [],
+          call: null,
+          construct: null
+        }
+      }
   }
   return null
 }

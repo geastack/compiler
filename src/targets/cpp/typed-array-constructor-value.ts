@@ -1,5 +1,6 @@
 import type { CallableAbi, Representation, TypedArrayElementDomain } from '../../representation/model.js'
-import { cppAbiParameterType, cppRecordFieldName, cppTypeOf } from './types.js'
+import { typedArrayTagNames } from '../../representation/native-data-properties.js'
+import { cppAbiParameterType, cppRecordFieldName, cppStringLiteral, cppTypeOf } from './types.js'
 
 /**
  * The element domain of each standard typed-array constructor, by the
@@ -7,17 +8,17 @@ import { cppAbiParameterType, cppRecordFieldName, cppTypeOf } from './types.js'
  * semantic table that names these constructors (`semantics/host-protocols.ts`'s
  * `typedArrayConstructorDomains`), which a target cannot import.
  */
-const typedArrayConstructorDomains: ReadonlyMap<string, TypedArrayElementDomain> = new Map([
-  ['Int8ArrayConstructor', 'int8'],
-  ['Uint8ArrayConstructor', 'uint8'],
-  ['Uint8ClampedArrayConstructor', 'uint8-clamped'],
-  ['Int16ArrayConstructor', 'int16'],
-  ['Uint16ArrayConstructor', 'uint16'],
-  ['Int32ArrayConstructor', 'int32'],
-  ['Uint32ArrayConstructor', 'uint32'],
-  ['Float32ArrayConstructor', 'float32'],
-  ['Float64ArrayConstructor', 'float64']
-])
+export const typedArrayConstructorProtocol = (element: TypedArrayElementDomain): string => `${typedArrayTagNames[element]}Constructor`
+
+const typedArrayConstructorDomains: ReadonlyMap<string, TypedArrayElementDomain> = new Map(
+  (Object.keys(typedArrayTagNames) as TypedArrayElementDomain[]).map((element) => [typedArrayConstructorProtocol(element), element])
+)
+
+// Each realm owns one function object per intrinsic. Adapting the same
+// constructor to another signature preserves that object's identity and
+// static members, even though its construct thunk is different.
+export const typedArrayConstructorStateText = (element: TypedArrayElementDomain): string =>
+  `gea::sharedConstructorStaticState(${cppStringLiteral('intrinsic:' + typedArrayConstructorProtocol(element))})`
 
 export type TypedArray = Extract<Representation, { readonly kind: 'typed-array' }>
 
@@ -81,7 +82,9 @@ const constructFromText = (target: string, carrier: Representation, source: stri
       if (body === null) return null
       arms.push(index === carrier.arms.length - 1 ? `return ${body};` : `if (gea_typed_source.is<${index}>()) return ${body};`)
     }
-    return `[&]() -> gea::Ref<${target}> { const auto& gea_typed_source = ${source}; ${arms.join(' ')} }()`
+    // The buffer overload itself is often a sum. Evaluate the argument
+    // outside this scope so a nested arm cannot initialize its own alias.
+    return `[&](const ${cppTypeOf(carrier)}& gea_typed_source) -> gea::Ref<${target}> { ${arms.join(' ')} }(${source})`
   }
   return null
 }

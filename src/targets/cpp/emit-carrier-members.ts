@@ -48,6 +48,7 @@ import {
   cppUndefinedValue
 } from './types.js'
 import { toStringText } from './emit-tostring.js'
+import { nativeDataPropertyOf } from '../../representation/native-data-properties.js'
 import {
   typedArrayBufferMemberText,
   typedArrayBufferMembers,
@@ -498,10 +499,8 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
       // the direct receiver handed its text over unaligned, which is the two
       // -authorities shape rather than a missing recipe.
       if (result === null) return bufferMember
-      const source: Representation =
-        staticKey === 'buffer'
-          ? { kind: receiver.representation.buffer, ownership: 'shared-refcount' }
-          : { kind: 'scalar', domain: 'number' }
+      const source = nativeDataPropertyOf(receiver.representation, staticKey)?.result
+      if (!source) return null
       const aligned = alignedValueText(ctx, 'emit-carrier-members.ts:411', source, result.representation, bufferMember)
       if (aligned === null) {
         throw createCppEmitBlockedError(

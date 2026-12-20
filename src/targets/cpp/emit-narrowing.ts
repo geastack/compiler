@@ -6,7 +6,12 @@ import { NATIVE_REFERENCE_ABSENCE, nativeReferenceAbsenceOf } from '../../conver
 import { isNativeError } from './error-types.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { physicalCarrierKey, samePhysicalCarrier } from '../../representation/physical-carrier.js'
-import { typedArrayConstructedBy, typedArrayConstructFormals, typedArrayConstructionText } from './typed-array-constructor-value.js'
+import {
+  typedArrayConstructedBy,
+  typedArrayConstructFormals,
+  typedArrayConstructionText,
+  typedArrayConstructorStateText
+} from './typed-array-constructor-value.js'
 import type { NativeSelectionHelper } from './native-selection-helpers.js'
 import { cppRecordIndexSidecarName, tailAwareFieldReadText, tailAwareFieldWriteText, tailFieldsOf } from './records.js'
 import {
@@ -3790,9 +3795,8 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
  * slot's entry is a captureless function that runs the constructor's own
  * overload resolution on the argument it is handed
  * (`typed-array-constructor-value.ts`) and converts the instance into the
- * slot's result. The environment is null -- the constructor has no class
- * evaluation to carry -- so a slot holding it is never mistaken for a
- * program class's. An argument whose overload cannot be decided, or a result
+ * slot's result. Its environment retains the intrinsic's per-realm identity.
+ * An argument whose overload cannot be decided, or a result
  * with no installed conversion, refuses the whole store.
  */
 export const typedArrayConstructorAdapterText = (source: Representation, target: Representation, text: string): string | null => {
@@ -3821,7 +3825,8 @@ export const typedArrayConstructorAdapterText = (source: Representation, target:
   return (
     `${cppTypeOf(target)}{+[](void*${typedArrayConstructFormals(abi)
       .map((formal) => `, ${formal}`)
-      .join('')}) -> ` + `${cppResultTypeOf(abi.result)} { return ${result}; }, nullptr}`
+      .join('')}) -> ` +
+    `${cppResultTypeOf(abi.result)} { return ${result}; }, gea::nativeClassMethodEnvironment(gea::nativeClassMethodStateFromEnvironment(${typedArrayConstructorStateText(built.element)}))}`
   )
 }
 
