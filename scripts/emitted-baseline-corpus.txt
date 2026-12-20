@@ -10,7 +10,7 @@ arrow.ts.cpp 6634942010d4
 assign.ts.cpp 7e79e16b3b98
 async-iteration-class.ts.cpp 2658e22de1d3
 await-basic.ts.cpp 926f69f27ffe
-bag-member-disjoint-writes.js.cpp d770a45c9bac
+bag-member-disjoint-writes.js.cpp 943832be393d
 base-placeholder-unknown.ts.cpp d984f1af772b
 bigint-constructor-repro.ts.cpp b64c33cb0d71
 bigint-native.ts.cpp 0e9b236cb9ea
@@ -125,7 +125,7 @@ optional-chain-boundaries.ts.cpp 44463decb179
 optional-chain-tails.ts.cpp bfed21232b16
 optional-chain.ts.cpp a14b0b17bbaa
 optional-collection-cell.ts.cpp 55d6260faeaf
-optional-slot-holds-null.ts.cpp 711bf812eea6
+optional-slot-holds-null.ts.cpp ab4a04196486
 optional-union-to-discriminated-repro.ts.cpp 6d2ff867a266
 overload-implementation-signature.ts.cpp 6be0b63bdb8f
 owned-record-union.ts.cpp db4b8dc4c56c
