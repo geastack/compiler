@@ -1202,6 +1202,7 @@ options-view-reads-a-base-class-slot-as-its-declared-descendant.runtime.ts.cpp 0
 options-view-reads-an-absent-union-field-as-undefined.runtime.js.cpp 1bf8d16d6ac0
 or-chain-over-object-create-null-bag.runtime.ts.cpp cdc6760abbf4
 overload-any-implementation-returns-null.runtime.ts.cpp 3a7e7aea5c8f
+overload-callback-union-specialization.runtime.ts.cpp c708ecde4d34
 overload-omitted-argument-of-required-implementation-parameter.runtime.ts.cpp b3ff06d1a1ac
 overload-return-names-a-generic-class-copy.runtime.ts.cpp 2536b13709fe
 overload-set-as-value.ts.cpp 3738956e659b

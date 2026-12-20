@@ -596,6 +596,26 @@ const unify = (
       return
     }
   }
+  // An overload can expose just one callback of its implementation's
+  // `Positional | Named<T>`. The union's synthesized call signature uses
+  // an intersection for the argument and loses T. A unique occurrence of
+  // the exact callable alias in the resolved signature identifies the arm
+  // whose own type arguments the checker instantiated. Never choose between
+  // repeated occurrences or infer this from structural compatibility.
+  if (generic.isUnion() && !concrete.isUnion() && concrete.aliasSymbol && concrete.aliasTypeArguments?.length) {
+    const calls = concrete.getCallSignatures()
+    if (calls.length === 1 && calls[0]?.declaration !== undefined) {
+      const matches = generic.types.filter((arm) => arm.aliasSymbol === concrete.aliasSymbol)
+      const matched = matches.length === 1 ? matches[0] : undefined
+      if (
+        matched?.aliasTypeArguments?.length === concrete.aliasTypeArguments.length &&
+        matched.getCallSignatures()[0]?.declaration === calls[0].declaration
+      ) {
+        unify(checker, matched, concrete, depth + 1, record, recordPair)
+        return
+      }
+    }
+  }
   // Two instantiations of one generic type ALIAS. The alias's arguments are
   // not `typeArguments` (see the reference branch below) but the checker
   // keeps them as `aliasTypeArguments`, positionally against the alias's own
