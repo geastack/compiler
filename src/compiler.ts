@@ -106,6 +106,7 @@ import type { IrBlockId, IrBody } from './ir/model.js'
 import { virtualDispatchVerdictOf } from './projection/dispatch.js'
 import { splitGeneratorBodies } from './ir/generator-split.js'
 import { shakeProgram } from './ir/shake.js'
+import { mutatedClassFieldsOf } from './ir/mutated-class-fields.js'
 import { pruneProvenBranches } from './ir/proven-branches.js'
 import { threadShortCircuitJoins } from './ir/short-circuit-threading.js'
 import { codeFreeFieldReadOf, reuseFieldReads } from './ir/field-read-reuse.js'
@@ -1085,6 +1086,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // a template. A plugin row and a backend renderer for one protocol would be
   // two authorities, which is why the renderer is consulted only when no row
   // claims the protocol.
+  const reactiveClassFields = new Map<DeclarationId, ReadonlySet<string>>(
+    plugins.flatMap((plugin) => [...plugin.capabilities.reactiveClassFields])
+  )
   const hosts: HostSpellings = {
     members: hostMembers,
     nativeSingletonFieldReaders: new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeSingletonFieldReaders ?? [])])),
@@ -1155,7 +1159,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // live map rather than a copy, so flattening it here sees the whole
     // answer. See `PluginCapabilities.reactiveClassFields`.
     reactive: {
-      fields: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.reactiveClassFields])),
+      // Narrowed in place after call dispatch, once the lowered program can say
+      // which gated fields it changes -- see `mutatedClassFieldsOf` below.
+      fields: reactiveClassFields,
       // One answer, not a union, for the same reason `fragment` is one: a field
       // is held in one cell type. The last plugin to state one wins, and a
       // configuration with none leaves every field a plain member.
@@ -1767,6 +1773,27 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   }
   if (dispatchedBodies && shaken && dispatchVerdict) dispatchRound(undefined)
   stage('call-dispatch')
+  // A component field a template reads is a cell only if the program can
+  // change it after construction (`PluginCapabilities.mutationGatedReactiveClassFields`).
+  // Decided on the final bodies, before any struct renders, so every reader of
+  // `hosts.reactive.fields` downstream sees one answer.
+  if (dispatchedBodies && shaken) {
+    const gated = new Map<DeclarationId, ReadonlySet<string>>(
+      plugins.flatMap((plugin) => [
+        ...(plugin.capabilities.mutationGatedReactiveClassFields ?? new Map<DeclarationId, ReadonlySet<string>>())
+      ])
+    )
+    if (gated.size > 0) {
+      const changed = mutatedClassFieldsOf(dispatchedBodies.values(), shaken.classes, gated)
+      for (const [owner, keys] of gated) {
+        const stated = reactiveClassFields.get(owner)
+        if (stated === undefined) continue
+        const kept = new Set([...stated].filter((key) => !keys.has(key) || changed.get(owner)?.has(key) === true))
+        if (kept.size === 0) reactiveClassFields.delete(owner)
+        else reactiveClassFields.set(owner, kept)
+      }
+    }
+  }
   // Physical emission dependencies come from the final program. The sealed
   // plan stays intact as carrier authority and as the incomplete-shake fallback.
   const resolveClassRef = physicalClassInstanceResolverOf(

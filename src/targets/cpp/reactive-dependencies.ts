@@ -1,10 +1,10 @@
-import type { DeclarationId, FunctionId, IrValueId, RegionId } from '../../identity/ids.js'
+import { isRegionId, type DeclarationId, type FunctionId, type IrValueId, type RegionId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
 import type { BindingPlacement } from '../../projection/bindings.js'
-import type { AllocateCallableOperation, IrBody, IrOperand, IrOperation } from '../../ir/model.js'
+import { allOperationsOf, type AllocateCallableOperation, type IrBody, type IrOperand, type IrOperation } from '../../ir/model.js'
 import { classMemberOf } from '../../projection/fields.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
-import { representationKey } from '../../representation/model.js'
+import { representationKey, type Representation } from '../../representation/model.js'
 import { fieldDeclaringStructOf, structNameOfReceiver } from './class-layout.js'
 import type { ReactiveCellPlan } from './host/host-members.js'
 
@@ -1099,6 +1099,107 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     }
   }
 
+  /**
+   * Whether a value this body computes can change the tree the body builds -- the question `mounted` is asking of a
+   * read: a read whose value cannot is delivered by nothing, and building the component again to deliver it only
+   * tears the mounted nodes down and puts identical ones up. The gea web compiler runs such statements once, too:
+   * `this.currentValue = props.value` keeps the first value and `const deg = ...` that only feeds slots is dead.
+   *
+   * Followed forward, a value decides the tree when it can reach a branch or switch condition, a `return`, a throw,
+   * a call any of whose operands or whose result holds a node (creating, configuring or invoking one), a store into
+   * anything but this frame's receiver, or a binding another body reads (a closure's capture). It does not when every
+   * path ends in a store into the receiver's own field, or in nothing. Any operation this does not name with no
+   * result to follow is taken to decide it: the answer may over-approximate a mount read, never miss one.
+   */
+  const decidesTheTreeOf = (body: IrBody, unconverted: (value: IrValueId) => IrOperation | undefined): ((value: IrValueId) => boolean) => {
+    const holdsANode = (representation: Representation, seen = new Set<Representation>()): boolean => {
+      if (seen.has(representation)) return false
+      seen.add(representation)
+      if (representation.kind === 'native-handle') return true
+      if (representation.kind === 'optional') return holdsANode(representation.payload, seen)
+      if (representation.kind === 'tagged-union') return representation.arms.some((arm) => holdsANode(arm.value, seen))
+      return false
+    }
+    const isPlainValue = (representation: Representation): boolean => {
+      let plain = representation
+      while (plain.kind === 'optional') plain = plain.payload
+      return (
+        plain.kind === 'scalar' || plain.kind === 'string' || plain.kind === 'void' || plain.kind === 'null' || plain.kind === 'undefined'
+      )
+    }
+    const uses = new Map<IrValueId, IrOperation[]>()
+    const bindingReads = new Map<DeclarationId, IrValueId[]>()
+    for (const block of body.blocks.values()) {
+      for (const operation of allOperationsOf(block)) {
+        for (const operand of operandsOfIrOperation(operation)) {
+          const list = uses.get(operand.value) ?? []
+          list.push(operation)
+          uses.set(operand.value, list)
+        }
+        if (operation.kind === 'binding-read') {
+          const list = bindingReads.get(operation.declaration) ?? []
+          list.push(operation.result.id)
+          bindingReads.set(operation.declaration, list)
+        }
+      }
+    }
+    const verdicts = new Map<IrValueId, boolean>()
+    return (start: IrValueId): boolean => {
+      const known = verdicts.get(start)
+      if (known !== undefined) return known
+      const queue = [start]
+      const seen = new Set<IrValueId>()
+      let decided = false
+      while (queue.length > 0 && !decided) {
+        const value = queue.pop()
+        if (value === undefined || seen.has(value)) continue
+        seen.add(value)
+        for (const use of uses.get(value) ?? []) {
+          const result = 'result' in use && use.result ? use.result : null
+          if (use.kind === 'return' || use.kind === 'branch' || use.kind === 'switch' || use.kind === 'throw') decided = true
+          else if (use.kind === 'set') {
+            const intoOwnField =
+              use.value.value === value &&
+              use.receiver.value !== value &&
+              use.key.value !== value &&
+              unconverted(use.receiver.value)?.kind === 'receiver'
+            if (intoOwnField) continue
+            decided = true
+          } else if (use.kind === 'binding-write') {
+            if (readElsewhere(body, use.declaration)) decided = true
+            else queue.push(...(bindingReads.get(use.declaration) ?? []))
+          } else if (use.kind === 'call') {
+            // A call passes the value through only as a computation over plain values -- `Math.min(1, x)`,
+            // `x.toFixed(1)`. One handed an object besides its callee (`rows.push(x)`, `register(x)` into a
+            // store) may keep the value where the tree reads it later.
+            const operands = operandsOfIrOperation(use).filter((operand) => operand.value !== use.callee.value)
+            if (operands.some((operand) => holdsANode(operand.representation) || !isPlainValue(operand.representation))) decided = true
+            else if (result !== null && holdsANode(result.representation)) decided = true
+            else if (result !== null) queue.push(result.id)
+          } else if (result !== null && use.kind !== 'allocate-callable') queue.push(result.id)
+          else decided = true
+          if (decided) break
+        }
+      }
+      verdicts.set(start, decided)
+      return decided
+    }
+  }
+
+  // The declarations some body reads that another body writes: a closure's captures. A value written into one
+  // leaves the body that computed it, so where it goes from there is not this body's to follow.
+  const readsByBody = new Map<IrBody, Set<DeclarationId>>()
+  const readAnywhere = new Map<DeclarationId, number>()
+  for (const body of bodies) {
+    const reads = new Set<DeclarationId>()
+    for (const block of body.blocks.values())
+      for (const operation of block.operations) if (operation.kind === 'binding-read') reads.add(operation.declaration)
+    readsByBody.set(body, reads)
+    for (const declaration of reads) readAnywhere.set(declaration, (readAnywhere.get(declaration) ?? 0) + 1)
+  }
+  const readElsewhere = (body: IrBody, declaration: DeclarationId): boolean =>
+    (readAnywhere.get(declaration) ?? 0) > (readsByBody.get(body)?.has(declaration) === true ? 1 : 0)
+
   // A read of a record field off this body's own parameter that no slot of the body reaches -- see `mounted`.
   const noteMountedReads = (body: IrBody, byResult: ReadonlyMap<IrValueId, IrOperation>, reached: ReadonlySet<IrValueId>): void => {
     const unconverted = (value: IrValueId): IrOperation | undefined => {
@@ -1106,6 +1207,7 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
       while (operation?.kind === 'convert') operation = byResult.get(operation.source.value)
       return operation
     }
+    const decides = decidesTheTreeOf(body, unconverted)
     // A parameter is read through the binding its entry writes it into, so the binding's reads are its reads.
     const parameters = new Set<DeclarationId>()
     for (const block of body.blocks.values()) {
@@ -1119,6 +1221,7 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
         if (operation.kind !== 'get' || reached.has(operation.result.id)) continue
         const receiver = unconverted(operation.receiver.value)
         if (receiver?.kind !== 'parameter' && !(receiver?.kind === 'binding-read' && parameters.has(receiver.declaration))) continue
+        if (!decides(operation.result.id)) continue
         let representation = operation.receiver.representation
         while (representation.kind === 'optional') representation = representation.payload
         if (representation.kind !== 'record' && representation.kind !== 'native-record-ref') continue
@@ -1304,4 +1407,89 @@ export const reactiveRecordBindingsOfBodies = (bodies: readonly IrBody[]): React
     if (!grew) break
   }
   return { bound, element, revision, props, mounted }
+}
+
+/**
+ * The revision-backed fields of its own receiver a getter can return, by the
+ * getter's body: `get curGen() { return this.activeGen === 1 ? this.w1 : this.w2 }`
+ * answers `w1` and `w2`.
+ *
+ * A write THROUGH such a getter's result (`this.curGen.amplitudeV = v`) changes
+ * the object one of those fields holds, so it owes the same revision ticks a
+ * write through `this.w1` owes. The per-body origin walk (`reactive-origins.ts`)
+ * follows values only inside one body; the getter's result arrives from another
+ * one, so the answer is decided here, over every body, and handed to that walk.
+ *
+ * Every returned value has to be such a field read (through conversions and
+ * through a local the body writes only with such reads); one return that is
+ * anything else -- a fresh object, a parameter, a field with a cell of its own
+ * -- and the getter answers nothing, so no store ticks a cell on a guess.
+ */
+export const accessorRevisionFieldsOf = (
+  bodies: readonly IrBody[],
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  revisions: ReadonlyMap<string, ReadonlySet<string>>
+): ReadonlyMap<FunctionId, readonly { readonly struct: string; readonly key: string }[]> => {
+  const answers = new Map<FunctionId, readonly { readonly struct: string; readonly key: string }[]>()
+  for (const body of bodies) {
+    const owner = body.sourceOwner
+    if (isRegionId(owner)) continue
+    const byResult = operationsByResult(body)
+    const receivers = new Set<IrValueId>()
+    const writes = new Map<DeclarationId, IrValueId[]>()
+    for (const block of body.blocks.values()) {
+      for (const operation of block.operations) {
+        if (operation.kind === 'receiver') receivers.add(operation.result.id)
+        if (operation.kind === 'binding-write') {
+          const values = writes.get(operation.declaration) ?? []
+          values.push(operation.value.value)
+          writes.set(operation.declaration, values)
+        }
+      }
+    }
+    if (receivers.size === 0) continue
+    const fields = new Map<string, { readonly struct: string; readonly key: string }>()
+    // Settled per value; a value still being decided (a loop through a phi or a
+    // local) answers no, which can only make the getter answer nothing.
+    const settled = new Map<IrValueId, boolean>()
+    const fieldRead = (value: IrValueId): boolean => {
+      const known = settled.get(value)
+      if (known !== undefined) return known
+      settled.set(value, false)
+      const answer = fieldReadOf(value)
+      settled.set(value, answer)
+      return answer
+    }
+    const fieldReadOf = (value: IrValueId): boolean => {
+      const operation = byResult.get(value)
+      if (operation === undefined) return false
+      if (operation.kind === 'convert') return fieldRead(operation.source.value)
+      if (operation.kind === 'phi') return operation.incoming.length > 0 && operation.incoming.every((edge) => fieldRead(edge.value.value))
+      if (operation.kind === 'binding-read') {
+        const written = writes.get(operation.declaration)
+        return written !== undefined && written.length > 0 && written.every(fieldRead)
+      }
+      if (operation.kind !== 'get' || !receivers.has(operation.receiver.value)) return false
+      const keyOperation = byResult.get(operation.key.value)
+      if (keyOperation?.kind !== 'constant') return false
+      const key = keyOperation.text
+      const struct = fieldDeclaringStructOf(classes, operation.receiver.representation, key)
+      if (struct === null || revisions.get(struct)?.has(key) !== true) return false
+      fields.set(`${struct}\u0000${key}`, { struct, key })
+      return true
+    }
+    let returns = 0
+    let all = true
+    for (const block of body.blocks.values()) {
+      const terminator = block.terminator
+      if (terminator.kind !== 'return') continue
+      returns += 1
+      if (terminator.value === null || !fieldRead(terminator.value.value)) {
+        all = false
+        break
+      }
+    }
+    if (returns > 0 && all && fields.size > 0) answers.set(owner, [...fields.values()])
+  }
+  return answers
 }

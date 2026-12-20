@@ -555,6 +555,12 @@ export interface ReactiveCellPlan {
   readonly boundRecordFields: ReadonlyMap<string, ReadonlySet<string>>
   /** Rendered record fields whose indexed slots subscribe to the array revision. */
   readonly revisionBoundRecordFields: ReadonlyMap<string, ReadonlySet<string>>
+  /**
+   * The revision-backed fields of its own receiver each getter can return --
+   * `reactive-dependencies.ts`'s `accessorRevisionFieldsOf`. A store through
+   * such a getter's result ticks them. Absent where no IR has been read.
+   */
+  readonly accessorRevisionFields?: ReadonlyMap<FunctionId, readonly { readonly struct: string; readonly key: string }[]>
 }
 
 export interface HostSpellings {

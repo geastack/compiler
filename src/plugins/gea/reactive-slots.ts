@@ -560,6 +560,27 @@ const readsANamedMember = (node: ts.Node): boolean => {
   return found
 }
 
+/**
+ * `readsANamedMember`, not counting the member a call names as its callee:
+ * `Math.max(a, b)` and `x.toFixed(1)` read no field by calling, while the
+ * receiver `x` and the arguments are still searched.
+ */
+const readsAMemberOutsideCallees = (node: ts.Node): boolean => {
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression
+    const receiverRead = ts.isPropertyAccessExpression(callee)
+      ? readsAMemberOutsideCallees(callee.expression)
+      : readsAMemberOutsideCallees(callee)
+    return receiverRead || node.arguments.some(readsAMemberOutsideCallees)
+  }
+  if (ts.isPropertyAccessExpression(node)) return true
+  let found = false
+  ts.forEachChild(node, (child) => {
+    if (!found && readsAMemberOutsideCallees(child)) found = true
+  })
+  return found
+}
+
 const containsCall = (node: ts.Node): boolean => {
   if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) return true
   let found = false
@@ -594,8 +615,19 @@ const containsCall = (node: ts.Node): boolean => {
  *   inlined into a child position moves a component invocation out of the
  *   position whose type the checker had.
  * - **A named member somewhere.** See `readsANamedMember`.
+ *
+ * The first rule holds for a CHILD position only. In an attribute or a style
+ * member the value is a string, a number or a flag, never a component, and a
+ * call there is a computation over the fields the slot passes it:
+ * `const deg = (-135 + Math.min(1, props.fraction) * 270).toFixed(1)` read as
+ * `rotate(${deg}deg)` subscribes to `props.fraction`, which the thunk reads
+ * itself, outside every callee. Declining it left a knob's transform the value
+ * it was built with, so the dial turned only when its component was rebuilt.
+ * The gea web compiler inlines the same initializer, calls and all. What such a
+ * claim must still show is a named member read OUTSIDE a callee's own name
+ * (`readsAMemberOutsideCallees`): `Math.max(a, b)` over locals reads nothing.
  */
-const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): string | null => {
+const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression, attribute = false): string | null => {
   let text: string
   if (ts.isIdentifier(expression)) {
     if (!isValueRead(expression)) return null
@@ -617,6 +649,7 @@ const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): str
   const parsed = ts.createSourceFile('slot.ts', `(${text})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const statement = parsed.statements[0]
   if (!statement || !ts.isExpressionStatement(statement)) return null
+  if (attribute) return readsAMemberOutsideCallees(statement.expression) ? text : null
   if (containsCall(statement.expression)) return null
   if (!readsANamedMember(statement.expression)) return null
   return text
@@ -677,7 +710,7 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       if (positioned && ts.isJsxAttribute(parent) && ts.isObjectLiteralExpression(expression)) {
         for (const property of expression.properties) {
           const value = ts.isPropertyAssignment(property) ? property.initializer : null
-          const inlined = value && !isHandlerLike(value) ? localConstSlotText(file, value) : null
+          const inlined = value && !isHandlerLike(value) ? localConstSlotText(file, value, true) : null
           if (value && inlined !== null) claim(value, false, inlined)
           else if (value && !isHandlerLike(value) && containsPropertyAccess(value)) claim(value, false)
           else visit(property)
@@ -690,7 +723,7 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       // composition of locals at -- see `enclosingLocalConstInitializer` and
       // `localConstSlotText` for why both readings are wrong here.
       if (positioned && (ts.isIdentifier(expression) || !isRefAttribute(node))) {
-        const inlined = localConstSlotText(file, expression)
+        const inlined = localConstSlotText(file, expression, ts.isJsxAttribute(parent))
         if (inlined !== null) {
           claim(expression, false, inlined)
           return

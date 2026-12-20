@@ -565,10 +565,43 @@ export const reactiveClassFieldClaim = (ctx: EmitContext, operation: GetOperatio
   const site = classMemberOf(ctx.classes, receiver.declaration, key)
   if (!site || site.kind !== 'field') return null
   const struct = cppClassName(site.owner)
+  // Lowering marks a read reactive from the plugin's statement; whether the
+  // field kept a cell is the struct's own answer, which may be narrower (a
+  // component field nothing changes after construction stays a plain member).
+  const revision = ctx.hosts.reactive.revisions.get(struct)?.has(key) === true
+  if (!revision && ctx.hosts.reactive.celled.get(struct)?.has(key) !== true) return null
   return {
-    kind: ctx.hosts.reactive.revisions.get(struct)?.has(key) === true ? 'revision' : 'cell',
+    kind: revision ? 'revision' : 'cell',
     origin: { struct, key, receiver: operation.receiver }
   }
+}
+
+/**
+ * The revision cells a getter read's result belongs to, or `null`:
+ * `this.curGen` where `curGen` returns `this.w1` or `this.w2` (see
+ * `accessorRevisionFieldsOf`). Only a getter this read calls directly -- an
+ * overridden one dispatches to a body chosen at run time, whose answer is not
+ * this one's.
+ */
+export const reactiveAccessorClaim = (ctx: EmitContext, operation: GetOperation): ReactiveRevisionOrigin | null => {
+  const answers = ctx.hosts.reactive.accessorRevisionFields
+  if (answers === undefined || answers.size === 0) return null
+  const receiver = operation.receiver.representation
+  if (receiver.kind !== 'class-ref') return null
+  const key = ctx.staticKeyTexts.get(operation.key.value)
+  if (key === undefined) return null
+  const site = classMemberOf(ctx.classes, receiver.declaration, key)
+  if (site?.kind !== 'accessor' || !site.accessor.getter) return null
+  if (classFamilyOverridesOf(ctx.classes, receiver.declaration, key).length > 0) return null
+  const fields = answers.get(site.accessor.getter)
+  if (fields === undefined || fields.length === 0) return null
+  const [first, ...rest] = fields.map((field): ReactiveRevisionOrigin => ({
+    struct: field.struct,
+    key: field.key,
+    receiver: operation.receiver,
+    throughAccessor: true
+  }))
+  return rest.length === 0 ? first! : { ...first!, also: rest }
 }
 
 /**
