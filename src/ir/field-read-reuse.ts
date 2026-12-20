@@ -306,8 +306,9 @@ const reusedBody = (body: IrBody, codeFree: CodeFreeFieldRead): IrBody => {
     string,
     { readonly id: IrValueId; readonly block: IrBlockId; readonly fact: string; readonly lineage: SemanticResultId }
   >()
+  const phiName = (block: IrBlockId, fact: string): string => `${block}\u0000${fact}`
   const phiOf = (block: IrBlockId, fact: string, available: Available): IrValueId => {
-    const name = `${block}\u0000${fact}`
+    const name = phiName(block, fact)
     const existing = phis.get(name)
     if (existing !== undefined) return existing.id
     while (values.has(irValueId(body.owner, ordinal))) ordinal++
@@ -333,8 +334,10 @@ const reusedBody = (body: IrBody, codeFree: CodeFreeFieldRead): IrBody => {
     for (const [fact, available] of first) {
       const others = rest.map((exit) => exit.get(fact))
       if (others.some((other) => other === undefined)) continue
-      const same = others.every((other) => other!.value === available.value)
-      merged.set(fact, same ? available : { ...available, value: phiOf(block, fact, available) })
+      const own = phis.get(phiName(block, fact))?.id
+      const [sole, ...more] = [available, ...others.map((other) => other!)].filter((incoming) => incoming.value !== own)
+      const same = sole !== undefined && more.every((incoming) => incoming.value === sole.value)
+      merged.set(fact, same ? sole : { ...available, value: phiOf(block, fact, available) })
     }
     return merged
   }
