@@ -144,7 +144,8 @@ export interface SpecializationCensus {
    * `specializationAt`: the type's own arguments, substituted by the asking
    * copy, looked up among the tuples this census minted. `null` for a type
    * that is not an instantiation of a censused generic, or whose arguments
-   * are still holes after substitution.
+   * are still holes after substitution. A union of instances names a copy
+   * only when every arm resolves to that same copy.
    *
    * What lets a use site OUTSIDE a class reach the copy its receiver is an
    * instance of: `numbers.pick('a')` with `numbers: Box<number>` runs
@@ -2883,6 +2884,11 @@ export const censusSpecializations = (
       return true
     },
     specializationOfInstance: (receiverType, substitute) => {
+      if (receiverType.isUnion()) {
+        const copies = receiverType.types.map((arm) => census.specializationOfInstance(arm, substitute))
+        const first = copies[0]
+        return first && copies.every((copy) => copy?.declaration === first.declaration && copy.ordinal === first.ordinal) ? first : null
+      }
       // A polymorphic `this` is a type PARAMETER whose symbol is the class
       // itself: it has no type arguments of its own, and its constraint is the
       // class at its own parameters (`Cursor<TItem>`), which `substitute`
@@ -2901,7 +2907,18 @@ export const censusSpecializations = (
       if (parameters.length === 0) return null
       const written = (checker.getTypeArguments(type as ts.TypeReference) ?? []).slice(0, parameters.length)
       if (written.length !== parameters.length) return null
-      const resolved = substitute ? written.map(substitute) : written
+      // An indexed receiver inside a generic class can spell Base<T, T | null>
+      // without a checker-instantiated member for the enclosing class. The
+      // copy still binds T. Ask the checker for the closed union and require
+      // an exact tuple already in the census, just as for a bare parameter.
+      const resolved = substitute
+        ? written.map((argument) => {
+            const filled = substitute(argument)
+            if (!filled.isUnion() || !containsHole(filled)) return filled
+            const arms = filled.types.map(substitute)
+            return arms.some((arm) => containsHole(arm)) ? filled : (joinOf(arms) ?? filled)
+          })
+        : written
       if (resolved.some((filling) => containsHole(filling))) return null
       const ordinal = ordinalOfArguments(declaration, resolved)
       return ordinal === null ? null : { declaration, ordinal: canonicalOrdinalOf(declaration, ordinal) }

@@ -1213,6 +1213,7 @@ overloaded-field-written-in-constructor-call.ts.cpp 787978ad8424
 overloaded-generic-callable-field-call.ts.cpp 97157792daa1
 overloaded-generic-callback-parameter.ts.cpp 1bff8fd536d8
 overloaded-generic-field-generic-arrow-call.ts.cpp 8242cc36dbc9
+overloaded-indexed-receiver-union.runtime.ts.cpp bbe4014116cf
 overloaded-source-function-value.ts.cpp fdccffbc0d10
 overloaded-source-return-narrowing.ts.cpp 07c8ca6a3458
 overridden-generic-method-copies-dispatch-per-copy.runtime.ts.cpp 0bf4787c8a2c
