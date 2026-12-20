@@ -347,8 +347,7 @@ export const createRepresentationDeriver = (
   // edge that closes the equation. It is deliberately scoped to that replay:
   // publishing this reference as the container's ordinary answer would lose
   // its definition and leave the wrapper undeclared.
-  const recursiveReplayReferences = new Map<StructuralTypeId, Representation>()
-  const replaying = new Set<StructuralTypeId>()
+  const recursiveReplayReferences = new Map<StructuralTypeId, { reference: Representation; roots: Set<StructuralTypeId> }>()
   // Frames below a container back edge have been derived against its temporary
   // reference, not its closed definition. They may be returned to the active
   // container, but they cannot become canonical memo answers: map-first
@@ -615,25 +614,26 @@ export const createRepresentationDeriver = (
     return null
   }
 
-  /** Builds the explicit reference half of one recursive container equation. */
-  const recursiveReferenceOf = (id: StructuralTypeId): Representation | null => {
-    const markProvisionalDependents = (): void => {
-      const activeContainer = activePath.lastIndexOf(id)
-      if (activeContainer >= 0) {
-        for (let position = activeContainer + 1; position < activePath.length; position += 1) {
-          const dependent = activePath[position]
-          if (dependent !== undefined) provisionalDependents.add(dependent)
-        }
+  const markProvisionalDependents = (id: StructuralTypeId): void => {
+    const activeContainer = activePath.lastIndexOf(id)
+    if (activeContainer >= 0) {
+      for (let position = activeContainer + 1; position < activePath.length; position += 1) {
+        const dependent = activePath[position]
+        if (dependent !== undefined) provisionalDependents.add(dependent)
       }
     }
+  }
+
+  /** Builds the explicit reference half of one recursive container equation. */
+  const recursiveReferenceOf = (id: StructuralTypeId): Representation | null => {
     const cached = recursiveReferences.get(id)
     if (cached) {
-      markProvisionalDependents()
+      markProvisionalDependents(id)
       return cached
     }
     const source = recursiveContainerSourceOf(id)
     if (!source) return null
-    markProvisionalDependents()
+    markProvisionalDependents(id)
     // Stated as the carrier arm so the literal is allocated as that arm, not
     // as a look-alike record a native build would have to recast.
     const reference: Extract<Representation, { kind: 'native-record-ref' }> = {
@@ -753,7 +753,12 @@ export const createRepresentationDeriver = (
    * function value stored by that container.
    */
   const replayThroughRecursiveContainer = (id: StructuralTypeId, container: StructuralTypeId): Representation => {
-    if (replaying.has(id)) {
+    // One root can recur independently through multiple containers. A JSON
+    // value read before its object or array type needs both indirections.
+    // A named alias and its union body also replay through the SAME container.
+    // Only repeating the same root/container pair leaves the equation unchanged.
+    const activeReplay = recursiveReplayReferences.get(container)
+    if (activeReplay?.roots.has(id)) {
       guardFired += 1
       return unresolved(`structural type ${id} recurs again before native container ${container} can close its carrier`)
     }
@@ -762,19 +767,20 @@ export const createRepresentationDeriver = (
       guardFired += 1
       return unresolved(`structural type ${id} recurs through ${container}, which has no native container carrier`)
     }
-    replaying.add(id)
-    recursiveReplayReferences.set(container, reference)
+    const replay = activeReplay ?? { reference, roots: new Set<StructuralTypeId>() }
+    replay.roots.add(id)
+    recursiveReplayReferences.set(container, replay)
     try {
       const shape = shapeOf(id)
       return shape ? deriveShape(id, shape) : unresolved(`structural type ${id} is not present in the sealed table`)
     } finally {
-      recursiveReplayReferences.delete(container)
-      replaying.delete(id)
+      replay.roots.delete(id)
+      if (replay.roots.size === 0) recursiveReplayReferences.delete(container)
     }
   }
 
   const derive = (id: StructuralTypeId): Representation => {
-    if (activePath.length !== 0 || replaying.size !== 0 || recursiveReplayReferences.size !== 0) return deriveInContext(id)
+    if (activePath.length !== 0 || recursiveReplayReferences.size !== 0) return deriveInContext(id)
     const known = topLevelAnswers.get(id)
     if (known !== undefined && stillCurrent(known)) return known.answer
     const generation = stateGeneration
@@ -795,7 +801,12 @@ export const createRepresentationDeriver = (
 
   const deriveInContext = (id: StructuralTypeId): Representation => {
     const replayReference = recursiveReplayReferences.get(id)
-    if (replayReference) return replayReference
+    if (replayReference) {
+      // A sibling container derived inside the replay may itself refer to
+      // this temporary name. Its standalone answer must include the definition.
+      markProvisionalDependents(id)
+      return replayReference.reference
+    }
     const cached = memo.get(id)
     if (cached) return cached
     missedIds?.add(id)

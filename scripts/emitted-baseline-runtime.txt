@@ -1331,6 +1331,7 @@ recursive-field-view-preserves-link.runtime.ts.cpp adc0dc1c1b01
 recursive-function-declarations-share-one-environment.runtime.ts.cpp f50a38d3f1be
 recursive-jsdoc-typedef.runtime.js.cpp 9b6fce61d5b3
 recursive-json-object-nullish-empty-default.runtime.ts.cpp 009276dd0d88
+recursive-json-union-first.runtime.ts.cpp b5e021e83c72
 recursive-map-alias-nested-three-levels.runtime.ts.cpp 728413a9a1d1
 recursive-union-alias.ts.cpp 70a761b98941
 reduce-over-an-any-array-seeded-with-a-literal-returns-the-literal.runtime.ts.cpp 8c4cf85fc40c
