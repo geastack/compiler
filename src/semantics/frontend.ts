@@ -149,6 +149,7 @@ import type { ReturnBindingCensus } from './normalize/return-bindings.js'
 import { isStableForInKeyRead, withLocalBindings } from './normalize/local-bindings.js'
 import { withFieldBindings } from './normalize/field-bindings.js'
 import { censusCollectionBindings, type CollectionBindingCensus } from './normalize/collection-bindings.js'
+import { numericArrayStorageResolver } from './normalize/numeric-array-storage.js'
 import { censusObjectBagBindings, emptyObjectBagCensus, type ObjectBagCensus } from './normalize/object-bag-bindings.js'
 import { indexValueFlow, sameValueFlowContent } from './normalize/flow/value-flow.js'
 import {
@@ -4262,6 +4263,7 @@ const runFrontendAttempt = (
       ...(input.hostHandleGetterResults?.keys() ?? [])
     ].map((row) => row.slice(row.lastIndexOf('.') + 1))
   )
+  const numericArrayStorageAt = numericArrayStorageResolver(compiled.checker, valueFlow, receiptUnderIntrinsicObligations)
   const types = createStructuralMapper(
     compiled.checker,
     identities,
@@ -4308,6 +4310,7 @@ const runFrontendAttempt = (
     (call) => receiptUnderIntrinsicObligations(() => sourceValueSessionOf(compiled.checker, valueFlow).ordinaryOwnCallableSourceOf(call)),
     (call) => receiptUnderIntrinsicObligations(() => sourceAccessorDescriptorOf(compiled.checker, valueFlow, call)),
     (node) =>
+      (hostMutationFactsSealed ? numericArrayStorageAt(node) : null) ??
       sealedOwnDataSourceLayoutAt(node) ??
       projectedNativeCallbackRelayParameterAt(node) ??
       projectedNativeTraversalEntryTypeAt(node) ??

@@ -1102,6 +1102,7 @@ number-keyed-index-signature-with-any-key.runtime.ts.cpp b17bf98adbfd
 number-of-class-with-value-of.runtime.ts.cpp 25713a7a7bac
 number-predicates-over-a-dynamic-argument.runtime.ts.cpp f7c30578b103
 number-union-with-declared-integer-is-one-carrier.runtime.ts.cpp b1aa4cd1bf63
+numeric-array-like-storage.runtime.ts.cpp 299da3334327
 numeric-dictionary-integer-key-lookup.runtime.ts.cpp a520b8a7c875
 numeric-dictionary-own-keys.ts.cpp ba2ce14ee2d3
 numeric-dictionary-property-keys.js.cpp 110efe342bf7
