@@ -2,7 +2,8 @@
 // (ECMA-262 27.5.3.3). Without strictNullChecks a class or record resume type
 // is a bare reference, whose empty value is `null`, so a spread, an
 // `Array.from` (mapped or not), a `for...of`, array destructuring and a bare
-// `next()` must each hand the yield `undefined` rather than that `null`.
+// `next()` must each hand the yield `undefined` rather than that `null`, and a
+// module variable assigned that `undefined` must still read it back.
 //! expect: spread u
 //! expect: fresh start,u,u
 //! expect: bare u undefined
@@ -18,6 +19,11 @@
 //! expect: counter-sent 300 1,100,2,100
 //! expect: finally t1,try:u,f1,fin:u
 //! expect: method h,hu
+//! expect: module u
+//! expect: module-read u
+//! expect: module-spread start,u
+//! expect: module-spread-read u
+//! expect: module-from start,u
 
 class Box {
   n = 1
@@ -103,3 +109,21 @@ class Host {
   }
 }
 console.log('method', [...new Host().gen()].join(','))
+
+let held: Box | null | undefined
+function showHeld(v: Box | null | undefined): string {
+  return v === undefined ? 'u' : v === null ? 'null' : 'box'
+}
+function* holds(): Generator<string, void, Box> {
+  held = yield 'start'
+  yield showHeld(held)
+}
+const holding = holds()
+holding.next()
+console.log('module', holding.next().value)
+console.log('module-read', showHeld(held))
+held = new Box()
+console.log('module-spread', [...holds()].join(','))
+console.log('module-spread-read', showHeld(held))
+held = new Box()
+console.log('module-from', Array.from(holds()).join(','))

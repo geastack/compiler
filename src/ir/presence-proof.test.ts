@@ -120,3 +120,26 @@ test('a call that can write the cell between the test and the load leaves it unp
   assert.ok(loads.length > 0)
   assert.ok(loads.some((load) => !proofs.has(load)))
 })
+
+test('a resumption leaves a class cell unproven, and the unproven load reads the handle undefined', () => {
+  const source = `
+class Box { n = 1 }
+let held: Box | undefined
+function show(v: Box): string { return v === undefined ? 'u' : 'box' }
+function* holds(): Generator<string, void, Box> {
+  held = yield 'start'
+  yield show(held!)
+}
+const holding = holds()
+holding.next()
+console.log(holding.next().value)
+`
+  const bodies = bodiesOf(source)
+  const proofs = presenceProofsOf(bodies)
+  const loads = loadsIn(bodies, 'holds')
+  assert.ok(loads.length > 0)
+  for (const load of loads) assert.ok(!proofs.has(load), `${load} is unproven`)
+  const emitted = emittedOf(source)
+  assert.ok(emitted.includes('gea::host::presentOrUndefined('))
+  assert.ok(!emitted.includes('presentOrThrow('))
+})
