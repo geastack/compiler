@@ -20,6 +20,7 @@ declare global {
     id?: string
     width?: number
     style?: { left?: number; top?: number; width?: number }
+    click?: () => void
     children?: unknown
   }
   namespace JSX {
@@ -48,3 +49,6 @@ export class Component {
     return <view />
   }
 }
+
+// The same class as `Component`, as the library's own is.
+export class ReactiveComponent extends Component {}

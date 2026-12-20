@@ -235,6 +235,17 @@ export const derivesFromGeaComponent = (
 ): boolean => derivesFromGeaBase(checker, instance, geaComponentBaseName, authority)
 
 /**
+ * Whether this class derives from gea's `Store`: shared state any component may
+ * read, so every one of its own fields is a reactive cell
+ * (`component-classes.ts`'s `GeaReactiveFieldCensus`).
+ */
+export const derivesFromGeaStore = (
+  checker: ts.TypeChecker,
+  instance: ts.Type,
+  authority: GeaProviderAuthority = nativeProviderOnly()
+): boolean => derivesFromGeaBase(checker, instance, 'Store', authority)
+
+/**
  * Whether this class holds reactive state -- the same walk, asked about either
  * reactive base.
  *

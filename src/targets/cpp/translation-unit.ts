@@ -50,7 +50,7 @@ import { representationKey, walkRepresentation } from '../../representation/mode
 import type { RuntimeDefinition } from '../../plugins/model.js'
 import type { HostSpellings } from './host/host-members.js'
 import { hostCallName } from './host/host-members.js'
-import { reactiveRecordBindingsOfBodies, reactiveDependenciesOfBodies } from './reactive-dependencies.js'
+import { accessorRevisionFieldsOf, reactiveRecordBindingsOfBodies, reactiveDependenciesOfBodies } from './reactive-dependencies.js'
 import { buildDirectCallableIndex, buildCaptureIndex } from './captures.js'
 import { createCppDocumentBuilder, emptyCppFacts, render, spliceRendered, type CppArtifact, type RenderedCppSource } from './document.js'
 import { beginUnionAliasing, endUnionAliasing, cppNativeHandleTag } from './types.js'
@@ -2605,7 +2605,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     revisions: structs.revisionFields,
     celled: structs.celledFields,
     boundRecordFields,
-    revisionBoundRecordFields: recordBindings.revision
+    revisionBoundRecordFields: recordBindings.revision,
+    accessorRevisionFields: accessorRevisionFieldsOf(input.bodies, input.classes, structs.revisionFields)
   }
   // Built here rather than beside the other includes above because one of its
   // lines is decided by the struct rendering that just ran: the cell's own

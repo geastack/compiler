@@ -424,6 +424,16 @@ export interface ReactiveRevisionOrigin {
   readonly struct: string
   readonly key: string
   readonly receiver: IrOperand
+  /**
+   * The other cells a store through this value ticks. A getter that answers one
+   * of several fields (`curGen` is `w1` or `w2`) gives its result every one it
+   * can answer: which one it held is decided at run time, and a tick of a
+   * revision no slot is stale on costs one re-read, where a missing one leaves
+   * the slot wrong.
+   */
+  readonly also?: readonly ReactiveRevisionOrigin[]
+  /** Reached through a getter's result rather than read out of the field itself. */
+  readonly throughAccessor?: true
 }
 
 /**

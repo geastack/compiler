@@ -2118,7 +2118,13 @@ export const emitFieldStore = (
   // Only for a RECORD receiver. A class field's reactivity is stated by the
   // plugin (`ReactiveCellPlan.fields`), and this map is not that authority;
   // an element record's is derived from what JSX binds, which is exactly this.
+  //
+  // Not for a store through a getter's result (`this.curGen.amplitudeV = v`):
+  // there the revision is the class field's own (`w1__rev`), and the slots
+  // that read it reach the member through getters and helpers this map, which
+  // is keyed by what slots read off a record directly, does not see.
   if (
+    origin.throughAccessor !== true &&
     struct !== null &&
     key !== undefined &&
     (receiverKind === 'record' || receiverKind === 'native-record-ref') &&
@@ -2127,6 +2133,7 @@ export const emitFieldStore = (
     return
   }
   lines.push(`${reactiveRevisionText(ctx, origin)}.notify();`)
+  for (const other of origin.also ?? []) lines.push(`${reactiveRevisionText(ctx, other)}.notify();`)
 }
 
 /**

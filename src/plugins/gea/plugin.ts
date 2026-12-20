@@ -5,13 +5,14 @@ import type { PluginSourceFile, CompilerPlugin, HostOwnedDeclaration, PluginInst
 import type { GeaElementFacts } from './contract.js'
 import {
   createGeaProviderAuthority,
+  derivesFromGeaComponent,
   derivesFromGeaReactiveBase,
   geaAfterRenderMemberName,
   geaCreatedMemberName,
   geaRenderBridgeMemberName,
   geaRenderMemberName
 } from './contract.js'
-import { createGeaComponentClassProducer, type GeaReactiveFields } from './component-classes.js'
+import { createGeaComponentClassProducer, GeaReactiveFieldCensus, GeaReactiveFieldMap } from './component-classes.js'
 import { geaHostConstructors } from './constructors.js'
 import {
   geaCommonJsGlobals,
@@ -276,7 +277,7 @@ export const geaPlugin: CompilerPlugin = {
     if (namespaceProperties.has('Node.DOCUMENT_POSITION_DISCONNECTED')) hostEffectNames.push('Node')
     const facts = new Map<OperationId, GeaElementFacts>()
     const componentClasses = new Set<DeclarationId>()
-    const reactiveFields: GeaReactiveFields = new Map()
+    const reactiveFields = new GeaReactiveFieldCensus()
     return {
       producers: (context) => {
         const rawAuthority = createGeaProviderAuthority(context, rawDeclarationFileName)
@@ -720,9 +721,13 @@ export const geaPlugin: CompilerPlugin = {
         // read by the target after it -- the same shared-by-reference state as
         // `facts` and `componentClasses`, and per-compilation for the same
         // reason. See `PluginCapabilities.reactiveClassFields`.
-        reactiveReceiver: (context, type) =>
-          derivesFromGeaReactiveBase(context.checker, type, createGeaProviderAuthority(context, rawDeclarationFileName)),
-        reactiveClassFields: reactiveFields,
+        // Any component may hold a cell now (`GeaReactiveFieldCensus`), so a read off one may be invalidated.
+        reactiveReceiver: (context, type) => {
+          const authority = createGeaProviderAuthority(context, rawDeclarationFileName)
+          return derivesFromGeaReactiveBase(context.checker, type, authority) || derivesFromGeaComponent(context.checker, type, authority)
+        },
+        reactiveClassFields: new GeaReactiveFieldMap(reactiveFields),
+        mutationGatedReactiveClassFields: new GeaReactiveFieldMap(reactiveFields, 'gated'),
         // The engine's own reactive cell, named here rather than derived: it
         // is gea's runtime type, so this package is the only thing that knows
         // its name.

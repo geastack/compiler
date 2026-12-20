@@ -1,9 +1,11 @@
-import type { IrBody } from '../../ir/model.js'
+import type { IrBody, IrOperation } from '../../ir/model.js'
 import { allOperationsOf } from '../../ir/model.js'
+import { operandsOfIrOperation } from '../../ir/queries.js'
+import { elementsPrimitive, primitive, readOnlyMethodVerdict } from '../../ir/mutated-class-fields.js'
 import type { DeclarationId, IrValueId } from '../../identity/ids.js'
 import { representationKey } from '../../representation/model.js'
 import type { EmitContext, ReactiveRevisionOrigin } from './emit-context.js'
-import { reactiveClassFieldClaim } from './class-properties/emit-class-properties.js'
+import { reactiveAccessorClaim, reactiveClassFieldClaim } from './class-properties/emit-class-properties.js'
 import { reactiveRecordFieldClaim, reactiveRecordRevisionClaim } from './emit-properties.js'
 
 export interface ReactiveOrigins {
@@ -51,6 +53,13 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
   const origins = new Map<IrValueId, ReactiveRevisionOrigin>()
   const bindingOrigins = new Map<DeclarationId, ReactiveRevisionOrigin>()
   const fieldReads = new Map<IrValueId, ReactiveRevisionOrigin>()
+  const byResult = new Map<IrValueId, IrOperation>()
+  for (const block of body.blocks.values()) {
+    for (const operation of allOperationsOf(block)) {
+      const result = 'result' in operation ? operation.result : null
+      if (result) byResult.set(result.id, operation)
+    }
+  }
   for (const blockId of body.blockOrder) {
     const block = body.blocks.get(blockId)
     if (block === undefined) continue
@@ -71,6 +80,8 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
         if (recordField !== null) fieldReads.set(operation.result.id, recordField)
         const recordRevision = reactiveRecordRevisionClaim(ctx, operation)
         if (recordRevision !== null) origins.set(operation.result.id, recordRevision)
+        const accessor = reactiveAccessorClaim(ctx, operation)
+        if (accessor !== null) origins.set(operation.result.id, accessor)
         continue
       }
       // Presence narrowing unwraps the same object, rather than allocating a
@@ -88,6 +99,45 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
       if (operation.kind === 'binding-read') {
         const origin = bindingOrigins.get(operation.declaration)
         if (origin !== undefined) origins.set(operation.result.id, origin)
+        continue
+      }
+      // A value that still holds the same element objects keeps the origin:
+      // a copy (`slice()`), an element accessor (`at()`, a Map's `get`), an
+      // iterator over the elements and what it yields, and a merge of such
+      // values. A write into one of those objects changes what the field holds
+      // -- the same relay `ir/mutated-class-fields.ts` makes to decide that the
+      // field is a cell at all, so a field kept a cell for such a write is also
+      // ticked by it.
+      if (operation.kind === 'call' && operation.result !== null && !primitive(operation.result.representation)) {
+        const callee = byResult.get(operation.callee.value)
+        if (callee?.kind === 'get') {
+          const origin = origins.get(callee.receiver.value)
+          const name = ctx.staticKeyTexts.get(callee.key.value)
+          if (origin !== undefined && name !== undefined && !elementsPrimitive(callee.receiver.representation)) {
+            const verdict = readOnlyMethodVerdict(callee.receiver.representation, name)
+            if (verdict === 'fresh' || verdict === 'element') origins.set(operation.result.id, origin)
+          }
+        }
+        continue
+      }
+      if ((operation.kind === 'get-iterator' || operation.kind === 'iterator-next') && operation.result !== null) {
+        for (const operand of operandsOfIrOperation(operation)) {
+          const origin = origins.get(operand.value)
+          if (origin !== undefined && !primitive(operation.result.representation)) {
+            origins.set(operation.result.id, origin)
+            break
+          }
+        }
+        continue
+      }
+      if (operation.kind === 'phi' && !primitive(operation.result.representation)) {
+        for (const edge of operation.incoming) {
+          const origin = origins.get(edge.value.value)
+          if (origin !== undefined) {
+            origins.set(operation.result.id, origin)
+            break
+          }
+        }
         continue
       }
       if (operation.kind === 'binding-write') {
