@@ -91,10 +91,12 @@ const extraBeyondHandList: readonly string[] = [
   'gea::runtime::textcodec::TextDecoder@1',
   // The `Proxy` global postdates the hand list: `emit-proxy.ts` builds it
   // natively (`allocate-proxy`) and names its constructor protocol itself.
-  'ProxyConstructor@1'
+  'ProxyConstructor@1',
+  'WeakRefConstructor@1',
+  'FinalizationRegistryConstructor@1'
 ]
 
-test('cppNativeProtocolsOf reproduces the pre-derivation hand list exactly, plus the three documented extras', () => {
+test('cppNativeProtocolsOf reproduces the pre-derivation hand list exactly, plus the documented extras', () => {
   const derived = [...cppNativeProtocolsOf(coreHostMembers)].sort()
   const expected = [...preDerivationHandList, ...extraBeyondHandList].sort()
   assert.deepEqual(derived, expected)
