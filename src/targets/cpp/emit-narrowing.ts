@@ -3674,6 +3674,14 @@ export const resultAdaptedCallableText = (
  * convert each slot argument into the class's formal and the class's instance
  * into the slot's result. Any piece that has no installed conversion refuses
  * the whole adapter, and the store with it.
+ *
+ * A slot whose whole frame is one rest list -- `new (...params: never[]): N`,
+ * TypeScript's "a constructor of N, whatever it takes" -- hands the class its
+ * arguments as an array, and the class takes them one by one: each formal
+ * reads its position, past the end the `undefined` an omitted argument is,
+ * exactly as `emit-callable-view.ts`'s rest unpacking does for a function.
+ * A formal that cannot hold `undefined` gets the checked read, which throws
+ * rather than inventing a value.
  */
 const constructorDispatchAdapterText = (source: Representation, target: Representation, text: string): string | null => {
   if (source.kind !== 'constructor-family' || target.kind !== 'constructor-value-dispatch') return null
@@ -3681,12 +3689,31 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   if (members.length === 0) return null
   const from = source.abi
   const to = target.abi
-  if (from.receiver !== null || to.receiver !== null) return null
-  if (from.restFrom !== null || to.restFrom !== null) return null
-  if (from.parameters.slice(to.parameters.length).some((parameter) => cppUndefinedIn(parameter.value) === null)) return null
+  if (from.receiver !== null || to.receiver !== null || from.restFrom !== null) return null
   const formals = to.parameters.map((parameter, index) => `${cppAbiParameterType(parameter)} gea_argument_${index}`)
   const actuals: string[] = []
-  for (const [index, slot] of from.parameters.entries()) {
+  if (to.restFrom !== null) {
+    const rest = to.parameters[0]?.value
+    if (to.restFrom !== 0 || to.parameters.length !== 1 || rest?.kind !== 'array-object' || rest.ownership !== 'shared-refcount')
+      return null
+    if (rest.recursive !== undefined) return null
+    for (const [index, slot] of from.parameters.entries()) {
+      const stored = `gea_argument_0->readElementAt(${index})`
+      const present = samePhysicalCarrier(rest.element, slot.value)
+        ? stored
+        : tryCandidateText(() => convertedValueText(rest.element, slot.value, stored))
+      if (present === null) return null
+      const absent = cppUndefinedIn(slot.value)
+      actuals.push(
+        absent === null
+          ? present
+          : `((gea_argument_0.get() != nullptr && gea_argument_0->hasElementValue(${index})) ? ${present} : ${absent})`
+      )
+    }
+  }
+  if (to.restFrom === null && from.parameters.slice(to.parameters.length).some((parameter) => cppUndefinedIn(parameter.value) === null))
+    return null
+  for (const [index, slot] of to.restFrom === null ? from.parameters.entries() : []) {
     const parameter = to.parameters[index]
     if (parameter === undefined) {
       actuals.push(cppUndefinedIn(slot.value)!)

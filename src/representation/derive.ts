@@ -1010,6 +1010,18 @@ export const createRepresentationDeriver = (
       if (parameter.rest && value.kind === 'dynamic' && value.reason === 'opt-in-fallback' && slot?.kind === 'array') {
         value = { kind: 'array-object', element: deriveStored(slot.element), ownership: 'shared-refcount', extension: null }
       }
+      // `(...params: never[])` is TypeScript's "takes anything": no argument is
+      // assignable to `never`, so every argument reaching it was cast there, and
+      // the frame has to carry what was cast -- `never`'s own carrier holds
+      // nothing. Its elements are the program's `unknown`.
+      if (parameter.rest && slot?.kind === 'array' && isNeverType(slot.element)) {
+        value = {
+          kind: 'array-object',
+          element: { kind: 'dynamic', reason: 'declared-any-never-narrowed' },
+          ownership: 'shared-refcount',
+          extension: null
+        }
+      }
       const parameterOwnership = ownership.forParameter(value)
       parameters.push({ value, ownership: parameterOwnership, passing: passingOf(value, parameterOwnership) })
     }
