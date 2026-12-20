@@ -595,6 +595,7 @@ generic-base-any-default-receiver-upcast.runtime.ts.cpp 7ced04c5a1b6
 generic-base-copy-minted-by-a-derived-class-keeps-its-own-this.runtime.ts.cpp 3fa9c7e817c6
 generic-base-default-method-overridden-in-every-copy.runtime.ts.cpp 6d6394c484c8
 generic-base-method-overridden-per-class-copy.runtime.ts.cpp fb9f12619659
+generic-base-nullable-view-dispatch.runtime.ts.cpp 2b88e989e43d
 generic-callable-type-parameter.ts.cpp 11310c4fd6d9
 generic-circular-list-node-aliases-share-layout.runtime.ts.cpp 1c2a642315ea
 generic-class-alias-never-instantiated.runtime.ts.cpp b0e46853b5d2
@@ -1085,6 +1086,7 @@ null-default-slot-holds-the-object-a-copy-stores.runtime.js.cpp a85cc89ccbe7
 nullable-array-method-get-order.runtime.js.cpp e649d484e814
 nullable-class-binding-read-narrowed-to-null.runtime.ts.cpp 4acf4b729479
 nullable-class-instance-in-template-prints-null.runtime.ts.cpp 47302a23a9b1
+nullable-generic-heritage-method.runtime.ts.cpp 2b8c301212e6
 nullable-instance-into-object-or-null-stays-null.runtime.ts.cpp f3db60b7ccf3
 nullable-json-and-non-null-asserted-date.runtime.ts.cpp 1b47ad0da5d6
 nullish-assignment-constant-proves-the-cell-present.runtime.ts.cpp 184dcc6a5063

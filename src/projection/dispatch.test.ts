@@ -59,6 +59,49 @@ const verdict = (root = abi(base), override = abi(derived), capturing = false) =
     createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
   )
 
+test('a shared generic root forwards an unambiguous override to a compatible nullable view only', () => {
+  const narrow = 'dispatch-base-narrow' as DeclarationId
+  const wide = 'dispatch-base-wide' as DeclarationId
+  const wideMethod = 'dispatch-wide-method' as FunctionId
+  const nullable: Representation = { kind: 'optional', payload: number, absence: 'null' }
+  const probe = (wideAbi: CallableAbi, actual: CallableAbi = abi(derived)) => {
+    const hierarchy = new Map(classes)
+    hierarchy.set(base, {
+      ...layout(base, baseMethod),
+      copies: [narrow, wide],
+      methods: [
+        { key: 'read', callable: baseMethod, publishedBy: narrow },
+        { key: 'read', callable: wideMethod, publishedBy: wide }
+      ]
+    })
+    hierarchy.set(derived, { ...layout(derived, derivedMethod), baseCopies: new Map([[derived, narrow]]) })
+    const verdict = virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => (id === baseMethod ? abi(base) : id === wideMethod ? wideAbi : actual),
+      () => true,
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+    return verdict.families.find((row) => row.family.implementors.some((member) => member.callable === wideMethod))
+  }
+  const wider = abi(base, nullable)
+  const compatible = probe(wider)
+  assert.ok(compatible)
+  assert.ok(compatible.family.implementors.some((member) => member.callable === derivedMethod))
+  for (const other of [
+    abi(base, { kind: 'string' }),
+    { ...wider, parameters: [] },
+    { ...wider, parameters: [{ ...wider.parameters[0]!, value: { kind: 'string' } as const }] }
+  ]) {
+    const unrelated = probe(other)
+    assert.ok(unrelated)
+    assert.equal(
+      unrelated.family.implementors.some((member) => member.callable === derivedMethod),
+      false
+    )
+  }
+  assert.equal(probe(wider, abi(derived, { kind: 'string' })), undefined, 'an unavailable result adapter refuses the wider family')
+})
+
 test('method values select the nearest implementation for each exact allocation, including inherited overrides', () => {
   const leaf = 'dispatch-leaf' as DeclarationId
   const family = new Map(classes)

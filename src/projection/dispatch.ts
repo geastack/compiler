@@ -735,6 +735,30 @@ const classCopyFamiliesOf = (
     byConvention.delete(convention)
     statedBy.delete(convention)
   }
+  // A concrete subclass that overrides Source<T>.read may also inhabit a
+  // Source<T | null> slot in this same physical hierarchy. Calling the wider
+  // slot must still reach its override. Only propagate a single body for a
+  // declaration, with identical parameter conventions and strictly wider
+  // absence handling. The ordinary verdict validates every adapter afterwards.
+  for (const [wide, target] of statedBy) {
+    if (target.borrowed) continue
+    const members = byConvention.get(wide)!
+    const arms = resultArmsOf(target.abi.result)
+    if (!arms.some((arm) => arm.kind === 'null' || arm.kind === 'undefined')) continue
+    const accepts = new Set(arms.map(representationKey))
+    for (const [narrow, source] of statedBy) {
+      if (narrow === wide || source.borrowed) continue
+      if (virtualCopyKeyOf({ ...source.abi, result: target.abi.result }) !== wide) continue
+      const produces = new Set(resultArmsOf(source.abi.result).map(representationKey))
+      if (produces.size >= accepts.size || ![...produces].every((arm) => accepts.has(arm))) continue
+      if (arms.some((arm) => arm.kind !== 'null' && arm.kind !== 'undefined' && !produces.has(representationKey(arm)))) continue
+      for (const candidate of byConvention.get(narrow)!) {
+        if (candidate.declaration === family.root || members.some((member) => member.declaration === candidate.declaration)) continue
+        if (family.implementors.filter((member) => member.declaration === candidate.declaration).length !== 1) continue
+        members.push(candidate)
+      }
+    }
+  }
   return [...byConvention]
     .sort(([left], [right]) => (left < right ? -1 : 1))
     .map(([copy, implementors]) =>

@@ -843,6 +843,20 @@ export const censusSpecializations = (
   namespacePaths: NamespacePathCensus
 ): SpecializationCensus => {
   const containsHole = (type: ts.Type, depth = 0): boolean => containsHoleIn(checker, type, depth)
+  const joinOf = (types: readonly ts.Type[]): ts.Type | null => {
+    const distinct = [...new Set(types)]
+    if (distinct.length === 1) return distinct[0] ?? null
+    return checkerUnionOf(checker, distinct)
+  }
+  // Class arguments can be unions of directly bound parameters and closed
+  // arms. Use the same checker-owned type when inducing the base, comparing
+  // layouts and looking up the copy. A nested hole with no image stays open.
+  const instanceArgumentOf = (argument: ts.Type, substitute: (type: ts.Type) => ts.Type): ts.Type => {
+    const filled = substitute(argument)
+    if (!filled.isUnion() || !containsHole(filled)) return filled
+    const arms = filled.types.map(substitute)
+    return arms.some((arm) => containsHole(arm)) ? filled : (joinOf(arms) ?? filled)
+  }
   // Per generic declaration: the instantiations seen so far, each a tuple of
   // the types filling its parameters, in declaration order. Tuples are compared
   // by the identity of the types in them -- the checker interns types, so two
@@ -1095,8 +1109,8 @@ export const censusSpecializations = (
    * closed under what a recorded copy induces, not stop at what one source line
    * spells out.
    *
-   * Only a filling this copy itself binds is substituted. `extends
-   * Base<Wrapper<T>>` leaves the hole *inside* an argument, and filling that
+   * Only a filling this copy itself binds or a union of such fillings is
+   * substituted. `extends Base<Wrapper<T>>` leaves a nested hole, and filling that
    * needs a type instantiated -- something the public checker API does not
    * offer -- so nothing is recorded and the base stays honestly uninstantiated.
    */
@@ -1115,9 +1129,11 @@ export const censusSpecializations = (
       const symbol = parameters[index]?.getSymbol()
       const filling = args[index]
       if (!symbol || !filling) return
-      const hole = filling !== undefined && isHole(filling) ? filling.getSymbol() : null
-      const resolved = hole ? bound.get(hole) : filling
-      if (!resolved || containsHole(resolved)) return
+      const resolved = instanceArgumentOf(filling, (type) => {
+        const hole = isHole(type) ? type.getSymbol() : undefined
+        return hole ? (bound.get(hole) ?? type) : type
+      })
+      if (containsHole(resolved)) return
       induced.set(symbol, resolved)
     }
     recordTuple(owner, induced, null, depth + 1)
@@ -1144,9 +1160,11 @@ export const censusSpecializations = (
     // no parameter of the base.
     const baseTuples = copies.map((copy) =>
       args.slice(0, parameters.length).map((filling) => {
-        if (!isHole(filling)) return containsHole(filling) ? null : filling
-        const index = own.indexOf(filling.getSymbol())
-        return index < 0 ? null : (copy.arguments[index] ?? null)
+        const resolved = instanceArgumentOf(filling, (type) => {
+          const index = isHole(type) ? own.indexOf(type.getSymbol()) : -1
+          return index < 0 ? type : (copy.arguments[index] ?? type)
+        })
+        return containsHole(resolved) ? null : resolved
       })
     )
     if (baseTuples.some((tuple) => tuple.some((filling) => filling === null))) return false
@@ -2703,11 +2721,6 @@ export const censusSpecializations = (
   // `isGeneric` able to say so; `specializationsOf` still answers `[]`, which is
   // what it answered before.
   for (const declaration of declared) built.set(declaration, [])
-  const joinOf = (types: readonly ts.Type[]): ts.Type | null => {
-    const distinct = [...new Set(types)]
-    if (distinct.length === 1) return distinct[0] ?? null
-    return checkerUnionOf(checker, distinct)
-  }
   for (const [declaration, seen] of tuples) {
     const parameters = typeParametersOf(declaration)
     // A generic function literal STORED in a cell that exists once -- a class
@@ -2911,14 +2924,7 @@ export const censusSpecializations = (
       // without a checker-instantiated member for the enclosing class. The
       // copy still binds T. Ask the checker for the closed union and require
       // an exact tuple already in the census, just as for a bare parameter.
-      const resolved = substitute
-        ? written.map((argument) => {
-            const filled = substitute(argument)
-            if (!filled.isUnion() || !containsHole(filled)) return filled
-            const arms = filled.types.map(substitute)
-            return arms.some((arm) => containsHole(arm)) ? filled : (joinOf(arms) ?? filled)
-          })
-        : written
+      const resolved = substitute ? written.map((argument) => instanceArgumentOf(argument, substitute)) : written
       if (resolved.some((filling) => containsHole(filling))) return null
       const ordinal = ordinalOfArguments(declaration, resolved)
       return ordinal === null ? null : { declaration, ordinal: canonicalOrdinalOf(declaration, ordinal) }
@@ -3147,7 +3153,10 @@ export const censusSpecializations = (
     specializationAt: (node, substitute) => {
       const site = sites.get(node)
       if (!site) return null
-      const ordinal = ordinalAtSite(site, substitute)
+      const ordinal = ordinalAtSite(
+        site,
+        substitute && ts.isExpressionWithTypeArguments(node) ? (type) => instanceArgumentOf(type, substitute) : substitute
+      )
       return ordinal === null ? null : { declaration: site.declaration, ordinal: canonicalOrdinalOf(site.declaration, ordinal) }
     },
     setSpecializationsAt: (node, substitute) => {

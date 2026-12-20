@@ -843,7 +843,10 @@ export const virtualCalleeClaim = (
   ctx: EmitContext,
   operation: GetOperation
 ): { readonly member: string; readonly abi: CallableAbi } | null => {
-  const receiver = operation.receiver.representation
+  // Only immediate virtual calls reach this prepass. For checked indexed
+  // accesses the IR proved that the call holds the Get's present payload.
+  const source = operation.receiver.representation
+  const receiver = source.kind === 'optional' ? source.payload : source
   if (receiver.kind !== 'class-ref') return null
   const key = ctx.staticKeyTexts.get(operation.key.value)
   if (key === undefined) return null

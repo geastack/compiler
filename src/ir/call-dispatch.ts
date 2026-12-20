@@ -918,10 +918,26 @@ const resolveClassMethod = (
   abiOf: (callable: FunctionId) => CallableAbi | null,
   capturesNothing: (callable: FunctionId) => boolean,
   verdict: VirtualDispatchVerdict,
-  key: string
+  key: string,
+  invocation?: CallOperation
 ): ResolvedCall | null => {
-  const receiver = producer.receiver.representation
+  const source = producer.receiver.representation
+  const receiver = source.kind === 'optional' ? source.payload : source
   if (receiver.kind !== 'class-ref') return null
+  // An indexed read can carry undefined even after a source non-null
+  // assertion. Lowering checks coercibility at the Get, before arguments.
+  // Keep the virtual family only for a call that narrows that exact object
+  // to its payload. A detached method or a shadow still needs a real Get.
+  if (
+    source.kind === 'optional' &&
+    (invocation?.thisArgument?.value !== producer.receiver.value ||
+      invocation.receiver?.representation.kind !== 'class-ref' ||
+      representationKey(invocation.receiver.representation) !== representationKey(receiver) ||
+      classDynamicMethodShadowOf(classes, receiver.declaration, key) ||
+      classMethodOverrideOf(classes, receiver.declaration, key) !== null ||
+      classFamilyOverridesOf(classes, receiver.declaration, key).length === 0)
+  )
+    return null
   const site = classMemberOf(classes, receiver.declaration, key, methodCopyPreferenceOf(abiOfCallee(producer.result.representation), abiOf))
   if (site === null || site.kind !== 'method' || site.method.callable === null) return null
   // Lowering represents super at the base class, distinct from this frame's
@@ -1010,7 +1026,7 @@ const resolveCall = (
   }
   const key = constantStringKeyOf(producer.key.value, producers)
   if (key === null) return unresolvedCall
-  const classCall = resolveClassMethod(producer, body, producers, classes, abiOf, capturesNothing, verdict, key)
+  const classCall = resolveClassMethod(producer, body, producers, classes, abiOf, capturesNothing, verdict, key, operation)
   if (classCall !== null) {
     // A method value snapshots the Function selected by this Get. Its public
     // receiverless frame invokes that Function through the logical-this entry;
