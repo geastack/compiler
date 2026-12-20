@@ -105,6 +105,19 @@ const adoptionOf = (payload: Representation, promise: string): CoroutineReturn =
     ? { statements: [`co_await ${promise};`], payload: null, adopts: false }
     : { statements: [], payload: promise, adopts: true }
 
+/**
+ * What a valueless `return` hands `co_return` when the coroutine completes with
+ * a non-void carrier: that carrier's `undefined`. Shared by an async body's
+ * promise payload and a generator's completion channel. A carrier with no
+ * `undefined` gets `unreachableValue<T>()`, as the plain rendering in
+ * `emitReturn` does: in a checked program that point follows a `never` call,
+ * which does not return. Where TypeScript does not check the return
+ * (`strictNullChecks` off, or a suppressed error), the point is reachable and
+ * throws an InternalError there, the same as a plain function.
+ */
+const valuelessCompletionText = (carrier: Representation): string =>
+  cppUndefinedIn(carrier) ?? `gea::host::unreachableValue<${cppTypeOf(carrier)}>()`
+
 export const coroutineReturnOf = (ctx: EmitContext, terminator: Extract<IrTerminatorOperation, { kind: 'return' }>): CoroutineReturn => {
   const result = ctx.abi?.result
   if (result?.kind !== 'promise') {
@@ -116,10 +129,7 @@ export const coroutineReturnOf = (ctx: EmitContext, terminator: Extract<IrTermin
   const payload = result.value
   if (!terminator.value) {
     if (payload.kind === 'void') return { statements: [], payload: null, adopts: false }
-    const absent = cppUndefinedIn(payload)
-    // See the plain rendering below: a valueless return into a payload with no
-    // absence is reached only after a `never` call, which does not return.
-    return { statements: [], payload: absent ?? `gea::host::unreachableValue<${cppTypeOf(payload)}>()`, adopts: false }
+    return { statements: [], payload: valuelessCompletionText(payload), adopts: false }
   }
   const text = operandText(ctx, terminator.value)
   const dynamicSource =
@@ -180,9 +190,9 @@ export const coroutineReturnOf = (ctx: EmitContext, terminator: Extract<IrTermin
 /**
  * What a generator body's `return` completes with: the value `co_return`
  * takes (awaited first in an `async function*`), with the completion channel
- * it fills, or `null` for a valueless `return`. Shared by `emitReturn` and by
- * a suspending finally clause (`emit-exceptions.ts`), which parks the value
- * while the clause runs.
+ * it fills, or `null` for a valueless `return` into a channel that stores
+ * nothing. Shared by `emitReturn` and by a suspending finally clause
+ * (`emit-exceptions.ts`), which parks the value while the clause runs.
  */
 export const generatorCompletionOf = (
   ctx: EmitContext,
@@ -198,8 +208,17 @@ export const generatorCompletionOf = (
       `a generator body's calling convention returns "${cursor ? representationKey(cursor) : 'nothing'}" rather than an iterator cursor`
     )
   }
-  if (!terminator.value) return null
-  if (cursor.completion.kind === 'void' || cursor.completion.kind === 'undefined') {
+  const storesNothing = cursor.completion.kind === 'void' || cursor.completion.kind === 'undefined'
+  if (!terminator.value) {
+    if (storesNothing) return null
+    // A fall-off or bare `return` completes with `undefined`, so a
+    // `Generator<T, R | void>` fills its completion slot with the absent value.
+    // The promise type has `return_value` only, and C++ forbids a promise type
+    // to declare `return_void` beside it. No await either: in an
+    // `async function*`, a `return` awaits only an expression it carries.
+    return { text: valuelessCompletionText(cursor.completion), completion: cursor.completion }
+  }
+  if (storesNothing) {
     throw createCppEmitBlockedError(
       'runtime-helper:boundary:generator-resume',
       'returns a value from a generator body whose completion channel is "undefined" -- either TReturn never resolved to a native ' +
