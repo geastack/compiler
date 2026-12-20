@@ -1731,8 +1731,15 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
       ? movedValueText(ctx, operation.source, operation.source.representation, rawInput)
       : rawInput
   // A load no program fact proves present (`ir/presence-proof.ts`) tests the
-  // cell first: `presentOrThrow` hands back the same cell or raises.
-  const sourceText = operation.presence === 'checked' ? `gea::host::presentOrThrow(${input})` : input
+  // cell first: `presentOrThrow` hands back the same cell or raises, and
+  // `presentOrUndefined` hands back the payload's own undefined in its place.
+  const loaded = operation.presence === 'checked' ? ctx.conversions.nodeById(operation.conversionUse)?.capability : undefined
+  const sourceText =
+    operation.presence !== 'checked'
+      ? input
+      : loaded?.kind === 'atom' && loaded.materializer.absentPayload === 'native-undefined'
+        ? `gea::host::presentOrUndefined(${input})`
+        : `gea::host::presentOrThrow(${input})`
   if (operation.nativeCallablePrototypeObservation)
     lines.push(`${nativeCallablePrototypeObservationText(ctx, operation.nativeCallablePrototypeObservation)};`)
   if (ctx.exactNumericConversions.has(operation.result.id)) {

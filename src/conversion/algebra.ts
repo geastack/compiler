@@ -163,6 +163,8 @@ export interface MaterializerContract {
   readonly callableIdentityTransport?: 'preserved'
   /** Selection steps sealed by the conversion authority, consumed without reclassifying arms in the target. */
   readonly nativeSelection?: NativeSelectionRecipe
+  /** An unproven load of an absent cell reads the payload's own `undefined` rather than raising: the payload carrier stores it. */
+  readonly absentPayload?: 'native-undefined'
 }
 
 export interface ConversionField {

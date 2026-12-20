@@ -22926,6 +22926,20 @@ gea::Optional<T>&& presentOrThrow(gea::Optional<T>&& value) {
   if (!value.has_value()) throwRuntimeError("TypeError", "Cannot use an absent value where the program requires one");
   return std::move(value);
 }
+/**
+ * The same unproven load out of a cell whose handle stores its own
+ * `undefined`: an absent cell is read as that handle, present, so the recipe
+ * reading it afterwards hands the program `undefined` and nothing raises.
+ */
+template <typename Pointee>
+const gea::Optional<gea::Ref<Pointee>>& presentOrUndefined(const gea::Optional<gea::Ref<Pointee>>& value) {
+  if (value.has_value()) return value;
+  // The undefined word owns no count, so one leaked cell serves every read; built
+  // only on the absent path, like absentDefault, so a present load pays no guard.
+  static const gea::Optional<gea::Ref<Pointee>>* const undefinedCell =
+      new gea::Optional<gea::Ref<Pointee>>(gea::Ref<Pointee>::undefined());
+  return *undefinedCell;
+}
 }
 
 /**

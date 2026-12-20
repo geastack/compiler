@@ -1212,6 +1212,9 @@ const cppConversionTables = (
             allocates: false,
             nativeFieldProtocol: 'unused',
             nativePayloadTransport: 'preserved',
+            // Reading an unset `undefined` cell is no error in ECMAScript (ECMA-262
+            // 6.1.1): where the payload has a state for it, that is what the read gets.
+            ...(source.absence === 'undefined' && carriesNativeUndefined(target) ? { absentPayload: 'native-undefined' as const } : {}),
             ...nativeClassReferenceIdentityOf(source, target)
           }
         }
