@@ -11,6 +11,7 @@ import {
   sourceNativeResultPropertyKnown
 } from '../host-declaration-provenance.js'
 import { implicitArgumentsSlotOf } from './implicit-arguments.js'
+import { constructsOnlyThroughOpenSlots } from './open-construct-slot.js'
 import {
   implicitArgumentsReadTypeAt,
   inferImplicitArgumentsTuple,
@@ -5984,7 +5985,13 @@ export const censusParameterBindings = (
       const slot = signature ? implicitArgumentsSlotOf(signature, checker) : null
       if (!slot) return { refused: 'implicit-arguments-no-frame' }
       const escape = escapeReason(owner, true)
-      if (escape) return { refused: escape }
+      const calls = callsByDeclaration.get(owner) ?? []
+      // A constructor handed only to open construct slots has callers known
+      // in kind: the counted sites, and the slot's constructions, whose
+      // arguments are a run-time list (`open-construct-slot.ts`).
+      const openConstruction =
+        escape !== null && ts.isConstructorDeclaration(owner) && constructsOnlyThroughOpenSlots(checker, valueFlow, owner, calls)
+      if (escape && !openConstruction) return { refused: escape }
       // A TypeScript owner's synthetic slot is the full actual frame, which
       // its named parameters never alias when the frame is unmapped: in strict
       // code, and wherever a default makes the parameter list non-simple
@@ -6010,7 +6017,8 @@ export const censusParameterBindings = (
         owner,
         slot,
         uses,
-        calls: callsByDeclaration.get(owner) ?? [],
+        calls,
+        openConstruction,
         argumentsOf: (call) => invocationOperands.get(call)!.args,
         isWritten: (node) => writeNames.has(node),
         isRecursiveCall: (call) => isRecursiveCallWithin(call, owner),

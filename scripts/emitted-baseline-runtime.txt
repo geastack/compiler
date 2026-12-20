@@ -30,6 +30,7 @@ any-sourced-null-into-optional-class-field.runtime.ts.cpp 2bc4d853d1c1
 app-root-through-factory-and-host-callback.runtime.ts.cpp a0629c14c34e
 arguments-forwarding-function-in-reflective-record.runtime.js.cpp eb4cf5f24a9f
 arguments-length-selects-call-form-over-positional-frame.runtime.js.cpp dfd0289e3f07
+arguments-reading-class-through-never-rest-construct-slot.runtime.ts.cpp c61c938fa0bf
 arithmetic-over-two-dynamic-operands.runtime.js.cpp 5e6a1af586c2
 array-arm-index-after-is-array-on-a-stored-shape-union.runtime.js.cpp e2b70a4f4bca
 array-assignment-rest-target.ts.cpp a626d34a038a
@@ -1226,7 +1227,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 68a16840a2c7
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 0e9501e4fb09
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 657c43c1c5af
+printer-drift.txt 5fdc0165daf3
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-over-a-generator.ts.cpp 3a9f81f60107

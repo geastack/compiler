@@ -146,8 +146,14 @@ export interface ImplicitArgumentsEvidence {
   readonly slot: ImplicitArgumentsSlot
   /** Every reference to the owner's own `arguments` frame. */
   readonly uses: readonly ts.Identifier[]
-  /** The owner's closed call sites; the census has already proved the set closed. */
+  /** The owner's counted call sites; the census has already proved the set closed, or `openConstruction` names the rest. */
   readonly calls: readonly (ts.CallExpression | ts.NewExpression)[]
+  /**
+   * The owner is a constructor also reached through open construct slots
+   * (`open-construct-slot.ts`), whose constructions pass a run-time list:
+   * every position of the frame may then hold anything that list held.
+   */
+  readonly openConstruction?: boolean
   /** The arguments a call site passes, after the census's explicit-`this` rewrite. */
   readonly argumentsOf: (call: ts.CallExpression | ts.NewExpression) => readonly ts.Expression[]
   /** Whether the shared write inventory names this node as a write target. */
@@ -187,6 +193,14 @@ export const inferImplicitArgumentsTuple = (evidence: ImplicitArgumentsEvidence)
     // destructuring, updates, loops and deletes. Do not invent a second
     // assignment classifier for this one binding.
     if (evidence.isWritten(use) || evidence.isWritten(reading.access)) return { refused: 'implicit-arguments-mutated' }
+  }
+  // An open construction can put anything at any position, so the frame is a
+  // runtime-sized list of `unknown` whatever the counted sites pass; each
+  // read converts out of it where its own cast or guard states a type.
+  if (evidence.openConstruction === true) {
+    for (const call of evidence.calls)
+      if (evidence.argumentsOf(call).some(ts.isSpreadElement)) return { refused: 'implicit-arguments-spread-caller' }
+    return { tuple: { frame: 'array', element: checker.getUnknownType() } }
   }
   if (evidence.calls.length === 0) return { refused: 'implicit-arguments-no-callers' }
   const passed: ts.Type[] = []
