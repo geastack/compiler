@@ -51947,7 +51947,11 @@ std::string reactiveText(const T& value) {
   // The same two text rules `child` applies to a text child, in the same order
   // and with the same reason -- stated here so the first render and every
   // re-render cannot disagree about how one value is spelled.
-  if constexpr (std::is_convertible_v<T, std::string>) {
+  if constexpr (gea::is_optional_v<T>) {
+    // `child` appends nothing for an absent value; a slot that re-renders
+    // keeps its one text node, so absent is that node holding no characters.
+    return value.has_value() ? reactiveText(*value) : std::string();
+  } else if constexpr (std::is_convertible_v<T, std::string>) {
     return static_cast<std::string>(value);
   } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
     // An integer carrier holds only what the integer census proved exact in a

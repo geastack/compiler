@@ -980,7 +980,11 @@ export const emitElementChild = (ctx: EmitContext, lines: string[], operation: E
   // node removed: there is nothing to create, because lowering already proved
   // this element has exactly one run and the host built the node as that run.
   const leaf = operation.textLeaf
-  const computed = reactiveThunkPlan(ctx, operandText(ctx, operation.node), operation.child)
+  // A text slot spells an optional too (absent is no characters, as `child`
+  // appends nothing): `{props.label}` over `label?: string` is a re-runnable
+  // thunk like any other, and refused here it was appended once and never
+  // changed again when the caller passed a new label.
+  const computed = reactiveThunkPlan(ctx, operandText(ctx, operation.node), operation.child, styleMemberCanCell)
   if (computed) {
     const apply = leaf ? 'reactiveLeafTextApply' : 'reactiveChildApply'
     lines.push(
