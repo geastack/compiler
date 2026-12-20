@@ -17,6 +17,7 @@ import { closedNormalResultsOf, type ClosedNormalResultInput } from './closed-no
 import { controlFlowGraphOf } from './dominance.js'
 import { exceptionRegionBlocksOf } from './exception-edges.js'
 import { staticNullishPropertyReceiverOf } from './native-property-coercibility.js'
+import { typeofPresentTextFor } from '../targets/cpp/emit-typeof.js'
 
 const nonNullPrimitive = (representation: Representation): boolean =>
   representation.kind === 'scalar' ||
@@ -359,7 +360,10 @@ export const pruneProvenBranches = (
       if (typeOf?.kind !== 'compute' || typeOf.form !== 'typeof' || typeOf.operands[0] === undefined) return false
       const read = definitions.get(typeOf.operands[0].value)
       const storage = read?.kind === 'binding-read' ? normalResults?.placements.get(read.declaration)?.storage : undefined
-      return storage?.kind === 'host-constant' || storage?.kind === 'host-namespace'
+      return (
+        (storage?.kind === 'host-constant' || storage?.kind === 'host-namespace') &&
+        typeofPresentTextFor(typeOf.operands[0].representation) !== null
+      )
     }
     const undefinedName = (operand: IrOperand): boolean => {
       const constant = definitions.get(operand.value)
