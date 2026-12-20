@@ -1,6 +1,6 @@
 import type { Representation } from '../representation/model.js'
 import { nullableHandle } from '../representation/optional.js'
-import { absenceCarrier, abiKey, representationKey } from '../representation/model.js'
+import { absenceCarrier, abiKey, carriesNativeUndefined, representationKey } from '../representation/model.js'
 import {
   nativeRecordBaseUpcastPlan,
   nativeSumHousesLeaves,
@@ -13,6 +13,7 @@ import {
 export type NativeSelectionStep =
   | { readonly kind: 'identity' }
   | { readonly kind: 'null' }
+  | { readonly kind: 'undefined' }
   | { readonly kind: 'reference-null'; readonly absent: NativeSelectionStep | null; readonly undefined?: NativeSelectionStep }
   | { readonly kind: 'transfer'; readonly plan: NativeSumPlan }
   | { readonly kind: 'class-cast'; readonly target: Extract<Representation, { kind: 'class-ref' }>; readonly down: boolean }
@@ -113,6 +114,9 @@ const select = (source: Representation, target: Representation): Selection => {
     }
   }
   if (source.kind === 'null' && nullableHandle(target)) return { kind: 'null' }
+  // A shared handle also stores its own undefined (ECMA-262 6.1.1), so an
+  // optional's absent undefined keeps its identity in the selected handle.
+  if (source.kind === 'undefined' && carriesNativeUndefined(target)) return { kind: 'undefined' }
   if (nullableHandle(source)) {
     if (target.kind === 'null') return { kind: 'reference-null', absent: { kind: 'null' } }
     // Only a SUM target gives the handle's null a home beside its live value.
@@ -184,6 +188,7 @@ export const nativeSubsetSelectionRecipeOf = (source: Representation, target: Re
     // A shared handle stores null directly. Preserve the optional's null
     // before a caller tests the selected handle for absence.
     if (value.kind === 'null' && nullableHandle(target)) return { kind: 'null' }
+    if (value.kind === 'undefined' && carriesNativeUndefined(target)) return { kind: 'undefined' }
     if (hasExactHome(value, target)) {
       const transfer = nativeSumPlan(value, target)
       if (transfer && nativeSumPreservesPayload(transfer)) return { kind: 'transfer', plan: transfer }
@@ -283,7 +288,7 @@ export const nativeSelectionGuardContractOf = (
  * itself, transfers into it, or every alternative is total -- and each of those
  * puts every leaf in a home. Into a sum target a leaf can only transfer, which
  * `nativeSumHousesLeaves` bounds. Into any other target a leaf is total only as
- * that very carrier, or as a class handle or `null` meeting a class handle;
+ * that very carrier, or as a class handle, `null` or `undefined` meeting a class handle;
  * a sum is never keyed like a non-sum, so no inner sum can be the target.
  */
 const totalSelectionMayExist = (source: Representation, target: Representation): boolean => {
@@ -294,7 +299,8 @@ const totalSelectionMayExist = (source: Representation, target: Representation):
     (leaf) =>
       representationKey(leaf) === targetKey ||
       (target.kind === 'class-ref' && leaf.kind === 'class-ref') ||
-      (nullableHandle(target) && leaf.kind === 'null')
+      (nullableHandle(target) && leaf.kind === 'null') ||
+      (carriesNativeUndefined(target) && leaf.kind === 'undefined')
   )
 }
 
