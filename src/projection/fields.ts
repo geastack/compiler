@@ -2,8 +2,14 @@ import type { DeclarationId, FunctionId, StructuralTypeId } from '../identity/id
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { bodiesOfRecordAccessor } from '../representation/model.js'
 import type { CallableAbi, RecordAccessor, RecordField, RecordIndexSidecar, Representation } from '../representation/model.js'
-import { walkRepresentation } from '../representation/model.js'
-import { classDynamicMethodShadowOf, classPresentMethodArmsOf, methodCopyHeldBy } from './dispatch.js'
+import { representationKey, walkRepresentation } from '../representation/model.js'
+import {
+  classDynamicMethodShadowOf,
+  classFamilyOverridesOf,
+  classPresentMethodArmsOf,
+  methodCopyHeldBy,
+  virtualDispatchKey
+} from './dispatch.js'
 import { abiOfCallee } from './callee.js'
 import type { RecordLayoutPolicy } from '../representation/policies.js'
 import { dynamicFieldAbsencePolicy } from '../representation/field-descriptor-policy.js'
@@ -493,6 +499,42 @@ export const classMemberOf = (
     (layout) => ({ fields: layout.fields, accessors: layout.accessors, methods: layout.methods }),
     prefer
   )
+
+/** A receiver operation typed at a different class from its frame denotes super. */
+export const isSuperReceiver = (frame: CallableAbi | null | undefined, receiver: Representation, receiverOperation: boolean): boolean =>
+  receiverOperation &&
+  frame?.receiver?.kind === 'class-ref' &&
+  receiver.kind === 'class-ref' &&
+  frame.receiver.declaration !== receiver.declaration
+
+/**
+ * A virtual setter takes the family's parameter. The adapter then converts
+ * it to the overriding body's own parameter. Doing the latter conversion at
+ * the call site as well would pass a widened value into the narrower slot.
+ * With no overrides below a receiver that accepts more than the family, call
+ * its body directly so its full input domain remains available.
+ */
+export const virtualSetterFrameOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  frames: ReadonlyMap<string, CallableAbi> | undefined,
+  receiver: Representation,
+  key: string,
+  direct: CallableAbi | null | undefined,
+  isSuper: boolean
+): CallableAbi | undefined => {
+  if (isSuper || receiver.kind !== 'class-ref') return undefined
+  const frame = frames?.get(virtualDispatchKey(receiver.declaration, key, 'set'))
+  const entry = frame?.parameters[0]?.value
+  const formal = direct?.parameters[0]?.value
+  if (
+    entry &&
+    formal &&
+    representationKey(entry) !== representationKey(formal) &&
+    classFamilyOverridesOf(classes, receiver.declaration, key).length === 0
+  )
+    return undefined
+  return frame
+}
 
 /** The one physical slot shared by own shadows of an inherited method. */
 export const classMethodOverrideOf = (

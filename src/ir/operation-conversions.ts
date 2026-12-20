@@ -7,7 +7,14 @@ import { abiOfCallee, constructAbiOfCallee } from '../projection/callee.js'
 import { nativeExpandoSidecarOf } from '../projection/native-expando.js'
 import { regexpDynamicSetValueOf, regexpFieldStorageOf } from '../projection/regexp-fields.js'
 import { canonicalIndexLiteral } from '../representation/array-index.js'
-import { classMemberOf, declaredRecordFieldOf, recordFieldsOfShape, recordIndexesOfShape } from '../projection/fields.js'
+import {
+  classMemberOf,
+  declaredRecordFieldOf,
+  isSuperReceiver,
+  recordFieldsOfShape,
+  recordIndexesOfShape,
+  virtualSetterFrameOf
+} from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import {
@@ -316,7 +323,10 @@ export const operationConversionInputsOf = (
       if (accessor && abis && receiver.kind === 'class-ref' && keyText !== null) {
         const member = classMemberOf(classes, receiver.declaration, keyText)
         const setter = member?.kind === 'accessor' ? member.accessor.setter : null
-        const slot = setter ? abis.get(setter)?.parameters[0]?.value : null
+        const direct = setter ? abis.get(setter) : undefined
+        const isSuper = isSuperReceiver(body?.abi, receiver, definitionOf?.(operation.receiver.value)?.kind === 'receiver')
+        const dispatch = setter ? virtualSetterFrameOf(classes, virtualFrames, receiver, keyText, direct, isSuper) : undefined
+        const slot = (dispatch ?? direct)?.parameters[0]?.value
         if (slot) add('field-write', operation.value.representation, slot)
       }
       if (

@@ -72,7 +72,8 @@ import {
   cppUndefinedIn
 } from './types.js'
 import { isNativeError } from './error-types.js'
-import { cppVirtualMemberName, virtualDispatchKey } from './virtual-methods.js'
+import { cppVirtualMemberName } from './virtual-methods.js'
+import { virtualSetterFrameOf } from '../../projection/fields.js'
 import {
   recordAccessorsOfShape,
   declaredFieldRepresentationOf,
@@ -2786,7 +2787,19 @@ const emitFieldStoreLines = (
     return
   }
   const setter = classSetter ?? recordAccessorBody(ctx, operation.receiver, fieldName, 'setter')
-  const setterParameter = setter === null ? null : ctx.abiOfCallable(setter)?.parameters[0]?.value
+  const directSetter = setter === null ? null : ctx.abiOfCallable(setter)
+  const setterDispatch =
+    setter === null
+      ? undefined
+      : virtualSetterFrameOf(
+          ctx.classes,
+          ctx.virtualDispatch,
+          operation.receiver.representation,
+          fieldName,
+          directSetter,
+          dispatchesStatically(ctx, operation.receiver)
+        )
+  const setterParameter = (setterDispatch ?? directSetter)?.parameters[0]?.value
   if (setter !== null && !setterParameter) {
     throw createCppEmitBlockedError(`call-abi:accessor-setter:${fieldName}`, `setter "${fieldName}" has no emitted parameter convention`)
   }
@@ -2849,11 +2862,7 @@ const emitFieldStoreLines = (
   // overridden getter does: `rule.weight = v` on a receiver typed as the base
   // must reach the subclass's own setter, and binding the base's body would
   // write the wrong one with nothing to show for it at compile time.
-  const setterDispatch =
-    setter === null || operation.receiver.representation.kind !== 'class-ref'
-      ? undefined
-      : ctx.virtualDispatch.get(virtualDispatchKey(operation.receiver.representation.declaration, fieldName, 'set'))
-  if (setter !== null && setterDispatch !== undefined && !dispatchesStatically(ctx, operation.receiver)) {
+  if (setter !== null && setterDispatch !== undefined) {
     lines.push(`${receiverText}->${cppVirtualMemberName(fieldName, 'set')}(${valueText});`)
   } else if (setter !== null) {
     const environment = accessorEnvironmentArguments(ctx, operation.receiver.representation, fieldName, setter, 'setter', receiverText)
