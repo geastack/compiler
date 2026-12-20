@@ -1020,6 +1020,16 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
     'Float64ArrayConstructor.from',
     { kind: 'method', emit: '/* unused: see typedArrayFromText, emit-host-invoke.ts */', arity: 'call-site' }
   ],
+  // 23.2.6.1 `TypedArray.BYTES_PER_ELEMENT`: each constructor's own constant element size, a value the read loads.
+  ['Int8ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '1.0' }],
+  ['Uint8ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '1.0' }],
+  ['Uint8ClampedArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '1.0' }],
+  ['Int16ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '2.0' }],
+  ['Uint16ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '2.0' }],
+  ['Int32ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '4.0' }],
+  ['Uint32ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '4.0' }],
+  ['Float32ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '4.0' }],
+  ['Float64ArrayConstructor.BYTES_PER_ELEMENT', { kind: 'property', store: null, emit: '8.0' }],
   // Both keep their array-parameter callable values; a direct call over
   // numeric operands borrows a stack sequence exactly as `Math.max` does.
   [

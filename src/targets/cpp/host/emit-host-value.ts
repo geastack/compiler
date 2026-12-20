@@ -4,6 +4,7 @@ import type { IntrinsicAccessorGetter } from '../../../semantics/model/intrinsic
 import { cppAbiParameterType, cppResultTypeOf, cppStringLiteral, cppTypeOf } from '../types.js'
 import { toStringTextOver } from '../emit-tostring.js'
 import { booleanTestText } from '../emit-presence.js'
+import { typedArrayConstructorValueText } from '../typed-array-constructor-value.js'
 import { hostArgumentText } from './emit-host-arity.js'
 import type { HostCallSpelling, HostMember } from './host-members.js'
 import { fillHostTemplate } from './host-members.js'
@@ -273,6 +274,8 @@ const hostClassCallPaths: ReadonlyMap<string, string> = new Map([
 ])
 
 export const hostClassValueText = (representation: Representation, className: string): string | null => {
+  const typedArrayConstructor = typedArrayConstructorValueText(representation)
+  if (typedArrayConstructor !== null) return typedArrayConstructor
   // A standard weak collection constructor has one identity of its own
   // native protocol. Construction uses the selected site's keyed-collection
   // carrier and needs no overload-erased invocation pointer in this handle.
