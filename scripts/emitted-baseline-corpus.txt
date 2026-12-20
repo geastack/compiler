@@ -1,4 +1,4 @@
-ambient-global-guard.ts.cpp 976efed910c4
+ambient-global-guard.ts.cpp 9e0503cffd7b
 ambient-layout-relevance.ts.cpp 88298f76044f
 ambient-merged-global.ts.cpp 2fc139f53077
 any-parameter-boxing.ts.cpp dada8faff6bd
@@ -23,7 +23,7 @@ class-intersection-ancestor.ts.cpp a60d5a1d12d9
 class-named-only-by-type-instance.ts.cpp 097dbb0b7341
 class-named-only-by-type.ts.cpp dd2e1a06344c
 class-ref-to-unresolved-repro.ts.cpp ab175778aee1
-class-static-assignment.ts.cpp f59db284af14
+class-static-assignment.ts.cpp 3c653e367dfb
 class-static-block-identity.ts.cpp d4f2fa878fae
 class-upcast-merge.ts.cpp 8d657d503485
 collection-literal-arguments.ts.cpp 26906e86908e
@@ -87,7 +87,7 @@ keyed-collection-member-argument.ts.cpp 7dfa9dd579ff
 labeled-break-finally.ts.cpp fcd12820cf69
 language.ts.cpp 7f13764b63eb
 literal-receiver-properties.ts.cpp a4497e0fc3e6
-logical-guard-optional-instance.ts.cpp 89a513dfff49
+logical-guard-optional-instance.ts.cpp 1b855652d06d
 logical-merge-boolean-left.ts.cpp 975d85bde670
 logical-merge-nullable-reference.ts.cpp 74368e2826a4
 logical-merge-truthiness.ts.cpp f0037ecba4b4
