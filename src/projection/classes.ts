@@ -17,6 +17,7 @@ import type { NativeClassStorage } from './class-storage.js'
 import { operandOf, resultOf, type SemanticOperand } from '../semantics/model/operands.js'
 import { abiOfCallee } from './callee.js'
 import { setValues } from '../collection-lists.js'
+import { toPrimitiveFamilyOf } from './coercions.js'
 
 /**
  * What each class is made of, assembled from the events its evaluation
@@ -129,6 +130,15 @@ export interface ClassLayout {
    * call checks the instance's expando bit before dispatching normally.
    */
   readonly dynamicMethodShadows?: readonly string[]
+  /**
+   * Which of `valueOf`, `toString` and the well-known `toPrimitive` and
+   * `toStringTag` some write may create as an own property of an instance,
+   * declared member or not. ToPrimitive reads an own property before the
+   * prototype, and the printer answers it from the prototype chain alone
+   * (`projection/coercions.ts`), so it refuses these. A runtime key may write
+   * any its type allows, and an `Object.assign` any its sources may hold.
+   */
+  readonly ownToPrimitiveWrites?: readonly string[]
   /** Methods replaced on this prototype, rather than on ordinary instances. */
   readonly prototypeMethodMutations?: readonly string[]
   /** Uses outside the currently supported typed method-only prototype protocol. */
@@ -179,6 +189,13 @@ export interface ClassLayout {
   readonly fieldOwnership: readonly ClassFieldOwnership[]
   readonly methods: readonly ClassMethod[]
   readonly accessors: readonly ClassAccessor[]
+  /**
+   * The well-known symbols (`toPrimitive`, `iterator`, ...) this class keys an
+   * own instance member by. A member's `sym(<declaration>)` key does not say
+   * which symbol it is, and the ToPrimitive predicate
+   * (`projection/coercions.ts`) has to answer from the class table alone.
+   */
+  readonly wellKnownMembers?: readonly string[]
   /**
    * The class's own *static* members -- kept apart from `fields`/`methods`/
    * `accessors` because a static lives on the constructor object, not on an
@@ -415,6 +432,8 @@ export interface ClassProjectionInput {
   readonly uninstantiable?: ReadonlySet<DeclarationId>
   /** Static fields whose storage is not their declared type alone (`RepresentationPublication.staticFieldCarriers`). */
   readonly staticFieldCarriers?: ReadonlyMap<DeclarationId, Representation>
+  /** The frontend's well-known symbol declarations, which `ClassLayout.wellKnownMembers` is read against. */
+  readonly wellKnownSymbols: ReadonlyMap<DeclarationId, string>
 }
 
 /**
@@ -1095,11 +1114,29 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
       length: lengths.get(declaration) ?? null
     })
   }
-  return publishClassMethodOverrides(
-    publishClassFieldOwnership(withBaseCopies(collapseSpecializations(layouts, physicalOf), baseCopies)),
-    input
+  return publishWellKnownMembers(
+    publishClassMethodOverrides(
+      publishClassFieldOwnership(withBaseCopies(collapseSpecializations(layouts, physicalOf), baseCopies)),
+      input
+    ),
+    input.wellKnownSymbols
   )
 }
+
+/** Each layout's `wellKnownMembers`, read off its members once the specialization merge has settled them. */
+const publishWellKnownMembers = (
+  layouts: ReadonlyMap<DeclarationId, ClassLayout>,
+  wellKnownSymbols: ReadonlyMap<DeclarationId, string>
+): ReadonlyMap<DeclarationId, ClassLayout> =>
+  new Map(
+    [...layouts].map(([declaration, layout]) => {
+      const symbols = [...layout.methods, ...layout.fields, ...layout.accessors].flatMap((member) => {
+        const symbol = symbolPropertyKeyDeclarationOf(member.key)
+        return symbol === null ? [] : (wellKnownSymbols.get(symbol as DeclarationId) ?? [])
+      })
+      return [declaration, symbols.length > 0 ? { ...layout, wellKnownMembers: symbols } : layout]
+    })
+  )
 
 /** Each class's `baseCopies`: the heritage links of its own id and of every copy it was published from. */
 const withBaseCopies = (
@@ -1146,6 +1183,28 @@ export const keyExcludesSymbols = (carrier: Representation): boolean => {
   }
 }
 
+/**
+ * Whether a runtime property key held in `carrier` can only be a number, a
+ * boolean or an absence, whose ToPropertyKey string ("1", "true",
+ * "undefined") is never a member name such as `toString`.
+ */
+const keySpellsNoName = (carrier: Representation): boolean => {
+  switch (carrier.kind) {
+    case 'scalar':
+    case 'null':
+    case 'undefined':
+      return true
+    case 'optional':
+      return keySpellsNoName(carrier.payload)
+    case 'borrowed-ref':
+      return keySpellsNoName(carrier.referent)
+    case 'tagged-union':
+      return carrier.arms.length > 0 && carrier.arms.every((arm) => keySpellsNoName(arm.value))
+    default:
+      return false
+  }
+}
+
 /** A write creates an own callable property without replacing its prototype declaration. */
 export const publishClassMethodOverrides = (
   layouts: ReadonlyMap<DeclarationId, ClassLayout>,
@@ -1153,6 +1212,14 @@ export const publishClassMethodOverrides = (
 ): ReadonlyMap<DeclarationId, ClassLayout> => {
   const overrides = new Map<DeclarationId, Map<string, RecordField>>()
   const dynamicShadows = new Map<DeclarationId, Set<string>>()
+  const toPrimitiveWrites = new Map<DeclarationId, Set<string>>()
+  const toPrimitiveKeysOf = (key: string | null, symbolKeys: boolean): readonly string[] => {
+    if (key === null) return symbolKeys ? ['valueOf', 'toString', 'toPrimitive', 'toStringTag'] : ['valueOf', 'toString']
+    if (key === 'valueOf' || key === 'toString') return [key]
+    const symbol = symbolPropertyKeyDeclarationOf(key)
+    const wellKnown = symbol === null ? undefined : input.wellKnownSymbols.get(symbol as DeclarationId)
+    return wellKnown === 'toPrimitive' || wellKnown === 'toStringTag' ? [wellKnown] : []
+  }
   const prototypeMutations = new Map<DeclarationId, Set<string>>()
   const prototypes = new Map<SemanticResultId, Set<DeclarationId>>()
   const prototypeBindings = new Map<DeclarationId, Set<DeclarationId>>()
@@ -1273,10 +1340,28 @@ export const publishClassMethodOverrides = (
   // this layout is fixed; the declared slot each operand enters
   // (`conversionRoles`: an `any` parameter, an `any[]` element, an `any`
   // field) is the semantic layer's own statement of that boundary.
-  let boxed: Map<DeclarationId, Representation> | undefined
-  const boxedInstances = (): ReadonlyMap<DeclarationId, Representation> => {
-    if (boxed) return boxed
-    boxed = new Map()
+  //
+  // `String(x)`, `Number(x)`, `Boolean(x)` and the `console` methods take an
+  // `any` argument but keep no reference to it, so with `retainedOnly` an
+  // instance handed only to them is not boxed: no later write can reach it.
+  const boxedBy = new Map<boolean, Map<DeclarationId, Representation>>()
+  const passesThrough = (operation: SemanticOperation): boolean => {
+    if (operation.family !== 'invocation') return false
+    const callee = operandOf(operation, 'callee')
+    if (callee?.source.kind !== 'result') return false
+    const carrier = input.plan.selected.get(callee.source.result)
+    if (carrier?.kind === 'native-handle')
+      return ['StringConstructor', 'NumberConstructor', 'BooleanConstructor'].includes(carrier.native ?? carrier.protocol)
+    const read = input.graph.operations.get(operationOfResult(callee.source.result))
+    const receiver = read?.family === 'property' && read.internalMethod === 'get' ? operandOf(read, 'receiver') : undefined
+    const holder = receiver?.source.kind === 'result' ? input.plan.selected.get(receiver.source.result) : undefined
+    return holder?.kind === 'native-handle' && (holder.native ?? holder.protocol) === 'Console'
+  }
+  const boxedInstances = (retainedOnly = false): ReadonlyMap<DeclarationId, Representation> => {
+    const known = boxedBy.get(retainedOnly)
+    if (known) return known
+    const boxed = new Map<DeclarationId, Representation>()
+    boxedBy.set(retainedOnly, boxed)
     const holdsDynamic = (slot: Representation): boolean =>
       slot.kind === 'dynamic' ||
       (slot.kind === 'optional' && holdsDynamic(slot.payload)) ||
@@ -1285,7 +1370,7 @@ export const publishClassMethodOverrides = (
       if (carrier.kind === 'optional') return collect(carrier.payload)
       if (carrier.kind === 'borrowed-ref') return collect(carrier.referent)
       if (carrier.kind === 'tagged-union') return carrier.arms.forEach((arm) => collect(arm.value))
-      if (carrier.kind === 'class-ref') boxed?.set(genericRootOf(carrier.declaration), carrier)
+      if (carrier.kind === 'class-ref') boxed.set(genericRootOf(carrier.declaration), carrier)
     }
     // An array of instances entering an `any[]` slot boxes each element, not
     // the array: `installAll([element], key)` hands the callee the instance.
@@ -1309,7 +1394,7 @@ export const publishClassMethodOverrides = (
       if (cell && !cells.has(operation.declaration)) cells.set(operation.declaration, cell)
     }
     for (const operation of input.graph.operations.values()) {
-      for (const target of operation.conversionRoles ?? []) {
+      for (const target of retainedOnly && passesThrough(operation) ? [] : (operation.conversionRoles ?? [])) {
         const carrier = carrierOfResult(operation.operands.find((each) => each.role === target.role && each.ordinal === target.ordinal))
         if (carrier) enter(carrier, input.deriver.derive(target.type))
       }
@@ -1417,9 +1502,79 @@ export const publishClassMethodOverrides = (
   }
   const carrierOf = (operand: SemanticOperand): Representation =>
     (operand.source.kind === 'result' ? input.plan.selected.get(operand.source.result) : undefined) ?? input.deriver.derive(operand.type)
+  // The class roots a write through `receiver` lands on, reached as `mark` reaches them,
+  // less instances only a non-retaining call boxed.
+  const writtenClassesOf = (receiver: Representation): readonly DeclarationId[] => {
+    if (receiver.kind === 'optional') return writtenClassesOf(receiver.payload)
+    if (receiver.kind === 'borrowed-ref') return writtenClassesOf(receiver.referent)
+    if (receiver.kind === 'tagged-union') return receiver.arms.flatMap((arm) => writtenClassesOf(arm.value))
+    if (receiver.kind === 'dynamic') return [...boxedInstances(true).values()].flatMap(writtenClassesOf)
+    return receiver.kind === 'class-ref' ? [genericRootOf(receiver.declaration)] : []
+  }
+  // A key type that is a finite union of literals spells only those keys, in
+  // `staticPropertyKeyTextOf`'s ToPropertyKey spelling; `null` for any other.
+  const literalKeyTextsOf = (type: StructuralTypeId): readonly string[] | null => {
+    const shape = input.graph.structuralTypes.get(type)?.shape
+    if (shape?.kind === 'literal') return [shape.text]
+    if (shape?.kind !== 'union') return null
+    const texts: string[] = []
+    for (const member of shape.members) {
+      const each = literalKeyTextsOf(member)
+      if (each === null) return null
+      texts.push(...each)
+    }
+    return texts
+  }
+  // Which of the ToPrimitive keys an `Object.assign` source may copy. The copy
+  // walks the object, not its type, and a record type is open: a legal upcast
+  // (`const init: Init = { a: 1, toString() { ... } }`) hides any key under it.
+  // So a record, index or dictionary source counts as every ToPrimitive key
+  // some object in the program is created with (`createdKeys`, settled below);
+  // it flags `from.open` and names no key itself. A class instance holds its
+  // family's fields plus whatever own writes that family takes (`copiedFrom`,
+  // settled below). A carrier that is neither may copy any key.
+  const copiedFrom = new Map<DeclarationId, Set<DeclarationId>>()
+  const copiesOpen = new Set<DeclarationId>()
+  const anyKey = toPrimitiveKeysOf(null, true)
+  const createdKeys = new Set<string>()
+  const copiedKeysOf = (source: Representation, from: { readonly classes: Set<DeclarationId>; open: boolean }): readonly string[] => {
+    switch (source.kind) {
+      case 'string':
+      case 'scalar':
+      case 'symbol':
+      case 'null':
+      case 'undefined':
+      case 'void':
+        return []
+      case 'optional':
+        return copiedKeysOf(source.payload, from)
+      case 'borrowed-ref':
+        return copiedKeysOf(source.referent, from)
+      case 'tagged-union':
+        return source.arms.flatMap((arm) => copiedKeysOf(arm.value, from))
+      case 'record':
+      case 'record-with-index':
+      case 'dictionary':
+      case 'native-record-ref':
+        from.open = true
+        return []
+      case 'class-ref': {
+        const family = toPrimitiveFamilyOf(layouts, genericRootOf(source.declaration))
+        if (family === null) return anyKey
+        from.classes.add(genericRootOf(source.declaration))
+        return [...family.chain, ...family.subclasses].flatMap((layout) =>
+          layout.fields.flatMap((field) => toPrimitiveKeysOf(field.key, false))
+        )
+      }
+      default:
+        return anyKey
+    }
+  }
   for (const operation of input.graph.operations.values()) {
     let receiver
     let key: string | null = null
+    // The sources an `Object.assign` or `Object.defineProperties` takes its keys from.
+    let copied: readonly SemanticOperand[] | undefined
     // The operand a runtime key is computed from, when the write names one.
     // Intrinsics without a key operand (`Object.assign`) copy whatever own
     // keys their source holds, symbols included, and keep `undefined` here.
@@ -1445,7 +1600,14 @@ export const publishClassMethodOverrides = (
         const named = operation.operands.find((operand) => operand.role === 'argument' && operand.ordinal === 1)
         if (named?.source.kind === 'constant') key = named.source.text
         else runtimeKey = named
-      }
+      } else
+        copied = operation.operands.filter(
+          (operand) =>
+            operand.role === 'spread-argument' ||
+            (operand.role === 'argument' &&
+              operand.ordinal >= 1 &&
+              (operation.intrinsicMutation === 'object-assign' || operand.ordinal === 1))
+        )
     }
     if (!receiver) continue
     const symbolKeys = runtimeKey === undefined || !keyExcludesSymbols(carrierOf(runtimeKey))
@@ -1454,6 +1616,30 @@ export const publishClassMethodOverrides = (
     const replacement = operation.family === 'property' && operation.internalMethod === 'set' ? operandOf(operation, 'value') : undefined
     const receiverfulReplacement = replacement !== undefined && abiOfCallee(carrierOf(replacement))?.receiver != null
     const keys: readonly (string | null)[] = key === null && proven !== undefined && proven.length > 0 ? proven : [key]
+    // A delete creates no own property; a spread argument may hold any source.
+    if (!(operation.family === 'property' && operation.internalMethod === 'delete')) {
+      const from = { classes: new Set<DeclarationId>(), open: false }
+      const typedKeys = runtimeKey !== undefined && keys[0] === null ? literalKeyTextsOf(runtimeKey.type) : null
+      // A number, boolean or absent key is spelled "1", "true", "undefined": never a member name.
+      const nameless = runtimeKey !== undefined && keys[0] === null && typedKeys === null && keySpellsNoName(carrierOf(runtimeKey))
+      const written = copied
+        ? copied.flatMap((source) => (source.role === 'spread-argument' ? anyKey : copiedKeysOf(carrierOf(source), from)))
+        : nameless
+          ? []
+          : (typedKeys ?? keys).flatMap((each) => toPrimitiveKeysOf(each, symbolKeys))
+      for (const each of written) createdKeys.add(each)
+      const targets = prototypeOrigins?.size
+        ? [...prototypeOrigins].flatMap((declaration) => {
+            const instance = layouts.get(declaration)?.instance
+            return instance ? writtenClassesOf(instance) : []
+          })
+        : writtenClassesOf(selected ?? input.deriver.derive(receiver.type))
+      for (const target of targets) {
+        if (written.length > 0) toPrimitiveWrites.set(target, new Set([...setValues(toPrimitiveWrites.get(target)), ...written]))
+        if (from.classes.size > 0) copiedFrom.set(target, new Set([...setValues(copiedFrom.get(target)), ...from.classes]))
+        if (from.open) copiesOpen.add(target)
+      }
+    }
     for (const each of keys) {
       if (prototypeOrigins?.size) {
         for (const declaration of prototypeOrigins) {
@@ -1461,6 +1647,33 @@ export const publishClassMethodOverrides = (
           if (instance) mark(instance, each, declaration, symbolKeys, false, receiverfulReplacement)
         }
       } else mark(selected ?? input.deriver.derive(receiver.type), each, null, symbolKeys)
+    }
+  }
+  // Every ToPrimitive key an object is created holding: one some write above
+  // creates (an object literal defines each member as one), or a class's own
+  // field. Writes copying a record add nothing here: they copy these same keys.
+  // shortcut: a host result (`JSON.parse`, `Object.fromEntries`) is trusted to
+  // hold only what its declared type spells once narrowed to a record; count
+  // those results here if a program shows one carrying such a key.
+  for (const layout of layouts.values())
+    for (const field of layout.fields) for (const each of toPrimitiveKeysOf(field.key, false)) createdKeys.add(each)
+  if (createdKeys.size > 0)
+    for (const target of copiesOpen) toPrimitiveWrites.set(target, new Set([...setValues(toPrimitiveWrites.get(target)), ...createdKeys]))
+  // A class instance copied from holds whatever own keys its family takes, which
+  // may itself be copied from another class: settled to a fixpoint.
+  for (let grew = true; grew;) {
+    grew = false
+    for (const [target, sources] of copiedFrom) {
+      const into = new Set(setValues(toPrimitiveWrites.get(target)))
+      for (const source of sources) {
+        const family = toPrimitiveFamilyOf(layouts, source)
+        for (const layout of family ? [...family.chain, ...family.subclasses] : [])
+          for (const each of setValues(toPrimitiveWrites.get(genericRootOf(layout.declaration)))) into.add(each)
+      }
+      if (into.size > (toPrimitiveWrites.get(target)?.size ?? 0)) {
+        toPrimitiveWrites.set(target, into)
+        grew = true
+      }
     }
   }
   return new Map(
@@ -1475,6 +1688,7 @@ export const publishClassMethodOverrides = (
           ...layout,
           ...(fields ? { methodOverrides: [...fields.values()] } : {}),
           ...(shadows.length > 0 ? { dynamicMethodShadows: shadows } : {}),
+          ...(toPrimitiveWrites.has(declaration) ? { ownToPrimitiveWrites: [...setValues(toPrimitiveWrites.get(declaration))] } : {}),
           ...(prototypeKeys ? { prototypeMethodMutations: [...prototypeKeys] } : {}),
           ...(unsupportedUses ? { prototypeUnsupportedUses: [...unsupportedUses] } : {})
         }
