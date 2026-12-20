@@ -141,23 +141,34 @@ export const namespaceMembersUnderClosedKeyOf = (
 /** An immutable module-namespace selection, authenticated by the import
  * binding and the module's export symbol. A mutable object with the same
  * checker shape is deliberately not a namespace authority. */
+const namespaceMemberOf = (checker: ts.TypeChecker, receiver: ts.Expression, key: string): ts.Symbol | null => {
+  const module = moduleNamespaceOf(checker, receiver)
+  if (!module) return null
+  const exported = checker.getExportsOfModule(module).find((symbol) => symbol.name === key)
+  const named = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), key)
+  const target = exported ? resolveAlias(checker, exported) : null
+  return target && named && resolveAlias(checker, named) === target ? target : null
+}
+
+/** A static binding-pattern key reads the export once. A nested namespace
+ * is another path segment and has no value cell of its own. */
+export const namespaceExportCellOf = (checker: ts.TypeChecker, receiver: ts.Expression, key: string): ts.Symbol | null => {
+  const member = namespaceMemberOf(checker, unwrapNaming(receiver), key)
+  if (!member || (member.flags & ts.SymbolFlags.Value) === 0 || isSourceModuleSymbol(member)) return null
+  return member
+}
+
 export const namespaceMemberDeclarationOf = (checker: ts.TypeChecker, expression: ts.Expression): ts.Declaration | null => {
   const selected = unwrapNaming(expression)
   if (!ts.isPropertyAccessExpression(selected) && !ts.isElementAccessExpression(selected)) return null
-  const receiver = unwrapNaming(selected.expression)
-  const module = moduleNamespaceOf(checker, receiver)
-  if (!module) return null
   const key = ts.isPropertyAccessExpression(selected)
     ? selected.name.text
     : ts.isStringLiteral(selected.argumentExpression)
       ? selected.argumentExpression.text
       : null
   if (key === null) return null
-  const exported = checker.getExportsOfModule(module).find((symbol) => symbol.name === key)
-  const named = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), key)
-  const target = exported ? resolveAlias(checker, exported) : null
-  if (!target || !named || resolveAlias(checker, named) !== target) return null
-  return target.valueDeclaration ?? target.declarations?.[0] ?? null
+  const target = namespaceMemberOf(checker, unwrapNaming(selected.expression), key)
+  return target?.valueDeclaration ?? target?.declarations?.[0] ?? null
 }
 
 /** Erased wrappers name the same storage as their evaluated expression. */

@@ -382,6 +382,7 @@ derived-constructor-completion.runtime.js.cpp ac8299713e76
 descriptor-array-splice.js.cpp 07b0254ac02a
 descriptor-function-this-is-the-lookup-receiver.ts.cpp 85e62ec6a07c
 destructured-default-host-options.ts.cpp e2bb13133a09
+destructured-module-export.runtime.ts.cpp 303ed33a8efb
 destructured-module-namespace-function-call.runtime.ts.cpp f2b795ca2600
 destructured-read-over-proxy-error-module-union.runtime.ts.cpp 2b75993ec11e
 destructuring-assignment-reads-an-instance-member-the-checker-types-any.runtime.js.cpp efd1f95c2b85

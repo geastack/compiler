@@ -629,7 +629,7 @@ const readsByDeclaration = (graph: BindingPlacementInput['graph']): ReadonlyMap<
     const declaration =
       operation.family === 'binding' && operation.action === 'read'
         ? operation.declaration
-        : operation.family === 'property'
+        : operation.family === 'property' || operation.family === 'destructuring'
           ? operation.resolvedBinding
           : undefined
     if (declaration === undefined) continue

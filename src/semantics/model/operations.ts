@@ -854,6 +854,8 @@ export interface DeclarationLifecycleOperation extends SemanticOperationBase {
 export interface DestructuringOperation extends SemanticOperationBase {
   readonly family: 'destructuring'
   readonly form: 'object-source' | 'object-pattern' | 'array-pattern' | 'array-pattern-close' | 'rest-element' | 'default-value'
+  /** Static object-binding key over a module namespace, read at this extraction step. */
+  readonly resolvedBinding?: DeclarationId
   /** The intact ordinary prototype lacks the exact extracted key. Own descriptor absence remains a separate allocation proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
 }
