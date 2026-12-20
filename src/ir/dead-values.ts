@@ -108,6 +108,7 @@ const isEffectFree = (
       operation.form === 'require-tagged-union-arm')
   )
     return false
+  if (operation.kind === 'compute' && operation.form === 'typeof') return true
   if (operation.kind === 'compute' || operation.kind === 'convert') return operandsOfIrOperation(operation).every(isPrimitive)
   if (operation.kind === 'test') return operandsOfIrOperation(operation).every((operand) => operand.representation.kind !== 'dynamic')
   if (operation.kind === 'construct') return rules.pureConstruct(operation)
