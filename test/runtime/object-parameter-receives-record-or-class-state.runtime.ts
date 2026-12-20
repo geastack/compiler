@@ -5,10 +5,7 @@
 // finds its own generation, the class instance its own, and an unclaimed
 // object finds none.
 //! expect: plain {"tag":"a","generation":1,"revision":1}
-// Node prints `live {"tag":"b","generation":2,"revision":3}`. Natively the
-// class instance passed as `ViewState` is rebuilt into a fresh record struct
-// (record views copy, conversion/record-view.ts), so the WeakMap lookup misses.
-//! known-wrong: live {"tag":"b","generation":null,"revision":3} -- class instance viewed as a record is a copy; identity lost
+//! expect: live {"tag":"b","generation":2,"revision":3}
 //! expect: fresh {"tag":"c","generation":null,"revision":-1}
 //! expect: retired {"tag":"b","generation":null,"revision":3}
 export {}
