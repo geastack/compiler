@@ -1332,6 +1332,7 @@ reflect-discarded-source-entry.runtime.js.cpp 8b9f2c79f244
 reflect-fieldless-new-target.runtime.js.cpp b6bf16f55b4b
 reflect-native-boundary.ts.cpp 6313c2f301ae
 reflect-native-operations.ts.cpp f1944ce79389
+reflected-callable-structural-record.runtime.ts.cpp 0dbf14368c78
 regexp-anchors-line-terminators.ts.cpp 455e981bc607
 regexp-boolean-object-prototype-reflection.runtime.js.cpp 03740221d47a
 regexp-clone-unsupported-flags.ts.cpp c0a8d5746f82

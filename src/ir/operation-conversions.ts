@@ -38,7 +38,7 @@ import type { HostSpellings } from '../targets/cpp/host/host-members.js'
 import { propertyReadConversionInputsOf } from './property-read-conversions.js'
 import { nativeCallableArgumentEntryOf, type NativeCallableEntryProof } from './native-callable-argument.js'
 import { nativeDataPropertyOf } from '../representation/native-data-properties.js'
-import { nativeReflectFieldTransportOf } from './native-reflect-field.js'
+import { nativeReflectFieldTransportOf, reflectedCallableRecordOf } from './native-reflect-field.js'
 import type { HostMethodAlias } from './host-method-aliases.js'
 import { nativeUnionMethodTargetMatches } from './native-union-method-targets.js'
 
@@ -368,6 +368,8 @@ export const operationConversionInputsOf = (
       if (operation.result && operation.result.representation.kind !== 'void')
         add('call-result', operation.callee.representation, operation.result.representation)
     }
+    const reflectedRecord = reflectedCallableRecordOf(operation)
+    if (reflectedRecord !== null) add('call-result', dynamic, reflectedRecord)
     if (operation.intrinsicReflection === 'set') {
       const value = operation.arguments[2]
       const receiver = operation.arguments[0]?.representation
