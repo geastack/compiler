@@ -29,6 +29,7 @@ import { closedCallFrameOf, nativeCallFrameOf } from './call-entry.js'
 import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
 import { intrinsicCallArgumentMatches, intrinsicCallFlagsMatch } from './intrinsic-call-facts.js'
 import { setValues } from '../collection-lists.js'
+import { nativeArrayInsertionOf } from './native-array-insertion.js'
 
 /** Exact native source identities augment the canonical owner/writer census;
  * they do not grant an executable physical call frame or a stock-chain proof.
@@ -118,7 +119,57 @@ const createOwnerAuthority = (
     const id = input.graph.results.get(operation.lineage)
     return id === undefined ? undefined : input.graph.operations.get(id)
   }
+  // A conditional choosing a concrete native Function or absence does not
+  // publish that Function. Record only the actual matching phi: lowering also
+  // gives its conversions the merge lineage, but those are not the selection.
+  const closedOptionalSelection = (operation: Extract<IrOperation, { kind: 'phi' }>, semantic: SemanticOperation): boolean => {
+    const type = operation.result.representation
+    if (
+      semantic.family !== 'computation' ||
+      semantic.form !== 'conditional' ||
+      resultOf(semantic, 'value')?.id !== operation.lineage ||
+      type.kind !== 'optional' ||
+      type.payload.kind !== 'function-value-dispatch' ||
+      operation.incoming.length !== 2
+    )
+      return false
+    const sources = flow.callableIdentityOrigins.get(operation.result.id)
+    if (sources?.length !== 1) return false
+    const choices = [operandOf(semantic, 'consequent'), operandOf(semantic, 'alternate')]
+    let present = false,
+      absent = false
+    for (const { value } of operation.incoming) {
+      const transfer = producers.get(value.value)
+      if (
+        transfer?.kind !== 'convert' ||
+        transfer.result.id !== value.value ||
+        representationKey(transfer.result.representation) !== representationKey(type) ||
+        representationKey(value.representation) !== representationKey(type) ||
+        !nativePayloadTransportMatches(transfer.source.representation, type, input.conversions.nodeById(transfer.conversionUse))
+      )
+        return false
+      const actual = producers.get(transfer.source.value)
+      if (
+        actual?.kind === 'constant' &&
+        actual.literal === type.absence &&
+        transfer.source.representation.kind === type.absence &&
+        choices.some((choice) => choice?.source.kind === 'constant' && choice.source.literal === type.absence)
+      )
+        absent = true
+      else if (
+        actual?.lineage &&
+        representationKey(transfer.source.representation) === representationKey(type.payload) &&
+        choices.some((choice) => choice?.source.kind === 'result' && choice.source.result === actual.lineage)
+      ) {
+        const inputSources = flow.callableIdentityOrigins.get(transfer.source.value)
+        if (inputSources?.length !== 1 || inputSources[0] !== sources[0]) return false
+        present = true
+      } else return false
+    }
+    return present && absent
+  }
   const origins = new Map<SemanticResultId, readonly FunctionId[]>()
+  const closedOperandTransfers = new Set<OperationId>()
   const disjointTargets = new Set<OperationId>()
   const closedReturns = new Set<OperationId>()
   const closedInstallations = new Set<OperationId>()
@@ -134,6 +185,7 @@ const createOwnerAuthority = (
     const semantic = semanticOf(operation)
     if (semantic === undefined) continue
     if (flow.closedCallableReturns.has(operation)) closedReturns.add(semantic.id)
+    if (operation.kind === 'phi' && closedOptionalSelection(operation, semantic)) closedOperandTransfers.add(semantic.id)
     if (
       operation.kind === 'define-own-property' &&
       semantic.family === 'property' &&
@@ -143,7 +195,20 @@ const createOwnerAuthority = (
       const source = operandOf(semantic, 'value')
       const expected = source?.source.kind === 'result' ? callableOriginsOf(input.graph).get(source.source.result) : undefined
       const installed = flow.callableIdentityOrigins.get(operation.value.value)
-      if (expected !== undefined && installed?.length === 1 && installed[0] === expected) closedInstallations.add(semantic.id)
+      // A factory return is absent from the source allocation map. A closed
+      // physical record field can still retain its exact evaluated result.
+      const actual = producers.get(operation.value.value)
+      if (
+        installed?.length === 1 &&
+        (expected !== undefined
+          ? installed[0] === expected
+          : source?.source.kind === 'result' &&
+            actual?.kind === 'call' &&
+            actual.lineage === source.source.result &&
+            actual.result?.id === operation.value.value &&
+            representationKey(actual.result.representation) === representationKey(operation.value.representation))
+      )
+        closedInstallations.add(semantic.id)
     }
     const target =
       operation.kind === 'set' || operation.kind === 'define-own-property' || operation.kind === 'delete'
@@ -164,12 +229,48 @@ const createOwnerAuthority = (
     const members = semantic.placement === 'static' ? layout.staticMethods : semantic.placement === 'prototype' ? layout.methods : []
     if (members.some((member) => member.key === name && member.callable === source)) closedInstallations.add(semantic.id)
   }
-  const closedOperandTransfers = new Set<OperationId>()
   const closedNativeCalls = new Map<IrOperation, FunctionId>()
   for (const operation of operations) {
     if (operation.kind !== 'call' || operation.argumentsAreSpread) continue
     const semantic = semanticOf(operation)
     const callee = semantic?.family === 'invocation' ? operandOf(semantic, 'callee') : undefined
+    // The native array insertion retains the original Function reference.
+    // Validate the packed arguments against the source call before accepting
+    // this transfer. Every later escape through the heap is still checked.
+    if (
+      semantic?.family === 'invocation' &&
+      operation.arguments.length === 1 &&
+      operation.arguments[0]?.representation.kind === 'array-object' &&
+      operation.arguments[0].representation.element.kind === 'function-value-dispatch'
+    ) {
+      const insertion = nativeArrayInsertionOf(operation, (id) => producers.get(id) ?? null, input.classes, input.conversions)
+      const pack = insertion && producers.get(insertion.packed.value)
+      const sourceReceiver = operandOf(semantic, 'receiver')
+      if (
+        insertion &&
+        insertion.conversion === null &&
+        callee?.source.kind === 'result' &&
+        insertion.read.lineage === callee.source.result &&
+        sourceReceiver?.source.kind === 'result' &&
+        producers.get(insertion.receiver.value)?.lineage === sourceReceiver.source.result &&
+        pack?.kind === 'allocate-array-object' &&
+        pack.lineage === operation.lineage &&
+        pack.elements.length === semantic.operands.filter((operand) => operand.role === 'argument').length &&
+        pack.elements.every((item, ordinal) => {
+          if (item.kind !== 'element') return false
+          const argument = operandOf(semantic, 'argument', ordinal)
+          return (
+            argument?.source.kind === 'result' &&
+            producers.get(item.value.value)?.lineage === argument.source.result &&
+            representationKey(item.value.representation) === representationKey(insertion.source) &&
+            flow.callableIdentityOrigins.get(item.value.value)?.length === 1
+          )
+        })
+      ) {
+        closedOperandTransfers.add(semantic.id)
+        continue
+      }
+    }
     // Class field storage may add an absence arm to the native callee.
     // Peel only an injection of the same physical Function payload, never
     // an optional narrowing or a change of callable frame.
@@ -544,12 +645,19 @@ const createOwnerAuthority = (
       const expected = operandOf(semantic, semantic.family === 'property' ? 'receiver' : 'argument', 0)
       const id = expected?.source.kind === 'result' ? input.graph.results.get(expected.source.result) : undefined
       const get = id === undefined ? undefined : input.graph.operations.get(id)
-      if (get?.family === 'property' && get.ordinaryLiteralCallableMember === tracedOwner) {
+      const property = semantic.family === 'property' ? operandOf(semantic, 'key') : undefined
+      const field = property?.source.kind === 'constant' ? property.source.text : undefined
+      if (
+        (get?.family === 'property' && get.ordinaryLiteralCallableMember === tracedOwner) ||
+        tracedOwner === '*' ||
+        field === tracedOwner
+      ) {
         tracedWrites.add(semantic.id)
         const rows = sources.map((source) => {
           const owner = census.owners.get(source)
           return {
             source,
+            field,
             ordinary: ordinarySources.has(source),
             unprovedPublications: sourceExpandoPublications(source)
               .slice(0, 12)

@@ -429,3 +429,25 @@ test('invoking a closed class-held native function with a scalar does not publis
     ['pixels', 'reset', 'settings']
   )
 })
+
+const transferred = readFileSync(resolve('test/runtime/native-function-transferred-data.runtime.ts'), 'utf8')
+
+test('a closed native callback retains its own data across storage and optional selection', () => {
+  const result = compileSource(transferred)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation, receipt }) => operation.kind === 'get' && receipt.key === 'values')
+  assert.equal(reads.length, 4)
+  for (const { receipt } of reads) {
+    assert.equal(receipt.storage.kind, 'typed-array')
+    assert.equal(receipt.materialization, null)
+  }
+})
+
+test('a stored callback observed by opaque code cannot rely on its original installation', () => {
+  const result = compileSource(transferred.replace('runners.run()', 'console.log(runners.steps[0]); runners.run()'))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})

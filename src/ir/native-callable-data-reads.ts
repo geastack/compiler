@@ -227,8 +227,16 @@ export const nativeCallableOptionalDataReadsOf = (
 ): ReadonlyMap<IrOperation, NativeCallableDataSlot> => {
   const result = new Map<IrOperation, NativeCallableDataSlot>()
   const operations = [...input.bodies.values()].flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
-  if (!operations.some((operation) => operation.kind === 'get' && isNativeCallableCarrier(operation.receiver.representation.kind)))
-    return result
+  const functionReceiver = (operation: GetOperation): boolean => {
+    const receiver = operation.receiver.representation
+    return (
+      isNativeCallableCarrier(receiver.kind) ||
+      (receiver.kind === 'optional' &&
+        receiver.payload.kind === 'function-value-dispatch' &&
+        !carriesUndefined(operation.result.representation))
+    )
+  }
+  if (!operations.some((operation) => operation.kind === 'get' && functionReceiver(operation))) return result
   const definitions = new Map<IrValueId, IrOperation>()
   const byLineage = new Map<SemanticResultId, IrOperation | null>()
   const writes = nativeCallableDataWritesOf(input)
@@ -243,7 +251,7 @@ export const nativeCallableOptionalDataReadsOf = (
   const owners = nativeCallableDataOwnerAuthorityOf(input)
   const hostReads = new Map([...input.bodies.values()].flatMap((body) => [...nativeHostMethodReadProofsOf(body, input.calleeRendering)]))
   for (const operation of operations) {
-    if (operation.kind !== 'get' || !isNativeCallableCarrier(operation.receiver.representation.kind)) continue
+    if (operation.kind !== 'get' || !functionReceiver(operation)) continue
     const key = definitions.get(operation.key.value)
     if (key?.kind !== 'constant' || key.literal !== 'string') continue
     const sourceId = input.graph.results.get(operation.lineage)
@@ -331,6 +339,9 @@ export const nativeCallableOptionalDataReadsOf = (
           continue
         }
       }
+      // Optional owners still have to throw on absence. They may only
+      // use the actual table read above, never a borrowed present value.
+      if (operation.receiver.representation.kind === 'optional') continue
       const owner = aliases?.rootOf(operation.receiver.value)
       const at = aliases?.positions.get(operation)
       const allocation = owner === null || owner === undefined ? undefined : definitions.get(owner)

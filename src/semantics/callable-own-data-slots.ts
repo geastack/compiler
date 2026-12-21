@@ -115,8 +115,8 @@ export interface CallableOwnDataOriginInput {
   /** Exact class-layout method installations use a native descriptor, rather
    * than publishing the Function to an unknown object or setter. */
   readonly closedInstallations?: ReadonlySet<OperationId>
-  /** Exact evaluated native entries account for argument transfer. Any
-   * publication by their actual bodies remains a separate native obligation. */
+  /** Exact native entries and selections account for transferred operands.
+   * Any later publication remains a separate native obligation. */
   readonly closedOperandTransfers?: ReadonlySet<OperationId>
   /** An authenticated execution prefix limits effects, never allocation or
    * alias identity. Omitted means the complete program inventory. */
@@ -486,7 +486,14 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       }
       if (callableStoredValues.has(target)) continue
       if (operation.family === 'invocation' && target === operandOf(operation, 'callee')) continue
-      if (operation.family === 'invocation' && native?.closedOperandTransfers?.has(operation.id)) continue
+      if (
+        (operation.family === 'invocation' ||
+          (operation.family === 'computation' &&
+            operation.form === 'conditional' &&
+            (target.role === 'consequent' || target.role === 'alternate'))) &&
+        native?.closedOperandTransfers?.has(operation.id)
+      )
+        continue
       if (operation.family === 'invocation' && target === operandOf(operation, 'receiver')) {
         const callee = operandOf(operation, 'callee')
         const producerId = callee?.source.kind === 'result' ? graph.results.get(callee.source.result) : undefined

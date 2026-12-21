@@ -803,6 +803,18 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   }
   if (operation.nativeCallableDataSlot) {
     const receipt = operation.nativeCallableDataSlot
+    if (operation.receiver.representation.kind === 'optional') {
+      const leaves = unionPropertyLeaves(operation.receiver.representation, operandText(ctx, operation.receiver))
+      const reads = leaves.map(({ representation, text }) =>
+        representation.kind === 'null' || representation.kind === 'undefined'
+          ? `gea::host::throwGetPropertyOfNullish<${cppTypeOf(operation.result.representation)}>("${representation.kind}")`
+          : `gea::callableNativeDataGet<${cppTypeOf(receipt.storage)}>(${text}, ${propertyKeyText(ctx, operation.key, 'native Function data read')})`
+      )
+      const read = dispatchedLeafExpression(leaves, reads)
+      if (read === null) throw new Error('an optional Function field read lost its receiver arms')
+      lines.push(`${defineValue(ctx, operation.result)} = ${read};`)
+      return
+    }
     const optional = nativeCallableOptionalDataReadText(ctx, operation)
     if (optional !== null) {
       lines.push(`${defineValue(ctx, operation.result)} = ${optional};`)
