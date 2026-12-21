@@ -13521,6 +13521,57 @@ class TypedArray {
     return out;
   }
 
+  // Keep the receiver alive across callbacks and evaluate it only once. The
+  // length is fixed on entry, but each element is read from the live view.
+  template <std::size_t Arity, typename Callable>
+  static bool some(gea::Ref<TypedArray> view, const Callable& fn) {
+    view->bytes_->requireAttached();
+    const std::size_t length = view->size();
+    for (std::size_t i = 0; i < length; ++i) {
+      if (callAt<Arity>(view, fn, i)) return true;
+    }
+    return false;
+  }
+
+  template <std::size_t Arity, typename Callable>
+  static gea::Ref<TypedArray> map(gea::Ref<TypedArray> view, const Callable& fn) {
+    view->bytes_->requireAttached();
+    const std::size_t length = view->size();
+    auto out = gea::makeRef<TypedArray>(length);
+    for (std::size_t i = 0; i < length; ++i) {
+      out->setElementAtIndex(static_cast<long long>(i), callAt<Arity>(view, fn, i));
+    }
+    return out;
+  }
+
+  // CompareTypedArrayElements places negative zero first and NaNs last. Keep
+  // the original element bits and write through the view's shared-store path.
+  static gea::Ref<TypedArray> sort(gea::Ref<TypedArray> view) {
+    std::vector<T> items = *view;
+    std::stable_sort(items.begin(), items.end(), [](T left, T right) {
+      const double a = static_cast<double>(left), b = static_cast<double>(right);
+      if (std::isnan(a)) return false;
+      if (std::isnan(b)) return true;
+      if (a == 0 && b == 0) return std::signbit(a) && !std::signbit(b);
+      return a < b;
+    });
+    for (std::size_t i = 0; i < items.size(); ++i) view->writeUnchecked(i, items[i]);
+    return view;
+  }
+
+  // Reuse setFrom's overlap handling for the selected range of this view.
+  static gea::Ref<TypedArray> copyWithin(gea::Ref<TypedArray> view, double target, double start, double end) {
+    view->bytes_->requireAttached();
+    const std::size_t to = view->relativeIndex(target);
+    const std::size_t from = view->relativeIndex(start);
+    const std::size_t stop = view->relativeIndex(end);
+    if (from < stop && to < view->length_) {
+      const std::size_t count = std::min(stop - from, view->length_ - to);
+      view->setFrom(*view->subarray(from, from + count), to);
+    }
+    return view;
+  }
+
   /**
    * ECMA-262 23.2.3.9 `fill`, over the same relative-index normalization, and
    * through the same per-domain write rule an ordinary element store uses.
@@ -13578,6 +13629,18 @@ class TypedArray {
   }
 
  private:
+  // The compiler verifies the numeric callback signature and supplies the
+  // exact prefix of (value, index, view) that its physical frame accepts.
+  template <std::size_t Arity, typename Callable>
+  static auto callAt(const gea::Ref<TypedArray>& view, const Callable& fn, std::size_t index) {
+    static_assert(Arity <= 3);
+    [[maybe_unused]] const double value = view->elementAtIndex(static_cast<long long>(index));
+    if constexpr (Arity == 0) return fn();
+    else if constexpr (Arity == 1) return fn(value);
+    else if constexpr (Arity == 2) return fn(value, static_cast<double>(index));
+    else return fn(value, static_cast<double>(index), view);
+  }
+
   // One predicate for presence, reads and writes. The floating bounds first
   // reject NaN/infinities and prove the signed cast safe. A round trip then
   // rejects fractions without a trunc libcall. The length is compared as an

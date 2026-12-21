@@ -750,44 +750,15 @@ export const typedArrayCallText = (
         `TypedArray.${member} requires a compatible numeric callback`
       )
     }
-    const argsText = ['value', 'static_cast<double>(i)', 'view'].slice(0, abi.parameters.length).join(', ')
-    const call = `fn(${argsText})`
-    return `[](auto view, const auto& fn) {
-      (void)view->data();
-      const auto length = view->size();
-      ${member === 'map' ? `auto out = gea::makeRef<gea::TypedArray<${element}>>(length);` : ''}
-      for (std::size_t i = 0; i < length; ++i) {
-        [[maybe_unused]] const double value = view->elementAtIndex(static_cast<long long>(i));
-        ${member === 'some' ? `if (${call}) return true;` : `out->setElementAtIndex(static_cast<long long>(i), ${call});`}
-      }
-      return ${member === 'some' ? 'false' : 'out'};
-    }(${receiver}, ${operandText(ctx, callback)})`
+    return `gea::TypedArray<${element}>::${member}<${abi.parameters.length}>(${receiver}, ${operandText(ctx, callback)})`
   }
   if (member === 'sort') {
     if (args.length !== 0) {
       throw createCppEmitBlockedError('host-member-call:TypedArray.sort', 'TypedArray.sort with a comparator needs a callback frame')
     }
-    // CompareTypedArrayElements orders negative zero first and NaNs last.
-    // Copy through the view's own aligned reads and writes, preserving the
-    // element bits, the receiver identity and the rest of the backing store.
-    return `[](auto view) {
-      using Element = typename std::remove_reference_t<decltype(*view)>::value_type;
-      std::vector<Element> items = *view;
-      std::stable_sort(items.begin(), items.end(), [](Element left, Element right) {
-        const double a = static_cast<double>(left), b = static_cast<double>(right);
-        if (std::isnan(a)) return false;
-        if (std::isnan(b)) return true;
-        if (a == 0 && b == 0) return std::signbit(a) && !std::signbit(b);
-        return a < b;
-      });
-      auto* base = view->data();
-      for (std::size_t i = 0; i < items.size(); ++i) view->storeElement(base, i, items[i]);
-      return view;
-    }(${receiver})`
+    return `gea::TypedArray<${element}>::sort(${receiver})`
   }
   if (member === 'copyWithin') {
-    // Fold relative indices exactly as subarray does. setFrom already handles
-    // overlap, shared storage, byte offsets and equal-element bit copies.
     const index = (i: number, fallback: string): string => {
       const arg = args[i]
       if (!arg || arg.representation.kind === 'undefined') return fallback
@@ -795,18 +766,7 @@ export const typedArrayCallText = (
         throw createCppEmitBlockedError('host-member-call:TypedArray.copyWithin', 'copyWithin requires numeric indices')
       return operandText(ctx, arg)
     }
-    return `[](auto view, double target, double start, double end) {
-      view->buffer()->requireAttached();
-      const auto length = view->size();
-      const auto to = gea::detail::relativeIndex(target, length);
-      const auto from = gea::detail::relativeIndex(start, length);
-      const auto stop = gea::detail::relativeIndex(end, length);
-      if (from < stop && to < length) {
-        const auto count = std::min(stop - from, length - to);
-        view->setFrom(*view->subarray(from, from + count), to);
-      }
-      return view;
-    }(${receiver}, ${index(0, '0.0')}, ${index(1, '0.0')}, ${index(2, 'std::numeric_limits<double>::infinity()')})`
+    return `gea::TypedArray<${element}>::copyWithin(${receiver}, ${index(0, '0.0')}, ${index(1, '0.0')}, ${index(2, 'std::numeric_limits<double>::infinity()')})`
   }
   if (member === 'subarray' || member === 'slice') {
     return `${receiver}->${member}(${rangeStart(0)}, ${rangeEnd(1)})`
