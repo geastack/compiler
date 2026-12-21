@@ -51198,6 +51198,13 @@ const createSession = (
       // literal held in an `any` position was handed to dynamic code as a
       // Document, and a typed read of it is a live view over those entries.
       const declared = new Set(keys)
+      // An immediate data literal has no alias before this copy. Check
+      // its complete spelling against the represented keys: an assertion
+      // can hide a present member. The surrounding call's result may escape
+      // through a getter without exposing the literal being copied.
+      const literal = unwrapErasedExpression(expression)
+      const spelled = isSourceRecordAllocation(literal) ? plainLiteralDataKeys(literal) : null
+      const completeLiteralKeys = spelled !== null && spelled.length === declared.size && spelled.every((key) => declared.has(key))
       // A source typed with a string index of `any` entries types none of its
       // undeclared keys: whatever a held literal adds is one of those entries,
       // copied as its Value like every other run-time key.
@@ -51206,6 +51213,7 @@ const createSession = (
         .some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0 && (info.type.flags & ts.TypeFlags.Any) !== 0)
       for (const root of admitted(value(expression)) ?? []) {
         if (!ts.isObjectLiteralExpression(root)) continue
+        if (root === literal && completeLiteralKeys) continue
         const contextual = checker.getContextualType(root)
         if (contextual !== undefined && (contextual.flags & ts.TypeFlags.Any) !== 0) continue
         const owned = admitted(nodeQuery('own-keys', root))
@@ -51218,13 +51226,6 @@ const createSession = (
       const nullable = (type.isUnion() ? type.types : [type]).some(
         (one) => (one.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
       )
-      // An immediate data literal has no alias before this copy. Its own
-      // enumerable keys are exactly the names it spells. Check them against
-      // the represented keys too: an assertion may hide a present member.
-      const literal = unwrapErasedExpression(expression)
-      const spelled = ts.isObjectLiteralExpression(literal) ? plainLiteralDataKeys(literal) : null
-      const completeLiteralKeys =
-        spelled !== null && spelled.length === declared.size && spelled.every((key) => key !== '__proto__' && declared.has(key))
       sources.push({
         ordinal: index + 1,
         expression,

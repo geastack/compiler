@@ -129,3 +129,45 @@ test('unproven or hidden donor keys still prevent builtin invocation rewrites', 
     assert.equal(callableBuiltinResolution(facts, null, 'bind'), 'ordinary-property', donor)
   }
 })
+
+const getterAssignment = (donor: string, before = '', setup = '') => {
+  const result = compileSource(`
+    export {}
+    ${before}
+    function make(enabled: boolean) {
+      if (!enabled) return null
+      return { update: (time: number) => time, settings: () => true, suspend: () => false }
+    }
+    function attach(state: ReturnType<typeof make>) {
+      if (!state) return null
+      ${setup}
+      return Object.assign(state.update, ${donor})
+    }
+    class Panel {
+      state = make(true)
+      get handle() { return attach(this.state) }
+      read() { return 7 }
+    }
+    const panel = new Panel()
+    console.log(panel.read.bind(panel)(), panel.handle?.(3))
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  const facts = callableMutationFactsOf(result.graph, result.representations.plan)
+  return { facts, result }
+}
+
+test('a getter can publish the assigned function without exposing its immediate donor', () => {
+  const { facts, result } = getterAssignment('{ settings: state.settings, suspend: state.suspend }')
+  assert.deepEqual(facts.anonymousProperties, new Set(['settings', 'suspend']))
+  assert.equal(callableBuiltinResolution(facts, null, 'bind'), 'builtin')
+  assert.ok(result.certificate && result.source, JSON.stringify(result.refusals))
+})
+
+test('publishing a copied function does not excuse a hidden name, an aliased donor or a prototype mutation', () => {
+  const cases = [
+    getterAssignment('{ settings: state.settings, bind: () => 4 } as { settings: () => boolean }'),
+    getterAssignment('donor', '', 'const donor = { settings: state.settings }'),
+    getterAssignment('{ settings: state.settings }', "Object.defineProperty(Object.prototype, 'settings', { value: 1, writable: true })")
+  ]
+  for (const { facts } of cases) assert.equal(callableBuiltinResolution(facts, null, 'bind'), 'ordinary-property')
+})
