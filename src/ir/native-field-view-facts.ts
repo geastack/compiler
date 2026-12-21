@@ -131,6 +131,13 @@ export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOpe
       ]
     : []),
   ...(operation.kind === 'convert' ? [operation.conversionUse] : []),
+  // CopyDataProperties installs a live view when a narrow record is
+  // copied into a wider slot or dictionary entry. Its conversion lives
+  // in the copy plan instead of a separate convert operation. Include
+  // those same certified leaves for subsequent field reads and writes.
+  ...(operation.kind === 'spread-copy' && operation.spreadConversionPlan
+    ? [...operation.spreadConversionPlan.leaves.values()].map((leaf) => leaf.id)
+    : []),
   ...(operation.conversionRecipes ?? []).map((recipe) => recipe.conversion),
   ...(operation.kind === 'get' ? (operation.methodValueRecipes ?? []).map((recipe) => recipe.conversion) : []),
   ...(operation.kind === 'call' ? (operation.objectValueConversions ?? []).map((recipe) => recipe.conversion) : []),

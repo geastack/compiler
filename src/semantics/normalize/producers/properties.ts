@@ -2016,7 +2016,24 @@ const buildOperations = (
     const projected = project(originalReceiverType)
     return records > 0 && !unsupported && projected !== originalReceiverType ? projected : null
   })()
-  const receiverType = reflectedReceiverType ?? guardedObjectReceiverType ?? originalReceiverType
+  // A direct call or typed array element access has the same receiver
+  // contract as reading the constructed value into a typed temporary first.
+  // Keep the Get's full storage bound. Only the evaluated receiver enters
+  // the existing checked native selection. A stated union, assertion,
+  // detached method or attributed alias write remains arm-wise.
+  const mutableConstructedReceiver =
+    !receiverWasAsserted &&
+    !guardsReceiver &&
+    ts.isPropertyAccessExpression(receiverExpression) &&
+    context.table.get(originalReceiverType).shape.kind === 'union' &&
+    (ts.isElementAccessExpression(node)
+      ? (context.checker.getTypeAtLocation(node.argumentExpression).flags & ts.TypeFlags.NumberLike) !== 0
+      : intent.kind === 'get' &&
+        enclosingCallIfCallee(node) !== null &&
+        ((context.checker.getSymbolAtLocation(node.name)?.flags ?? 0) & ts.SymbolFlags.Method) !== 0)
+      ? context.types.mutableConstructedReceiverAt?.(receiverExpression, originalReceiverType, ts.isElementAccessExpression(node))
+      : null
+  const receiverType = reflectedReceiverType ?? guardedObjectReceiverType ?? mutableConstructedReceiver ?? originalReceiverType
   const receiverShape = context.table.get(receiverType).shape
   const exactAbsentMemberArms =
     ts.isPropertyAccessExpression(node) && intent.kind === 'get' && receiverShape.kind === 'union'

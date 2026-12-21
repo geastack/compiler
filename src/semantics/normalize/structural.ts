@@ -267,6 +267,7 @@ export interface StructuralMapper {
   readonly mutableMethodReadTypeAt: (node: ts.Node) => StructuralTypeId | null
   readonly mutableFieldStorageTypeOf: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly mutableFieldReadTypeAt: (node: ts.Node) => StructuralTypeId | null
+  readonly mutableConstructedReceiverAt?: (node: ts.Expression, storage: StructuralTypeId, indexed: boolean) => StructuralTypeId | null
   readonly propertySnapshotTypeAt: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
   readonly ordinaryNamedDataReadAt?: (node: ts.PropertyAccessExpression) => OrdinaryNamedDataRead | null
   readonly ordinaryNamedDataWriteAt?: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
@@ -10267,6 +10268,7 @@ class StructuralView extends StructuralViewInputs {
       mutableMethodReadTypeAt: this.mutableMethods.readTypeAt,
       mutableFieldStorageTypeOf: this.mutableFieldStorageTypeOf,
       mutableFieldReadTypeAt: this.mutableFieldReadTypeAt,
+      mutableConstructedReceiverAt: this.mutableFields.constructedReceiverAt,
       propertySnapshotTypeAt: this.propertySnapshotTypeAt,
       ordinaryNamedDataReadAt: this.mutableFields.ordinaryNamedDataReadAt,
       ordinaryNamedDataWriteAt: this.mutableFields.ordinaryNamedDataWriteAt,
