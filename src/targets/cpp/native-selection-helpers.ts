@@ -12,7 +12,10 @@ export interface NativeSelectionHelper {
 }
 
 /** Count certified IR uses before rendering; helper selection never changes conversion authority. */
-export const nativeSelectionHelpersForUses = (nodes: Iterable<ConversionNode>): ReadonlyMap<ConversionNodeId, NativeSelectionHelper> => {
+export const nativeSelectionHelpersForUses = (
+  nodes: Iterable<ConversionNode>,
+  stableLinkage = false
+): ReadonlyMap<ConversionNodeId, NativeSelectionHelper> => {
   const uses = new Map<ConversionNodeId, { node: ConversionNode; count: number }>()
   for (const node of nodes) {
     const existing = uses.get(node.id)
@@ -26,7 +29,9 @@ export const nativeSelectionHelpersForUses = (nodes: Iterable<ConversionNode>): 
     if (!recipe) continue
     const body = nativeSelectionBody(recipe, node.source, node.target)
     if (body === null || body.length < 1024) continue
-    const name = `gea_native_selection_${createHash('sha256').update(node.id).digest('hex')}`
+    // The node ID carries structural ordinals. Keep it as the conversion
+    // key, but number only the helpers actually emitted in this program.
+    const name = `gea_native_selection_${stableLinkage ? result.size : createHash('sha256').update(node.id).digest('hex')}`
     const signature = `${cppTypeOf(node.target)} ${name}(const ${cppTypeOf(node.source)}& gea_selection)`
     result.set(node.id, { name, declaration: `${signature};`, definition: `${signature} { ${body} }` })
   }
@@ -35,7 +40,8 @@ export const nativeSelectionHelpersForUses = (nodes: Iterable<ConversionNode>): 
 
 export const nativeSelectionHelpers = (
   bodies: readonly IrBody[],
-  census: ConversionCensus
+  census: ConversionCensus,
+  stableLinkage = false
 ): ReadonlyMap<ConversionNodeId, NativeSelectionHelper> => {
   function* nodes(): Generator<ConversionNode> {
     for (const body of bodies) {
@@ -48,5 +54,5 @@ export const nativeSelectionHelpers = (
       }
     }
   }
-  return nativeSelectionHelpersForUses(nodes())
+  return nativeSelectionHelpersForUses(nodes(), stableLinkage)
 }

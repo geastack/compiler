@@ -46,11 +46,45 @@ export const sanitizeForCppIdentifier = (raw: string): string => {
   return sanitized
 }
 
+// A pre-order syntax ordinal changes when an earlier body gains even one
+// expression. Keep those IDs as the compiler's keys and number the actual
+// link names in first-use order within each family, as for union aliases.
+// A fresh table belongs to exactly one split emission, including its forwards,
+// definitions and final dynamic argument views.
+type LinkageNames = {
+  readonly global: Map<string, string>
+  readonly record: Map<string, string>
+  readonly body: Map<string, string>
+  readonly callable: Map<string, string>
+  readonly nominal: Map<string, string>
+}
+
+export const withSplitLinkage = <T>(split: boolean, emit: () => T): T => {
+  const previous = unionAliasing.linkage
+  unionAliasing.linkage = split ? { global: new Map(), record: new Map(), body: new Map(), callable: new Map(), nominal: new Map() } : null
+  try {
+    return emit()
+  } finally {
+    unionAliasing.linkage = previous
+  }
+}
+
+const linkName = (family: keyof LinkageNames, prefix: string, id: string): string => {
+  const names = unionAliasing.linkage?.[family]
+  if (!names) return sanitizeForCppIdentifier(id)
+  let name = names.get(id)
+  if (name === undefined) {
+    name = prefix + names.size
+    names.set(id, name)
+  }
+  return name
+}
+
 /** The emitted file-scope variable name for a binding cell a run-once region owns. */
-export const cppGlobalName = (declaration: DeclarationId): string => `gea_global_${sanitizeForCppIdentifier(declaration)}`
+export const cppGlobalName = (declaration: DeclarationId): string => `gea_global_${linkName('global', 'decl_', declaration)}`
 
 /** The emitted struct name for a closed record shape (or a native record's own shape). The one authority other sections must also call. */
-export const cppRecordStructName = (shapeId: string): string => `gea_record_${sanitizeForCppIdentifier(shapeId)}`
+export const cppRecordStructName = (shapeId: string): string => `gea_record_${linkName('record', 'type_', shapeId)}`
 
 /**
  * An injective identifier encoding for an opaque structural identity.
@@ -912,10 +946,10 @@ export const fieldPropertyKeyText = (key: string): string =>
     : literalPropertyKeyText(key)
 
 /** The emitted class name for a nominal class declaration. */
-export const cppClassName = (declaration: DeclarationId): string => `gea_class_${sanitizeForCppIdentifier(declaration)}`
+export const cppClassName = (declaration: DeclarationId): string => `gea_class_${linkName('nominal', 'decl_', declaration)}`
 
 /** The emitted function that performs one class's `[[Construct]]`: allocate, run field initializers, run the constructor body. */
-export const cppConstructName = (declaration: DeclarationId): string => `gea_construct_${sanitizeForCppIdentifier(declaration)}`
+export const cppConstructName = (declaration: DeclarationId): string => `gea_construct_${linkName('nominal', 'decl_', declaration)}`
 
 /**
  * The emitted function that runs one class's initialization against an object
@@ -927,10 +961,10 @@ export const cppConstructName = (declaration: DeclarationId): string => `gea_con
  * emitted, because only such a class is ever initialized through a receiver it
  * did not allocate.
  */
-export const cppInitializeName = (declaration: DeclarationId): string => `gea_initialize_${sanitizeForCppIdentifier(declaration)}`
+export const cppInitializeName = (declaration: DeclarationId): string => `gea_initialize_${linkName('nominal', 'decl_', declaration)}`
 
 /** The emitted function name for one executable body: a function, or a module/class-evaluation region. */
-export const cppBodyName = (owner: string): string => `gea_body_${sanitizeForCppIdentifier(owner)}`
+export const cppBodyName = (owner: string): string => `gea_body_${linkName('body', 'fn_decl_', owner)}`
 
 /**
  * The SOURCE DECLARATION a monomorphic copy belongs to: the owner id minus its
@@ -962,7 +996,7 @@ export const callableDeclarationOf = (owner: string): string => {
  * declaration, so the tag finally is what its own comment says.
  */
 export const cppCallableDeclarationTagName = (owner: string): string =>
-  `gea_decl_tag_${sanitizeForCppIdentifier(callableDeclarationOf(owner))}`
+  `gea_decl_tag_${linkName('callable', 'fn_decl_', callableDeclarationOf(owner))}`
 
 /** The one static module-record accessor for a resolved CommonJS module body. */
 export const cppCommonJsModuleName = (owner: string): string => `gea_commonjs_module_${sanitizeForCppIdentifier(owner)}`
@@ -1159,10 +1193,11 @@ export const storageSlotIsNarrowed = (slot: string): boolean => narrowedStorageS
 const unionAliasing: {
   active: boolean
   split: boolean
+  linkage: LinkageNames | null
   readonly aliases: Map<string, string>
   readonly functions: Map<string, UnitFunction>
   readonly functionStems: Map<string, number>
-} = { active: false, split: false, aliases: new Map(), functions: new Map(), functionStems: new Map() }
+} = { active: false, split: false, linkage: null, aliases: new Map(), functions: new Map(), functionStems: new Map() }
 
 /**
  * A conversion the unit defines once and every use site calls by name.

@@ -53,7 +53,7 @@ import { hostCallName } from './host/host-members.js'
 import { accessorRevisionFieldsOf, reactiveRecordBindingsOfBodies, reactiveDependenciesOfBodies } from './reactive-dependencies.js'
 import { buildDirectCallableIndex, buildCaptureIndex } from './captures.js'
 import { createCppDocumentBuilder, emptyCppFacts, render, spliceRendered, type CppArtifact, type RenderedCppSource } from './document.js'
-import { beginUnionAliasing, endUnionAliasing, cppNativeHandleTag } from './types.js'
+import { beginUnionAliasing, endUnionAliasing, cppNativeHandleTag, withSplitLinkage } from './types.js'
 import {
   cppConstructedThunkName,
   cppConstructThunkName,
@@ -445,6 +445,7 @@ export interface CppTranslationUnitInput {
    * members, host-required definitions and entry in one program unit.
    */
   readonly layout: CppTranslationUnitLayout
+  readonly stableSplitLinkage?: boolean
   /**
    * The stem every file of a `per-file` layout is named from: `<stem>.hpp` is
    * the shared header each unit includes, `<stem>.cpp` the program unit, and
@@ -2010,7 +2011,7 @@ const cppIdentifierCharacters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU
 export const renderTranslationUnit = (input: CppTranslationUnitInput): CppTranslationUnitResult => {
   endUnionAliasing()
   try {
-    return renderTranslationUnitSession(input)
+    return withSplitLinkage(input.layout !== 'single' && input.stableSplitLinkage === true, () => renderTranslationUnitSession(input))
   } catch (error) {
     endUnionAliasing()
     throw error
@@ -2067,7 +2068,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // may, and the block is spliced in at `unionAliasMarker` once every
   // spelling is known.
   beginUnionAliasing(input.layout !== 'single')
-  const selectionHelpers = input.layout === 'balanced' ? nativeSelectionHelpers(input.bodies, input.conversions) : undefined
+  const selectionHelpers =
+    input.layout === 'balanced' ? nativeSelectionHelpers(input.bodies, input.conversions, input.stableSplitLinkage === true) : undefined
   // Whether a declaration's OWN representation names a struct this
   // compilation mints -- asked of the representation `cppTypeOf` rendered
   // `text` from, not re-derived by searching that rendered text for the

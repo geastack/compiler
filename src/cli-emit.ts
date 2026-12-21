@@ -323,6 +323,7 @@ const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[])
     plugins,
     pluginOptions: parsed.pluginOptions,
     sourceOverlay: graph.overlay,
+    stableSplitLinkage: true,
     moduleResolution: graph.imports,
     requireModuleResolution: graph.requires,
     // The graph is the module set; the staged project beside the entry is not.

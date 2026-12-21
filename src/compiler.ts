@@ -251,6 +251,8 @@ export interface CompilationRequest {
    * plus a shared header and a program unit.
    */
   readonly translationUnits?: CppTranslationUnitLayout
+  /** Application graphs keep split linkage independent of internal AST ordinals. */
+  readonly stableSplitLinkage?: boolean
   /**
    * The stem the emitted files are named from (`<stem>.cpp`, and under
    * `per-file` also `<stem>.hpp` and `<stem>.<module>.cpp`). The CLI passes the
@@ -2171,6 +2173,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           ...(frontend.declaredFloats.size > 0 ? { declaredFloats: frontend.declaredFloats } : {}),
           nativeCallbackParameters: frontend.nativeFunctionSignatures.callbackParameters,
           layout: request.translationUnits ?? 'single',
+          stableSplitLinkage: request.stableSplitLinkage === true,
           unitBaseName: request.unitBaseName ?? 'unit',
           sourceFileNames: frontend.sourceFileNames,
           ...(request.debugSource === true
