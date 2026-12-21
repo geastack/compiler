@@ -24,6 +24,39 @@ import { HostMutationTaint, everyKey } from './host-mutation-keys.js'
 import { censusLocalBindings } from './local-bindings.js'
 import { composeReturnBindings } from './return-bindings.js'
 
+test('a contextually typed array parameter carries missing positions into a defaulted call', () => {
+  const entry = resolve('test/fixtures/destructured-reduce-default.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `export {}
+         function append(chunk: string, from: string, replacement = from + '!'): string { return chunk + replacement }
+         const rows: string[][] = [['a'], ['b', 'c']]
+         console.log(rows.reduce((chunk, [from, to]) => append(chunk, from, to), ''))
+         function tuple([, fixed]: [string, string]): string { return fixed }
+         console.log(tuple(['a', 'b']))`
+      ]
+    ])
+  })
+  assert.ok(result.certificate, JSON.stringify(result.diagnostics.diagnostics))
+  const operations = (result.irBodies ?? []).flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
+  const readsOf = (name: string) =>
+    operations.flatMap((operation) =>
+      operation.kind === 'binding-read' &&
+      operation.lineage &&
+      result.textOfNode(nodeOfOperation(operationOfResult(operation.lineage))) === name
+        ? [operation.result.representation.kind]
+        : []
+    )
+  assert.deepEqual(readsOf('to'), ['optional'])
+  assert.deepEqual(readsOf('replacement'), ['string'])
+  assert.deepEqual(readsOf('fixed'), ['string'])
+})
+
 test('a guarded own computed snapshot keeps the stored absence separate from its selected return', () => {
   const entry = resolve('test/fixtures/binding-composition.js')
   const build = (stated: boolean, mutate = '', additionalEntry = '') =>

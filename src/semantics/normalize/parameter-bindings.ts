@@ -2379,7 +2379,16 @@ export const censusParameterBindings = (
         // `ts.Type` (`unionArms`), so the pattern reads out of every arm and
         // joins what it finds -- `f([1, 2])` next to `f([])` is that shape.
         const bound = bindings.get(root)
-        return bound ? [bound] : (unionArms.get(root) ?? null)
+        if (bound) return [bound]
+        const arms = unionArms.get(root)
+        if (arms) return arms
+        // A declared or contextual array parameter already has a type, so
+        // it needs no call-site inference. Its positions still need the same
+        // absence proof as a local pattern: in rows.reduce((acc, [a, b]) =>
+        // f(acc, a, b), ...), a short row must pass undefined to f's default.
+        // A fixed tuple or a pattern's implied tuple is not such an array.
+        const stated = checker.getNonNullableType(checker.getTypeAtLocation(root))
+        return checker.isArrayType(stated) ? [stated] : null
       }
       const holder = ts.isBindingElement(root)
         ? (known(root) ?? resolve(root))
