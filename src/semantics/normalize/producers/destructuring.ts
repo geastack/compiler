@@ -373,7 +373,15 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     // `getTypeOfSymbolAtLocation` with no `isUnusableEvidence`/overload
     // handling of its own.
     const member = memberTypeOf(context.checker, base, key, element)
-    if (member) return context.types.typeOf(member)
+    if (member) {
+      // With exactOptionalPropertyTypes, TypeScript can answer the declared
+      // value type at a binding element. An optional property can still be
+      // absent at Get time, before the binding's initializer runs.
+      const property = context.checker.getPropertyOfType(context.checker.getNonNullableType(base), key)
+      const read =
+        property && property.flags & ts.SymbolFlags.Optional ? context.checker.getNullableType(member, ts.TypeFlags.Undefined) : member
+      return context.types.typeOf(read)
+    }
     const index = context.checker.getIndexTypeOfType(context.checker.getNonNullableType(base), ts.IndexKind.String)
     return index ? context.types.typeOf(index) : bound
   }
