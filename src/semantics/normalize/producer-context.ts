@@ -158,6 +158,8 @@ export interface ProducerContext {
   readonly capturedReadAliasOf?: (read: ts.Identifier) => ts.VariableDeclaration | null
   readonly stableForInKeyRead?: (read: ts.Identifier, declaration: ts.VariableDeclaration) => boolean
   readonly exactBindingReadAt?: (read: ts.Identifier) => 'null' | 'undefined' | 'number' | null
+  /** The one class every allocation reaching this ToPrimitive operand constructs (`BindingOperation.exactClassRead`). */
+  readonly exactClassReadAt?: (read: ts.Identifier) => ts.ClassLikeDeclaration | null
   readonly truthyCallableSnapshotTypeAt?: (read: ts.Node) => ts.Type | null
   /** An emit no listener can observe, or a registration nothing can observe (`dead-event-emissions.ts`). */
   readonly deadEventCallAt?: (call: ts.CallExpression) => DeadEventCall | undefined

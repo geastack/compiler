@@ -12,6 +12,7 @@ import {
 import { exactArmIndexOf, type ConversionCensus } from '../conversion/nodes.js'
 import {
   conversionRequiresSourceGuard,
+  type CoercionOperation,
   type ConversionCapability,
   type ConversionNode,
   type ConversionNodeResolver
@@ -23,6 +24,8 @@ import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
 import { narrowingReachesTarget } from '../conversion/build.js'
 import { nativeCallableSourceOf } from './native-callable-argument.js'
 import { nativeObjectSampleEntryOf } from './native-object-sample.js'
+import { exactConstructedClassOf } from './construct-entry.js'
+import { resultOfIrOperation } from './queries.js'
 import { isClosedContiguousTupleRecord } from '../projection/callee.js'
 import type { ClassLayout } from '../projection/classes.js'
 import { classMemberOf } from '../projection/fields.js'
@@ -507,6 +510,30 @@ const traceSpeculativeLoad = (lineage: SemanticResultId, via: string, node: Conv
 }
 
 /**
+ * The coercion node for `operation` of `operand`. Where the plain node is
+ * `never`, an operand that claims to be an instance of its own class alone --
+ * a `new C()` result (`exactConstructedClassOf`) or a read published with
+ * `exactClass` -- takes the exact-receiver node, which certification admits
+ * only for a value `exactClassValuesOf` proves. The definition is looked up
+ * in every block of the body: `(new C()) < (k ? x : y)` converts in the join
+ * block, after the branch that followed the construction.
+ */
+export const coercionNodeFor = (ctx: LoweringContext, operand: IrOperand, operation: CoercionOperation): ConversionNode => {
+  const plain = ctx.program.conversions.coercionFor(operand.representation, operation)
+  const carrier = operand.representation
+  if (plain.capability.kind !== 'never' || carrier.kind !== 'class-ref') return plain
+  const definition = ctx.builder
+    .blockOrder()
+    .flatMap((block) => ctx.builder.operationsOf(block))
+    .find((candidate) => resultOfIrOperation(candidate)?.id === operand.value)
+  const candidate =
+    (definition?.kind === 'binding-read' && definition.exactClass === carrier.declaration) ||
+    exactConstructedClassOf(definition) === carrier.declaration
+  const exact = candidate ? ctx.program.conversions.coercionFor(carrier, operation, true) : plain
+  return exact.capability.kind === 'never' ? plain : exact
+}
+
+/**
  * An operand as its consumer's slot wants it: resolved, then converted into
  * the slot's carrier when the census names one. A raw operand -- a key, a
  * callee, a condition, an argument to a host member the printer spells from
@@ -528,7 +555,7 @@ export const enter = (
     // The census named an abstract operation, not a store: the node comes from
     // the coercion table, and a `never` there is drift the printer refuses by
     // name at the operator (no mixed-carrier spelling exists any more).
-    const node = ctx.program.conversions.coercionFor(resolved.representation, answer.operation)
+    const node = coercionNodeFor(ctx, resolved, answer.operation)
     if (node.capability.kind === 'identity') return resolved
     if (node.capability.kind === 'never') {
       recordDrift(ctx, block, operation.id, operand.role, operand.ordinal, resolved.representation, node.target, node)
@@ -1663,7 +1690,8 @@ export const narrowedBindingRead = (
   // no-op lookup for every other caller of this function.
   const reactive = ctx.program.reactiveFieldDeclarations.has(declaration)
   if (held === null || representationKey(held) === representationKey(representation)) {
-    return ctx.builder.bindingRead(block, lineage, declaration, representation, reactive)
+    const exactClass = operation.family === 'binding' ? operation.exactClassRead : undefined
+    return ctx.builder.bindingRead(block, lineage, declaration, representation, reactive, exactClass)
   }
   // A read the checker's control flow narrowed to exactly one arm of the
   // cell's union (`flowNarrowsType`), where the census has no sound per-arm

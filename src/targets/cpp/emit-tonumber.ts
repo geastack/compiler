@@ -143,21 +143,24 @@ const directPrimitiveMethodOf = (
  * What the shadow holds and answers is a `gea::Value` because the expando
  * table stores exactly that: a function the program wrote under a computed
  * key has no static type to recover. The prototype path stays native.
+ * An `exact` receiver is proven an instance of its own class
+ * (`ir/construct-entry.ts`'s `exactClassValuesOf`), so no subclass member counts.
  */
 export const classToPrimitiveTextOf = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'class-ref' }>,
   receiver: string,
-  finish: PrimitiveFinish
+  finish: PrimitiveFinish,
+  exact = false
 ): string | null => {
   const valueOf = directPrimitiveMethodOf(ctx, carrier.declaration, 'valueOf')
-  if (valueOf === null || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toPrimitive') !== false) return null
+  if (valueOf === null || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toPrimitive', exact) !== false) return null
   if (!classDynamicMethodShadowOf(ctx.classes, carrier.declaration, 'valueOf'))
     return finish.convert(valueOf.call(receiver), valueOf.result)
   const self = 'gea_to_primitive_receiver'
   const prototypeAnswer = finish.convert(valueOf.call(self), valueOf.result)
   const dynamicAnswer = finish.convert('gea_primitive', { kind: 'dynamic', reason: 'untyped-callable' })
-  const prototypeToString = classPrototypeToStringOf(ctx, carrier, self, finish)
+  const prototypeToString = classPrototypeToStringOf(ctx, carrier, self, finish, exact)
   if (prototypeAnswer === null || dynamicAnswer === null || prototypeToString === null) return null
   // An own entry that is not callable, or whose answer is an object, falls
   // through to the next method name rather than failing.
@@ -190,9 +193,10 @@ const classPrototypeToStringOf = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'class-ref' }>,
   self: string,
-  finish: PrimitiveFinish
+  finish: PrimitiveFinish,
+  exact: boolean
 ): string | null => {
-  if (carrier.nativeBase !== undefined || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toStringTag') !== false)
+  if (carrier.nativeBase !== undefined || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toStringTag', exact) !== false)
     return null
   if (!(ctx.layouts.classMethodFor?.(carrier.declaration, 'toString') ?? false)) {
     const answer = finish.convert('std::string("[object Object]")', { kind: 'string' })
@@ -223,16 +227,22 @@ const classPrototypeToStringOf = (
  * answer is the object itself, so ToPrimitive would continue to `toString`:
  * also declined, so every such carrier keeps its named refusal. A
  * refcounted class reference can be the collapsed `null` of `T | null`, whose
- * ToNumber is 0.
+ * ToNumber is 0. `exact` is `classToPrimitiveTextOf`'s.
  */
 export const classToNumberText =
-  (ctx: EmitContext): ObjectToNumber =>
+  (ctx: EmitContext, exact = false): ObjectToNumber =>
   (text, carrier) => {
     if (carrier.kind !== 'class-ref') return null
-    const converted = classToPrimitiveTextOf(ctx, carrier, nullableClassReceiver, {
-      convert: (primitive, primitiveCarrier) => toNumberText(primitive, primitiveCarrier),
-      type: 'double'
-    })
+    const converted = classToPrimitiveTextOf(
+      ctx,
+      carrier,
+      nullableClassReceiver,
+      {
+        convert: (primitive, primitiveCarrier) => toNumberText(primitive, primitiveCarrier),
+        type: 'double'
+      },
+      exact
+    )
     if (converted === null) return null
     const present = carrier.ownership === 'shared-refcount' ? `static_cast<bool>(${nullableClassReceiver}) ? ` : ''
     const absentNumber = carrier.ownership === 'shared-refcount' ? ` : gea::host::detail::toNumberNull()` : ''

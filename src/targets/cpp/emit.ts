@@ -3410,7 +3410,8 @@ export const emitBody = (
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
-  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set()
+  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
+  exactClassValues: ReadonlySet<IrValueId> = new Set<IrValueId>()
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3580,6 +3581,7 @@ export const emitBody = (
     conversionUses: origins.conversionUses,
     callCallees: origins.callCallees,
     objectPrototypeTests: origins.objectPrototypeTests,
+    exactClassValues,
     calleeOnlyValues: origins.calleeOnlyValues,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(

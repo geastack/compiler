@@ -914,6 +914,8 @@ export interface EmitBodyFacts {
    */
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
   readonly objectPrototypeTests: ReadonlySet<IrValueId>
+  /** See `EmitContext.exactClassValues`. */
+  readonly exactClassValues: ReadonlySet<IrValueId>
   /** See `EmitContext.calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /** See `EmitContext.recordFieldSources`. */
@@ -1521,6 +1523,8 @@ export interface EmitContext {
   readonly functionSourceSnapshotNames: ReadonlyMap<IrValueId, string>
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
   readonly objectPrototypeTests: ReadonlySet<IrValueId>
+  /** `ir/construct-entry.ts`'s `exactClassValuesOf`: values no subclass instance can be. */
+  readonly exactClassValues: ReadonlySet<IrValueId>
   /** Values read only as a call's callee -- `ir/facts.ts`'s `calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /**
@@ -2532,6 +2536,7 @@ export const createEmitContext = (
     functionSourceSnapshotNames: bodyFacts.functionSourceSnapshotNames,
     callCallees: bodyFacts.callCallees,
     objectPrototypeTests: bodyFacts.objectPrototypeTests,
+    exactClassValues: bodyFacts.exactClassValues,
     calleeOnlyValues: bodyFacts.calleeOnlyValues,
     conversionSources: bodyFacts.conversionSources,
     conversionUses: bodyFacts.conversionUses,
