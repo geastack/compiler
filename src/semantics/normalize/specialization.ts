@@ -1,7 +1,7 @@
 import ts from '#typescript'
 import { checkerUnionOf } from '../checker-union.js'
 import { genericFunctionChoiceMembersOf } from './generic-function-choice.js'
-import { emptyInstantiationCensus, type InstantiationCensus } from './instantiation.js'
+import { emptyInstantiationCensus, optionalInstantiationOf, type InstantiationCensus } from './instantiation.js'
 import type { ProgramReachability } from './reachability.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
 import { layoutRelevantParameterIndices, parametersInInstanceStorage, storedDataDiffers } from './structural-layout-relevance.js'
@@ -1726,7 +1726,8 @@ export const censusSpecializations = (
       if (recorded.length === setMembers.length) setSites.set(node, recorded)
       return
     }
-    const generic = genericSignatureOf(node, resolved)
+    const optional = resolved && optionalInstantiationOf(checker, node, resolved)
+    const generic = optional?.signature ?? genericSignatureOf(node, resolved)
     // A NON-generic overload of a generic implementation still runs that
     // implementation at some filling: `db.list(query, {namesOnly: false})`
     // resolves to the overload returning `ListCursor<Info>`, and the body
@@ -1749,19 +1750,19 @@ export const censusSpecializations = (
     }
     const bound = new Map<ts.Symbol, ts.Type>()
     const pairs = new Map<ts.Type, ts.Type>()
-    unifySignatures(
-      checker,
-      [open],
-      [resolved],
-      0,
-      (parameter, filling) => {
-        const symbol = parameter.getSymbol()
-        if (symbol && !bound.has(symbol)) bound.set(symbol, filling)
-      },
-      (composite, closed) => {
-        if (!pairs.has(composite)) pairs.set(composite, closed)
-      }
-    )
+    const bind = (parameter: ts.Type, filling: ts.Type): void => {
+      const symbol = parameter.getSymbol()
+      if (symbol && !bound.has(symbol)) bound.set(symbol, filling)
+    }
+    const pair = (composite: ts.Type, closed: ts.Type): void => {
+      if (!pairs.has(composite)) pairs.set(composite, closed)
+    }
+    if (optional && owner === declared) {
+      // The checker's resolved return can include the chain's own undefined.
+      // Pair the parameters alone, never that augmented result.
+      for (const [parameter, filling] of optional.bindings) bind(parameter, filling)
+      unifyParameters(checker, open, resolved, 0, bind, pair)
+    } else unifySignatures(checker, [open], [resolved], 0, bind, pair)
     // A written type argument states its parameter outright, and is the only
     // statement of one that no parameter type unifies against: `emit<K>(...args:
     // Parameters<E[K]>)` called as `emit<'started'>(event)` pairs the deferred
@@ -1798,7 +1799,7 @@ export const censusSpecializations = (
     // copy's parameter type, dropping the optionality the body relies on. The
     // tuple binds the implementation's `T` exactly, and that is the whole of
     // what such a copy needs.
-    recordTuple(owner, bound, node, 0, null, owner === declared ? [open, resolved] : null, false, pairs)
+    recordTuple(owner, bound, node, 0, null, owner === declared && !optional ? [open, resolved] : null, false, pairs)
     // A call's resolved return type can name an instantiation the program
     // makes, already spelled by the checker -- and that spelling is the one
     // thing `structural-instantiated-member.ts` needs to read a copy's members

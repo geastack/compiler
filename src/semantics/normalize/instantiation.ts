@@ -3,6 +3,33 @@ import type { ProgramReachability } from './reachability.js'
 import { physicalOverloadTypeAt } from './structural-declarations.js'
 
 /**
+ * In an optional chain the callee's type can be `method | undefined`, with
+ * no call signatures at all. The checker still resolved exactly one generic
+ * on the present branch. Use its own arguments: the resolved return also
+ * includes the chain's short circuit, so unifying it with `T` can invent a
+ * spurious undefined filling. Keep genuinely nullable type arguments.
+ */
+export const optionalInstantiationOf = (
+  checker: ts.TypeChecker,
+  node: ts.CallLikeExpression,
+  resolved: ts.Signature
+): { signature: ts.Signature; bindings: ReadonlyMap<ts.Type, ts.Type> } | null => {
+  if (!ts.isCallExpression(node) || !ts.isCallChain(node)) return null
+  const callee = checker.getTypeAtLocation(node.expression)
+  if (callee.getCallSignatures().length) return null
+  const declaration = resolved.getDeclaration()
+  const args = checker.getTypeArgumentsForResolvedSignature(resolved)
+  if (!declaration || !args?.length) return null
+  const present = checker.getNonNullableType(callee)
+  if (present.isUnion()) return null
+  const matching = present.getCallSignatures().filter((signature) => signature.getDeclaration() === declaration)
+  const signature = matching[0]
+  const parameters = signature?.getTypeParameters()
+  if (matching.length !== 1 || !signature || parameters?.length !== args.length) return null
+  return { signature, bindings: new Map(parameters.map((parameter, index) => [parameter, args[index]!])) }
+}
+
+/**
  * Which type a type parameter is actually bound to, program-wide.
  *
  * A type parameter has no carrier. `T` is not a thing a value can be stored as
@@ -382,6 +409,11 @@ export const censusInstantiations = (
   const fromCall = (node: ts.CallLikeExpression): void => {
     const resolved = checker.getResolvedSignature(node)
     if (!resolved) return
+    const optional = optionalInstantiationOf(checker, node, resolved)
+    if (optional) {
+      for (const [parameter, filling] of optional.bindings) record(parameter, filling)
+      return
+    }
     const generic = genericSignatureOf(node)
     if (generic && generic !== resolved) {
       unifySignatures(checker, [generic], [resolved], 0, record)
