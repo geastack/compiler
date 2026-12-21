@@ -186,13 +186,24 @@ const returnedAllocationOf = (
   const block = [...start.body.blocks.values()].find((candidate) => candidate === start.block)
   if (!block) return null
   const returned = block.terminator
-  if (
-    returned.kind !== 'return' ||
-    returned.value === null ||
-    !input.callableFlow.closedCallableReturns.has(returned) ||
-    aliases.rootOf(returned.value.value) !== allocationId
-  )
-    return null
+  if (returned.kind !== 'return' || returned.value === null || !input.callableFlow.closedCallableReturns.has(returned)) return null
+  if (aliases.rootOf(returned.value.value) !== allocationId) {
+    // A nullable factory returns the same newly installed Function on its
+    // present branch. Authenticate this exact injection, never a narrowing
+    // or an adapter to a different callable frame.
+    const lift = index.definitions.get(returned.value.value)
+    const result = returned.value.representation
+    if (
+      lift?.kind !== 'convert' ||
+      result.kind !== 'optional' ||
+      representationKey(lift.result.representation) !== representationKey(result) ||
+      lift.source.representation.kind !== 'function-value-dispatch' ||
+      representationKey(lift.source.representation) !== representationKey(result.payload) ||
+      !nativePayloadTransportMatches(lift.source.representation, result, input.conversions.nodeById(lift.conversionUse)) ||
+      aliases.rootOf(lift.source.value) !== allocationId
+    )
+      return null
+  }
   const privateValues = new Set<IrValueId>([allocationId])
   for (const operation of block.operations.slice(start.index + 1, installed.index)) {
     if (operation === assign) continue

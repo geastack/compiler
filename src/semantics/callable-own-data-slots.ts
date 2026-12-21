@@ -498,7 +498,19 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
         native?.closedOperandTransfers?.has(operation.id)
       )
         continue
-      if (operation.family === 'invocation' && target === operandOf(operation, 'receiver')) {
+      // Optional member calls evaluate the guarded receiver at runtime
+      // and retain its logical receiver as provenance. The guard checks
+      // absence only. Keep the same receiver observation as an unguarded
+      // member call, and only for the identical canonical receiver below.
+      const invocationReceiver = operation.family === 'invocation' ? operandOf(operation, 'receiver') : undefined
+      if (
+        operation.family === 'invocation' &&
+        (target === invocationReceiver ||
+          (target.role === 'short-circuit-guard' &&
+            invocationReceiver?.evaluation.kind === 'provenance' &&
+            invocationReceiver.source.kind === 'result' &&
+            invocationReceiver.source.result === target.source.result))
+      ) {
         const callee = operandOf(operation, 'callee')
         const producerId = callee?.source.kind === 'result' ? graph.results.get(callee.source.result) : undefined
         const member = producerId === undefined ? undefined : graph.operations.get(producerId)

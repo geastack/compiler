@@ -526,6 +526,24 @@ test('awaiting cannot authenticate a thenable, an escaped callback or an indirec
   }
 })
 
+const guardedMethod = readFileSync(resolve('test/runtime/native-function-guarded-method-data.runtime.ts'), 'utf8')
+
+test('a guarded native method reads its own data from the same optional receiver', () => {
+  const result = compileSource(guardedMethod)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = operationsOf(result).filter((op) => op.kind === 'get' && op.nativeCallableDataSlot?.key === 'settings')
+  assert.equal(reads.length, 2)
+})
+
+test('an optional method guard never hides another exposure of its callable receiver', () => {
+  const result = compileSource(guardedMethod + '\nconsole.log(renderer.focus)\n')
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
 const fieldCallback = readFileSync(resolve('test/runtime/native-function-class-field-data.runtime.ts'), 'utf8')
 
 test('a receiver-free callback stored in a native class field can use its original scalar frame', () => {
