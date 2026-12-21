@@ -51,6 +51,7 @@ import {
   inheritedImplementationFrameOfMember,
   objectDescriptorReturnTypeAt,
   receiverCopyTypesAt,
+  instanceCopyOfMethodReceiver,
   copyBoundFrameTypesAt,
   substitutedReceiverMemberType,
   erasedAnyCopyFrameAt,
@@ -2642,7 +2643,17 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     const checkedNativeArguments = ts.isCallExpression(node) ? checkedNativeHostArgumentsOf(context, node, operands) : null
     const nativeStringArgument = ts.isCallExpression(node) ? nativeStringArgumentOf(context, node, operands) : undefined
     const finiteAppliedBindReceiver = ts.isCallExpression(node) ? context.types.finiteAppliedBindReceiverAt(node) : null
+    // The receiver's physical class can erase the type arguments used by
+    // inherited calls. Retain the checked method owner's exact specialization.
+    const method = resolvedSignature?.declaration
+    const receiverCopy =
+      ts.isCallExpression(node) && method && ts.isMethodDeclaration(method)
+        ? instanceCopyOfMethodReceiver(context, node.expression, method, true)
+        : null
     const operation: InvocationOperation = {
+      ...(receiverCopy && method && ts.isClassLike(method.parent)
+        ? { methodOwnerCopy: context.identities.declarationIdOf(method.parent, receiverCopy) }
+        : {}),
       ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
       ...(nativeStringArgument === undefined ? {} : { nativeStringArgument }),
       ...(reflectedKey?.source.kind === 'result' && descriptorKeys?.length

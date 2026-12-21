@@ -467,10 +467,11 @@ const constructedGenericClassOf = (context: ProducerContext, declaration: ts.Dec
   return owner && ts.isClassLike(owner) && context.specializations.copiesMayDifferInLayout(owner) ? owner : null
 }
 
-const instanceCopyOfMethodReceiver = (
+export const instanceCopyOfMethodReceiver = (
   context: ProducerContext,
   node: ts.Expression,
-  declaration: ts.Declaration
+  declaration: ts.Declaration,
+  includeFolded = false
 ): SpecializationPath | null => {
   const callee = unwrapErasedExpression(node)
   if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return null
@@ -481,7 +482,12 @@ const instanceCopyOfMethodReceiver = (
   // parameter in it open -- an overloaded `Collection<Key>.find(filter)`
   // published `Filter<TSchema>` over conditionals nothing could fill.
   const overloaded = implementationSignatureOf(context.checker, declaration) !== null
-  if (!owner || !ts.isClassLike(owner) || !(overloaded || context.specializations.copiesMayDifferInLayout(owner))) return null
+  if (
+    !owner ||
+    !ts.isClassLike(owner) ||
+    !(overloaded || context.specializations.copiesMayDifferInLayout(owner) || (includeFolded && context.specializations.isGeneric(owner)))
+  )
+    return null
   if (!(ts.isMethodDeclaration(declaration) || ts.isGetAccessorDeclaration(declaration) || ts.isPropertyDeclaration(declaration)))
     return null
   if (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Static) return null

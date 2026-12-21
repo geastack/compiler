@@ -945,6 +945,7 @@ const resolveClassMethod = (
   const site = classMemberOf(classes, receiver.declaration, key, (method) => {
     const rank = (prefer?.(method) ?? 0) * 2
     if (!method.publishedBy) return rank
+    if (invocation?.methodOwnerCopy === method.publishedBy) return rank + 1
     if (!lineage) {
       lineage = new Set()
       let layout = classes.get(receiver.declaration)

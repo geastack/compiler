@@ -338,6 +338,7 @@ export interface CallBuiltinModuleLookup {
 /** Evaluated `[[Call]]` and `[[Construct]]`, plus tagged-template application. */
 export interface InvocationOperation extends SemanticOperationBase {
   /** Exact host declaration and evaluated argument carriers accepted by its runtime validator. */
+  readonly methodOwnerCopy?: DeclarationId
   readonly checkedNativeArguments?: CheckedNativeArguments
   /** The exact provider consumes its only positional argument through ECMAScript ToString. */
   readonly nativeStringArgument?: 0

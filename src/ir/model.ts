@@ -379,6 +379,8 @@ export interface CallOperation extends IrOperationBase {
    * as `T` never carries those, so the decode may leave them absent.
    */
   readonly jsonDecodeKeys?: ReadonlyMap<string, ReadonlySet<string>>
+  /** Semantic class specialization retained across physical layout folding. */
+  readonly methodOwnerCopy?: DeclarationId
   /** Raw slots entering a provider's checked native overload. */
   readonly checkedNativeArguments?: import('../semantics/model/operations.js').CheckedNativeArguments
   /** Getter-blind original Array descriptor capture with lazy native snapshot fields. */

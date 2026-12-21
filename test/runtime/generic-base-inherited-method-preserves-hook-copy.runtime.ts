@@ -40,5 +40,21 @@ class Spline extends Curve<Point3> {
   }
 }
 
+class Path extends Curve<Point3, Point3 | null> {
+  override point(t: number, target = new Point3()): Point3 | null {
+    return t > 1 ? null : target
+  }
+}
+
+function distance(line: Curve<Point2>): number {
+  return line.length()
+}
+
+function distance3(path: Curve<Point3, Point3 | null> = new Spline()): number {
+  return path.length()
+}
+
 //! expect: 2 3
 console.log(new Line().length(), new Spline().length())
+//! expect: 2 3 3
+console.log(distance(new Line()), distance3(new Spline()), distance3(new Path()))
