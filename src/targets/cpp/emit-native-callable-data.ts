@@ -4,6 +4,7 @@ import { operandText } from './emit-context.js'
 import { namedConversionText } from './emit-narrowing.js'
 import { createCppEmitBlockedError, type EmitContext } from './emit-context.js'
 import { cppTypeOf } from './types.js'
+import { representationKey } from '../../representation/model.js'
 import { nativeFieldPolicyType } from './records.js'
 import { cppUndefinedValue } from './types.js'
 import type { GetOperation } from '../../ir/model.js'
@@ -61,8 +62,12 @@ export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: 
   }
   if (!receipt.optionalRead) return null
   const absent = convert(receipt.optionalRead.absent, cppUndefinedValue)
-  // The certified conversion may read a member of the unwrapped payload.
-  const present = convert(receipt.optionalRead.present, '(*gea_data_value)')
+  // Direct return and injection consume the value as a whole. A payload
+  // conversion can access a member, so its unary dereference must bind first.
+  const target = operation.result.representation
+  const stored = representationKey(receipt.storage)
+  const direct = stored === representationKey(target) || (target.kind === 'optional' && stored === representationKey(target.payload))
+  const present = convert(receipt.optionalRead.present, direct ? '*gea_data_value' : '(*gea_data_value)')
   return (
     `([&]() -> ${cppTypeOf(operation.result.representation)} { const auto& gea_data_owner = ${operandText(ctx, operation.receiver)}; ` +
     `const gea::PropertyKey gea_data_key = ${propertyKeyText(ctx, operation.key, 'native Function optional data read')}; ` +
