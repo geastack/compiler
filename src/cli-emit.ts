@@ -304,8 +304,19 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
  */
 const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[]): number => {
   const graph = readModuleGraph(parsed.input, parsed.stage, parsed.entry)
+  // An optional build-system input list. The frontend owns module resolution,
+  // so report both its successful and failed lookups instead of asking the
+  // build driver to reproduce the compiler's package and source selection.
+  const dependencies = process.env['GEA_MODULE_DEPENDENCIES'] === '1'
+  const files = new Map<string, boolean>()
+  const directories = new Map<string, boolean>()
+  const resolutionProbe = (kind: 'file' | 'directory', path: string, exists: boolean): void => {
+    const paths = kind === 'file' ? files : directories
+    paths.set(resolve(path), exists)
+  }
   const result = compile({
     rootFileNames: [graph.entry],
+    ...(dependencies ? { resolutionProbe } : {}),
     projectFileName: parsed.noProject ? null : (parsed.projectFileName ?? findProjectFile(dirname(graph.entry))),
     javaScriptSources: true,
     dynamicFallback: parsed.dynamicFallback,
@@ -326,7 +337,13 @@ const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[])
     ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol }),
     ...(parsed.releaseGlobalsSymbol === null ? {} : { releaseGlobalsSymbol: parsed.releaseGlobalsSymbol })
   })
-  return report(result, parsed.outDir)
+  const status = report(result, parsed.outDir)
+  if (status === 0 && dependencies) {
+    const sources = [...result.sourceFileNames.values()].map((file) => resolve(file))
+    const inputs = { version: 1, sources, files: [...files], directories: [...directories] }
+    writeIfChanged(join(parsed.outDir, 'geatsc-modules.json'), JSON.stringify(inputs) + '\n')
+  }
+  return status
 }
 
 type CompileResult = ReturnType<typeof compile>

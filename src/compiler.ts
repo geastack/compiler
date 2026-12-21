@@ -8,6 +8,7 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 import { writeHeapSnapshot } from 'v8'
 import type { PackageSource } from './semantics/package-sources.js'
+import type { ResolutionProbe } from './semantics/program.js'
 import { projectAbis, type AbiProjectionBlocker } from './projection/abi.js'
 import { publishConversionRecipes } from './ir/publish-conversion-recipes.js'
 import { discardUnreadCallResults } from './ir/dead-values.js'
@@ -218,6 +219,7 @@ export interface CompilationRequest {
   readonly javaScriptSources?: boolean
   /** File text this compilation uses instead of what is on disk, by absolute path. */
   readonly sourceOverlay?: ReadonlyMap<string, string>
+  readonly resolutionProbe?: ResolutionProbe
   /** How each file's own import specifiers resolve, when the build is the authority. */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   /** Bundler-stated CommonJS edges, keyed by requiring file and specifier. */
@@ -678,6 +680,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     javaScriptSources: request.javaScriptSources ?? false,
     dynamicFallback: request.dynamicFallback ?? false,
     ...(request.sourceOverlay ? { sourceOverlay: request.sourceOverlay } : {}),
+    ...(request.resolutionProbe ? { resolutionProbe: request.resolutionProbe } : {}),
     ...(request.moduleResolution ? { moduleResolution: request.moduleResolution } : {}),
     ...(request.requireModuleResolution ? { requireModuleResolution: request.requireModuleResolution } : {}),
     ...(request.typesOnlyPackages ? { typesOnlyPackages: request.typesOnlyPackages } : {}),

@@ -28,7 +28,12 @@ import type { HostMethodBinding } from './host-methods.js'
  * the AST to answer a question the frontend already answered differently.
  */
 
+/** Disk probes before an overlay is applied. Missing candidates matter too:
+ * a file added ahead of an old resolution changes what an import means. */
+export type ResolutionProbe = (kind: 'file' | 'directory', path: string, exists: boolean) => void
+
 export interface ProgramInput {
+  readonly resolutionProbe?: ResolutionProbe
   /** Package checkouts prepared by the project loader; the compiler discovers their implementation entries. */
   readonly packageSources?: readonly PackageSource[]
   readonly dynamicFallback?: boolean
@@ -712,12 +717,25 @@ type TransformOutputs = Map<
  * before it starts), so within it the answer cannot change. Nothing outlives
  * the host: a later compile asks the filesystem again.
  */
-const memoizeExistenceProbes = (host: ts.CompilerHost): void => {
+const memoizeExistenceProbes = (host: ts.CompilerHost, probe?: ResolutionProbe): void => {
+  if (probe) {
+    // The resolver can read a package manifest without testing it first.
+    const readFile = host.readFile.bind(host)
+    host.readFile = (name) => {
+      const text = readFile(name)
+      probe('file', name, text !== undefined)
+      return text
+    }
+  }
   const fileExists = host.fileExists.bind(host)
   const files = new Map<string, boolean>()
   host.fileExists = (fileName) => {
     let exists = files.get(fileName)
-    if (exists === undefined) files.set(fileName, (exists = fileExists(fileName)))
+    if (exists === undefined) {
+      exists = fileExists(fileName)
+      files.set(fileName, exists)
+      probe?.('file', fileName, exists)
+    }
     return exists
   }
   const directoryExists = host.directoryExists?.bind(host)
@@ -725,7 +743,11 @@ const memoizeExistenceProbes = (host: ts.CompilerHost): void => {
   const directories = new Map<string, boolean>()
   host.directoryExists = (directoryName) => {
     let exists = directories.get(directoryName)
-    if (exists === undefined) directories.set(directoryName, (exists = directoryExists(directoryName)))
+    if (exists === undefined) {
+      exists = directoryExists(directoryName)
+      directories.set(directoryName, exists)
+      probe?.('directory', directoryName, exists)
+    }
     return exists
   }
 }
@@ -742,7 +764,7 @@ const transformingHost = (
   const transforms = input.sourceTransforms ?? []
   const overlay = input.sourceOverlay
   const host = ts.createCompilerHost(options, true)
-  memoizeExistenceProbes(host)
+  memoizeExistenceProbes(host, input.resolutionProbe)
   // Declaration files (`lib.*.d.ts`, `@types`) are parsed once per process; see `shared-declaration-files.ts`.
   const read = sharedDeclarationReader(host.getSourceFile.bind(host), options, host.getDefaultLibFileName(options))
   // An overlaid path must answer every question the filesystem would, not just

@@ -180,7 +180,7 @@ import {
   nodeIsReachable,
   type ProgramReachability
 } from './normalize/reachability.js'
-import { createProgram, defaultCompilerOptions } from './program.js'
+import { createProgram, defaultCompilerOptions, type ResolutionProbe } from './program.js'
 import { createJsxRuntimeModuleResolver } from './jsx-runtime-provider.js'
 import { createFrontendTiming, progress, progressed } from './frontend-timing.js'
 import type { DiagnosticSourcePreparationAudit } from './diagnostic-source-preparation.js'
@@ -397,6 +397,7 @@ export interface FrontendInput {
   readonly javaScriptSources?: boolean
   /** File text this compilation uses instead of what is on disk -- see `ProgramInput.sourceOverlay`. */
   readonly sourceOverlay?: ReadonlyMap<string, string>
+  readonly resolutionProbe?: ResolutionProbe
   /** How each file's own import specifiers resolve -- see `ProgramInput.moduleResolution`. */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   readonly requireModuleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
@@ -1562,6 +1563,7 @@ const runFrontendAttempt = (
     dynamicFallback: input.dynamicFallback ?? false,
     projectFileName: input.projectFileName ?? null,
     ...(input.sourceOverlay ? { sourceOverlay: input.sourceOverlay } : {}),
+    ...(input.resolutionProbe ? { resolutionProbe: input.resolutionProbe } : {}),
     ...(input.moduleResolution ? { moduleResolution: input.moduleResolution } : {}),
     ...(input.requireModuleResolution ? { requireModuleResolution: input.requireModuleResolution } : {}),
     ...(input.typesOnlyPackages ? { typesOnlyPackages: input.typesOnlyPackages } : {}),
