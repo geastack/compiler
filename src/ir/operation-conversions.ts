@@ -495,7 +495,7 @@ export const operationConversionInputsOf = (
       if (operation.entry?.kind !== 'discarded-ordinary-reflect') add('construct-result', abi.result, operation.result.representation)
     }
     const target = operation.result.representation
-    if (target.kind === 'keyed-collection' && (target.family === 'map' || target.family === 'set')) {
+    if (target.kind === 'keyed-collection' && (target.family === 'map' || target.family === 'weak-map' || target.family === 'set')) {
       const seed = (source: Representation): void => {
         if (source.kind === 'optional') return seed(source.payload)
         if (source.kind === 'tagged-union') {
@@ -504,6 +504,7 @@ export const operationConversionInputsOf = (
         }
         if (target.family === 'set') {
           if (source.kind === 'array-object' || source.kind === 'iterator') add('collection-seed', source.element, target.key)
+          else if (source.kind === 'typed-array') add('collection-seed', { kind: 'scalar', domain: 'number' }, target.key)
           else if (source.kind === 'keyed-collection' && source.family === 'set') add('collection-seed', source.key, target.key)
         } else if (target.value !== null) {
           if (source.kind === 'keyed-collection' && source.family === 'map' && source.value !== null) {

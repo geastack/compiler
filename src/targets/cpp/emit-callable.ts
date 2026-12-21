@@ -3023,7 +3023,12 @@ const emitKeyedCollectionConstruct = (
   if (result.family === 'set' && carrier.kind === 'string' && result.key.kind === 'string') {
     return void lines.push(`${name} = gea::setFromString(${operandText(ctx, argument)});`)
   }
-  if (result.family === 'map' && result.value !== null) {
+  // WeakMap uses the same AddEntriesFromIterable reads and pair order as
+  // Map. Its own set method installs a weak key, including on replacement.
+  if (
+    (result.family === 'map' || (result.family === 'weak-map' && carrier.kind === 'array-object' && carrier.element.kind === 'record')) &&
+    result.value !== null
+  ) {
     const seeded = mapSeedText(ctx, result, result.value, carrier, 'gea_seed_source', operation.nativeEntryFieldReads)
     if (seeded !== null) {
       return void lines.push(
@@ -3202,6 +3207,17 @@ const setSeedText = (
 ): string | null => {
   const setType = cppTypeOf({ ...result, ownership: 'owned' })
   const site = 'emit-callable.ts:setSeedText'
+  if (source.kind === 'typed-array' && source.ownership === 'shared-refcount') {
+    // The numeric view iterator reads relative to its own byte offset.
+    // A detached view throws before the first step, even at length zero.
+    const item = `static_cast<double>((*${text})[gea_index])`
+    const converted = alignedValueText(ctx, site, { kind: 'scalar', domain: 'number' }, result.key, item)
+    if (converted === null) return null
+    return (
+      `auto gea_seeded = gea::makeRef<${setType}>(); if (${text}) { ${text}->buffer()->requireAttached(); ` +
+      `for (std::size_t gea_index = 0; gea_index < ${text}->size(); ++gea_index) gea_seeded->add(${converted}); } return gea_seeded;`
+    )
+  }
   if (source.kind === 'array-object' && source.ownership === 'shared-refcount') {
     const element = `(gea_slot.present ? gea_slot.value : ${cppTypeOf(source.element)}{})`
     const converted = alignedValueText(ctx, site, source.element, result.key, element)

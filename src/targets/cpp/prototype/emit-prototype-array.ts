@@ -900,6 +900,25 @@ const flatText: ArrayCallRenderer = (ctx, receiverText, element, args, result) =
   ) {
     return `gea::runtime::array::flat(${receiverText})`
   }
+  // T | (T | undefined)[] cannot use flat's single Inner template
+  // parameter. FlattenIntoArray with the identity mapper uses the same
+  // depth and hole checks, and flatMapAppend can lift a present T into the
+  // stated optional carrier while retaining an explicit undefined slot.
+  if (element.kind === 'tagged-union' && element.arms.length === 2 && result) {
+    const array = element.arms.find((arm) => arm.value.kind === 'array-object')?.value
+    const leaf = element.arms.find((arm) => arm.value.kind !== 'array-object')?.value
+    if (
+      array?.kind === 'array-object' &&
+      array.ownership === 'shared-refcount' &&
+      array.element.kind === 'optional' &&
+      leaf &&
+      elementKey(array.element.payload) === elementKey(leaf) &&
+      !(leaf.kind === 'record' && ctx.deriver.isTupleShape(leaf.shapeId as StructuralTypeId)) &&
+      flatMapFlatteningOf(element, result.representation)?.stated
+    ) {
+      return `gea::runtime::array::flatMap<${cppTypeOf(result.representation)}>(${receiverText}, [](const auto& gea_item) { return gea_item; })`
+    }
+  }
   // A closed TUPLE element -- `Array.from(map).flat()` over a Map's `[K, V]`
   // entries, e.g. to build a name from key/value pairs. A tuple IS an Array exotic object
   // (`IsArray` answers true), so FlattenIntoArray spreads its positions in
