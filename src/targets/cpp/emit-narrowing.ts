@@ -1450,17 +1450,15 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
     if (settled === null) return null
     return `gea::detail::promiseFromDynamic<${cppTypeOf(held.value)}>(${text}, [](const gea::Value& gea_settled) { return ${cppTypeOf(held.value)}(${settled}); })`
   }
-  // A held `Promise<T>` is the one case ECMAScript itself widens this way: an
-  // `async` function's body returns `T` at a `return` terminator whose ABI
-  // result is `Promise<T>` -- the checker accepts this because `T` is
-  // assignable to `Promise<T>`, and no ordinary binding or field can ever
-  // hold `T` where a `Promise<T>` is declared, so this path is reached only
-  // from the return terminator (`emit.ts`). Recursing (rather than a direct
-  // `gea::Promise<...>(text)` wrap) lets a payload that itself needs
-  // widening -- e.g. a tagged-union arm -- widen first; either way the
-  // result relies on `gea::Promise<T>`'s own non-explicit converting
-  // constructor, the same mechanism `Optional<T>` already uses above.
-  if (held.kind === 'promise') return widenedStoreText(held.value, written, text)
+  // An immediate completion can need a wider payload in an async return
+  // or in one branch of a union whose other arms already carry promises.
+  // An optional store above can leave the final wrapping to assignment.
+  // Here the implicit conversion belongs to Promise<T>, so construct the
+  // optional first. C++ cannot implicitly construct both in one branch.
+  if (held.kind === 'promise') {
+    const payload = widenedStoreText(held.value, written, text)
+    return payload !== null && held.value.kind === 'optional' ? `${cppTypeOf(held.value)}(${payload})` : payload
+  }
   // A `dynamic` cell is the one case this reconciliation widens *into* rather
   // than narrows *out of* -- see citations.md finding 1 for why nothing else
   // in the compiler boxes a concrete value on write. `held.reason` is not
@@ -1533,7 +1531,8 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
     if (written.kind === 'tagged-union') {
       const arms: string[] = []
       for (const [index, arm] of written.arms.entries()) {
-        const armText = `${text}.get<${index}>()`
+        // A projected field inside a generic record adapter is a dependent expression.
+        const armText = `${text}.template get<${index}>()`
         // An arm that is itself a box is stored as-is, and cannot go through
         // the recursion below: this function's identity gate answers `null`
         // for a same-carrier pair -- "no widening needed", which the loop
@@ -1548,7 +1547,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
           // arms of a C++ conditional expression ambiguous unless the live
           // FunctionValue is explicitly viewed as its Value base.
           const dynamicArmText = arm.runtimeDiscriminator.kind === 'callable-tag' ? `static_cast<gea::Value>(${armText})` : armText
-          arms.push(`${text}.is<${index}>() ? ${dynamicArmText} : `)
+          arms.push(`${text}.template is<${index}>() ? ${dynamicArmText} : `)
           continue
         }
         const armTag = dynamicTagFor(arm.value)
@@ -1561,7 +1560,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
         // neither reaches still refuses, one level deeper, for the real reason.
         const boxed = armTag === null ? widenedStoreText(held, arm.value, armText) : boxedText(arm.value, armTag, armText)
         if (boxed === null) return null
-        arms.push(`${text}.is<${index}>() ? ${boxed} : `)
+        arms.push(`${text}.template is<${index}>() ? ${boxed} : `)
       }
       return `(${arms.join('')}gea::Value())`
     }

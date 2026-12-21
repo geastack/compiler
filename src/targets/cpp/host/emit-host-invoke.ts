@@ -35,6 +35,7 @@ import { refuseDrainWithoutResumeUndefined } from '../emit-iterator.js'
 import { awaitedRepresentation, coroutineAwaitStatements } from '../prototype/emit-prototype-promise.js'
 import { elementAdaptedCallbackText } from '../prototype/emit-prototype-array.js'
 import { nativePromiseBaseOf } from '../class-ref-transport.js'
+import { promiseExecutorText } from '../native-promise-base.js'
 import { jsonCallText } from '../emit-json.js'
 import { dateConstructorCallText } from '../prototype/emit-prototype-date.js'
 import { isStringObjectCarrier } from '../prototype/emit-prototype-regexp.js'
@@ -1434,7 +1435,8 @@ const renderPromiseCreate = ({ ctx, args, role, result }: HostInvocationRequest)
     )
   }
   const helper = result.value.kind === 'void' ? 'constructVoid' : `construct<${cppTypeOf(result.value)}>`
-  return `gea::host::PromiseConstructor::${helper}(${operandText(ctx, args[0])})`
+  const executor = promiseExecutorText(result, { representation: args[0].representation, text: operandText(ctx, args[0]) })
+  return `gea::host::PromiseConstructor::${helper}(${executor})`
 }
 
 /**
