@@ -423,7 +423,8 @@ const promiseReactionText = (
   }
   const resultType = cppTypeOf(carrier)
   const handlerAbi = (handler: IrOperand, role: 'rejection' | 'fulfillment') => {
-    const abi = callableObjectAbi(handler.representation)
+    const value = handler.representation
+    const abi = callableObjectAbi(role === 'rejection' && value.kind === 'optional' ? value.payload : value)
     if (!abi || abi.receiver !== null || abi.restFrom !== null || !trailingParametersTakeUndefined(abi)) {
       throw createCppEmitBlockedError(
         `host-invocation:${label}`,
@@ -582,9 +583,15 @@ const promiseReactionText = (
     return `${catchResultName}.adopt(${arm});`
   }
   const rejectedAbi = handlerAbi(onRejected, 'rejection')
+  // An absent onRejected is the default Thrower. Forward the same reason
+  // from its reaction job before attempting to decode or call a handler.
+  const optionalRejection = onRejected.representation.kind === 'optional'
+  const forward = optionalRejection
+    ? `if (!${catchHandlerName}.has_value()) { ${catchResultName}.reject(gea_catch_rejection); return; } `
+    : ''
   const rejectedBody = settledText(
     rejectedAbi,
-    catchHandlerName,
+    optionalRejection ? `(*${catchHandlerName})` : catchHandlerName,
     argumentText(rejectedAbi, thrownValueCarrier, caughtReasonName, 'prototype/emit-prototype-invoke.ts:253', 'reason')
   )
   // A `Promise<void>` receiver has no value to hand a fulfilled arm, so
@@ -643,6 +650,7 @@ const promiseReactionText = (
     `${caughtSettledName}.observe(` +
     `${fulfilledArm}, ` +
     `[${catchResultName}, ${catchHandlerName}](const std::exception_ptr& gea_catch_rejection) mutable { ` +
+    forward +
     `GEA_EH_TRY_VALUE(gea_catch_caught) { std::rethrow_exception(gea_catch_rejection); } ` +
     `GEA_EH_CATCH_VALUE(gea_catch_caught, ${caughtReasonName}) { GEA_EH_TRY_ANY(gea_eh_failed) { ${rejectedBody} } ` +
     `GEA_EH_CATCH_ANY(gea_eh_failed) { ${catchResultName}.reject(GEA_EH_CURRENT(gea_eh_failed)); } GEA_EH_END } GEA_EH_END }); return ${catchResultName}; }())`

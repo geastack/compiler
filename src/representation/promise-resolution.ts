@@ -49,3 +49,25 @@ export const holdsThenable = (carrier: Representation): boolean => {
   if (carrier.kind === 'optional') return holdsThenable(carrier.payload)
   return carrier.kind === 'tagged-union' && carrier.arms.some((arm) => holdsThenable(arm.value))
 }
+
+/** Promise.all needs the checker's result element when its input arms
+ * disagree, or when an optional promise must be observed without an
+ * intermediate promise job. The same plan names each completion that IR
+ * must certify and the branch the target must subscribe to. */
+export type PromiseAllResolution =
+  | { readonly kind: 'optional'; readonly present: PromiseAllResolution; readonly absent: PromiseAllResolution }
+  | { readonly kind: 'union'; readonly arms: readonly PromiseAllResolution[] }
+  | { readonly kind: 'element'; readonly input: Representation; readonly settled: Representation }
+
+export const promiseAllResolutionOf = (input: Representation): PromiseAllResolution => {
+  if (input.kind === 'optional' && holdsThenable(input.payload))
+    return { kind: 'optional', present: promiseAllResolutionOf(input.payload), absent: promiseAllResolutionOf({ kind: input.absence }) }
+  if (input.kind === 'tagged-union' && holdsThenable(input))
+    return { kind: 'union', arms: input.arms.map((arm) => promiseAllResolutionOf(arm.value)) }
+  const promise = input.kind === 'promise' ? input : nativePromiseBaseOf(input)
+  return { kind: 'element', input, settled: promise?.value ?? input }
+}
+
+export const requiresPromiseAllResolution = (input: Representation): boolean =>
+  (input.kind === 'optional' && holdsThenable(input.payload)) ||
+  ((input.kind === 'optional' || input.kind === 'tagged-union') && awaitedRepresentation(input) === null)

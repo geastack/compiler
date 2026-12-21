@@ -60,7 +60,8 @@ export const promiseReactionConversionInputsOf = (
   const absent = (value: Representation | undefined): boolean => value?.kind === 'undefined' || value?.kind === 'null'
   const fulfilled = member === 'then' && !absent(operation.arguments[0]?.representation) ? operation.arguments[0] : undefined
   const rejected = member === 'catch' ? operation.arguments[0] : operation.arguments[1]
-  const rejectedAbi = absent(rejected?.representation) ? null : rejected ? abiOfCallee(rejected.representation) : null
+  const rejection = rejected?.representation
+  const rejectedAbi = !rejection || absent(rejection) ? null : abiOfCallee(rejection.kind === 'optional' ? rejection.payload : rejection)
   const fulfilledAbi = fulfilled ? abiOfCallee(fulfilled.representation) : null
   const published = operation.result?.representation
   const target = published?.kind === 'promise' ? published : null

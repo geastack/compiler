@@ -1,5 +1,11 @@
 import type { IrValueId } from '../identity/ids.js'
-import { awaitedRepresentation, nativePromiseBaseOf } from '../representation/promise-resolution.js'
+import {
+  awaitedRepresentation,
+  nativePromiseBaseOf,
+  promiseAllResolutionOf,
+  requiresPromiseAllResolution,
+  type PromiseAllResolution
+} from '../representation/promise-resolution.js'
 import type { Representation } from '../representation/model.js'
 import type { CallOperation, IrOperation } from './model.js'
 import type { OperationConversionInput } from './operation-conversions.js'
@@ -44,6 +50,31 @@ export const hostPromiseConversionInputsOf = (
     else if (argument.kind === 'record' && argument.fields.every((field, position) => field.required && field.key === String(position)))
       for (const field of argument.fields) enter(field.value)
     return inputs
+  }
+  if (member === 'all') {
+    const enter = (plan: PromiseAllResolution, target: Representation): void => {
+      if (plan.kind === 'optional') {
+        enter(plan.present, target)
+        enter(plan.absent, target)
+      } else if (plan.kind === 'union') {
+        for (const arm of plan.arms) enter(arm, target)
+      } else if (plan.settled.kind !== 'void') add(plan.settled, target)
+      else if (!plan.settled.bottom && target.kind !== 'void') add({ kind: 'undefined' }, target)
+    }
+    if (argument.kind === 'array-object' && result.value.kind === 'array-object' && requiresPromiseAllResolution(argument.element))
+      enter(promiseAllResolutionOf(argument.element), result.value.element)
+    if (argument.kind === 'record' && result.value.kind === 'record' && argument.fields.length === result.value.fields.length)
+      for (const [position, field] of argument.fields.entries()) {
+        const target = result.value.fields[position]
+        if (
+          field.required &&
+          field.key === String(position) &&
+          target?.required &&
+          target.key === field.key &&
+          requiresPromiseAllResolution(field.value)
+        )
+          enter(promiseAllResolutionOf(field.value), target.value)
+      }
   }
   if (member === 'all' && argument.kind === 'array-object' && result.value.kind === 'record') {
     const settled =

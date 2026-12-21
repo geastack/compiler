@@ -46,6 +46,13 @@ import { memberAccessOperator } from '../emit-carrier-members.js'
 import { recordFieldsOfShape } from '../records.js'
 import { typedArrayElementSpelling, typedArrayTargetSpelling } from '../emit-buffers.js'
 import { alignedValueText } from '../emit-narrowing.js'
+import { operationConversionText } from '../emit-certified-conversion.js'
+import { classMemberOf } from '../../../projection/fields.js'
+import {
+  promiseAllResolutionOf,
+  requiresPromiseAllResolution,
+  type PromiseAllResolution
+} from '../../../representation/promise-resolution.js'
 import { abiOfCallee } from '../../../projection/callee.js'
 import { errorCauseValueText } from '../native-error-base.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
@@ -508,11 +515,114 @@ const promiseAllText = (ctx: EmitContext, operation: CallOperation): string => {
         'iterable, and only an Array has a stated iteration here'
     )
   }
+  const output = operation.result?.representation
+  if (output?.kind === 'promise' && output.value.kind === 'array-object' && requiresPromiseAllResolution(elements.element))
+    return promiseAllMixedArrayText(ctx, operation, argument, elements.element, output, output.value.element)
   const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllText', elements.element)
   const all = `gea::host::PromiseConstructor::all(${operandText(ctx, argument)}, ${resolver})`
   const result = operation.result?.representation
   if (result?.kind === 'promise' && result.value.kind === 'record') return promiseAllIntoTupleText(ctx, all, elements.element, result.value)
   return all
+}
+
+/** Register the actual live input immediately. Converting its value in the
+ * fulfillment reaction keeps Promise.all's one job per element, including
+ * mixed synchronous values and promises whose payloads need different arms. */
+const promiseAllObserveText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  plan: PromiseAllResolution,
+  value: string,
+  target: Representation,
+  publish: (converted: string) => string,
+  captures: string
+): string => {
+  const observe = (part: PromiseAllResolution, text: string): string =>
+    promiseAllObserveText(ctx, operation, part, text, target, publish, captures)
+  if (plan.kind === 'optional') {
+    const absence = plan.absent
+    if (absence.kind !== 'element' || (absence.input.kind !== 'null' && absence.input.kind !== 'undefined'))
+      throw createCppEmitBlockedError('host-member-call:PromiseConstructor.all', 'an optional input has no ordered absence branch')
+    const absent = cppConstantLiteral(absence.input.kind, absence.input.kind, absence.input)
+    return `if (${value}.has_value()) { ${observe(plan.present, `(*${value})`)} } else { ${observe(absence, absent)} }`
+  }
+  if (plan.kind === 'union') {
+    const last = plan.arms.length - 1
+    return plan.arms
+      .map((arm, i) => {
+        const match = i === last ? '' : `if (${armIs(value, i)}) `
+        return `${match}{ ${observe(arm, armAt(value, i))} }`
+      })
+      .join(' else ')
+  }
+  const input = plan.input
+  const native = nativePromiseBaseOf(input)
+  const promise = input.kind === 'promise' ? input : native
+  if (
+    input.kind === 'dynamic' ||
+    (input.kind === 'class-ref' &&
+      native === null &&
+      (input.nativeBase?.kind === 'promise' || classMemberOf(ctx.classes, input.declaration, 'then') !== null)) ||
+    (input.kind === 'record' &&
+      (input.fields.some((field) => field.key === 'then') || input.accessors.some((field) => field.key === 'then')))
+  )
+    throw createCppEmitBlockedError('host-member-call:PromiseConstructor.all', 'the live input requires an unproved thenable lookup')
+  const source = native
+    ? `static_cast<const ${cppTypeOf(native)}&>(*${value})`
+    : promise
+      ? value
+      : `gea::Promise<${cppTypeOf(input)}>(${value})`
+  const reject = '[gea_result](std::exception_ptr gea_reason) mutable { gea_result.reject(gea_reason); }'
+  if (promise && neverFulfills(promise)) return `${source}.observe([]() {}, ${reject});`
+  const empty = plan.settled.kind === 'void'
+  const parameter = empty ? '' : `const ${cppTypeOf(plan.settled)}& gea_value`
+  const result =
+    empty && target.kind === 'void'
+      ? ''
+      : operationConversionText(
+          ctx,
+          operation,
+          'host-promise-completion',
+          empty ? { kind: 'undefined' } : plan.settled,
+          target,
+          empty ? 'gea::Undefined{}' : 'gea_value'
+        )
+  if (result === null)
+    throw createCppEmitBlockedError(
+      'host-member-call:PromiseConstructor.all',
+      'the fulfillment has no certified conversion to its result position'
+    )
+  return `${source}.observe([${captures}](${parameter}) mutable { ${publish(result)} }, ${reject});`
+}
+
+const promiseAllMixedArrayText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  argument: IrOperand,
+  input: Representation,
+  result: Extract<Representation, { kind: 'promise' }>,
+  target: Representation
+): string => {
+  const type = cppTypeOf(result)
+  const body = promiseAllObserveText(
+    ctx,
+    operation,
+    promiseAllResolutionOf(input),
+    'gea_element',
+    target,
+    (converted) =>
+      `gea_values->setElement(static_cast<double>(gea_index), ${converted}); if (--*gea_remaining == 0) gea_result.resolve(gea_values);`,
+    'gea_result, gea_values, gea_remaining, gea_index'
+  )
+  return (
+    `[&]() -> ${type} { const auto& gea_source = ${operandText(ctx, argument)}; ${type} gea_result; ` +
+    `auto gea_values = gea::makeRef<gea::ArrayObject<${cppTypeOf(target)}>>(); ` +
+    'const std::size_t gea_count = gea_source ? gea_source->size() : 0; gea_values->reserve(gea_count); ' +
+    'if (gea_count == 0) { gea_result.resolve(gea_values); return gea_result; } ' +
+    'const auto gea_remaining = std::make_shared<std::size_t>(gea_count); ' +
+    'for (std::size_t gea_index = 0; gea_index < gea_count; ++gea_index) { ' +
+    `const auto gea_element = gea_source->readElement(gea_index); ${body} } return gea_result; }()`
+  )
 }
 
 /**
@@ -548,6 +658,23 @@ const promiseAllFixedTupleText = (
   for (const [index, field] of input.fields.entries()) {
     const target = output.fields[index]
     if (field.key !== String(index) || !field.required || !target?.required || target.key !== field.key) return null
+    if (requiresPromiseAllResolution(field.value)) {
+      const member = cppRecordFieldName(field.key)
+      const publishValue = (converted: string): string =>
+        `gea_values->${member} = ${converted}; if (--*gea_remaining == 0) gea_result.resolve(${publish});`
+      steps.push(
+        promiseAllObserveText(
+          ctx,
+          operation,
+          promiseAllResolutionOf(field.value),
+          `gea_source${read}${member}`,
+          target.value,
+          publishValue,
+          'gea_result, gea_values, gea_remaining'
+        )
+      )
+      continue
+    }
     const promise = field.value.kind === 'promise' ? field.value : nativePromiseBaseOf(field.value)
     if (promise === null || neverFulfills(promise)) return null
     const payload = promise.value
