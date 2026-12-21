@@ -4645,7 +4645,9 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
       .map(({ field, present }) => `if (!${present}) ${refused(`a dynamic record lacks required field ${field.key}`)}`)
     const values = fields.map(
       ({ field, present, value }) =>
-        `const gea::Value ${value} = ${present} ? gea::detail::dynamicRecordField(${holder}, ${cppStringLiteral(field.key)}) : gea::Value();`
+        `const gea::Value ${value} = ${present} ? ${cppRecordFieldKeyIsSymbol(field.key)
+          ? `gea::detail::dynamicRecordDeclaredSymbolField<${cppStringLiteral(field.key)}>(${holder})`
+          : `gea::detail::dynamicRecordField(${holder}, ${cppStringLiteral(field.key)})`} : gea::Value();`
     )
     const admissions = fields
       .filter(({ admission }) => admission !== null)
@@ -4682,7 +4684,9 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     const body =
       `if (${holder}.tag() != gea::Value::Tag::Object && ${holder}.tag() != gea::Value::Tag::Function) ` +
       `${refused('an assertion to a record requires an object')} ` +
-      `${fields.map(({ field, present }) => `const bool ${present} = gea::detail::dynamicRecordHasField(${holder}, ${cppStringLiteral(field.key)});`).join(' ')} ` +
+      `${fields.map(({ field, present }) => cppRecordFieldKeyIsSymbol(field.key)
+        ? `const bool ${present} = gea::detail::dynamicRecordHasDeclaredSymbolField<${cppStringLiteral(field.key)}>(${holder});`
+        : `const bool ${present} = gea::detail::dynamicRecordHasField(${holder}, ${cppStringLiteral(field.key)});`).join(' ')} ` +
       `${checks.join(' ')} ${values.join(' ')} ${admissions.join(' ')} return ${product()};`
     // The text depends on the target alone, so a unit defines it once and
     // every site calls it -- see `unitFunctionName`.
