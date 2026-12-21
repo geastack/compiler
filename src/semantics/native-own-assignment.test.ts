@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolve } from 'node:path'
 import { compile } from '../compiler.js'
-import { callableWriteTargetsOf } from './callable-origins.js'
+import { callableBuiltinResolution, callableMutationFactsOf, callableWriteTargetsOf } from './callable-origins.js'
 
 const entry = resolve('test/runtime/object-assign-literal-target-merges-optional-options.runtime.ts')
 const compileSource = (source?: string) =>
@@ -85,4 +85,47 @@ test('native slot reads and bulk copies publish detached constant witnesses with
   const expected = { kind: 'constant', text: '2', literal: 'number' }
   assert.deepEqual(copy?.family === 'invocation' && copy.nativeOwnAssignment?.sources[0]?.roots[0]?.slots[0]?.values[0]?.source, expected)
   assert.deepEqual(read?.family === 'property' && read.nativeOwnSlot?.roots[0]?.values[0]?.source, expected)
+})
+
+const assignmentFactsOf = (donors: string) => {
+  const result = compileSource(`
+    export {}
+    class Panel {
+      value = 7
+      read() { return this.value }
+    }
+    function attach(target: () => number, source: { settings: number }) {
+      const settings = 1
+      return Object.assign(target, ${donors})
+    }
+    const panel = new Panel()
+    console.log(panel.read.bind(panel)(), Panel.prototype.read.call(panel))
+    console.log(attach(() => 3, { settings: 2 })())
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  const facts = callableMutationFactsOf(result.graph, result.representations.plan)
+  return { facts, result }
+}
+
+test('spelled data donors on a callable parameter leave unrelated invocation methods intact', () => {
+  const { facts, result } = assignmentFactsOf('{ settings }, { suspend: () => false }')
+  assert.deepEqual(facts.anonymousProperties, new Set(['settings', 'suspend']))
+  assert.equal(callableBuiltinResolution(facts, null, 'bind'), 'builtin')
+  assert.equal(callableBuiltinResolution(facts, null, 'call'), 'builtin')
+  assert.ok(result.certificate && result.source, JSON.stringify(result.refusals))
+})
+
+test('an immediate donor that names an invocation method still invalidates that method', () => {
+  for (const name of ['bind', 'call', 'apply'] as const) {
+    const { facts } = assignmentFactsOf(`{ ${name}: () => 4 }`)
+    assert.equal(callableBuiltinResolution(facts, null, name), 'ordinary-property')
+    assert.ok(facts.anonymousProperties.has(name))
+  }
+})
+
+test('unproven or hidden donor keys still prevent builtin invocation rewrites', () => {
+  for (const donor of ['source', '{ settings }, source', '{ ...source }', '{ settings, bind: () => 4 } as { settings: number }']) {
+    const { facts } = assignmentFactsOf(donor)
+    assert.equal(callableBuiltinResolution(facts, null, 'bind'), 'ordinary-property', donor)
+  }
 })

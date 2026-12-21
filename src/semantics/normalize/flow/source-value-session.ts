@@ -1073,7 +1073,7 @@ export interface SourceOwnAssignment {
     /** A source no closed allocation family describes. Its own keys are its
      * static type's declared data members plus whatever its carrier holds at
      * run time, enumerated then; `roots` is empty. */
-    readonly described?: { readonly keys: readonly string[] }
+    readonly described?: { readonly keys: readonly string[]; readonly completeLiteralKeys?: true }
   }[]
 }
 
@@ -51218,7 +51218,20 @@ const createSession = (
       const nullable = (type.isUnion() ? type.types : [type]).some(
         (one) => (one.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
       )
-      sources.push({ ordinal: index + 1, expression, nullable, roots: [], described: { keys } })
+      // An immediate data literal has no alias before this copy. Its own
+      // enumerable keys are exactly the names it spells. Check them against
+      // the represented keys too: an assertion may hide a present member.
+      const literal = unwrapErasedExpression(expression)
+      const spelled = ts.isObjectLiteralExpression(literal) ? plainLiteralDataKeys(literal) : null
+      const completeLiteralKeys =
+        spelled !== null && spelled.length === declared.size && spelled.every((key) => key !== '__proto__' && declared.has(key))
+      sources.push({
+        ordinal: index + 1,
+        expression,
+        nullable,
+        roots: [],
+        described: { keys, ...(completeLiteralKeys ? { completeLiteralKeys: true as const } : {}) }
+      })
     }
     // A key a fresh literal target spells is its own data property when the
     // copy runs (no source can reach the literal first), so [[Set]] never

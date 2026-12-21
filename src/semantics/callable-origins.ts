@@ -379,9 +379,10 @@ export const callableWriteTargetsOf = (graph: SemanticGraph): readonly CallableW
             }
           })
         }
-        // A described source also carries whatever keys its carrier holds at
-        // run time beyond its declared members: the open, unknown-key write.
-        if (source.described !== undefined)
+        // A described source can also carry undeclared run-time keys. Only
+        // the complete spelling of a fresh literal closes that part of the
+        // domain. The named writes above still include bind/call/apply.
+        if (source.described !== undefined && !source.described.completeLiteralKeys)
           targets.push({
             result: lookupTarget.source.kind === 'result' ? lookupTarget.source.result : null,
             name: unknownCallableOwnProperty,
