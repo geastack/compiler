@@ -452,6 +452,37 @@ test('a stored callback observed by opaque code cannot rely on its original inst
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
 
+const awaitingCallback = readFileSync(resolve('test/runtime/native-function-awaited-data.runtime.ts'), 'utf8')
+
+test('a direct async result preserves its optional native callback and visible own data', () => {
+  const result = compileSource(awaitingCallback)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ operation }) => operation.kind === 'get')
+      .map(({ receipt }) => receipt.key),
+    ['info']
+  )
+})
+
+test('awaiting cannot authenticate a thenable, an escaped callback or an indirect promise', () => {
+  for (const source of [
+    awaitingCallback.replace('return run', "Reflect.set(run, 'then', () => 3); return run"),
+    awaitingCallback.replace('ready(4)', 'console.log(ready); ready(4)'),
+    awaitingCallback.replace('const ready = await prepare(true)', 'const pending = prepare(true); const ready = await pending')
+  ]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.equal(result.certificate, null)
+    assert.ok(
+      result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'),
+      JSON.stringify(result.refusals)
+    )
+  }
+})
+
 const fieldCallback = readFileSync(resolve('test/runtime/native-function-class-field-data.runtime.ts'), 'utf8')
 
 test('a receiver-free callback stored in a native class field can use its original scalar frame', () => {

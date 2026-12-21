@@ -30,6 +30,7 @@ import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
 import { intrinsicCallArgumentMatches, intrinsicCallFlagsMatch } from './intrinsic-call-facts.js'
 import { setValues } from '../collection-lists.js'
 import { nativeArrayInsertionOf } from './native-array-insertion.js'
+import { nativeCallableAwaitSourceOf } from './native-callable-await.js'
 import { nativeCallableMapAccessOf } from './native-callable-map.js'
 
 /** Exact native source identities augment the canonical owner/writer census;
@@ -102,10 +103,12 @@ const createOwnerAuthority = (
   const operations = [...input.bodies.values()].flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
   const producers = new Map<IrValueId, IrOperation>()
   const abis = new Map<FunctionId, CallableAbi>()
+  const asyncBodies = new Map<FunctionId, IrBody | null>()
   const ambiguousAbis = new Set<FunctionId>()
   for (const body of input.bodies.values()) {
     if (!body.abi) continue
     const id = body.sourceOwner as FunctionId
+    if (body.async) asyncBodies.set(id, asyncBodies.has(id) ? null : body)
     const previous = abis.get(id)
     if (previous && abiKey(previous) !== abiKey(body.abi)) ambiguousAbis.add(id)
     abis.set(id, body.abi)
@@ -141,6 +144,20 @@ const createOwnerAuthority = (
       absent = false
     for (const { value } of operation.incoming) {
       const transfer = producers.get(value.value)
+      // A folded absence arm already occupies the optional carrier. Match
+      // its original literal and merge just as for an explicit injection.
+      if (
+        transfer?.kind === 'constant' &&
+        transfer.lineage === operation.lineage &&
+        transfer.result.id === value.value &&
+        transfer.literal === type.absence &&
+        representationKey(transfer.result.representation) === representationKey(type) &&
+        representationKey(value.representation) === representationKey(type) &&
+        choices.some((choice) => choice?.source.kind === 'constant' && choice.source.literal === type.absence)
+      ) {
+        absent = true
+        continue
+      }
       if (
         transfer?.kind !== 'convert' ||
         transfer.result.id !== value.value ||
@@ -186,6 +203,32 @@ const createOwnerAuthority = (
     const semantic = semanticOf(operation)
     if (semantic === undefined) continue
     if (flow.closedCallableReturns.has(operation)) closedReturns.add(semantic.id)
+    if (
+      operation.kind === 'await' &&
+      semantic.family === 'control' &&
+      semantic.form === 'await' &&
+      sources?.length === 1 &&
+      resultOf(semantic, 'value')?.id === operation.lineage
+    ) {
+      const call = nativeCallableAwaitSourceOf(
+        operation,
+        (id) => producers.get(id),
+        (id) => asyncBodies.get(id)
+      )
+      const operand = operandOf(semantic, 'operand')
+      const awaited = flow.callableIdentityOrigins.get(operation.operand.value)
+      const allocation = input.nativeCallableData.census.owners.get(sources[0]!)
+      if (
+        call &&
+        operand?.source.kind === 'result' &&
+        call.lineage === operand.source.result &&
+        awaited?.length === 1 &&
+        awaited[0] === sources[0] &&
+        allocation &&
+        allocation.writes.every((writer) => writer.key !== null && writer.key !== 'then')
+      )
+        closedOperandTransfers.add(semantic.id)
+    }
     if (operation.kind === 'phi' && closedOptionalSelection(operation, semantic)) closedOperandTransfers.add(semantic.id)
     if (
       operation.kind === 'define-own-property' &&

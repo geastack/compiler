@@ -30,6 +30,7 @@ import { dynamicResultCarriersOf } from '../conversion/dynamic-result-carriers.j
 import { nativeMergePayloadTransportMatches } from './native-merge-transport.js'
 import { nativeArrayTransportOf } from './native-array-transport.js'
 import { nativeArrayInsertionOf, type NativeArrayInsertion } from './native-array-insertion.js'
+import { nativeCallableAwaitSourceOf } from './native-callable-await.js'
 import { nativeCallableMapAccessOf, nativeCallableMapValueOf, type NativeCallableMapAccess } from './native-callable-map.js'
 import { nativeHostConstructionOf } from './native-host-construction.js'
 import { nativeDictionaryTransportOf } from './native-dictionary-transport.js'
@@ -3429,6 +3430,18 @@ const solveNativeCallableFlow = (
         else for (const entry of entries) invoke(entry.functionId, entry.arguments, receiver, null)
         break
       }
+      case 'await':
+        if (
+          operation.result &&
+          nativeCallableAwaitSourceOf(
+            operation,
+            (value) => producers.get(value),
+            (id) => bodyById.get(id)
+          )
+        )
+          link(value(operation.operand.value), value(operation.result.id))
+        else untrusted(operation)
+        break
       case 'has-property':
       case 'own-property-keys':
       case 'get-iterator':

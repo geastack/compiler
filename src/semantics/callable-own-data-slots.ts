@@ -470,6 +470,9 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
         operation.results.every((result) => consumersOf(result.id).length === 0)
       )
         continue
+      // ToBoolean on a branch condition never invokes or publishes the
+      // Function. The expression producing the condition has its own row.
+      if (operation.family === 'control' && operation.form === 'branch' && target.role === 'condition') continue
       if (operation.family === 'control' && operation.form === 'return' && native?.closedReturns.has(operation.id)) continue
       if (
         native?.closedInstallations?.has(operation.id) &&
@@ -488,6 +491,7 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       if (operation.family === 'invocation' && target === operandOf(operation, 'callee')) continue
       if (
         (operation.family === 'invocation' ||
+          (operation.family === 'control' && operation.form === 'await' && target.role === 'operand') ||
           (operation.family === 'computation' &&
             operation.form === 'conditional' &&
             (target.role === 'consequent' || target.role === 'alternate'))) &&
