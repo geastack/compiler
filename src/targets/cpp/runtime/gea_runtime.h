@@ -43105,11 +43105,11 @@ inline std::string getSubstitution(
  * walk; a non-global sticky pattern instead starts at its current lastIndex.
  */
 template <typename Visit>
-inline void visitMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
+inline void visitMatchSlices(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
   while (true) {
-    const gea::runtime::regex::MatchSlice match = pattern.matchAt(input);
+    gea::runtime::regex::MatchSlice match = pattern.matchAt(input);
     if (!match.matched) return;
-    visit(*match.captures[0], match.captures, match.position, match.length);
+    visit(match);
     if (!global) return;
     // ES 22.2.6.11 step 11.c: AdvanceStringIndex past a zero-length match, or
     // the walk never terminates. A non-empty match was already advanced by
@@ -43119,6 +43119,25 @@ inline void visitMatches(const std::string &input, const gea::runtime::regex::Pa
           gea::runtime::string::advanceStringIndex(input, match.position, pattern.unicode));
     }
   }
+}
+
+template <typename Visit>
+inline void visitMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
+  visitMatchSlices(input, pattern, global, [&](const gea::runtime::regex::MatchSlice &match) {
+    visit(*match.captures[0], match.captures, match.position, match.length);
+  });
+}
+
+// RegExp.prototype[@@replace] collects all matches before invoking user code.
+// A callback may run the same pattern recursively or change its lastIndex.
+template <typename Visit>
+inline void visitReplacementMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, Visit &&visit) {
+  if (!pattern.global) return visitMatches(input, pattern, false, visit);
+  std::vector<gea::runtime::regex::MatchSlice> matches;
+  visitMatchSlices(input, pattern, true, [&](gea::runtime::regex::MatchSlice &match) {
+    matches.push_back({true, match.position, match.length, std::move(match.captures)});
+  });
+  for (const auto &match : matches) visit(*match.captures[0], match.captures, match.position, match.length);
 }
 
 /**
@@ -43316,7 +43335,7 @@ inline std::string replaceByPattern(
   if (pattern.global) pattern.resetLastIndex();
   std::string out;
   std::size_t cursorUnits = 0;
-  visitMatches(input, pattern, pattern.global,
+  visitReplacementMatches(input, pattern,
     [&](const std::string &matched, const std::vector<gea::Optional<std::string>> &captures,
         std::size_t position, std::size_t lengthUnits) {
       out += gea::runtime::string::substringUtf16(input, cursorUnits, position);
