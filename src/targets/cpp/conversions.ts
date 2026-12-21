@@ -1,6 +1,7 @@
 import type { ClassifierMaterializerPair, CoercionOperation, ConversionRuntimeRegistry } from '../../conversion/registry.js'
 import { nativeLogicalReceiverProtocolOf, nativeLogicalReceiverProtocolSupported } from '../../representation/native-logical-receiver.js'
 import { coercionText } from './emit-coercion.js'
+import { exactReceiverLayouts } from './emit-tostring.js'
 import {
   classRefTransportKind,
   constructorFamilyUpcastMembers,
@@ -2672,8 +2673,8 @@ const cppConversionTables = (
      */
     // Installed exactly when the printer's own renderer has a text for it
     // (`emit-coercion.ts` says why the same function answers both).
-    coercion: (source: Representation, operation: CoercionOperation) =>
-      coercionText(operation, 'x', source, layouts) === null
+    coercion: (source: Representation, operation: CoercionOperation, exactReceiver: boolean) =>
+      coercionText(operation, 'x', source, exactReceiver ? exactReceiverLayouts(layouts) : layouts) === null
         ? null
         : {
             id: `coercion:${operation}`,

@@ -741,9 +741,10 @@ export interface RecordLayoutPolicy {
    * Why ToPrimitive of a value carried as this class's reference, run with
    * `hint`, may not be the `toString` the class table resolves, or `null` when
    * it is: `projection/coercions.ts`'s `classToPrimitiveBlocker` over the
-   * policy's class table.
+   * policy's class table. `exact` says the value is proven to be an instance of
+   * the class itself, never of a subclass.
    */
-  readonly classToPrimitiveBlockerFor?: (declaration: DeclarationId, hint: ToPrimitiveHint) => string | null
+  readonly classToPrimitiveBlockerFor?: (declaration: DeclarationId, hint: ToPrimitiveHint, exact?: boolean) => string | null
   /**
    * The carrier a class's GETTER publishes for this key, or `null` when the
    * key names no readable accessor on the class or its bases.

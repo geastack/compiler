@@ -112,8 +112,11 @@ export interface ConversionCensus {
    * every value the carrier holds and computes the language's answer. The
    * two share a (source, target) pair and nothing else, so the coercion
    * node's id carries the operation's name and lives in its own table.
+   * `exactReceiver` is the IR's proof that a class-ref source holds an
+   * instance of that class itself, so no subclass member decides ToPrimitive;
+   * certification checks it against the source's definition.
    */
-  readonly coercionFor: (source: Representation, operation: CoercionOperation) => ConversionNode
+  readonly coercionFor: (source: Representation, operation: CoercionOperation, exactReceiver?: boolean) => ConversionNode
   /**
    * The exact-arm projection of a tagged union into the one arm whose carrier
    * IS the target: `get<k>()` guarded by `is<k>()`, a `TypeError` otherwise.
@@ -1057,11 +1060,11 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
   }
 
   const coercions = new Map<ConversionNodeId, ConversionNode>()
-  const coercionFor = (source: Representation, operation: CoercionOperation): ConversionNode => {
+  const coercionFor = (source: Representation, operation: CoercionOperation, exactReceiver = false): ConversionNode => {
     const target = coercionTargetOf(operation)
     const sourceKey = representationKey(source)
     const targetKey = representationKey(target)
-    const id = `${sourceKey}->${targetKey}#${operation}`
+    const id = `${sourceKey}->${targetKey}#${operation}${exactReceiver ? '#exact-receiver' : ''}`
     const remembered = coercions.get(id)
     if (remembered !== undefined) return remembered
     // A source already in the operation's carrier is the identity: ToNumber
@@ -1070,9 +1073,9 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       sourceKey === targetKey
         ? { kind: 'identity' }
         : ((): ConversionCapability => {
-            const installed = input.registry.coercion(source, operation)
+            const installed = input.registry.coercion(source, operation, exactReceiver)
             return installed
-              ? { kind: 'coercion', operation, materializer: installed }
+              ? { kind: 'coercion', operation, materializer: installed, ...(exactReceiver ? { exactReceiver: true as const } : {}) }
               : { kind: 'never', reason: `no ${operation} is installed for ${sourceKey}` }
           })()
     const node: ConversionNode = { id, source, target, capability }

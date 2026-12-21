@@ -262,7 +262,9 @@ export interface IrBodyBuilder {
     declaration: DeclarationId,
     representation: Representation,
     /** See `BindingReadOperation.reactive`. */
-    reactive?: boolean
+    reactive?: boolean,
+    /** See `BindingReadOperation.exactClass`. */
+    exactClass?: DeclarationId
   ) => IrValueId
   readonly bindingWrite: (block: IrBlockId, lineage: SemanticResultId, declaration: DeclarationId, value: IrOperand) => void
   readonly bindingRenew: (block: IrBlockId, lineage: SemanticResultId, declaration: DeclarationId) => void
@@ -909,9 +911,16 @@ export const createIrBodyBuilder = (
     return result.id
   }
 
-  const bindingRead: IrBodyBuilder['bindingRead'] = (block, lineage, declaration, representation, reactive) => {
+  const bindingRead: IrBodyBuilder['bindingRead'] = (block, lineage, declaration, representation, reactive, exactClass) => {
     const result = mintResult(representation)
-    append(block, { kind: 'binding-read', lineage, declaration, result, ...(reactive ? { reactive } : {}) })
+    append(block, {
+      kind: 'binding-read',
+      lineage,
+      declaration,
+      result,
+      ...(reactive ? { reactive } : {}),
+      ...(exactClass ? { exactClass } : {})
+    })
     return result.id
   }
 

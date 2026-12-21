@@ -310,7 +310,8 @@ export interface ConversionRuntimeRegistry {
    * that refuses `"3"`; a coercion answers "what is ToNumber of this value",
    * which accepts it and yields `3`. One (source, target) pair, two different
    * conversions -- so the slot census names the operation, never just the
-   * target, and the census node carries it in its id.
+   * target, and the census node carries it in its id. `exactReceiver` asks
+   * for a class instance proven not to be a subclass instance.
    */
-  readonly coercion: (source: Representation, operation: CoercionOperation) => MaterializerContract | null
+  readonly coercion: (source: Representation, operation: CoercionOperation, exactReceiver: boolean) => MaterializerContract | null
 }

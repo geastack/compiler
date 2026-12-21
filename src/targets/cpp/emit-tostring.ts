@@ -142,6 +142,29 @@ export interface ToStringLayouts extends RecordLayoutPolicy {
   ) => { readonly call: (receiver: string) => string; readonly result: Representation } | null
 }
 
+/**
+ * `layouts` for a receiver proven to be an instance of its own class
+ * (`ir/construct-entry.ts`'s `exactConstructedClassOf`): no subclass member can
+ * answer its ToPrimitive.
+ */
+export const exactReceiverLayouts = <Layouts extends RecordLayoutPolicy>(layouts: Layouts): Layouts => {
+  const blockerOf = layouts.classToPrimitiveBlockerFor
+  return blockerOf === undefined
+    ? layouts
+    : { ...layouts, classToPrimitiveBlockerFor: (declaration, hint) => blockerOf(declaration, hint, true) }
+}
+
+/**
+ * Whether the `toString` this table runs for `declaration` answers a string,
+ * the only answer whose ToNumber equals ToNumber of its ToString:
+ * ToNumber(true) is 1 where ToNumber("true") is NaN.
+ */
+export const classToStringAnswersString = (declaration: DeclarationId, layouts: ToStringLayouts): boolean => {
+  if (!(layouts.classMethodFor?.(declaration, 'toString') ?? false)) return true
+  const method = layouts.classDirectMethodFor?.(declaration, 'toString') ?? layouts.virtualMethodCallFor?.(declaration, 'toString') ?? null
+  return method?.result.kind === 'string'
+}
+
 /** The name a nullable class reference is bound to while its ToString tests for `null`. */
 const nullableClassReceiver = 'gea_to_string_receiver'
 
@@ -550,6 +573,7 @@ const joinedToStringText = (
   // A number among several pieces is formatted straight into the result
   // (`NumberText`) rather than through a `std::string` of its own.
   const formatsInPlace = separator === null && operands.length > 1
+  const layouts = recordShapeLayoutsOf(ctx.deriver, ctx.classes)
   for (const operand of operands) {
     const carrier = operand.representation
     if (formatsInPlace && carrier.kind === 'scalar' && carrier.domain !== 'boolean' && carrier.domain !== 'bigint') {
@@ -559,11 +583,10 @@ const joinedToStringText = (
     }
     // A template or `+` throws on a symbol; `console.log` inspects it instead, so only the
     // separator-less fold may state that throw. The console fold also inspects its numbers.
-    const converted = toStringText(
+    const converted = toStringTextOver(
       concatPieceText(ctx, operand),
       operand.representation,
-      ctx.classes,
-      ctx.deriver,
+      ctx.exactClassValues.has(operand.value) ? exactReceiverLayouts(layouts) : layouts,
       false,
       false,
       separator === null,
@@ -737,7 +760,6 @@ export const templateText = (
   // A `+` operand's ToPrimitive runs with hint "default", which a class
   // instance answers as "number" (ECMA-262 13.15.3, 7.1.1.1): `valueOf`
   // before `toString`. A substitution runs ToString, hint "string".
-  const blockerOf = ctx.layouts.classToPrimitiveBlockerFor
   let refused: Representation | null = null
   const collect = (operand: IrOperand, added: boolean): void => {
     const origin = ctx.computeOrigins.get(operand.value)
@@ -754,7 +776,8 @@ export const templateText = (
       // result) and already-materialized string snapshots stay leaves.
       for (const part of origin.operands) collect(part, true)
     } else {
-      if (added && refused === null && toPrimitiveBlockOf(operand.representation, blockerOf, 'number') !== null)
+      const layouts = ctx.exactClassValues.has(operand.value) ? exactReceiverLayouts(ctx.layouts) : ctx.layouts
+      if (added && refused === null && toPrimitiveBlockOf(operand.representation, layouts.classToPrimitiveBlockerFor, 'number') !== null)
         refused = operand.representation
       leaves.push(operand)
     }

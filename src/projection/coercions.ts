@@ -47,12 +47,14 @@ export const provablyStringPrimitive = (representation: Representation, deriver:
 /**
  * The classes whose members decide ToPrimitive of a value carried as a
  * `declaration` reference: its own `extends` chain, and every class that
- * extends it, since the carrier may hold an instance of any of those. `null`
- * when a class on the chain has no layout.
+ * extends it, since the carrier may hold an instance of any of those. An
+ * `exact` receiver is proven to be an instance of `declaration` itself, so no
+ * subclass takes part. `null` when a class on the chain has no layout.
  */
 export const toPrimitiveFamilyOf = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
-  declaration: DeclarationId
+  declaration: DeclarationId,
+  exact = false
 ): { readonly chain: readonly ClassLayout[]; readonly subclasses: readonly ClassLayout[] } | null => {
   const chain: ClassLayout[] = []
   for (let current: DeclarationId | null = declaration; current !== null && !chain.some((layout) => layout.declaration === current);) {
@@ -61,6 +63,7 @@ export const toPrimitiveFamilyOf = (
     chain.push(layout)
     current = layout.base
   }
+  if (exact) return { chain, subclasses: [] }
   const subclasses = [...classes].flatMap(([candidate, layout]) => (extendsClass(classes, candidate, declaration) ? [layout] : []))
   return { chain, subclasses }
 }
@@ -68,14 +71,16 @@ export const toPrimitiveFamilyOf = (
 /**
  * Whether a class a `declaration` reference may hold keys a member by the
  * well-known `symbol`, or some write may create one as an own property
- * (`ClassLayout.ownToPrimitiveWrites`); `null` when a layout is missing.
+ * (`ClassLayout.ownToPrimitiveWrites`); `null` when a layout is missing. An
+ * `exact` reference holds an instance of `declaration` itself.
  */
 export const classFamilyDeclaresWellKnown = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   declaration: DeclarationId,
-  symbol: string
+  symbol: string,
+  exact = false
 ): boolean | null => {
-  const family = toPrimitiveFamilyOf(classes, declaration)
+  const family = toPrimitiveFamilyOf(classes, declaration, exact)
   return family === null
     ? null
     : [...family.chain, ...family.subclasses].some(
@@ -101,15 +106,16 @@ export const classFamilyDeclaresWellKnown = (
  *   or an `@@toStringTag` anywhere, changes what `Object.prototype.toString`
  *   answers.
  *
- * Subclasses count as well as the class's own chain (`toPrimitiveFamilyOf`).
- * A missing layout is a refusal.
+ * Subclasses count as well as the class's own chain (`toPrimitiveFamilyOf`),
+ * unless the receiver is `exact`. A missing layout is a refusal.
  */
 export const classToPrimitiveBlocker = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   declaration: DeclarationId,
-  hint: ToPrimitiveHint
+  hint: ToPrimitiveHint,
+  exact = false
 ): string | null => {
-  const found = toPrimitiveFamilyOf(classes, declaration)
+  const found = toPrimitiveFamilyOf(classes, declaration, exact)
   if (found === null) return 'has a class on its `extends` chain with no layout'
   const { chain, subclasses } = found
   const family = [...chain, ...subclasses]

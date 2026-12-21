@@ -28,7 +28,7 @@ import {
 import { programFactsOf } from '../../ir/program-facts.js'
 import { integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
 import { keyOrderObservationOf, nothingProvenUnobserved } from '../../ir/key-order-observation.js'
-import { nativeOrdinaryConstructInstanceMatches } from '../../ir/construct-entry.js'
+import { exactClassValuesOf, nativeOrdinaryConstructInstanceMatches } from '../../ir/construct-entry.js'
 import type { CapabilityCertificate } from '../../ir/certificate.js'
 import type { CapabilityKey } from '../../ir/certify.js'
 import type { SealedRepresentationPlan } from '../../representation/plan.js'
@@ -2288,13 +2288,15 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     capturesNothingOf,
     input.conversions
   )
+  const reparentTargets = instanceReparentTargetsOf(input.bodies, input.classes)
   const virtuals = virtualMethodEmission(
     programSite,
     input.classes,
     (callable) => abiByBody.get(String(callable)) ?? null,
     virtualVerdict,
-    instanceReparentTargetsOf(input.bodies, input.classes)
+    reparentTargets
   )
+  const exactClassValues = exactClassValuesOf(input.bodies, reparentTargets)
   // Which classes a box can hold, by the reflection census's own verdict. A
   // prototype property is read through a `gea::Value` only where an instance
   // reached a dynamic carrier the census could not see through -- the
@@ -3051,7 +3053,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         promiseView === null && returnsOwnReceiver(body),
         allocationCells,
         codeFreeFieldRead,
-        borrowSunkStores
+        borrowSunkStores,
+        exactClassValues
       )
       const commonJsScope = [
         ...coroutineEnvironmentPrologueOf(promiseView ?? body, captures),

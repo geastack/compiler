@@ -92,6 +92,7 @@ import { namedDeclarationAt, ordinarySourceClassInstanceTestOf } from './normali
 import { runtimeParametersOf } from './normalize/flow/targets.js'
 import { outermostErasureOf, unwrapErasedExpression } from './normalize/producers/erasure.js'
 import { isBitwiseOperator } from './normalize/flow/number-completion.js'
+import { exactClassReadOf } from './normalize/flow/exact-class-read.js'
 import { sourceNativeClassAliasTypeAt } from './normalize/flow/source-native-class-alias.js'
 import { createSpecializedSourceFrames } from './normalize/specialized-source-frames.js'
 import {
@@ -2397,6 +2398,7 @@ const runFrontendAttempt = (
   const sealedComputedReadTypes = new WeakMap<ts.ElementAccessExpression, ts.Type | null>()
   const exactLiteralMemberAbsences = new WeakMap<ts.PropertyAccessExpression, boolean>()
   const exactBindingReads = new WeakMap<ts.Identifier, 'null' | 'undefined' | 'number' | null>()
+  const exactClassReads = new WeakMap<ts.Identifier, ts.ClassLikeDeclaration | null>()
   const isTruthySnapshotCall = (reference: ts.Expression, binding: ts.VariableDeclaration): boolean => {
     const read = outermostErasureOf(reference)
     const call = read.parent
@@ -5609,6 +5611,16 @@ const runFrontendAttempt = (
         return values.every((value) => value.kind === ts.SyntaxKind.NullKeyword) ? ('null' as const) : null
       })
       exactBindingReads.set(read, exact)
+      return exact
+    },
+    exactClassReadAt: (read) => {
+      if (!hostMutationFactsSealed) return null
+      const cached = exactClassReads.get(read)
+      if (cached !== undefined) return cached
+      const exact = receiptUnderIntrinsicObligations(() =>
+        exactClassReadOf(compiled.checker, valueFlow, read, (file) => compiled.program.isSourceFileDefaultLibrary(file))
+      )
+      exactClassReads.set(read, exact)
       return exact
     },
     numericIndexAbsenceProvenAt: (receiver, key) => {

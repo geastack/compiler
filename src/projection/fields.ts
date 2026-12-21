@@ -122,7 +122,7 @@ export const recordShapeLayoutsOf = (
       const member = classMemberOf(classes, declaration, key)
       return member?.kind === 'method' && member.method.callable !== null
     },
-    classToPrimitiveBlockerFor: (declaration, hint) => classToPrimitiveBlocker(classes, declaration, hint),
+    classToPrimitiveBlockerFor: (declaration, hint, exact) => classToPrimitiveBlocker(classes, declaration, hint, exact),
     // Whether a direct body call is SOUND, which is a different question from
     // whether the member exists: a key some subclass overrides dispatches
     // through the family's slot, and calling the resolved body outright would

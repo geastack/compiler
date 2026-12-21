@@ -43,6 +43,7 @@ import { transferWhere } from '../../ir/transfer.js'
 import type { DeclarationId, FunctionId } from '../../identity/ids.js'
 import type { ConversionNode } from '../../conversion/algebra.js'
 import { coercionText } from './emit-coercion.js'
+import { exactReceiverLayouts } from './emit-tostring.js'
 import {
   ARM_VIEW_MATERIALIZER,
   ASSERTED_UNION_MATERIALIZER,
@@ -6166,7 +6167,13 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
       )
     }
   }
-  if (node.capability.kind === 'coercion') return coercionText(node.capability.operation, text, node.source, ctx.layouts)
+  if (node.capability.kind === 'coercion')
+    return coercionText(
+      node.capability.operation,
+      text,
+      node.source,
+      node.capability.exactReceiver ? exactReceiverLayouts(ctx.layouts) : ctx.layouts
+    )
   if (node.capability.kind === 'class-family') return classFamilyLoadText(ctx, node.source, node.target, text)
   // A callable the emitter saw allocated, adapted to another result convention.
   if (

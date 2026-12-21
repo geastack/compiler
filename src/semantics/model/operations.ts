@@ -285,6 +285,12 @@ export interface BindingOperation extends SemanticOperationBase {
   readonly exactReadAlias?: DeclarationId
   /** The source reaching-value proof selected one nullish value at this parameter read. */
   readonly exactNullishRead?: 'null' | 'undefined'
+  /**
+   * The source reaching-value proof found every allocation this read can hold
+   * to be a construction of exactly this class, never of a subclass. A live
+   * re-parent (`Object.setPrototypeOf` on an instance) is not considered here.
+   */
+  readonly exactClassRead?: DeclarationId
   readonly mutable: boolean
   /** A read before initialization is a TDZ throw, which is observable behavior. */
   readonly temporalDeadZone: boolean

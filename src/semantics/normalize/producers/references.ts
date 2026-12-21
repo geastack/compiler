@@ -30,7 +30,7 @@ import type { CensusCandidate } from '../census.js'
 import { familyOf, isClassElementNameEvaluation } from '../census.js'
 import type { NamespacePathCensus } from '../namespace-paths.js'
 import type { ArgumentsObjectCensus } from '../arguments-objects.js'
-import type { IdentityTable } from '../identities.js'
+import { rootSpecialization, type IdentityTable } from '../identities.js'
 import type { ProducerContext } from '../producer-context.js'
 import { bindingKindOf } from './binding-kind.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
@@ -800,6 +800,7 @@ const buildReference = (
   const narrowedParameter = (parameterArms?.length ?? 0) > 1 && context.parameters.unionArmsAt(node)?.length === 1
   const narrowedBinding = ts.isIdentifier(node) && context.types.bindingReadNarrowingAt(node) === type
   const exactReadAlias = ts.isIdentifier(node) && context.capturedReadAliasOf?.(node)
+  const exactClassRead = ts.isIdentifier(node) ? context.exactClassReadAt?.(node) : null
   const readId = mintOperationId(context.ordinals, candidate.id, 'binding')
   const read: BindingOperation = {
     id: readId,
@@ -808,6 +809,7 @@ const buildReference = (
     declaration,
     ...(exactReadAlias ? { exactReadAlias: context.identities.declarationIdOf(exactReadAlias) } : {}),
     ...(exactNullishRead ? { exactNullishRead } : {}),
+    ...(exactClassRead ? { exactClassRead: context.identities.declarationIdOf(exactClassRead, rootSpecialization) } : {}),
     mutable,
     temporalDeadZone,
     ...(context.commonJsBindings.has(declaration)

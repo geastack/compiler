@@ -1487,12 +1487,18 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
         liveKeys.add(key)
         freshKeys = true
       }
-      for (const scope of [
-        ...slice.fieldHazardScopes,
-        ...jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)
-      ]) {
+      const jsonScopes = jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)
+      for (const scope of [...slice.fieldHazardScopes, ...jsonScopes]) {
         if (fieldHazards.has(scope)) continue
         fieldHazards.add(scope)
+        freshKeys = true
+      }
+      // SerializeJSONProperty (25.5.2.2 step 2) calls `toJSON` on every value it walks, not only the
+      // argument the call names, so a nested class keeps it for the writer to see and refuse.
+      for (const scope of jsonScopes) {
+        const key = memberKey(scope, 'toJSON')
+        if (liveKeys.has(key)) continue
+        liveKeys.add(key)
         freshKeys = true
       }
       for (const hazard of slice.computedMemberHazards) {

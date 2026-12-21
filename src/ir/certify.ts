@@ -1,10 +1,12 @@
 import {
   discardedReflectConstructMatches,
+  exactClassValuesOf,
   nativeExplicitNewTargetSupported,
   reflectedConstructorReceiverSupported,
   reflectedNewTargetPrototypeMatches
 } from './construct-entry.js'
 import { finiteIteratorCloseRegionMatches } from './finite-iterator-close.js'
+import { instanceReparentTargetsOf } from './instance-reparenting.js'
 import { nativeIterableReceiptMatches, type NativeIterableCertificationInput } from './native-iterable.js'
 import { classConstructionStatusMatches } from './class-construction-status.js'
 import {
@@ -305,6 +307,8 @@ export interface CertifyContext extends CertifyInput {
   readonly hostMethodAliases?: ReadonlyMap<DeclarationId, HostMethodAlias>
   readonly virtualFrames?: ReadonlyMap<string, CallableAbi>
   readonly authenticatedHosts?: HostNamespaceCensus
+  /** `construct-entry.ts`'s `exactClassValuesOf`, over every body. */
+  readonly exactClassValues?: ReadonlySet<IrValueId>
   readonly body: IrBody
   /** The operation that defines an SSA value in this body, so a family can ask whether a key is a constant. */
   readonly definitionOf: (value: IrValueId) => IrOperation | null
@@ -646,6 +650,22 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
             key: `conversion:${operation.conversionUse}`,
             verdict: 'missing',
             detail: 'a contextual dictionary reader has an unproved mutation or escape'
+          }
+        ]
+      // Lowering asks for the exact-receiver node on the evidence of one body;
+      // only the whole program can say no other class's instance reaches it.
+      if (
+        node?.capability.kind === 'coercion' &&
+        node.capability.exactReceiver &&
+        ctx.exactClassValues?.has(operation.source.value) !== true
+      )
+        return [
+          {
+            key: `conversion:${operation.conversionUse}`,
+            verdict: 'missing',
+            detail:
+              `no ${node.capability.operation} is installed for ${representationKey(node.source)}: the value is not proven ` +
+              'an instance of its own class rather than of a subclass'
           }
         ]
       const carriers = convertCarriersOf(operation)
@@ -2535,9 +2555,11 @@ export const certifyIr = (input: CertifyInput): IrCertification => {
   )
     ? nativeCallablePrivateSlotsOf(input)
     : new Map<IrOperation, NativeCallablePrivateSlot>()
+  const exactClassValues = exactClassValuesOf(input.bodies.values(), instanceReparentTargetsOf(input.bodies.values(), input.classes))
   for (const body of input.bodies.values()) {
     const ctx = {
       ...contextFor(input, body, virtualFrames, hostMethodAliases, readOnlyDictionary, ignoredLogicalReceivers, callableFlow.callables),
+      exactClassValues,
       fixedDataDefinitionAttributes,
       privateNativeCallableSlots,
       nativeCallableDataSlots,

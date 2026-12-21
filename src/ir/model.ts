@@ -758,6 +758,13 @@ export interface BindingReadOperation extends IrOperationBase {
    * the same answer regardless of which of the two shapes lowers it.
    */
   readonly reactive?: boolean
+  /**
+   * `BindingOperation.exactClassRead`: every allocation this read can hold is
+   * a construction of exactly this class. `exactClassValuesOf` admits it only
+   * for the read's own `class-ref` class, and only where no live re-parent can
+   * re-class that class's instances.
+   */
+  readonly exactClass?: DeclarationId
 }
 
 /**

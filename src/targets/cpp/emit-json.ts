@@ -5,6 +5,7 @@ import { hostTemplateFrameOf } from '../../ir/call-entry.js'
 import type { DeclarationId, FunctionId, IrValueId, StructuralTypeId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
 import { classMemberOf, declaredRecordFieldOf } from '../../projection/fields.js'
+import { extendsClass } from '../../projection/dispatch.js'
 import { symbolPropertyKeyDeclarationOf } from '../../semantics/model/structural-types.js'
 import type { RecordLayoutPolicy } from '../../representation/policies.js'
 import { representationKey, type RecordAccessor, type Representation } from '../../representation/model.js'
@@ -1432,7 +1433,11 @@ const boxHoldsOnlyBoxable = (ctx: EmitContext, representation: Representation, s
   seen.add(key)
   switch (representation.kind) {
     case 'class-ref':
-      return !whole && classBoxable(ctx.classes, representation.declaration)
+      return (
+        !whole &&
+        classBoxable(ctx.classes, representation.declaration) &&
+        !classFamilyAnswersToJson(ctx.classes, representation.declaration)
+      )
     case 'optional':
       return boxHoldsOnlyBoxable(ctx, representation.payload, seen, whole)
     case 'tagged-union':
@@ -1448,6 +1453,17 @@ const boxHoldsOnlyBoxable = (ctx: EmitContext, representation: Representation, s
       return true
   }
 }
+
+/**
+ * Whether a `class-ref(declaration)` value may answer `toJSON`. The dynamic
+ * writer never calls it (SerializeJSONProperty, ECMA-262 25.5.2.2 step 2), so
+ * a box holding such an instance would print its fields instead.
+ */
+const classFamilyAnswersToJson = (classes: ReadonlyMap<DeclarationId, ClassLayout>, declaration: DeclarationId): boolean =>
+  [...classes.keys()].some(
+    (candidate) =>
+      (candidate === declaration || extendsClass(classes, candidate, declaration)) && classMemberOf(classes, candidate, 'toJSON') !== null
+  )
 
 /**
  * A value with no native serializer -- a union of host objects stringified as

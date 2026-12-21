@@ -1,10 +1,10 @@
 import type { CallableAbi, Representation } from '../representation/model.js'
 import { abiKey, representationKey } from '../representation/model.js'
 import type { ClassLayout } from '../projection/classes.js'
-import type { ConstructOperation, IrBody, IrOperation } from './model.js'
+import { allOperationsOf, type ConstructOperation, type IrBody, type IrOperation } from './model.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { nativeArgumentsMatch, type CallFrameMatch } from './call-entry.js'
-import type { FunctionId, IrValueId, SemanticResultId } from '../identity/ids.js'
+import type { DeclarationId, FunctionId, IrValueId, SemanticResultId } from '../identity/ids.js'
 import { operationOfResult } from '../identity/ids.js'
 import { callableOriginsOf, callableOwnPrototypeOf } from '../semantics/callable-origins.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
@@ -303,6 +303,59 @@ export const nativeOrdinaryConstructInstanceMatches = (abi: CallableAbi, instanc
     (instance.ownership === 'owned' || instance.ownership === 'shared-refcount') &&
     (abi.receiver === null || representationKey(abi.receiver) === representationKey(instance))
   )
+}
+
+/**
+ * The class whose own instance `operation` produces, never a subclass's:
+ * `new C()` through a constructor family that holds only C, with C itself as
+ * `new.target`. A derived class stored into C's constructor slot joins the
+ * family (`deriveClassConstructor`), and a class constructor that returns
+ * another object is refused before emission (`constructor-return-override`),
+ * so the result is the receiver C's constructor initialized -- unless a
+ * live-instance `Object.setPrototypeOf` re-classes it, which
+ * `exactClassValuesOf` answers for the whole program.
+ */
+export const exactConstructedClassOf = (operation: IrOperation | null | undefined): DeclarationId | null => {
+  if (operation?.kind !== 'construct' || operation.newTarget.value !== operation.callee.value) return null
+  const callee = operation.callee.representation
+  const result = operation.result.representation
+  return callee.kind === 'constructor-family' &&
+    callee.members.length === 1 &&
+    result.kind === 'class-ref' &&
+    callee.members[0] === result.declaration
+    ? result.declaration
+    : null
+}
+
+/**
+ * Every value in the program proven to be an instance of its `class-ref`
+ * carrier's class itself, never of a subclass: a `new C()` result
+ * (`exactConstructedClassOf`), and a binding read the semantics layer
+ * published with `exactClass` C (`BindingOperation.exactClassRead`, the
+ * closed allocation-origin proof). Neither proof sees a live re-parent, so a
+ * class a planned live-instance re-parent may re-class
+ * (`instanceReparentTargetsOf`'s sources) has no exact values at all.
+ */
+export const exactClassValuesOf = (
+  bodies: Iterable<IrBody>,
+  reparented: ReadonlyMap<DeclarationId, ReadonlySet<DeclarationId>>
+): ReadonlySet<IrValueId> => {
+  const reclassed = new Set([...reparented.values()].flatMap((sources) => [...sources]))
+  const values = new Set<IrValueId>()
+  for (const body of bodies)
+    for (const block of body.blocks.values())
+      for (const operation of allOperationsOf(block)) {
+        if (operation.kind !== 'binding-read' && operation.kind !== 'construct') continue
+        const carrier = operation.result.representation
+        const exact =
+          operation.kind === 'construct'
+            ? exactConstructedClassOf(operation)
+            : carrier.kind === 'class-ref' && operation.exactClass === carrier.declaration
+              ? carrier.declaration
+              : null
+        if (exact !== null && !reclassed.has(exact)) values.add(operation.result.id)
+      }
+  return values
 }
 
 /** ECMA-262 ordinary [[Construct]] uses an explicit Object return instead of its receiver. */

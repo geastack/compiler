@@ -211,7 +211,50 @@ const carriesAlternatives = (representation: Representation): boolean => {
   return representation.kind === 'tagged-union'
 }
 
+/** Whether a value of this carrier may be a class instance. */
+const holdsClassInstance = (representation: Representation): boolean => {
+  if (representation.kind === 'optional') return holdsClassInstance(representation.payload)
+  if (representation.kind === 'borrowed-ref') return holdsClassInstance(representation.referent)
+  if (representation.kind === 'tagged-union') return representation.arms.some((arm) => holdsClassInstance(arm.value))
+  return representation.kind === 'class-ref'
+}
+
+/**
+ * Whether the operation may call a class instance's own `toString` or
+ * `valueOf`: OrdinaryToPrimitive (ECMA-262 7.1.1.1) runs for an arithmetic,
+ * relational, template or loose-equality operand and for a conversion to a
+ * primitive. That is program code, so the value must run where the IR placed
+ * it, not where its one use renders: `console.log(+c, calls, `${c}`)` read
+ * `calls` after both conversions had run.
+ */
+const runsClassToPrimitive = (operation: IrNonTerminatorOperation): boolean => {
+  if (operation.kind === 'convert') {
+    const result = operation.result.representation.kind
+    return (result === 'scalar' || result === 'string') && holdsClassInstance(operation.source.representation)
+  }
+  if (operation.kind !== 'compute' || !operation.operands.some((operand) => holdsClassInstance(operand.representation))) return false
+  switch (operation.form) {
+    case 'unary':
+      return operation.operator !== '!' && operation.operator !== 'void'
+    case 'binary':
+    case 'equality':
+      // Strict equality compares identities, and loose equality against null or undefined only asks whether the other side is nullish.
+      return (
+        operation.operator !== '===' &&
+        operation.operator !== '!==' &&
+        !operation.operands.some((operand) => operand.representation.kind === 'null' || operand.representation.kind === 'undefined')
+      )
+    case 'template':
+    case 'update':
+    case 'in':
+      return true
+    default:
+      return false
+  }
+}
+
 const isDeferrableOperation = (operation: IrNonTerminatorOperation, pureGet: (operation: GetOperation) => boolean): boolean => {
+  if (runsClassToPrimitive(operation)) return false
   // One IR consumer is not necessarily one rendered evaluation. Sum
   // projections may inspect several tags and rebuild a different set of
   // alternatives; substituting one into another multiplies their expression

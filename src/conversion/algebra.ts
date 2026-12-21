@@ -205,7 +205,13 @@ export type ConversionCapability =
    * classifier would let the classifier/materializer contract lie about the
    * language operation it represents.
    */
-  | { readonly kind: 'coercion'; readonly operation: CoercionOperation; readonly materializer: MaterializerContract }
+  | {
+      readonly kind: 'coercion'
+      readonly operation: CoercionOperation
+      readonly materializer: MaterializerContract
+      /** The source is proven an instance of its own class, never a subclass (`ir/construct-entry.ts`'s `exactConstructedClassOf`). */
+      readonly exactReceiver?: true
+    }
   /**
    * A conversion the two carriers decide between themselves, with no value
    * to classify: an upcast, a callable's prefix-dropping constructor, a

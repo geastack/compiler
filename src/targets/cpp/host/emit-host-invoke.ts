@@ -1,7 +1,7 @@
 import { usesRealmStorage } from '../realm-storage.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import type { StructuralTypeId } from '../../../identity/ids.js'
-import { isOpenDocument, representationKey } from '../../../representation/model.js'
+import { carriesNativeUndefined, isOpenDocument, representationKey } from '../../../representation/model.js'
 import { hostMemberTemplateOf, hostReceiverProtocolOf, isArrayConstantOf } from '../../../representation/host-templates.js'
 import { isMapEntryPairCarrier } from '../../../representation/collections.js'
 import type { CallOperation, IrOperand } from '../../../ir/model.js'
@@ -14,9 +14,18 @@ import {
   paddedArguments,
   type EmitContext
 } from '../emit-context.js'
-import { consoleArgumentsText, toStringRefusal, toStringText, toStringTextOver } from '../emit-tostring.js'
+import {
+  classToStringAnswersString,
+  consoleArgumentsText,
+  exactReceiverLayouts,
+  toStringRefusal,
+  toStringText,
+  toStringTextOver,
+  type ToStringLayouts
+} from '../emit-tostring.js'
 import { classToNumberText, classToPrimitiveTextOf, toNumberRefusal, toNumberText } from '../emit-tonumber.js'
 import { booleanTestText } from '../emit-presence.js'
+import { coercionText } from '../emit-coercion.js'
 import { hostArgumentText, hostMemberReceiverText } from './emit-host-arity.js'
 import { checkedHostMethodArgumentCarrier, fillHostTemplate, fixedHostMethodAcceptsArity, hostMemberOf } from './host-members.js'
 import { isCompleteTemplateObjectCarrier } from '../../../representation/template-object.js'
@@ -284,7 +293,11 @@ const renderToString = ({ ctx, protocol, abi, args, role, result }: HostInvocati
     // which ToStrings to `"undefined"`... except step 1 special-cases zero
     // arguments to `s = ""` directly, never reaching ToString at all.
     const stringified = argument
-      ? toStringTextOver(operandText(ctx, argument), argument.representation, toStringLayoutsOf(ctx))
+      ? toStringTextOver(
+          operandText(ctx, argument),
+          argument.representation,
+          ctx.exactClassValues.has(argument.value) ? exactReceiverLayouts(toStringLayoutsOf(ctx)) : toStringLayoutsOf(ctx)
+        )
       : cppConstantLiteral('', 'string', { kind: 'string' })
     if (stringified === null)
       throw createCppEmitBlockedError(`host-invocation:${protocol}`, toStringRefusal(argument!.representation, ctx.classes, ctx.deriver))
@@ -304,7 +317,13 @@ const renderToString = ({ ctx, protocol, abi, args, role, result }: HostInvocati
   // The virtual-member table, not the bare layouts: a class whose `toString`
   // a subclass overrides runs the allocated object's own method, which only
   // the family's dispatch member names.
-  const converted = toStringTextOver(operandText(ctx, argument), carrier, toStringLayoutsOf(ctx), true)
+  const layouts = toStringLayoutsOf(ctx)
+  const converted = toStringTextOver(
+    operandText(ctx, argument),
+    carrier,
+    ctx.exactClassValues.has(argument.value) ? exactReceiverLayouts(layouts) : layouts,
+    true
+  )
   if (converted === null)
     throw createCppEmitBlockedError(
       `host-invocation:${protocol}${role === 'call' ? '.call' : ''}`,
@@ -349,10 +368,33 @@ const renderToNumber = ({ ctx, protocol, abi, args, role }: HostInvocationReques
   // a `tagged-union` states its arms, so both convert by dispatching on what
   // the carrier already knows rather than by boxing the value to ask it at run
   // time.
-  const converted = toNumberText(operandText(ctx, argument), carrier, classToNumberText(ctx))
+  const exact = ctx.exactClassValues.has(argument.value)
+  const text = operandText(ctx, argument)
+  const converted =
+    toNumberText(text, carrier, classToNumberText(ctx, exact)) ??
+    classToNumberThroughToString(text, carrier, exact ? exactReceiverLayouts(toStringLayoutsOf(ctx)) : toStringLayoutsOf(ctx))
   if (converted === null)
     throw createCppEmitBlockedError(`host-invocation:${protocol}${role === 'call' ? '.call' : ''}`, toNumberRefusal(carrier))
   return converted
+}
+
+/**
+ * A class with no direct `valueOf` falls through OrdinaryToPrimitive to its
+ * `toString`, which unary `+`'s renderer (`coercionText`) reads through; only
+ * a string answer may be read that way (`classToStringAnswersString`). A
+ * refcounted reference can be the collapsed null or undefined of `T | null`,
+ * which ToNumber answers itself rather than through the text "null".
+ */
+const classToNumberThroughToString = (text: string, carrier: Representation, layouts: ToStringLayouts): string | null => {
+  if (carrier.kind !== 'class-ref' || !classToStringAnswersString(carrier.declaration, layouts)) return null
+  const receiver = 'gea_to_number_receiver'
+  const converted = coercionText('ToNumber', receiver, carrier, layouts)
+  if (converted === null) return null
+  const absent = carriesNativeUndefined(carrier)
+    ? ` : ${receiver}.isUndefined() ? gea::host::detail::toNumberUndefined() : gea::host::detail::toNumberNull()`
+    : ''
+  const present = absent === '' ? '' : `static_cast<bool>(${receiver}) ? `
+  return `([&]() -> double { const auto& ${receiver} = ${text}; return ${present}static_cast<double>(${converted})${absent}; })()`
 }
 
 const renderBigInt = ({ ctx, args, role }: HostInvocationRequest): string => {
@@ -361,7 +403,7 @@ const renderBigInt = ({ ctx, args, role }: HostInvocationRequest): string => {
   if (!argument)
     throw createCppEmitBlockedError(`host-invocation:BigIntConstructor${role === 'call' ? '.call' : ''}`, 'BigInt requires an argument')
   const carrier = argument.representation
-  const converted = bigIntText(ctx, operandText(ctx, argument), carrier, 0)
+  const converted = bigIntText(ctx, operandText(ctx, argument), carrier, 0, ctx.exactClassValues.has(argument.value))
   if (converted !== null) return converted
   throw createCppEmitBlockedError(
     `host-invocation:BigIntConstructor${role === 'call' ? '.call' : ''}`,
@@ -378,9 +420,10 @@ const renderBigInt = ({ ctx, args, role }: HostInvocationRequest): string => {
  * decided statically (`classToPrimitiveTextOf`); a `null`/`undefined` primitive
  * is ToBigInt's TypeError. A tagged union dispatches on the arm it holds, so
  * `BigInt(id)` over `number | bigint | SomeClass` needs no box. `depth`
- * only names the per-arm lambda locals apart.
+ * only names the per-arm lambda locals apart; `exact` is
+ * `classToPrimitiveTextOf`'s.
  */
-const bigIntText = (ctx: EmitContext, text: string, carrier: Representation, depth: number): string | null => {
+const bigIntText = (ctx: EmitContext, text: string, carrier: Representation, depth: number, exact = false): string | null => {
   if (carrier.kind === 'scalar') {
     const input = carrier.domain === 'bigint' ? text : `static_cast<${carrier.domain === 'boolean' ? 'bool' : 'double'}>(${text})`
     return `gea::host::BigIntConstructor::create(${input})`
@@ -391,10 +434,16 @@ const bigIntText = (ctx: EmitContext, text: string, carrier: Representation, dep
   if (carrier.kind === 'undefined' || carrier.kind === 'null') return `([&]() -> gea::BigInt { (void)(${text}); ${failure}; })()`
   const local = `gea_bigint_source_${depth}`
   if (carrier.kind === 'class-ref') {
-    const converted = classToPrimitiveTextOf(ctx, carrier, local, {
-      convert: (primitive, primitiveCarrier) => bigIntText(ctx, primitive, primitiveCarrier, depth + 1),
-      type: 'gea::BigInt'
-    })
+    const converted = classToPrimitiveTextOf(
+      ctx,
+      carrier,
+      local,
+      {
+        convert: (primitive, primitiveCarrier) => bigIntText(ctx, primitive, primitiveCarrier, depth + 1),
+        type: 'gea::BigInt'
+      },
+      exact
+    )
     if (converted === null) return null
     // A refcounted reference can be the collapsed null of `T | null`.
     const present = carrier.ownership === 'shared-refcount' ? `if (!static_cast<bool>(${local})) ${failure}; ` : ''
