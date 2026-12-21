@@ -32,6 +32,50 @@ import {
   nativeFieldViewOpenDocumentRead
 } from './native-field-view-facts.js'
 
+const dictionaryProgram = resolve('test/runtime/dictionary-fixed-key-cell.runtime.ts')
+const dictionarySource = readFileSync(dictionaryProgram, 'utf8')
+const compileDictionaryProgram = (source: string) =>
+  compile({
+    rootFileNames: [dictionaryProgram],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    sourceOverlay: new Map([[dictionaryProgram, source]])
+  })
+
+test('a literal dictionary key retains its own allocation across aliases and unrelated entry reads and writes', () => {
+  for (const prefix of [
+    '',
+    'const alias = table; alias.more = original',
+    "const key = Math.random() < 0.5 ? 'enabled' : 'direction'; console.log(table[key]!.value === true)"
+  ]) {
+    const result = compileDictionaryProgram(dictionarySource.replace('toggle(table)', prefix + '\ntoggle(table)'))
+    assert.ok(result.diagnostics.clean)
+    assert.ok(result.certificate)
+    assert.ok(result.source)
+  }
+})
+
+test('open dictionary keys and publication retain the full entry domain', () => {
+  for (const source of [
+    dictionarySource
+      .replace('toggle(table: Table)', 'toggle(table: Table, key: string)')
+      .replace('table.enabled!.value = false', 'table[key]!.value = false')
+      .replace('toggle(table)', "toggle(table, 'enabled')"),
+    dictionarySource.replace(
+      'toggle(table)',
+      "function save(d: Table, key: string) { d[key] = original } save(table, 'direction'); toggle(table)"
+    ),
+    dictionarySource.replace(
+      'toggle(table)',
+      'declare function expose(value: Table): void; const alias = table; expose(alias); toggle(table)'
+    )
+  ]) {
+    const result = compileDictionaryProgram(source)
+    assert.ok(result.diagnostics.clean)
+    assert.equal(result.certificate, null)
+    assert.ok(result.refusals.some((row) => row.key === 'property-access:optional:set:native-field-view'))
+  }
+})
+
 const text: Representation = { kind: 'string' }
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const mixed: Representation = {

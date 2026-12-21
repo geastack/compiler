@@ -1726,7 +1726,34 @@ const solveNativeCallableFlow = (
   const seedHeaps = (cell: OriginCell, representation: Representation): void => {
     for (const heap of nativeReferences(representation).heaps) addHeap(cell, heap)
   }
+  // An allocated dictionary retains its all-entries cell for unknown reads.
+  // A constant string read can use just that key's stores until an unknown
+  // store, an external observer or a different storage protocol reaches it.
+  // Reconnect even earlier readers on loss of precision, since the solve is
+  // monotone and a newly discovered writer may run before those readers.
+  const keyedEntries = new WeakMap<OriginCell, Map<string, OriginCell>>()
+  const dictionaryEntryOf = (entries: OriginCell, key: string | null): OriginCell => {
+    if (key === null) return entries
+    const fields = keyedEntries.get(entries)
+    if (!fields) return entries
+    let field = fields.get(key)
+    if (!field) fields.set(key, (field = fresh()))
+    return field
+  }
+  const linkUnrestricted = (from: OriginCell, to: OriginCell): void => {
+    if (edgeGet(from, to) === null) return
+    edgeSet(from, to, null)
+    incomingAdd(to, from)
+    changed(from)
+  }
+  const mergeDictionaryEntries = (entries: OriginCell): void => {
+    const fields = keyedEntries.get(entries)
+    if (!fields) return
+    keyedEntries.delete(entries)
+    for (const field of fields.values()) linkUnrestricted(entries, field)
+  }
   const external = (cell: OriginCell, representation: Representation, reason = 'unattributed-input'): void => {
+    mergeDictionaryEntries(cell)
     markUnknown(cell, reason)
     seedHeaps(cell, representation)
   }
@@ -1734,12 +1761,16 @@ const solveNativeCallableFlow = (
     markEscaped(cell, reason, [operation ?? null])
   }
   const link = (from: OriginCell, to: OriginCell): void => {
-    if (edgeGet(from, to) === null) return
-    edgeSet(from, to, null)
-    incomingAdd(to, from)
-    changed(from)
+    mergeDictionaryEntries(to)
+    linkUnrestricted(from, to)
+  }
+  const storeDictionaryEntry = (entries: OriginCell, key: string | null, source: OriginCell): void => {
+    const field = dictionaryEntryOf(entries, key)
+    if (field !== entries) linkUnrestricted(source, entries)
+    link(source, field)
   }
   const linkPayload = (from: OriginCell, to: OriginCell, representations: readonly Representation[]): void => {
+    mergeDictionaryEntries(to)
     const references = representations.map(nativeReferences)
     // Only a sealed payload-preserving conversion calls this. Layouts bound
     // which input allocations can survive its native tag/identity selection;
@@ -1802,6 +1833,14 @@ const solveNativeCallableFlow = (
         template,
         fields,
         ...(template.proxy === true ? { proxy: true as const } : {})
+      }
+      if (
+        representation.kind === 'dictionary' &&
+        representation.key === 'string' &&
+        nativeFieldViewCarrierNeedsReceipt(representation.value, viewShapes)
+      ) {
+        const entries = fields.get('')?.cell
+        if (entries) keyedEntries.set(entries, new Map<string, OriginCell>())
       }
       // A fresh instance owns no override yet. Seed its prototype alternative
       // before stores add replacement bodies; otherwise a later assignment
@@ -2514,9 +2553,11 @@ const solveNativeCallableFlow = (
         const heap = seedAllocation(operation.result.id, operation.result.representation)[0]
         const entries = heap?.fields.get('')?.cell
         if (!entries) untrusted(operation)
-        else if (operation.kind === 'allocate-record') for (const field of operation.fields) link(value(field.value.value), entries)
+        else if (operation.kind === 'allocate-record')
+          for (const field of operation.fields) storeDictionaryEntry(entries, field.key, value(field.value.value))
       } else if (operation.kind === 'get' || operation.kind === 'set' || operation.kind === 'define-own-property') {
         if (operation.kind === 'get') fieldReads.push(operation)
+        const key = keyOf(operation.key)
         const progress: SlotLinkProgress = { done: 0, epoch: -1 }
         heapEffect(
           operation,
@@ -2528,8 +2569,8 @@ const solveNativeCallableFlow = (
               return true
             }
             for (let at = resumedLinkFrom(progress, slots.length); at < slots.length; at++)
-              if (operation.kind === 'get') link(slots[at]!, value(operation.result.id))
-              else link(value(operation.value.value), slots[at]!)
+              if (operation.kind === 'get') link(dictionaryEntryOf(slots[at]!, key), value(operation.result.id))
+              else storeDictionaryEntry(slots[at]!, key, value(operation.value.value))
             linkedThrough(progress, slots.length, startEpoch)
             return slots.length > 0
           },

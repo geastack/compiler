@@ -393,6 +393,7 @@ dictionary-define-property-nondefault.ts.cpp 6d51493c872c
 dictionary-define-property.ts.cpp d8b783faec11
 dictionary-entries-values-direct-walk.runtime.ts.cpp 303150c553ab
 dictionary-entry-chunks-grow-copy-and-die.runtime.ts.cpp b96d4ed7b22c
+dictionary-fixed-key-cell.runtime.ts.cpp 9f0b4f4d9b0f
 dictionary-has-own-dynamic-key.runtime.ts.cpp 608052123974
 dictionary-index-optional-destination.ts.cpp d6c5a8020798
 dictionary-index-truthiness.ts.cpp 6d78d4ec4226
@@ -1001,6 +1002,7 @@ native-function-constructor-linked-records.runtime.js.cpp 835f203ccefe
 native-function-data-slots.runtime.ts.cpp da4a4d464aad
 native-function-factory-data.runtime.ts.cpp bf0d6a762fbb
 native-function-logical-receiver.runtime.ts.cpp 43caa300f661
+native-function-optional-method-data.runtime.ts.cpp 21933e21a9ff
 native-function-own-call-inferred-locals.runtime.ts.cpp 20577378b3f4
 native-function-source.js.cpp 77f055e5557d
 native-handle-computed-access.runtime.js.cpp 1439a3754d70
