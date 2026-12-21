@@ -204,7 +204,17 @@ export const promisePrototypeMethods: ReadonlySet<string> = new Set(['then', 'ca
 export const numberPrototypeMethods: ReadonlySet<string> = new Set(['toFixed', 'toExponential', 'toPrecision', 'toString', 'valueOf'])
 export const dictionaryPrototypeMethods: ReadonlySet<string> = new Set(['hasOwnProperty'])
 export const iteratorPrototypeMethods: ReadonlySet<string> = new Set(['next', 'return', 'throw'])
-export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set(['set', 'subarray', 'slice', 'fill', 'toString', 'toBase64'])
+export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set([
+  'set',
+  'subarray',
+  'slice',
+  'fill',
+  'sort',
+  'some',
+  'map',
+  'toString',
+  'toBase64'
+])
 // The expando table contains own properties only. All inherited TypedArray
 // methods must stay out of it, including those with no native call recipe.
 // Otherwise a union arm reads undefined and adapts it to a callable.
@@ -225,12 +235,9 @@ const typedArrayInheritedMethods: ReadonlySet<string> = new Set([
   'join',
   'keys',
   'lastIndexOf',
-  'map',
   'reduce',
   'reduceRight',
   'reverse',
-  'some',
-  'sort',
   'toLocaleString',
   'toReversed',
   'toSorted',

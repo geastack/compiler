@@ -676,6 +676,68 @@ export const typedArrayCallText = (
     }
     return `gea::runtime::array::join(${receiver})`
   }
+  if (member === 'some' || member === 'map') {
+    // The callback sees the live view, with the original length fixed at entry.
+    // Only accept frames whose arguments and result already have the required
+    // carriers. A thisArg or an adapter needs a separate conversion receipt.
+    const callback = args[0]
+    const carrier = callback?.representation
+    const abi = carrier?.kind === 'function-value-dispatch' ? carrier.abi : null
+    const expected = member === 'some' ? 'scalar(boolean)' : 'scalar(number)'
+    if (
+      !callback ||
+      args.length !== 1 ||
+      !abi ||
+      abi.receiver !== null ||
+      abi.restFrom !== null ||
+      abi.parameters.length > 3 ||
+      abi.parameters.some(({ value }, i) =>
+        i === 2
+          ? value.kind !== 'typed-array' || typedArrayElementSpelling(value) !== element
+          : representationKey(value) !== 'scalar(number)'
+      ) ||
+      representationKey(abi.result) !== expected
+    ) {
+      throw createCppEmitBlockedError(
+        `host-member-call:TypedArray.${member}`,
+        `TypedArray.${member} requires a compatible numeric callback`
+      )
+    }
+    const argsText = ['value', 'static_cast<double>(i)', 'view'].slice(0, abi.parameters.length).join(', ')
+    const call = `fn(${argsText})`
+    return `[](auto view, const auto& fn) {
+      (void)view->data();
+      const auto length = view->size();
+      ${member === 'map' ? `auto out = gea::makeRef<gea::TypedArray<${element}>>(length);` : ''}
+      for (std::size_t i = 0; i < length; ++i) {
+        [[maybe_unused]] const double value = view->elementAtIndex(static_cast<long long>(i));
+        ${member === 'some' ? `if (${call}) return true;` : `out->setElementAtIndex(static_cast<long long>(i), ${call});`}
+      }
+      return ${member === 'some' ? 'false' : 'out'};
+    }(${receiver}, ${operandText(ctx, callback)})`
+  }
+  if (member === 'sort') {
+    if (args.length !== 0) {
+      throw createCppEmitBlockedError('host-member-call:TypedArray.sort', 'TypedArray.sort with a comparator needs a callback frame')
+    }
+    // CompareTypedArrayElements orders negative zero first and NaNs last.
+    // Copy through the view's own aligned reads and writes, preserving the
+    // element bits, the receiver identity and the rest of the backing store.
+    return `[](auto view) {
+      using Element = typename std::remove_reference_t<decltype(*view)>::value_type;
+      std::vector<Element> items = *view;
+      std::stable_sort(items.begin(), items.end(), [](Element left, Element right) {
+        const double a = static_cast<double>(left), b = static_cast<double>(right);
+        if (std::isnan(a)) return false;
+        if (std::isnan(b)) return true;
+        if (a == 0 && b == 0) return std::signbit(a) && !std::signbit(b);
+        return a < b;
+      });
+      auto* base = view->data();
+      for (std::size_t i = 0; i < items.size(); ++i) view->storeElement(base, i, items[i]);
+      return view;
+    }(${receiver})`
+  }
   if (member === 'subarray' || member === 'slice') {
     return `${receiver}->${member}(${rangeStart(0)}, ${rangeEnd(1)})`
   }
