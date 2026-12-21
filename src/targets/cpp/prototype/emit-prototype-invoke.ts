@@ -1330,7 +1330,8 @@ const renderPrototypeMethodCall = (
   ctx: EmitContext,
   read: PrototypeMethodRead,
   receiverText: string,
-  operation: CallOperation
+  operation: CallOperation,
+  mixedArm = false
 ): string | NativeScalarCall | null => {
   if (read.receiverKind === 'bigint') {
     if (read.member === 'valueOf') return receiverText
@@ -1448,6 +1449,8 @@ const renderPrototypeMethodCall = (
       )
     }
     const invocation = typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    // The mixed-union caller owns its per-arm result conversion.
+    if (mixedArm) return invocation
     // A generic function may specialize its receiver to one numeric view
     // while publishing a union result. Preserve the width of that view.
     const source = read.receiver.kind === 'operand' ? read.receiver.operand.representation : undefined
@@ -1551,7 +1554,7 @@ const renderPrototypeMethodCall = (
           `${cppStringLiteral(armCarrier ? representationKey(armCarrier) : 'arm')})`
         )
       }
-      const text = renderPrototypeMethodCall(ctx, armRead, `${receiverText}.get<${index}>()`, operation)
+      const text = renderPrototypeMethodCall(ctx, armRead, `${receiverText}.get<${index}>()`, operation, true)
       if (typeof text !== 'string') {
         throw createCppEmitBlockedError(
           `host-invocation:union.${read.member}`,
