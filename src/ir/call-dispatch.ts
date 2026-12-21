@@ -938,7 +938,29 @@ const resolveClassMethod = (
       classFamilyOverridesOf(classes, receiver.declaration, key).length === 0)
   )
     return null
-  const site = classMemberOf(classes, receiver.declaration, key, methodCopyPreferenceOf(abiOfCallee(producer.result.representation), abiOf))
+  const prefer = methodCopyPreferenceOf(abiOfCallee(producer.result.representation), abiOf)
+  // Use the named heritage chain to break ABI ties. Within an inherited
+  // method, this carries the specialization of the executing body.
+  let lineage: Set<DeclarationId> | undefined
+  const site = classMemberOf(classes, receiver.declaration, key, (method) => {
+    const rank = (prefer?.(method) ?? 0) * 2
+    if (!method.publishedBy) return rank
+    if (!lineage) {
+      lineage = new Set()
+      let layout = classes.get(receiver.declaration)
+      let copy =
+        producers.get(producer.receiver.value)?.kind === 'receiver'
+          ? (layout?.methods.find((candidate) => candidate.callable === body.sourceOwner)?.publishedBy ?? receiver.declaration)
+          : receiver.declaration
+      while (layout && !lineage.has(copy)) {
+        lineage.add(copy)
+        if (!layout.base) break
+        copy = layout.baseCopies?.get(copy) ?? layout.base
+        layout = classes.get(layout.base)
+      }
+    }
+    return rank + Number(lineage.has(method.publishedBy))
+  })
   if (site === null || site.kind !== 'method' || site.method.callable === null) return null
   // Lowering represents super at the base class, distinct from this frame's
   // receiver class. Such a member access binds statically even with overrides.

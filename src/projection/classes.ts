@@ -514,17 +514,19 @@ const mergedMembersByKey = <T extends { readonly key: string }>(
  * convention, and every other consumer already walks the whole list because a
  * NON-generic class's generic method has always produced one.
  */
-const mergedMethods = (layouts: readonly ClassLayout[], pick: (layout: ClassLayout) => readonly ClassMethod[]): readonly ClassMethod[] => {
+const mergedMethods = (
+  layouts: readonly ClassLayout[],
+  pick: (layout: ClassLayout) => readonly ClassMethod[],
+  inherited?: ReadonlySet<DeclarationId>
+): readonly ClassMethod[] => {
   const seen = new Map<string, ClassMethod>()
   for (const layout of layouts)
     for (const entry of pick(layout)) {
-      // Two entries that agree on the key AND on the installed convention are
-      // one method. A folded class -- every copy naming one layout -- installs
-      // the identical method once per copy, differing only in the ordinal
-      // inside the callable id, and emitting all of them made the C++ reject
-      // the redefinitions. A genuine method copy (`map<R>` at `number` and at
-      // `string`) has a different convention and is kept.
-      const identity = `${entry.key} ${entry.representation === undefined ? (entry.callable ?? '') : representationKey(entry.representation)}`
+      // Fold repeated installations with the same key and convention, except
+      // where heritage names a specific base copy. Equal signatures on those
+      // copies can call different virtual hooks through this.
+      const owner = entry.publishedBy && inherited?.has(entry.publishedBy) ? entry.publishedBy : ''
+      const identity = `${owner}:${entry.key} ${entry.representation === undefined ? (entry.callable ?? '') : representationKey(entry.representation)}`
       if (!seen.has(identity)) seen.set(identity, entry)
     }
   // A copy whose body no dispatch lands on (`dead-method-copies.ts`) states
@@ -571,6 +573,7 @@ const shareStaticSides = (merged: Map<DeclarationId, ClassLayout>): void => {
 }
 
 const collapseSpecializations = (
+  inherited: ReadonlySet<DeclarationId>,
   layouts: ReadonlyMap<DeclarationId, ClassLayout>,
   physicalOf: ReadonlyMap<DeclarationId, DeclarationId>
 ): ReadonlyMap<DeclarationId, ClassLayout> => {
@@ -622,7 +625,7 @@ const collapseSpecializations = (
       constructor: group.find((layout) => layout.constructor !== null)?.constructor ?? null,
       fields: mergeByKey((layout) => layout.fields),
       fieldOwnership: [],
-      methods: mergedMethods(group, (layout) => layout.methods),
+      methods: mergedMethods(group, (layout) => layout.methods, inherited),
       accessors: mergeByKey((layout) => layout.accessors),
       staticFields: mergeByKey((layout) => layout.staticFields),
       staticMethods: mergedMethods(group, (layout) => layout.staticMethods),
@@ -1096,7 +1099,7 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
     })
   }
   return publishClassMethodOverrides(
-    publishClassFieldOwnership(withBaseCopies(collapseSpecializations(layouts, physicalOf), baseCopies)),
+    publishClassFieldOwnership(withBaseCopies(collapseSpecializations(new Set(baseCopies.values()), layouts, physicalOf), baseCopies)),
     input
   )
 }
