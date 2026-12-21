@@ -452,6 +452,49 @@ test('a stored callback observed by opaque code cannot rely on its original inst
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
 
+test('a guarded native callback read cannot borrow another optional chain’s receiver', () => {
+  const result = compileSource(readFileSync(resolve('test/runtime/native-function-guarded-data.runtime.ts'), 'utf8'))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = operationsOf(result).filter((op) => op.kind === 'get' && op.nativeCallableDataSlot?.key === 'data')
+  assert.equal(reads.length, 2)
+  const [first, second] = reads
+  assert.ok(first?.kind === 'get' && second?.kind === 'get')
+  const changed = { ...first, receiver: second.receiver }
+  const bodies = new Map(
+    (result.irBodies ?? []).map((body) => [
+      body.owner,
+      {
+        ...body,
+        blocks: new Map(
+          [...body.blocks].map(([id, block]) => [
+            id,
+            {
+              ...block,
+              operations: block.operations.map((op) => (op === first ? changed : op))
+            }
+          ])
+        )
+      }
+    ])
+  )
+  const expected = nativeCallableDataSlotsOf(
+    nativeCallableDataSlotInputOf({
+      bodies,
+      graph: result.graph,
+      deriver: result.representations.deriver,
+      placements: result.projection.placements,
+      classes: result.projection.classes,
+      conversions: result.conversionCensus,
+      nativeCallableData: result.representations.nativeCallableData,
+      programConversions: null
+    })
+  )
+  assert.ok(!expected.has(changed))
+  assert.ok(expected.has(second))
+})
+
 const awaitingCallback = readFileSync(resolve('test/runtime/native-function-awaited-data.runtime.ts'), 'utf8')
 
 test('a direct async result preserves its optional native callback and visible own data', () => {

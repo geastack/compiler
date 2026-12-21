@@ -265,15 +265,25 @@ export const nativeCallableOptionalDataReadsOf = (
     while (!receiverValues.has(actualReceiver.value)) {
       receiverValues.add(actualReceiver.value)
       const producer = definitions.get(actualReceiver.value)
-      if (
-        producer?.kind !== 'convert' ||
-        !nativeCallableIdentityTransportMatches(
-          producer.source.representation,
-          producer.result.representation,
-          input.conversions.nodeById(producer.conversionUse)
-        )
-      )
-        break
+      if (producer?.kind !== 'convert') break
+      const transfer = input.conversions.nodeById(producer.conversionUse)
+      const source = producer.source.representation
+      const target = producer.result.representation
+      // An optional chain projects the receiver to its present payload on
+      // the guarded branch. Replay that exact projection, including the
+      // receiver and guard identities, before looking up its source owner.
+      const guard = operandOf(semantic, 'short-circuit-guard')
+      const guarded =
+        guard?.source.kind === 'result' &&
+        guard.source.result === receiver.source.result &&
+        producer.lineage === operation.lineage &&
+        producer.result.id === actualReceiver.value &&
+        source.kind === 'optional' &&
+        target.kind === 'function-value-dispatch' &&
+        representationKey(target) === representationKey(actualReceiver.representation) &&
+        representationKey(source.payload) === representationKey(target) &&
+        nativePayloadTransportMatches(source, target, transfer)
+      if (!guarded && !nativeCallableIdentityTransportMatches(source, target, transfer)) break
       actualReceiver = producer.source
     }
     const receiverProducer = definitions.get(actualReceiver.value)
