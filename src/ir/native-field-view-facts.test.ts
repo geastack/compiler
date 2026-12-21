@@ -498,6 +498,36 @@ test('only selected canonical program artifacts add field-view targets outside o
   assert.deepEqual(nativeFieldViewTargetsOf([], conversions, [recipe]), new Set([target.shapeId]))
 })
 
+test('a write authenticates the same target conversions across allocation traversal orders', () => {
+  const conversions = census()
+  const write = (slots: Representation[]) =>
+    nativeFieldViewWriteOf(
+      set,
+      'shown',
+      {
+        ...flowOf(number),
+        nativeFieldStorageValues: new Map([[receiver, new Map([['shown', slots]])]])
+      },
+      conversions
+    )
+  const expected = write([number, mixed])
+  const actual = write([mixed, number])
+  assert.ok(expected && actual)
+  assert.equal(actual.targets.length, 2)
+  assert.ok(nativeFieldViewReceiptMatches(expected, actual))
+  const [first, second] = actual.targets
+  assert.ok(first && second)
+  assert.equal(nativeFieldViewReceiptMatches(expected, { ...actual, targets: [first, first] }), false)
+  assert.equal(nativeFieldViewReceiptMatches(expected, { ...actual, targets: [first] }), false)
+  assert.equal(
+    nativeFieldViewReceiptMatches(expected, {
+      ...actual,
+      targets: [{ ...first, conversion: second.conversion }, second]
+    }),
+    false
+  )
+})
+
 test('an actual wider native slot licenses the alias writer and retains the whole read carrier', () => {
   const conversions = census()
   const flow = flowOf(mixed)

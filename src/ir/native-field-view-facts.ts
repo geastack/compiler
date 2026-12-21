@@ -1310,7 +1310,12 @@ export const nativeFieldViewReceiptMatches = (
       })
     )
   }
-  if ('targets' in expected && 'targets' in actual)
+  if ('targets' in expected && 'targets' in actual) {
+    // As for reads, publication and certification can visit allocations in
+    // different orders. The native adapter dispatches by target, never by
+    // position. Consume each exact target/conversion pair once, including
+    // the no-setter route, without admitting duplicates or missing routes.
+    const held = new Map(actual.targets.map((entry) => [entry.target === null ? null : representationKey(entry.target), entry.conversion]))
     return (
       expected.value === actual.value &&
       JSON.stringify(expected.originalAllocations ?? []) === JSON.stringify(actual.originalAllocations ?? []) &&
@@ -1323,15 +1328,12 @@ export const nativeFieldViewReceiptMatches = (
           expected.open.materializer === actual.open.materializer &&
           representationKey(expected.open.carrier) === representationKey(actual.open.carrier)) &&
       expected.targets.length === actual.targets.length &&
-      expected.targets.every((entry, index) => {
-        const held = actual.targets[index]!
-        return (
-          entry.conversion === held.conversion &&
-          (entry.target === null
-            ? held.target === null
-            : held.target !== null && representationKey(entry.target) === representationKey(held.target))
-        )
+      held.size === actual.targets.length &&
+      expected.targets.every((entry) => {
+        const key = entry.target === null ? null : representationKey(entry.target)
+        return held.get(key) === entry.conversion && held.delete(key)
       })
     )
+  }
   return false
 }
