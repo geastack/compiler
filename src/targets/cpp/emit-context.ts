@@ -3041,7 +3041,12 @@ export const cppStaticPrefixCallableText = (
   const facts = ctx.functionFacts.get(functionId)
   if (facts === undefined) return `gea::staticPrefixCallable<${templateArguments}>()`
   const literal = cppStringViewLiteral(facts.source)
-  const source = unitFunctionName(`${cppThunkName(functionId)}_source`, (name) => `std::string_view ${name}()`, `return ${literal};`)
+  const source = unitFunctionName(
+    `${cppThunkName(functionId)}_source`,
+    (name) => `std::string_view ${name}()`,
+    `return ${literal};`,
+    functionId
+  )
   return (
     `gea::staticPrefixCallable<${templateArguments}>(` +
     `${cppStringViewLiteral(facts.name)}, ${facts.length}, ${source === null ? literal : `${source}()`})`
@@ -3073,7 +3078,12 @@ export const cppThunkEntryText = (
   // 40 each. The text is spelled once, in a unit function that returns it
   // (`unitFunctionName`); outside a unit rendering it stays inline.
   const literal = cppStringViewLiteral(facts.source)
-  const source = unitFunctionName(`${cppThunkName(functionId)}_source`, (name) => `std::string_view ${name}()`, `return ${literal};`)
+  const source = unitFunctionName(
+    `${cppThunkName(functionId)}_source`,
+    (name) => `std::string_view ${name}()`,
+    `return ${literal};`,
+    functionId
+  )
   return frame(
     `gea::CallableObject<${facts.abiType}>::entryWithFacts<${thunk}>(` +
       `${cppStringViewLiteral(facts.name)}, ${facts.length}, ${source === null ? literal : `${source}()`})`

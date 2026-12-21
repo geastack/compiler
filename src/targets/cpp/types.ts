@@ -1,4 +1,4 @@
-import type { DeclarationId, StructuralTypeId } from '../../identity/ids.js'
+import type { DeclarationId, FunctionId, StructuralTypeId } from '../../identity/ids.js'
 import type {
   AbiParameter,
   CallableAbi,
@@ -1158,10 +1158,11 @@ export const storageSlotIsNarrowed = (slot: string): boolean => narrowedStorageS
 
 const unionAliasing: {
   active: boolean
+  split: boolean
   readonly aliases: Map<string, string>
   readonly functions: Map<string, UnitFunction>
   readonly functionStems: Map<string, number>
-} = { active: false, aliases: new Map(), functions: new Map(), functionStems: new Map() }
+} = { active: false, split: false, aliases: new Map(), functions: new Map(), functionStems: new Map() }
 
 /**
  * A conversion the unit defines once and every use site calls by name.
@@ -1179,12 +1180,15 @@ const unionAliasing: {
  */
 export interface UnitFunction {
   readonly name: string
+  /** Source text belongs to its function's module in a split program. */
+  readonly sourceOwner?: FunctionId
   /** `R name(P p)`, without linkage or a terminator. */
   readonly signature: string
   readonly body: string
 }
 
-export const beginUnionAliasing = (): void => {
+export const beginUnionAliasing = (split = false): void => {
+  unionAliasing.split = split
   unionAliasing.aliases.clear()
   unionAliasing.functions.clear()
   unionAliasing.functionStems.clear()
@@ -1223,15 +1227,18 @@ export const withoutUnitFunctions = <T>(probe: () => T): T => {
   }
 }
 
-export const unitFunctionName = (stem: string, signatureOf: (name: string) => string, body: string): string | null => {
+export const unitFunctionName = (stem: string, signatureOf: (name: string) => string, body: string, owner?: FunctionId): string | null => {
   if (!unionAliasing.active || unitFunctionProbeDepth > 0) return null
-  const key = `${signatureOf('\u0000')}\u0000${body}`
+  // Equal source strings in two files must not couple their link names. An
+  // edit to either declaration would otherwise rename the other file's call.
+  const sourceOwner = unionAliasing.split ? owner : undefined
+  const key = `${sourceOwner ?? ''}\u0000${signatureOf('\u0000')}\u0000${body}`
   const existing = unionAliasing.functions.get(key)
   if (existing !== undefined) return existing.name
   const seen = unionAliasing.functionStems.get(stem) ?? 0
   unionAliasing.functionStems.set(stem, seen + 1)
   const name = seen === 0 ? stem : `${stem}_${seen}`
-  unionAliasing.functions.set(key, { name, signature: signatureOf(name), body })
+  unionAliasing.functions.set(key, { name, signature: signatureOf(name), body, ...(sourceOwner === undefined ? {} : { sourceOwner }) })
   return name
 }
 

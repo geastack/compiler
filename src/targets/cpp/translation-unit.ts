@@ -2066,7 +2066,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // inside it, so neither may name an alias. Everything rendered from here on
   // may, and the block is spliced in at `unionAliasMarker` once every
   // spelling is known.
-  beginUnionAliasing()
+  beginUnionAliasing(input.layout !== 'single')
   const selectionHelpers = input.layout === 'balanced' ? nativeSelectionHelpers(input.bodies, input.conversions) : undefined
   // Whether a declaration's OWN representation names a struct this
   // compilation mints -- asked of the representation `cppTypeOf` rendered
@@ -3244,6 +3244,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         `template <> struct DynamicArgumentView<${struct}> { static constexpr bool installed = true; static constexpr auto in = &${qualifier}${name}; };`
       ]
     })
+  // The text observable through Function.prototype.toString changes on a
+  // body-only edit. Keep its definition out of the shared precompiled header.
+  const sourceDefinitions = new Map<string, CppUnitItem[]>()
   const spliceUnionAliases = (source: RenderedCppSource): RenderedCppSource => {
     const argumentViews = dynamicArgumentViews()
     const { aliases, functions } = endUnionAliasing()
@@ -3255,7 +3258,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     const block = [
       ...forwards,
       ...aliases.map(({ name, spelling }) => `using ${name} = ${spelling};`),
-      ...functions.map(({ signature }) => `${unitFunctionLinkage}${signature};`),
+      ...functions.map(({ signature, sourceOwner }) => `${sourceOwner === undefined ? unitFunctionLinkage : ''}${signature};`),
       ...(omitted.length === 0 && argumentViews.length === 0
         ? []
         : [
@@ -3267,8 +3270,19 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
             ...(isolate ? [namespaceOpen] : [])
           ])
     ].join('\n')
-    const definitions = functions.map(({ signature, body }) => `${unitFunctionLinkage}${signature} { ${body} }`).join('\n')
-    return spliceRendered(spliceRendered(source, unionAliasMarker, block), unitFunctionMarker, definitions)
+    const definitions: string[] = []
+    for (const { signature, body, sourceOwner } of functions) {
+      const text = `${signature} { ${body} }`
+      if (sourceOwner === undefined) {
+        definitions.push(unitFunctionLinkage + text)
+      } else {
+        const owner = fileIdentityOf(sourceOwner)
+        const items = sourceDefinitions.get(owner) ?? []
+        items.push([plain(text)])
+        sourceDefinitions.set(owner, items)
+      }
+    }
+    return spliceRendered(spliceRendered(source, unionAliasMarker, block), unitFunctionMarker, definitions.join('\n'))
   }
 
   const appendStructDeclarations = (builder: ReturnType<typeof createCppDocumentBuilder>): void => {
@@ -3501,6 +3515,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     const definitions = structs.fieldDefinitionsByStruct.get(cppClassName(layout.declaration))
     if (definitions) groupOf(fileIdentityOf(layout.declaration)).fieldDefinitions.push(...definitions)
   }
+  const programHeader = spliceUnionAliases(render(header.seal()))
+  for (const owner of sourceDefinitions.keys()) groupOf(owner)
   const files = [...groups.keys()]
     .map((identity) => ({ identity, displayName: input.sourceFileNames.get(identity) ?? identity }))
     .sort((left, right) =>
@@ -3510,7 +3526,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
 
   const units: CppRenderedUnit[] = [
     { role: 'runtime-header', fileName: runtimeHeaderName, sourceFile: null, source: render(runtimeHeader.seal()) },
-    { role: 'header', fileName: headerName, sourceFile: null, source: spliceUnionAliases(render(header.seal())) },
+    { role: 'header', fileName: headerName, sourceFile: null, source: programHeader },
     ...programUnits
   ]
   for (const file of files) {
@@ -3530,7 +3546,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         return thunk ? [[plain(thunk.definition)]] : []
       }),
       ...group.constructions.map((construction) => construction.definitions.map(plain)),
-      ...group.bodies.map((rendered) => rendered.artifacts)
+      ...group.bodies.map((rendered) => rendered.artifacts),
+      ...(sourceDefinitions.get(file.identity) ?? [])
     ]
     const fileName = names.get(file.identity) ?? `${input.unitBaseName}.${file.identity}.cpp`
     const sourceFile = input.sourceFileNames.get(file.identity) ?? null
