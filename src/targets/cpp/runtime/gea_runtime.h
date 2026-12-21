@@ -22904,6 +22904,21 @@ class Value {
 // `detail::arrayInlineBytes<Value>` budgets the inline cells of an `ArrayObject<Value>`; a Value larger than it would just keep none.
 static_assert(sizeof(Value) <= detail::arrayInlineBytes<Value>, "an ArrayObject<Value> should hold at least one Value inline");
 
+// With Clang's MS ABI an inline throw compiled into a PCH can emit a
+// CatchableType without Value's copy thunk. The linker can select that record
+// even for throws in later units. std::current_exception then byte-copies
+// the owning handles, and leaving the handler destroys the captured Error.
+// Keep the actual throw in the program unit, after the PCH boundary.
+#if defined(GEA_SPLIT_RUNTIME) && defined(_WIN32) && defined(_MSC_VER) && defined(__clang__)
+namespace detail {
+typedef void (*ValueThrower)(Value) __attribute__((noreturn));
+extern ValueThrower const throwBoxed;
+}
+#define GEA_THROW_BOXED(...) ::gea::detail::throwBoxed((__VA_ARGS__))
+#else
+#define GEA_THROW_BOXED(...) throw (__VA_ARGS__)
+#endif
+
 /**
  * The physical arm for broad source `Function` inside a typed tagged union.
  *
@@ -25814,7 +25829,7 @@ inline Value unresolvedRequire(void*, Value) {
   Value error = Value::box(
       Value::Tag::Object, gea::host::createRuntimeError("Error", gea::Optional<std::string>("Cannot find module '" + std::string(specifier) + "'")));
   error.setProperty(PropertyKey::string("code"), Value::box(Value::Tag::String, std::string("MODULE_NOT_FOUND")));
-  throw error;
+  GEA_THROW_BOXED(error);
 }
 
 using BuiltinModuleLoader = Value (*)();
@@ -27466,7 +27481,7 @@ gea::Ref<Target> unboxCaughtClassRef(const Value& value) {
   const auto* target = &RefOperationsFor<Target>::table;
   if (value.tag() != Value::Tag::Object || !value.classObject() ||
       (!classIdentityExtends(value.classIdentity(), target) && value.classIdentity() != &PlainObjectOperationsFor<Target>::table)) {
-    throw value;
+    GEA_THROW_BOXED(value);
   }
   return value.classObject().template staticCast<Target>();
 }
@@ -42672,7 +42687,7 @@ template <typename T>
  */
 template <typename T>
 [[noreturn]] T unreachableValue() {
-  throw gea::Value::box(gea::Value::Tag::String, std::string("InternalError: entered a branch the compiler proved unreachable"));
+  GEA_THROW_BOXED(gea::Value::box(gea::Value::Tag::String, std::string("InternalError: entered a branch the compiler proved unreachable")));
 }
 
 /**
@@ -49213,7 +49228,7 @@ namespace PromiseConstructor {
 
 inline std::exception_ptr rejectionReason(const gea::Value& reason) {
   GEA_EH_TRY_ANY(gea_eh_failed) {
-    throw reason;
+    GEA_THROW_BOXED(reason);
   } GEA_EH_CATCH_ANY(gea_eh_failed) {
     return GEA_EH_CURRENT(gea_eh_failed);
   } GEA_EH_END
@@ -49334,7 +49349,7 @@ template <typename Reason, typename V>
 struct RejecterFactory<gea::CallableObject<void(Reason)>, V> {
   static void invoke(void* environment, Reason reason) {
     GEA_EH_TRY_ANY(gea_eh_failed) {
-      throw gea::detail::DynamicCarrier<Reason>::out(reason);
+      GEA_THROW_BOXED(gea::detail::DynamicCarrier<Reason>::out(reason));
     } GEA_EH_CATCH_ANY(gea_eh_failed) {
       static_cast<gea::Promise<V>*>(environment)->reject(GEA_EH_CURRENT(gea_eh_failed));
     } GEA_EH_END
@@ -49931,7 +49946,7 @@ inline bool boxedPromiseMethod(const gea::Value& self, const gea::PropertyKey& k
 
 inline std::exception_ptr boxedRejection(const gea::Value& reason) {
   GEA_EH_TRY_ANY(gea_eh_failed) {
-    throw reason;
+    GEA_THROW_BOXED(reason);
   } GEA_EH_CATCH_ANY(gea_eh_failed) {
     return GEA_EH_CURRENT(gea_eh_failed);
   } GEA_EH_END
@@ -57347,7 +57362,7 @@ inline std::string runtimeErrorString(const gea::Value& value) {
 #if defined(GEA_RUNTIME_THROW_ENDS_PROGRAM) && GEA_RUNTIME_THROW_ENDS_PROGRAM
   ::gea_runtime_uncaught(kind, message.c_str());
 #else
-  throw gea::Value::box(gea::Value::Tag::Object, createRuntimeError(kind, gea::Optional<std::string>(message)));
+  GEA_THROW_BOXED(gea::Value::box(gea::Value::Tag::Object, createRuntimeError(kind, gea::Optional<std::string>(message))));
 #endif
 }
 }

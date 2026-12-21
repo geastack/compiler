@@ -3416,6 +3416,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const runtimeHeaderName = `${input.unitBaseName}.runtime.hpp`
   const runtimeHeader = createCppDocumentBuilder()
   runtimeHeader.append(plain('#pragma once'))
+  // Only a split program has an owner unit after the PCH boundary.
+  runtimeHeader.append(plain('#define GEA_SPLIT_RUNTIME 1'))
   runtimeHeader.append(plain(prelude))
   for (const declaration of nativeHandleDeclarations) runtimeHeader.append(plain(declaration))
 
@@ -3466,6 +3468,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const programWith = (items: readonly CppUnitItem[]): RenderedCppSource => {
     const program = createCppDocumentBuilder()
     program.append(plain(include))
+    program.append(plain('#include "gea_runtime_owner.h"'))
     // At global scope whether or not the program is isolated, because that is
     // where the header declared them: an absent global is a host's name, and a
     // host's name is never inside the program's namespace.

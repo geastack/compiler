@@ -978,7 +978,7 @@ struct Machine {
       case Node::Return:
         return {Completion::Returned, tree->children.empty() ? Value() : eval(tree->children[0]), false};
       case Node::Throw:
-        throw eval(tree->children[0]);
+        GEA_THROW_BOXED(eval(tree->children[0]));
       case Node::Break:
         return {Completion::Broken, {}, true};
       case Node::Continue:
