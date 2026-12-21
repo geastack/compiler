@@ -680,8 +680,9 @@ const classCopyFamiliesOf = (
   // One member per convention: the root copy's own body states it, else the
   // widest override (the rule `virtualDispatchVerdictOf` borrows by).
   const byConvention = new Map<string, VirtualMethodImplementor[]>()
+  const rootsByConvention = new Map<string, Map<DeclarationId, FunctionId>>()
   const statedBy = new Map<string, { readonly abi: CallableAbi; readonly borrowed: boolean }>()
-  for (const implementors of byCopy.values()) {
+  for (const [copy, implementors] of byCopy) {
     const own = implementors.find((implementor) => implementor.declaration === family.root)
     const stating =
       own ??
@@ -691,6 +692,11 @@ const classCopyFamiliesOf = (
     const abi = abiOf(stating.callable)
     if (abi === null) return null
     const convention = virtualCopyKeyOf(abi)
+    if (own) {
+      const roots = rootsByConvention.get(convention) ?? new Map<DeclarationId, FunctionId>()
+      roots.set(copy, own.callable)
+      rootsByConvention.set(convention, roots)
+    }
     const members = byConvention.get(convention) ?? []
     for (const implementor of implementors)
       if (!members.some((member) => member.declaration === implementor.declaration)) members.push(implementor)
@@ -757,6 +763,29 @@ const classCopyFamiliesOf = (
         if (family.implementors.filter((member) => member.declaration === candidate.declaration).length !== 1) continue
         members.push(candidate)
       }
+    }
+  }
+  // Equal conventions can hide distinct inherited bodies. A Ref<T> carries
+  // both T and T | null, yet a method returning that Ref can call a hook
+  // whose conventions distinguish T | undefined from T | null | undefined.
+  // Keep the shared virtual slot, but let a subclass inheriting the other
+  // root copy enter that copy's body through an ordinary checked adapter.
+  for (const [convention, roots] of rootsByConvention) {
+    if (roots.size < 2) continue
+    const members = byConvention.get(convention)!
+    const shared = members.find((member) => member.declaration === family.root)
+    for (const [declaration, layout] of classes) {
+      if (layout.base !== family.root || !layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
+      if (members.some((member) => member.declaration === declaration) || layout.methods.some((method) => method.key === family.key))
+        continue
+      const inherited = new Set<FunctionId>()
+      for (const copy of layout.baseCopies.values()) {
+        const body = roots.get(copy)
+        if (body !== undefined) inherited.add(body)
+      }
+      if (inherited.size !== 1) continue
+      const [callable] = inherited
+      if (callable !== undefined && callable !== shared?.callable) members.push({ declaration, callable })
     }
   }
   return [...byConvention]

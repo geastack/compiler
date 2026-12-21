@@ -102,6 +102,54 @@ test('a shared generic root forwards an unambiguous override to a compatible nul
   assert.equal(probe(wider, abi(derived, { kind: 'string' })), undefined, 'an unavailable result adapter refuses the wider family')
 })
 
+test('a folded virtual slot preserves the inherited body only for an unambiguous base copy', () => {
+  const first = 'dispatch-base-first' as DeclarationId
+  const second = 'dispatch-base-second' as DeclarationId
+  const otherMethod = 'dispatch-base-other-method' as FunctionId
+  const sibling = 'dispatch-sibling' as DeclarationId
+  const probe = (copies: DeclarationId[], captures: boolean = false) => {
+    const hierarchy = new Map(classes)
+    hierarchy.set(base, {
+      ...layout(base, baseMethod),
+      copies: [first, second],
+      methods: [
+        { key: 'read', callable: baseMethod, publishedBy: first },
+        { key: 'read', callable: otherMethod, publishedBy: second }
+      ]
+    })
+    hierarchy.set(derived, { ...layout(derived, derivedMethod), baseCopies: new Map([[derived, second]]) })
+    hierarchy.set(sibling, {
+      ...layout(sibling, derivedMethod),
+      instance: { kind: 'class-ref', declaration: sibling, shapeId: sibling, ancestors: [base], ownership: 'shared-refcount' },
+      base,
+      methods: [],
+      baseCopies: new Map(copies.map((copy, i) => [`${sibling}@${i}` as DeclarationId, copy]))
+    })
+    return virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => abi(id === derivedMethod ? derived : base),
+      (id) => !(captures && id === otherMethod),
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+  }
+  const family = probe([second]).families[0]!.family
+  assert.deepEqual(
+    family.implementors.map(({ declaration, callable }) => [declaration, callable]),
+    [
+      [base, baseMethod],
+      [derived, derivedMethod],
+      [sibling, otherMethod]
+    ]
+  )
+  for (const copies of [[first], [first, second], []]) {
+    assert.equal(
+      probe(copies).families[0]!.family.implementors.some((member) => member.declaration === sibling),
+      false
+    )
+  }
+  assert.equal(probe([second], true).families.length, 0, 'a capturing inherited adapter must pass the usual virtual checks')
+})
+
 test('method values select the nearest implementation for each exact allocation, including inherited overrides', () => {
   const leaf = 'dispatch-leaf' as DeclarationId
   const family = new Map(classes)
