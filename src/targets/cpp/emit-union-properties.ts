@@ -1117,6 +1117,10 @@ export const deferredUnionToStringClaim = (ctx: EmitContext, receiver: IrOperand
  */
 export const toStringLayoutsOf = (ctx: EmitContext): ToStringLayouts => ({
   ...ctx.layouts,
+  hasOrdinaryObjectTag: (declaration) =>
+    ctx.classes.has(declaration) &&
+    classMemberOf(ctx.classes, declaration, 'toString') === null &&
+    classFamilyOverridesOf(ctx.classes, declaration, 'toString').length === 0,
   virtualMethodCallFor: (declaration, key) => {
     const abi = ctx.virtualDispatch.get(virtualDispatchKey(declaration, key, 'call'))
     // ToPrimitive calls it with no arguments (7.1.1.1 step 5.b.i), so every

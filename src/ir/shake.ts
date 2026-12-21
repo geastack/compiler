@@ -476,6 +476,19 @@ const sliceBody = (
   const citedFunctions = new Set<FunctionId>()
   const carriers: Representation[] = []
   const spelledKeys = new Set<string>()
+  // Array.prototype.toString delegates to join. Its element conversions are
+  // implicit even when the array itself is a branch of a union.
+  const retainArrayCoercion = (value: Representation): void => {
+    if (value.kind === 'optional') retainArrayCoercion(value.payload)
+    if (value.kind === 'tagged-union') for (const arm of value.arms) retainArrayCoercion(arm.value)
+    if (value.kind !== 'array-object') return
+    const element = value.element
+    if (element.kind !== 'class-ref' && element.kind !== 'record' && element.kind !== 'record-with-index') return
+    for (const scope of receiverClassScopes(element, structuralViewScopes)) {
+      spelledKeys.add(memberKey(scope, 'toString'))
+      spelledKeys.add(memberKey(scope, 'valueOf'))
+    }
+  }
   const fieldHazardScopes = new Set<string>()
   const computedMemberHazards: ComputedMemberHazard[] = []
   const constructors = new Set<FunctionId>()
@@ -635,6 +648,7 @@ const sliceBody = (
     if (operation.kind === 'convert' || operation.kind === 'compute') {
       const operands = operation.kind === 'convert' ? [operation.source] : operation.operands
       for (const operand of operands) {
+        retainArrayCoercion(operand.representation)
         for (const scope of receiverClassScopes(operand.representation, structuralViewScopes)) {
           spelledKeys.add(memberKey(scope, 'toString'))
           spelledKeys.add(memberKey(scope, 'valueOf'))
@@ -660,6 +674,7 @@ const sliceBody = (
         protocol === 'BooleanConstructor'
       ) {
         for (const argument of operation.arguments) {
+          retainArrayCoercion(argument.representation)
           for (const scope of receiverClassScopes(argument.representation, structuralViewScopes)) {
             spelledKeys.add(memberKey(scope, 'toString'))
             spelledKeys.add(memberKey(scope, 'valueOf'))

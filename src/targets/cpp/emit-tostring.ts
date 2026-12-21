@@ -136,6 +136,7 @@ const ownToStringCallText = (
  * never the base's body -- so without it such a class refuses.
  */
 export interface ToStringLayouts extends RecordLayoutPolicy {
+  readonly hasOrdinaryObjectTag?: (declaration: DeclarationId) => boolean
   readonly virtualMethodCallFor?: (
     declaration: DeclarationId,
     key: string
@@ -391,6 +392,28 @@ export const toStringTextOver = (
     (carrier.element.kind === 'string' || carrier.element.kind === 'scalar' || carrier.element.kind === 'dynamic')
   ) {
     return `gea::runtime::array::join(${text})`
+  }
+  // Array elements use the same ToString decision as standalone objects.
+  // Read each live slot once before invoking its conversion, which may
+  // change subsequent slots. Holes and nullish values only add a separator.
+  if (carrier.kind === 'array-object') {
+    const element = carrier.element
+    if (element.kind === 'class-ref' || element.kind === 'record' || element.kind === 'record-with-index') {
+      const tag = cppConstantLiteral('[object Object]', 'string', { kind: 'string' })
+      const converted = toStringTextOver(nullableClassReceiver, element, layouts, false, false, symbolThrows, inspectsNumbers)
+      if (converted === null) return null
+      if (element.kind === 'class-ref' && converted === tag && !layouts.hasOrdinaryObjectTag?.(element.declaration)) return null
+      const skipNull = element.ownership === 'shared-refcount' ? `if (!${nullableClassReceiver}) continue; ` : ''
+      return (
+        '([](const auto& items) { std::string joined; if (!items) return joined; ' +
+        'for (std::size_t i = 0, n = items->size(); i < n; ++i) { ' +
+        "if (i) joined += ','; if (!items->present(i) || items->elementIsUndefined(i)) continue; " +
+        `const auto ${nullableClassReceiver} = items->readElementThroughStorage(i); ${skipNull}joined += ${converted}; ` +
+        '} return joined; })(' +
+        text +
+        ')'
+      )
+    }
   }
   // ECMA-262 23.2.3.18 gives TypedArray the same comma-joined ToString shape
   // as Array, without holes or nullish elements. Every typed-array carrier in
