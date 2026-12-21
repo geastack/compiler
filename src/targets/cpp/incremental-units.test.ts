@@ -40,6 +40,30 @@ test('split linkage separates distinct identities and cannot leak from a failed 
 })
 
 for (const layout of ['per-file', 'balanced'] as const) {
+  test(`${layout} defines dictionary entries before their optional holder's trace signature`, () => {
+    const entry = resolve('test/fixtures/entry.ts')
+    const result = compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      translationUnits: layout,
+      stableSplitLinkage: true,
+      sourceOverlay: new Map([
+        [entry, 'type Holder = { eye?: Record<string, {value: unknown}> }; const a: Holder = {}; console.log(a.eye === undefined)']
+      ])
+    })
+    assert.ok(result.certificate && result.units.length > 0, JSON.stringify([result.diagnostics, result.refusals]))
+    const header = result.units.find((unit) => unit.role === 'header')?.source
+    assert.ok(header)
+    const holder = header.split('\n').find((line) => line.endsWith('>>> eye;'))
+    assert.ok(holder)
+    const prefix = 'gea::Optional<gea::Ref<gea::Dictionary<'
+    assert.ok(holder.trimStart().startsWith(prefix))
+    const value = holder.trimStart().slice(prefix.length, -'>>> eye;'.length)
+    assert.ok(value.startsWith('gea_record_'))
+    const definition = header.indexOf(`struct ${value} final {`)
+    assert.ok(definition >= 0 && definition < header.indexOf(holder))
+  })
+
   test(`${layout} linkage survives edits that shift the syntax and type ordinals`, () => {
     const entry = resolve('test/fixtures/entry.ts')
     const make = (statements: string) => {

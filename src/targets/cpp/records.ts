@@ -613,8 +613,8 @@ export const cppStructNameOf = (representation: Representation): string | null =
  * `Record` complete (a hard error), and a bare record element is asked for a
  * `geaTraceRefs` friend an incomplete record does not have yet (a silently
  * wrong "leaf"). A recursive container is a named wrapper the probe stops at,
- * so it is never looked into. Dictionaries answer without their value, so
- * they impose nothing here.
+ * so it is never looked into. ADL can also instantiate a container's own
+ * storage before the leaf test, even when the answer ignores the entries.
  */
 const valueHeldStructNames = (representation: Representation, into: Set<string>, seen: Set<object>, probed = false): void => {
   if (seen.has(representation)) return
@@ -845,6 +845,10 @@ const signatureAbiOf = (representation: Representation): CallableAbi | null => {
 const traceProbedElementsOf = (representation: Representation): readonly Representation[] => {
   // `RefTargetIsLeaf` judges a `Ref` to an Array by its element.
   if (representation.kind === 'array-object') return representation.recursive === undefined ? [representation.element] : []
+  // Looking up geaTraceRefs for Optional<Ref<Dictionary<V>>> instantiates
+  // Dictionary<V> through ADL. Its inline optional<pair<string, V>> needs a
+  // complete V even though RefTargetIsLeaf<Dictionary<V>> is always false.
+  if (representation.kind === 'dictionary' && representation.recursive === undefined) return [representation.value]
   // `Ref<Map<K, V>>` is judged without its entries, but probing the holder's
   // `geaTraceRefs` looks up the friends of every class among the template
   // arguments, and that instantiates an entry carrier such as
