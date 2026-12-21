@@ -794,7 +794,7 @@ const creationOrderedOwnCopyText = (
         if (node === undefined)
           throw createCppEmitBlockedError(
             'runtime-helper:host-object-walk-recipes',
-            'an Object walk requested a conversion outside its sealed callback'
+            `an Object walk requested ${structuralConversionKey(source, target)} outside its sealed callback`
           )
         return node
       }

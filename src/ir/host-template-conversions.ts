@@ -594,7 +594,13 @@ export const hostObjectWalkPlanOf = (
   if (source !== undefined && host.member === 'assign') {
     const target = source.kind === 'optional' ? source.payload : source
     const shared = 'ownership' in target && target.ownership === 'shared-refcount'
-    const fields = knownFieldsOf(deriver, target)
+    // The Object walk emits one store per physical field. A class can
+    // own slots not present in the structural view used at the call site.
+    // Seal the same field list as object-protocol's knownShapeFieldsOf.
+    const fields =
+      target.kind === 'class-ref'
+        ? (classes.get(target.declaration)?.nativeStorage?.fields ?? knownFieldsOf(deriver, target))
+        : knownFieldsOf(deriver, target)
     const boxed = target.kind === 'dynamic' || isNativeError(target)
     const targets =
       target.kind === 'dictionary'
