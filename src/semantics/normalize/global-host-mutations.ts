@@ -2139,7 +2139,10 @@ export const censusGlobalHostMutations = (
   const deferredDescriptorTargets = new Set<ts.Expression>()
   type ReflectiveWrite = { readonly keys: readonly MutationKey[]; readonly surface: boolean; readonly opaque: boolean }
   const deferredReflectiveWrites = new Map<ts.Expression, ReflectiveWrite>()
-  const openBulkDestinations = new Map<ts.Expression, { member: ts.PropertyAccessExpression; call: ts.CallExpression }>()
+  const openBulkDestinations = new Map<
+    ts.Expression,
+    { destination: ts.PropertyAccessExpression | ts.ParameterDeclaration; call: ts.CallExpression }
+  >()
   const deferReflectiveWrite = (target: ts.Expression, keys: readonly MutationKey[], kind: 'surface' | 'opaque'): void => {
     if (keys.length === 0) return
     const previous = deferredReflectiveWrites.get(target)
@@ -6665,7 +6668,8 @@ export const censusGlobalHostMutations = (
   const recordReflectiveWrite = (target: ts.Expression, write: ReflectiveWrite): void => {
     const bulk = openBulkDestinations.get(target)
     if (bulk) {
-      if (mayAliasGlobal(target)) markWildcard(bulk.call, 'unknown bulk-mutator keys')
+      if (mayAliasGlobal(target) || (ts.isParameter(bulk.destination) && write.surface))
+        markWildcard(bulk.call, 'unknown bulk-mutator keys')
       else markIntrinsicWildcard(bulk.call, 'unknown bulk-mutator keys')
       return
     }
@@ -7996,16 +8000,17 @@ export const censusGlobalHostMutations = (
           const keys = mutatorTargetKeys(node, mutator)
           if (keys.some((key) => key.kind === 'every')) {
             const member = unwrapErasedExpression(target)
-            if (
-              ts.isPropertyAccessExpression(member) &&
-              !ts.isPropertyAccessChain(member) &&
-              ts.isIdentifier(member.expression) &&
-              !aliasFacts(target).global &&
-              !isIntrinsicSurface(target, false)
-            ) {
+            const binding = ts.isIdentifier(member) ? bindingOf(member) : null
+            const destination =
+              ts.isPropertyAccessExpression(member) && !ts.isPropertyAccessChain(member) && ts.isIdentifier(member.expression)
+                ? member
+                : binding && ts.isParameter(binding) && ts.isIdentifier(binding.name) && !binding.initializer && !binding.dotDotDotToken
+                  ? binding
+                  : null
+            if (destination && !aliasFacts(target).global && !isIntrinsicSurface(target, false)) {
               // The source's key set is open, but the destination may be
               // a closed own data slot. Defer only this surface question.
-              openBulkDestinations.set(target, { member, call: node })
+              openBulkDestinations.set(target, { destination, call: node })
               deferReflectiveWrite(target, keys, 'opaque')
             } else if (mayAliasGlobal(target)) markWildcard(node, 'unknown bulk-mutator keys')
             else markIntrinsicWildcard(node, 'unknown bulk-mutator keys')
@@ -11748,18 +11753,30 @@ export const censusGlobalHostMutations = (
         // would also clear unrelated, externally supplied receivers.
         const proof = invocationLedger.capture(() => {
           if (trustSeed.rejectedCallableProofs.has(receiver) || dynamicCodeCalleeExists()) return false
-          const sources =
-            closedValueOriginAuthorityOf(checker, flow, bulk.member).fieldValuesOf(bulk.member) ??
-            sourceValueSessionOf(checker, flow).guardedConstructorWriterSourcesOf(bulk.member, 'all-origins')
-          if (!sources?.length) return false
-          let allocated = false
-          for (const source of sources) {
-            const origin = unwrapErasedExpression(source)
-            if (isVacuousOrigin(flow, origin)) continue
-            if (!ts.isObjectLiteralExpression(origin) && !ts.isArrayLiteralExpression(origin)) return false
-            allocated = true
-          }
-          return allocated
+          // A forwarding parameter has no allocation of its own. Its
+          // complete, unchanged entry set must consist solely of members
+          // that pass the same check as an inline target.
+          const inputs = ts.isParameter(bulk.destination)
+            ? sourceValueSessionOf(checker, flow).closedParameterEntrySourcesOf(bulk.destination)
+            : [bulk.destination]
+          if (!inputs?.length) return false
+          return inputs.every((input) => {
+            const member = unwrapErasedExpression(input)
+            if (!ts.isPropertyAccessExpression(member) || ts.isPropertyAccessChain(member) || !ts.isIdentifier(member.expression))
+              return false
+            const sources =
+              closedValueOriginAuthorityOf(checker, flow, member).fieldValuesOf(member) ??
+              sourceValueSessionOf(checker, flow).guardedConstructorWriterSourcesOf(member, 'all-origins')
+            if (!sources?.length) return false
+            let allocated = false
+            for (const source of sources) {
+              const origin = unwrapErasedExpression(source)
+              if (isVacuousOrigin(flow, origin)) continue
+              if (!ts.isObjectLiteralExpression(origin) && !ts.isArrayLiteralExpression(origin)) return false
+              allocated = true
+            }
+            return allocated
+          })
         })
         if (proof.value) retainRequirements(receiver, proof.requirements)
         else recordReflectiveWrite(receiver, reflective)

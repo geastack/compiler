@@ -1501,6 +1501,46 @@ test('open-key bulk assignments on closed member allocations preserve the realm'
   assert.equal(taint.surfaceKeys.every, false)
 })
 
+test('a bulk mutator follows every actual of an unchanged formal to its own allocated member', () => {
+  const check = (calls: string, extra = '') =>
+    globalHostMutationAuditOf(
+      `export {}
+    interface Extras {}
+    type Fields=Partial<Record<keyof Extras, Extras[keyof Extras]>>
+    declare function getPatch():Record<string,number>
+    declare function external():{data:object}
+    class Clip { data:Extras={}; reset(data:Extras){this.data=data} }
+    function merge(target:Fields, source:Extras|null){${extra} Object.assign(target,source)}
+    const active=new Clip()
+    const other=new Clip()
+    other.reset(external().data)
+    const patch=getPatch()
+    ${calls}`,
+      [],
+      [],
+      undefined,
+      true,
+      new Map(),
+      false,
+      true
+    ).taint
+  assert.equal(check('merge(active.data,patch)').has('*'), false)
+  for (const [calls, extra] of [
+    ['merge(other.data,patch)', ''],
+    ['merge(active.data,patch);merge(other.data,patch)', ''],
+    ['merge(active.data,patch);merge(external().data,patch)', ''],
+    ['const c=external();merge(c.data,patch)', ''],
+    ['const c={get data(){return external().data}};merge(c.data,patch)', ''],
+    ['const alias=active;alias.data=external().data;merge(active.data,patch)', ''],
+    ['merge(active.data,patch);merge(globalThis,patch)', ''],
+    ['merge(active.data,patch);merge(Object,patch)', ''],
+    ['merge(active.data,patch)', 'target=external().data;']
+  ] as const) {
+    const taint = check(calls, extra)
+    assert.ok(taint.has('*') && taint.surfaceKeys.every, calls + extra)
+  }
+})
+
 test('open-key bulk assignments keep the wildcard for global and unproved external receivers', () => {
   for (const write of [
     'Object.assign(globalThis, patch)',
