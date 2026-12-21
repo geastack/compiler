@@ -2342,6 +2342,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
  * and in `structuralRules` above.
  */
 class StructuralView extends StructuralViewInputs {
+  private readonly recordArrayWatch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
   private readonly typeParameterSubstitution = createTypeParameterSubstitution(
     this.identities,
     this.instantiations,
@@ -2844,7 +2845,7 @@ class StructuralView extends StructuralViewInputs {
         this.prototypeObjectParameterTypeAt(parameter) ??
         this.bivariantSlotParameterAt(parameter) ??
         this.suppressedWriteParameterAt(parameter)
-      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const watch = this.recordArrayWatch
       if (watch && ts.isIdentifier(parameter.name) && parameter.name.text === watch) {
         const element = this.collections.arrayParameterElementAt(parameter)
         this.traceRecordArrayAt(
@@ -6237,7 +6238,7 @@ class StructuralView extends StructuralViewInputs {
     }
     if (physicalElement === null && (!element || (element.flags & ts.TypeFlags.Never) !== 0)) {
       trace('no-inferred-element')
-      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const watch = this.recordArrayWatch
       if (ts.isIdentifier(node.expression) && node.expression.text === watch) {
         const receiver = this.layoutTypeAt(node.expression)
         trace(
@@ -7033,7 +7034,7 @@ class StructuralView extends StructuralViewInputs {
   private recordArrayDebugSites: Set<string> | undefined
 
   private traceRecordArrayAt(node: ts.Node, stage: string): void {
-    const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const watch = this.recordArrayWatch
     if (!watch) return
     const bindingName = ts.isIdentifier(node)
       ? node

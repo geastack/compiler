@@ -150,6 +150,8 @@ export const methodValueRecipesMatch = (
 
 export interface PublishConversionRecipesInput {
   readonly calleeRendering?: CalleeRenderingInput
+  /** After the last body rewrite, the caller plans loops over the final program constants. */
+  readonly loopPlanning?: 'provisional' | 'with-program-constants'
   readonly bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   readonly placements: ReadonlyMap<DeclarationId, BindingPlacement>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
@@ -180,8 +182,13 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
     ? nativeCallableFlowOf(nativeBodyList, input.placements, input.classes, input.conversions, undefined, input.deriver)
     : undefined
   const virtualFrames = settledVirtualCallFramesOf([...input.bodies.values()], input.classes, input.conversions)
-  const plainFieldRead = plainFieldReadOf(input.classes, input.deriver)
-  const codeFreeFieldRead = codeFreeFieldReadOf([...input.bodies.values()], input.classes, input.deriver)
+  const loopReads =
+    input.loopPlanning === 'with-program-constants'
+      ? null
+      : {
+          plain: plainFieldReadOf(input.classes, input.deriver),
+          codeFree: codeFreeFieldReadOf([...input.bodies.values()], input.classes, input.deriver)
+        }
   const hostMethodAliases = buildHostMethodAliasIndex([...input.bodies.values()], input.placements, input.hosts)
   const bodies = new Map<PhysicalBodyId, IrBody>()
   for (const [id, body] of nativeBodies) {
@@ -297,9 +304,10 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         }
       ])
     )
+    const published = { ...body, blocks, hostNamespaceCensus }
     bodies.set(
       id,
-      publishDenseLoopPlan({ ...body, blocks, hostNamespaceCensus }, input.placements, input.conversions, plainFieldRead, codeFreeFieldRead)
+      loopReads ? publishDenseLoopPlan(published, input.placements, input.conversions, loopReads.plain, loopReads.codeFree) : published
     )
   }
   const needsReadProof = [...bodies.values()].some((body) =>

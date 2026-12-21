@@ -1622,7 +1622,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // or held between two of these steps, lived through every pass after it.
   const publishNativeOperationFacts = (
     take: () => ReadonlyMap<PhysicalBodyId, IrBody>,
-    operationClasses: ReadonlyMap<DeclarationId, ClassLayout>
+    operationClasses: ReadonlyMap<DeclarationId, ClassLayout>,
+    loopPlanning: 'provisional' | 'with-program-constants'
   ): ReadonlyMap<PhysicalBodyId, IrBody> => {
     const calleeRendering = slotsForClasses(operationClasses).input
     // Taken into `bodies` first, not passed inline: an inline call's result
@@ -1634,6 +1635,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       bodies,
       publishConversionRecipes({
         calleeRendering,
+        loopPlanning,
         wellKnownSymbols: frontend.wellKnownSymbols,
         bodies,
         placements: splitPlacements,
@@ -1760,7 +1762,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // of the program's IR -- or an array or iterator over one -- alive through
   // every later round and on into certification.
   const dispatchRound = (exposure: ReflectionExposure | undefined): void => {
-    const recipes = publishNativeOperationFacts(takeDispatched, shaken!.classes)
+    const recipes = publishNativeOperationFacts(takeDispatched, shaken!.classes, 'provisional')
     dispatchedBodies = keepUnchangedBodies(
       recipes,
       fillCallDispatchTargets(
@@ -2039,13 +2041,17 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     unsealedBodies = null
     return taken
   }
-  let operationBodies = unsealedBodies ? publishNativeOperationFacts(takeUnsealed, executableClasses) : null
+  // The earlier dispatch recipes must carry loop citations through
+  // dropUnreadPureConversions. From here the first reader is certification,
+  // which uses the final operations and their program constants below.
+  let operationBodies = unsealedBodies ? publishNativeOperationFacts(takeUnsealed, executableClasses, 'with-program-constants') : null
   unsealedBodies = null
   const finalRecipesOf = (): ReadonlyMap<PhysicalBodyId, IrBody> => {
     const taken = operationBodies!
     operationBodies = null
     return publishConversionRecipes({
       calleeRendering: slotsForClasses(executableClasses).input,
+      loopPlanning: 'with-program-constants',
       wellKnownSymbols: frontend.wellKnownSymbols,
       bodies: taken,
       placements: splitPlacements,

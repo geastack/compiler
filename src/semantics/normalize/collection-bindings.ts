@@ -436,6 +436,7 @@ export const censusCollectionBindings = (
   if (!anchor) return emptyCollectionBindingCensus
 
   const traceTiming = process.env.GEA_DEBUG_COLLECTION_TIMING === '1'
+  const tracedArrayOwner = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
   let phaseStarted = traceTiming ? performance.now() : 0
   const reportPhase = (phase: string): void => {
     if (!traceTiming) return
@@ -1613,7 +1614,7 @@ export const censusCollectionBindings = (
       return { roots, absences: [...absences] }
     }
     for (const [owner, seeds] of aliasSeeds) {
-      const watched = ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const watched = ts.isIdentifier(owner.name) && owner.name.text === tracedArrayOwner
       const report = (stage: string): void => {
         if (watched) process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] ${owner.name.getText()}: ${stage}\n`)
       }
@@ -1698,7 +1699,7 @@ export const censusCollectionBindings = (
           (process.env.GEA_ARRAY_WRITER_INITIALIZER_BOUND_OFF === undefined ? projectWriters('may-initialize') : null) ??
           projectWriters('exact')
         if (projected !== null) {
-          if (ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING)
+          if (ts.isIdentifier(owner.name) && owner.name.text === tracedArrayOwner)
             process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] writer projection: ${owner.name.text}\n`)
           return { roots, element: projected, absences }
         }
@@ -2021,7 +2022,7 @@ export const censusCollectionBindings = (
       if (
         (ts.isParameter(alias) || ts.isVariableDeclaration(alias)) &&
         ts.isIdentifier(alias.name) &&
-        alias.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+        alias.name.text === tracedArrayOwner
       ) {
         const line = alias.getSourceFile().getLineAndCharacterOfPosition(alias.getStart()).line + 1
         process.stderr.write(
@@ -2136,7 +2137,6 @@ export const censusCollectionBindings = (
     }
     return false
   }
-  const tracedArrayOwner = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
   const point = (node: ts.Node): number => {
     const file = node.getSourceFile()
     return file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1
@@ -2850,7 +2850,7 @@ export const censusCollectionBindings = (
     }
   }
   for (const parameter of arrayRoots.keys()) {
-    const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const watch = tracedArrayOwner
     const traceRelay = watch && ts.isParameter(parameter) && ts.isIdentifier(parameter.name) && parameter.name.text === watch
     if (ts.isParameter(parameter) && arrayParameterElements.has(parameter)) {
       if (traceRelay) traceRelayPublication(parameter, `prepublished initialized=${initializedArrayBindings.has(parameter)}`)
@@ -2886,7 +2886,7 @@ export const censusCollectionBindings = (
     }
     const root = rootOf(parameter)
     const name = parameter.name
-    const traceFormal = name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const traceFormal = name.text === tracedArrayOwner
     const proof = ledger.capture(() => {
       // The forward alias graph nominates potentially shared placements.
       // An inferred formal can get its only array through another formal or
@@ -3173,7 +3173,7 @@ export const censusCollectionBindings = (
             : null
       if (!owner) return null
       if (ts.isParameter(owner) && !arrayParameterElements.has(owner)) {
-        if (recordArrayWriters.has(owner) && ts.isIdentifier(owner.name) && owner.name.text === process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING)
+        if (recordArrayWriters.has(owner) && ts.isIdentifier(owner.name) && owner.name.text === tracedArrayOwner)
           process.stderr.write(`[ARRAY-STORAGE-ALTERNATIVES] formal=${owner.name.text} has-writers=true has-element=false\n`)
         return null
       }
