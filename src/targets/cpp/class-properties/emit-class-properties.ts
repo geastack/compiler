@@ -4,7 +4,7 @@ import type { CallableAbi, RecordField, Representation } from '../../../represen
 import { abiKey, representationKey } from '../../../representation/model.js'
 import { abiOfCallee } from '../../../projection/callee.js'
 import type { GetOperation } from '../../../ir/model.js'
-import { exactComputedPrototypeMethodsOf } from '../../../ir/native-method-frames.js'
+import { exactComputedPrototypeMethodsOf, prototypeMethodCarrierOf } from '../../../ir/native-method-frames.js'
 import type { DeclarationId, FunctionId } from '../../../identity/ids.js'
 import { runtimeClassLayoutsOf, sharedStaticOwnerOf, type ClassLayout } from '../../../projection/classes.js'
 import { classMethodOverrideOf, classPrototypeMethodMutableOf } from '../../../projection/fields.js'
@@ -206,22 +206,32 @@ export const classMethodValueText = (
   const heldReceiver = override === null && !shadowed ? receiverText : 'gea_method_receiver'
   const state = `${heldReceiver}->gea_method_state`
   const bodyValue = `gea::nativeClassMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}>(${state}, ${payload})`
+  const carrier = prototypeMethodCarrierOf(valueRepresentation)
   const materialized =
-    nativeMethodValueRecipeText(ctx, operation, key, bodyRepresentation, valueRepresentation, bodyValue, 'prototype', method.callable) ??
-    operationConversionText(ctx, operation, 'method-frame', bodyRepresentation, valueRepresentation, bodyValue)
+    nativeMethodValueRecipeText(ctx, operation, key, bodyRepresentation, carrier, bodyValue, 'prototype', method.callable) ??
+    operationConversionText(ctx, operation, 'method-frame', bodyRepresentation, carrier, bodyValue)
   if (materialized === null) {
     throw createCppEmitBlockedError(
-      `conversion:${representationKey(bodyRepresentation)}->${representationKey(valueRepresentation)}`,
+      `conversion:${representationKey(bodyRepresentation)}->${representationKey(carrier)}`,
       `method "${key}" body convention cannot fill its published method-value convention`
     )
   }
-  const publicAbi = abiOfCallee(valueRepresentation)
+  const publicAbi = abiOfCallee(carrier)
   // A prototype adapter stores the source only, so every instance shares
   // it safely; each invocation supplies its own logical receiver.
-  const originalValue =
+  const originalMethod =
     publicAbi !== null && abiKey(publicAbi) !== abiKey(bodyAbi)
-      ? `gea::nativeClassAdaptedMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}, ${valueType}>(${state}, [&]() { return ${materialized}; })`
+      ? `gea::nativeClassAdaptedMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}, ${cppTypeOf(carrier)}>(${state}, [&]() { return ${materialized}; })`
       : materialized
+  const originalValue =
+    carrier === valueRepresentation
+      ? originalMethod
+      : operationConversionText(ctx, operation, 'method-frame', carrier, valueRepresentation, originalMethod)
+  if (originalValue === null)
+    throw createCppEmitBlockedError(
+      `conversion:${representationKey(carrier)}->${representationKey(valueRepresentation)}`,
+      `method "${key}" cannot fill its optional property read`
+    )
   const fallback = nativePrototypeMethodFallbackText(
     ctx,
     receiverRepresentation,
