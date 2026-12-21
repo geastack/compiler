@@ -33588,7 +33588,17 @@ bool nativeDynamicSet(const gea::Ref<T>& object, const PropertyKey& key, const V
       if (object->gea_ownFieldDescriptor(key, fixed)) return false;
     }
     if constexpr (detail::NativeIndexFieldTable<T>) {
-      if (object->gea_matchesOwnIndex(key)) return object->gea_writeOwnIndex(key, value, nativeIsExtensible(object));
+      if (object->gea_matchesOwnIndex(key)) {
+        // A projected record caches its index entries for typed reads. Its
+        // original still supplies own keys and descriptors to spread and
+        // Object.assign, so new entries must reach that object as well.
+        const auto origin = record::nativeViewReceiver(Ref<void>(object));
+        if (origin.boxObject != nullptr) {
+          auto receiver = origin.dynamicValue();
+          if (!receiver.reflectSet(key, value, receiver)) return false;
+        }
+        return object->gea_writeOwnIndex(key, value, nativeIsExtensible(object));
+      }
     }
   }
   const gea::Ref<DynamicObject> existing = detail::expandoFor(nativePropertyAnchor(object), false);
