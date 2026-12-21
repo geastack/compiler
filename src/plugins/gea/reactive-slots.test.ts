@@ -175,3 +175,31 @@ function Page() {
   assert.ok(out.includes('__geaArm0'), out)
   assert.deepEqual(semanticErrorsOf(out), [], out)
 })
+
+test('a direct virtual list map supplies a lazy row factory with the original array index', () => {
+  const out = rewrite(`function List() {
+    return <virtual-list itemHeight={36} slotCount={8}>{items.map((item, index) => <Row value={item} index={index} />)}</virtual-list>
+  }`)
+  assertParses(out)
+  assert.ok(out.includes('data-gea-virtual-row='))
+  assert.ok(out.includes('const index = __geaRowIndex'))
+  assert.ok(out.includes('itemHeight={36} slotCount={8}'))
+  assert.ok(!out.includes('.map('))
+})
+
+test('computed virtual list data is evaluated once and ordinary maps stay eager', () => {
+  const out = rewrite(`function List() {
+    return <div><virtual-list>{readItems().map(item => <Row value={item} />)}</virtual-list>
+      <span>{other.map(item => <Row value={item} />)}</span></div>
+  }`)
+  assertParses(out)
+  assert.equal(out.split('readItems()').length, 2)
+  assert.ok(out.includes('other.map('))
+})
+
+test('an app-managed list retains its existing children', () => {
+  const text = '<virtual-list content-height={height}>{slots.map(slot => <Row value={slot} />)}</virtual-list>'
+  const out = geaReactiveSlotTransform({ fileName: 'app.tsx', text }) ?? text
+  assert.ok(out.includes('slots.map('))
+  assert.ok(!out.includes('data-gea-virtual-row'))
+})

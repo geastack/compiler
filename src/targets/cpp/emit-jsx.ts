@@ -234,6 +234,15 @@ export const emitElementProp = (ctx: EmitContext, lines: string[], operation: El
   const node = operandText(ctx, operation.node)
   const key = operandText(ctx, operation.key)
   const value = operation.value.representation
+  if (
+    ctx.staticKeyTexts.get(operation.key.value) === 'data-gea-virtual-row' &&
+    (value.kind === 'function' || value.kind === 'function-value-dispatch')
+  ) {
+    lines.push(
+      `${node}.setVirtualRows([factory = ${operandText(ctx, operation.value)}](int index) mutable { return factory.call(static_cast<double>(index)).id(); }, [](int id) { gea::jsx::detail::releaseSubtreeSubscriptions(gea::embedded::ui::NodeHandle(id)); });`
+    )
+    return
+  }
   // A style object reaches C++ as a generated struct, and C++ has no
   // reflection to enumerate one -- so the emitter, which does know the shape,
   // spells one `styleProperty` call per member. `gea::jsx::prop` deliberately

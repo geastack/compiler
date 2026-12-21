@@ -843,12 +843,92 @@ const rewriteClaims = (
   return { text: out + text.slice(cursor, to), next: index }
 }
 
+// A virtual list owns the lifetime of the mapped nodes. Turn a direct JSX
+// map into an indexed factory before normal slot lifting, so no eager array
+// of nodes is ever constructed. Explicit content geometry denotes the older
+// API where the caller already supplies a window of positioned children.
+const virtualRows = (file: ts.SourceFile): string | null => {
+  const edits: { start: number; end: number; text: string }[] = []
+  const visit = (node: ts.Node): void => {
+    if (!ts.isJsxElement(node) || node.openingElement.tagName.getText(file) !== 'virtual-list') {
+      ts.forEachChild(node, visit)
+      return
+    }
+    const opening = node.openingElement
+    if (
+      opening.attributes.properties.some(
+        (p) => ts.isJsxAttribute(p) && ['item-count', 'itemCount', 'content-height', 'contentHeight'].includes(p.name.getText(file))
+      )
+    )
+      return
+    const children = node.children.filter((c) => !ts.isJsxText(c) || c.text.trim() !== '')
+    const child = children[0]
+    if (children.length !== 1 || !child || !ts.isJsxExpression(child)) return
+    const call = child.expression
+    if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'map')
+      return
+    const source = call.expression.expression
+    const fn = call.arguments[0]
+    if (
+      !fn ||
+      !ts.isArrowFunction(fn) ||
+      call.arguments.length !== 1 ||
+      fn.parameters.length > 3 ||
+      fn.parameters.some((p) => p.initializer || p.dotDotDotToken)
+    )
+      return
+    // Evaluate a computed source only once. Stable paths stay visible to the
+    // dependency census so a store array's revision updates the count.
+    let index = '__geaRowIndex'
+    let rows = '__geaRows'
+    const original = node.getText(file)
+    while (original.includes(index)) index += '_'
+    while (original.includes(rows)) rows += '_'
+    const expression = source.getText(file)
+    let base = source
+    while (ts.isPropertyAccessExpression(base)) base = base.expression
+    const capture =
+      (!ts.isIdentifier(base) && base.kind !== ts.SyntaxKind.ThisKeyword) ||
+      fn.parameters.some((p) => !ts.isIdentifier(p.name) || (ts.isIdentifier(base) && p.name.text === base.text))
+    const array = capture ? rows : expression
+    const args = ['(' + array + ')[' + index + ']!', index, '(' + array + ')']
+    const bindings = fn.parameters.map((p, i) => 'const ' + p.name.getText(file) + ' = ' + args[i] + '; ').join('')
+    const body = ts.isBlock(fn.body) ? fn.body.getText(file) : 'return (' + fn.body.getText(file) + ')'
+    const tag =
+      opening.getText(file).slice(0, -1) +
+      ' item-count={(' +
+      array +
+      ').length} data-gea-virtual-row={(' +
+      index +
+      ': number) => { ' +
+      bindings +
+      body +
+      ' }} />'
+    const wrapped = '(() => { let ' + rows + ' = ' + expression + '; return ' + tag + ' })()'
+    const childPosition = ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent)
+    edits.push({
+      start: node.getStart(file),
+      end: node.end,
+      text: capture ? (childPosition ? '{' + wrapped + '}' : wrapped) : tag
+    })
+  }
+  visit(file)
+  if (!edits.length) return null
+  let text = file.text
+  for (const edit of edits.reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return text
+}
+
 export const geaReactiveSlotTransform = ({ fileName, text }: PluginSourceFile): string | null => {
   if (!fileName.endsWith('.tsx') && !fileName.endsWith('.jsx')) return null
   if (!text.includes('<')) return null
-  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const parse = (input: string) => ts.createSourceFile(fileName, input, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const input = parse(text)
+  const lazy = virtualRows(input)
+  const file = lazy === null ? input : parse(lazy)
+  text = file.text
   const claimed = claimedExpressionsOf(file)
-  if (claimed.length === 0) return null
+  if (claimed.length === 0) return lazy
   // Source order, which for a nested pair is the enclosing claim first -- the
   // order `rewriteClaims` walks in.
   // A zero-width insertion goes before a claim starting at the same offset: it is never inside one there.
