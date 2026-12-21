@@ -630,8 +630,9 @@ const promiseAllMixedArrayText = (
  * index. Register every reaction before returning, write to that index on
  * fulfillment and resolve in the last reaction job. Every rejection targets
  * the same result immediately, even when an earlier element is still pending.
- * Only exact payloads enter the tuple. A conversion needing a runtime guard
- * on a future completion cannot rely on the caller's control flow.
+ * The settled values can share one array element carrier even when their
+ * inputs need distinct tuple fields. Each such completion uses its own
+ * certified conversion and retains its source index.
  */
 const promiseAllFixedTupleText = (
   ctx: EmitContext,
@@ -640,24 +641,41 @@ const promiseAllFixedTupleText = (
   input: Extract<Representation, { kind: 'record' }>
 ): string | null => {
   const result = operation.result?.representation
-  if (result?.kind !== 'promise' || result.value.kind !== 'record') return null
+  if (result?.kind !== 'promise' || (result.value.kind !== 'record' && result.value.kind !== 'array-object')) return null
   const output = result.value
   if (
     !ctx.deriver.isTupleShape(input.shapeId as StructuralTypeId) ||
-    !ctx.deriver.isTupleShape(output.shapeId as StructuralTypeId) ||
-    input.fields.length !== output.fields.length ||
     input.accessors.length !== 0 ||
-    output.accessors.length !== 0
+    (output.kind === 'record' &&
+      (!ctx.deriver.isTupleShape(output.shapeId as StructuralTypeId) ||
+        input.fields.length !== output.fields.length ||
+        output.accessors.length !== 0))
   )
     return null
   const read = memberAccessOperator(input.ownership)
-  const shared = output.ownership === 'shared-refcount'
+  const shared = output.kind === 'array-object' || output.ownership === 'shared-refcount'
   const storage = shared ? 'gea::makeRef' : 'std::make_shared'
+  const values = output.kind === 'array-object' ? `gea::ArrayObject<${cppTypeOf(output.element)}>` : cppRecordStructName(output.shapeId)
   const publish = shared ? 'gea_values' : 'std::move(*gea_values)'
   const steps: string[] = []
   for (const [index, field] of input.fields.entries()) {
+    if (field.key !== String(index) || !field.required) return null
+    if (output.kind === 'array-object') {
+      steps.push(
+        promiseAllObserveText(
+          ctx,
+          operation,
+          promiseAllResolutionOf(field.value),
+          `gea_source${read}${cppRecordFieldName(field.key)}`,
+          output.element,
+          (converted) => `gea_values->setElement(${index}.0, ${converted}); if (--*gea_remaining == 0) gea_result.resolve(gea_values);`,
+          'gea_result, gea_values, gea_remaining'
+        )
+      )
+      continue
+    }
     const target = output.fields[index]
-    if (field.key !== String(index) || !field.required || !target?.required || target.key !== field.key) return null
+    if (!target?.required || target.key !== field.key) return null
     if (requiresPromiseAllResolution(field.value)) {
       const member = cppRecordFieldName(field.key)
       const publishValue = (converted: string): string =>
@@ -702,7 +720,7 @@ const promiseAllFixedTupleText = (
       : `const auto gea_remaining = std::make_shared<std::size_t>(${steps.length}); ${steps.join(' ')}`
   return (
     `[&]() -> ${resultType} { const auto& gea_source = ${operandText(ctx, argument)}; ` +
-    `${resultType} gea_result; auto gea_values = ${storage}<${cppRecordStructName(output.shapeId)}>(); ` +
+    `${resultType} gea_result; auto gea_values = ${storage}<${values}>(); ` +
     `${reactions} return gea_result; }()`
   )
 }

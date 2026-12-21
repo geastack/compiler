@@ -63,6 +63,15 @@ export const hostPromiseConversionInputsOf = (
     }
     if (argument.kind === 'array-object' && result.value.kind === 'array-object' && requiresPromiseAllResolution(argument.element))
       enter(promiseAllResolutionOf(argument.element), result.value.element)
+    // Distinct tuple inputs can settle into one array element carrier. Seal
+    // every live arm, including absent entries of an optional promise.
+    if (
+      argument.kind === 'record' &&
+      result.value.kind === 'array-object' &&
+      argument.accessors.length === 0 &&
+      argument.fields.every((field, position) => field.required && field.key === String(position))
+    )
+      for (const field of argument.fields) enter(promiseAllResolutionOf(field.value), result.value.element)
     if (argument.kind === 'record' && result.value.kind === 'record' && argument.fields.length === result.value.fields.length)
       for (const [position, field] of argument.fields.entries()) {
         const target = result.value.fields[position]
