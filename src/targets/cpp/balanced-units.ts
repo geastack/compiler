@@ -119,3 +119,35 @@ export const chunkCppItems = (
 /** `<stem>.cpp` for the first chunk -- the unsplit unit's own name -- and `<stem>.part-<k>.cpp` after it. */
 export const cppChunkFileName = (fileName: string, index: number): string =>
   index === 0 ? fileName : `${fileName.endsWith('.cpp') ? fileName.slice(0, -'.cpp'.length) : fileName}.part-${index}.cpp`
+
+/** Global definitions and the entry point stay together and in order.
+ * The remaining definitions have external linkage and declarations in the
+ * shared header. Keep them on the primary unit until it exceeds the budget,
+ * then give record operations and class dispatch their own chunks. */
+export const splitCppProgram = (
+  stem: string,
+  programWith: (items: readonly CppUnitItem[]) => RenderedCppSource,
+  prologue: readonly CppArtifact[],
+  epilogue: readonly CppArtifact[],
+  methods: readonly CppUnitItem[],
+  tables: readonly CppUnitItem[],
+  budget: number = cppUnitByteBudget
+): CppRenderedUnit[] => {
+  const units: CppRenderedUnit[] = []
+  const split = (family: string, items: readonly CppUnitItem[]): void => {
+    chunkCppItems(prologue, items, epilogue, budget).forEach((source, index) => {
+      units.push({ role: 'module', fileName: cppChunkFileName(`${stem}.${family}.cpp`, index), sourceFile: null, source })
+    })
+  }
+  let primary = programWith([...methods, ...tables])
+  if (tables.length > 0 && Buffer.byteLength(primary, 'utf8') > budget) {
+    primary = programWith(methods)
+    split('records', tables)
+  }
+  if (methods.length > 0 && Buffer.byteLength(primary, 'utf8') > budget) {
+    primary = programWith([])
+    split('methods', methods)
+  }
+  units.unshift({ role: 'program', fileName: `${stem}.cpp`, sourceFile: null, source: primary })
+  return units
+}

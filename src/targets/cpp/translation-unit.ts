@@ -16,7 +16,7 @@ import { isNativeErrorBaseRefusal, nativeErrorBaseInitializeStatements } from '.
 import { nativeCollectionBaseInitializeStatements } from './native-collection-base.js'
 import { nativePromiseBaseInitializeStatements } from './native-promise-base.js'
 import { classFieldStorageOwnerOf, classMemberOf, classMethodOverrideOf } from '../../projection/fields.js'
-import { balanceCppUnits, chunkCppItems, cppChunkFileName, cppUnitByteBudget, type CppUnitItem } from './balanced-units.js'
+import { balanceCppUnits, chunkCppItems, cppChunkFileName, splitCppProgram, type CppUnitItem } from './balanced-units.js'
 import { readonlyBorrowFormalsOf } from '../../ir/borrowed-call-arguments.js'
 import {
   borrowForwardedArgumentsOf,
@@ -3454,9 +3454,16 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const classStructNames = new Set([...input.classes.values()].map((layout) => cppClassName(layout.declaration)))
   const recordTables: CppUnitItem[] = []
   for (const [structName, definitions] of structs.fieldDefinitionsByStruct) {
-    if (!classStructNames.has(structName)) recordTables.push(definitions.map(plain))
+    // Each field operation is an independent out-of-line member. A single
+    // wide record (e.g. a node's swizzles) can exceed the unit budget even
+    // on its own, so allow a cut between members of the same record.
+    if (!classStructNames.has(structName)) for (const definition of definitions) recordTables.push([plain(definition)])
   }
-  const programWith = (tables: readonly CppUnitItem[]): RenderedCppSource => {
+  const methods: CppUnitItem[] = []
+  if (selectionHelpers) for (const helper of selectionHelpers.values()) methods.push([plain(helper.definition)])
+  for (const definition of virtuals.definitions) methods.push([plain(definition)])
+  for (const definition of prototypeHooks.definitions) methods.push([plain(definition)])
+  const programWith = (items: readonly CppUnitItem[]): RenderedCppSource => {
     const program = createCppDocumentBuilder()
     program.append(plain(include))
     // At global scope whether or not the program is isolated, because that is
@@ -3466,10 +3473,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     if (isolate) program.append(plain(namespaceOpen))
     // Static own-property view structs are declared once in the shared header.
     for (const spelling of globals) program.append(plain(spelling.definition))
-    if (selectionHelpers) for (const helper of selectionHelpers.values()) program.append(plain(helper.definition))
-    for (const definition of virtuals.definitions) program.append(plain(definition))
-    for (const definition of prototypeHooks.definitions) program.append(plain(definition))
-    for (const table of tables) for (const artifact of table) program.append(artifact)
+    for (const item of items) for (const artifact of item) program.append(artifact)
     if (isolate) program.append(plain(namespaceClose))
     for (const definition of runtimeDefinitions) program.append(plain(definition))
     if (entry !== null) program.append(plain(entry))
@@ -3483,19 +3487,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // definitions of structs the header declares, so any unit may hold them.
   const unitOpen = [plain(include), ...(isolate ? [plain(namespaceOpen)] : [])]
   const unitClose = isolate ? [plain(namespaceClose)] : []
-  const wholeProgram = programWith(recordTables)
-  const programUnits: CppRenderedUnit[] =
-    recordTables.length === 0 || Buffer.byteLength(wholeProgram, 'utf8') <= cppUnitByteBudget
-      ? [{ role: 'program', fileName: `${input.unitBaseName}.cpp`, sourceFile: null, source: wholeProgram }]
-      : [
-          { role: 'program', fileName: `${input.unitBaseName}.cpp`, sourceFile: null, source: programWith([]) },
-          ...chunkCppItems(unitOpen, recordTables, unitClose).map((source, index): CppRenderedUnit => ({
-            role: 'module',
-            fileName: cppChunkFileName(`${input.unitBaseName}.records.cpp`, index),
-            sourceFile: null,
-            source
-          }))
-        ]
+  const programUnits = splitCppProgram(input.unitBaseName, programWith, unitOpen, unitClose, methods, recordTables)
 
   // Bodies and classes grouped by the file that declared them. The identity is
   // the grouping key; the file name is only what the unit is called.
