@@ -568,6 +568,18 @@ export const dataViewAccessText = (ctx: EmitContext, operation: GetOperation): s
   )
 }
 
+// Typed-array bounds and DataView offsets may come from absent object
+// properties. Read the actual operand once before applying the JS default.
+const numericViewArgument = (ctx: EmitContext, argument: IrOperand, missing: string): string => {
+  const carrier = argument.representation
+  const text = operandText(ctx, argument)
+  if (carrier.kind === 'undefined') return missing
+  if (carrier.kind === 'null') return '0.0'
+  if (carrier.kind !== 'optional' || carrier.payload.kind !== 'scalar' || carrier.payload.domain !== 'number') return text
+  const fallback = carrier.absence === 'null' ? '0.0' : missing
+  return `([&](const auto& bound) -> double { return bound.has_value() ? *bound : ${fallback}; })(${text})`
+}
+
 /**
  * The DataView call, fused with its deferred `[[Get]]`.
  *
@@ -586,7 +598,9 @@ export const dataViewCallText = (ctx: EmitContext, member: string, receiver: str
     )
   }
   const fixed = accessor.write ? 2 : 1
-  const offsetAndValue = args.slice(0, fixed).map((argument) => operandText(ctx, argument))
+  const offsetAndValue = args
+    .slice(0, fixed)
+    .map((argument, index) => numericViewArgument(ctx, argument, index === 0 ? '0.0' : 'std::numeric_limits<double>::quiet_NaN()'))
   if (offsetAndValue.length < fixed) {
     throw createCppEmitBlockedError(
       `host-member-call:DataView.${member}`,
@@ -683,9 +697,10 @@ export const typedArrayCallText = (
     }
     return `gea::runtime::base64::toUint8Base64(${receiver})`
   }
-  const rangeStart = (index: number): string => (args[index] === undefined ? '0.0' : operandText(ctx, args[index] as IrOperand))
+  const rangeStart = (index: number): string =>
+    args[index] === undefined ? '0.0' : numericViewArgument(ctx, args[index] as IrOperand, '0.0')
   const rangeEnd = (index: number): string =>
-    args[index] === undefined ? `${receiver}->length()` : operandText(ctx, args[index] as IrOperand)
+    args[index] === undefined ? `${receiver}->length()` : numericViewArgument(ctx, args[index] as IrOperand, `${receiver}->length()`)
   // ECMA-262 23.2.3.32: `%TypedArray%.prototype.toString` IS
   // `Array.prototype.toString`, which is `join()` with the default separator
   // -- a comma between elements and nothing else. The runtime's own

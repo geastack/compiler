@@ -1447,7 +1447,26 @@ const renderPrototypeMethodCall = (
         `"${read.member}" was recorded as a deferred %TypedArray%.prototype read with no element spelling`
       )
     }
-    return typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    const invocation = typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    // A generic function may specialize its receiver to one numeric view
+    // while publishing a union result. Preserve the width of that view.
+    const source = read.receiver.kind === 'operand' ? read.receiver.operand.representation : undefined
+    const target = operation.result?.representation
+    if (
+      source?.kind === 'typed-array' &&
+      target?.kind === 'tagged-union' &&
+      (read.member === 'slice' || read.member === 'subarray' || read.member === 'fill')
+    ) {
+      const converted = alignedValueText(ctx, 'prototype/emit-prototype-invoke.ts:682', source, target, invocation)
+      if (converted === null) {
+        throw createCppEmitBlockedError(
+          `conversion:${representationKey(source)}->${representationKey(target)}`,
+          `no union result arm accepts the receiver of TypedArray.${read.member}`
+        )
+      }
+      return converted
+    }
+    return invocation
   }
   if (read.receiverKind === 'typed-array-union') {
     const carrier = read.typedArrayUnionCarrier
