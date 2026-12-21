@@ -146,7 +146,7 @@ import { createDeclaredBodyResolver } from './structural-declared-body.js'
 import type { InstantiationCensus } from './instantiation.js'
 import { emptyInstantiationCensus } from './instantiation.js'
 import { emptySpecializationCensus, type SpecializationCensus } from './specialization.js'
-import { createTypeParameterSubstitution } from './structural-generics.js'
+import { createTypeParameterSubstitution, substitutedReceiverMemberOf } from './structural-generics.js'
 import { layoutRelevantParameterIndices } from './structural-layout-relevance.js'
 import { rootSpecialization, type SpecializationPath } from './identities.js'
 import { emptyInterfaceFamilyCensus, type InterfaceFamily, type InterfaceFamilyCensus } from '../interface-families.js'
@@ -672,6 +672,57 @@ class StructuralViewInputs {
   ) {}
 }
 
+const inferredConstBinding = (binding: ts.Node): binding is ts.VariableDeclaration =>
+  ts.isVariableDeclaration(binding) &&
+  ts.isIdentifier(binding.name) &&
+  !binding.type &&
+  (ts.getCombinedNodeFlags(binding) & ts.NodeFlags.Const) !== 0 &&
+  !ts.getJSDocType(binding)
+
+const specializedDataReceiverAt = (view: StructuralView, access: ts.PropertyAccessExpression): ts.Type | null => {
+  if (
+    !view.bindingPath.length ||
+    ts.isPropertyAccessChain(access) ||
+    !ts.isIdentifier(access.expression) ||
+    !(
+      (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) ||
+      (inferredConstBinding(access.parent) && access.parent.initializer === access)
+    )
+  )
+    return null
+  const concrete = substitutedReceiverMemberOf(view.checker, view.substituteTypeParameter, access)
+  if (!concrete || concrete.receiver.isUnionOrIntersection() || (concrete.member.flags & ts.SymbolFlags.Optional) !== 0) return null
+  const declaration = concrete.member.valueDeclaration
+  if (
+    !declaration ||
+    !(
+      ts.isPropertyDeclaration(declaration) ||
+      ts.isPropertyAssignment(declaration) ||
+      ts.isShorthandPropertyAssignment(declaration) ||
+      ts.isPropertySignature(declaration)
+    )
+  )
+    return null
+  const value = concrete.type
+  const origin = value.getSymbol()
+  if (
+    !origin ||
+    value.isUnionOrIntersection() ||
+    (!(origin.flags & ts.SymbolFlags.Class) && !origin.declarations?.every((d) => d.getSourceFile().hasNoDefaultLib))
+  )
+    return null
+  const stated = view.checker.getTypeAtLocation(access)
+  if (
+    stated === value ||
+    !(stated.flags & ts.TypeFlags.Object) ||
+    ((stated.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0 ||
+    stated.getCallSignatures().length ||
+    !view.checker.isTypeAssignableTo(value, stated)
+  )
+    return null
+  return value
+}
+
 const structuralRules: readonly StructuralRule<StructuralView>[] = [
   {
     name: 'module-data-cell-storage',
@@ -705,6 +756,41 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     forms: [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.ElementAccessExpression],
     resolve(node) {
       return this.mutableFieldReadTypeAt(node)
+    }
+  },
+  {
+    // A concrete Map or class member used through a structural constraint
+    // still has its own native operations. A copied method and the Get of
+    // its receiver must consult the same instantiated member.
+    name: 'specialized-data-receiver',
+    forms: [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      if (!this.bindingPath.length) return null
+      const local = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : null
+      if (local && !inferredConstBinding(local)) return null
+      const access = local ? local.initializer : node
+      if (!access || !ts.isPropertyAccessExpression(access)) return null
+      const value = specializedDataReceiverAt(this, access)
+      if (!value) return null
+      const image = this.typeOf(value)
+      if (local) {
+        const held = this.typeAt(access)
+        if (held !== image) {
+          // A required constructor field can have an undefined arm in its
+          // backing storage, before the constructor writes it. Keep the
+          // full storage on Get and let the local's normal selection check
+          // the required payload. A different payload still rules this out.
+          const storage = this.table.isOpen(held) ? null : this.table.get(held).shape
+          if (
+            storage?.kind !== 'union' ||
+            storage.members.length !== 2 ||
+            !storage.members.includes(image) ||
+            !storage.members.includes(this.typeOf(this.checker.getUndefinedType()))
+          )
+            return null
+        }
+      }
+      return image
     }
   },
   {
@@ -2643,7 +2729,8 @@ class StructuralView extends StructuralViewInputs {
       const parameter = this.flow?.targetOf(receiver)?.declaration
       return parameter && ts.isParameter(parameter) ? this.layoutTypeAt(receiver) : null
     },
-    (receiver) => this.layoutTypeAt(receiver)
+    (receiver) => this.layoutTypeAt(receiver),
+    (access) => specializedDataReceiverAt(this, access)
   )
   private readonly mutableFieldStorageTypeOf = (symbol: ts.Symbol, stated: StructuralTypeId): StructuralTypeId | null => {
     const declaration = symbol.valueDeclaration

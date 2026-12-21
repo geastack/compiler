@@ -125,7 +125,8 @@ export const createMutableFieldResolver = (
   nativeConstructorFieldsFor: (key: string) => ReadonlyMap<ts.Node, ts.Type> | undefined = () => undefined,
   nativeModuleCellOf: (receiver: ts.Expression) => ts.VariableDeclaration | null = () => null,
   parameterReceiverAt: (receiver: ts.Identifier) => ts.Type | null = () => null,
-  layoutReceiverAt: (receiver: ts.Expression) => ts.Type | null = () => null
+  layoutReceiverAt: (receiver: ts.Expression) => ts.Type | null = () => null,
+  specializedReceiverAt: (access: ts.PropertyAccessExpression) => ts.Type | null = () => null
 ): {
   readonly storageTypeOf: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly readTypeAt: (node: ts.Node) => StructuralTypeId | null
@@ -2689,7 +2690,9 @@ export const createMutableFieldResolver = (
       // foreign writes without claiming that a narrower annotation is a
       // runtime guard, or shrinking a deliberately wider public read.
       if (!changed) return null
-      const observed = checker.getTypeAtLocation(node)
+      // The public floor is the member this copy actually observes. Keep
+      // all physical writers, including incompatible aliases, in storage.
+      const observed = (ts.isPropertyAccessExpression(node) ? specializedReceiverAt(node) : null) ?? checker.getTypeAtLocation(node)
       const arrayStorage = (id: StructuralTypeId): boolean => {
         if (table.isOpen(id) || !table.reusable(id)) return false
         const shape = table.get(id).shape

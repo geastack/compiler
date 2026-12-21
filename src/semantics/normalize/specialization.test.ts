@@ -3,9 +3,77 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 import ts from '#typescript'
 import { compile } from '../../compiler.js'
+import { nodeOfOperation } from '../../identity/ids.js'
+import { allOperationsOf } from '../../ir/model.js'
 import { emptyNamespacePathCensus } from './namespace-paths.js'
 import { wholeProgram } from './reachability.js'
 import { censusSpecializations } from './specialization.js'
+
+test('a specialized member keeps its own Map only for a concrete copy and an inferred immutable receiver', () => {
+  const entry = resolve('test/runtime/generic-structural-member-receiver.runtime.ts')
+  const check = (parameter: string, local: string, setup = '') => {
+    const source = `
+      export {}
+      interface S { clips: Pick<ReadonlyMap<string, unknown>, 'has'> }
+      class Buf { id = 1 }
+      class Sound { clips = new Map<string, Buf>() }
+      function play${parameter} { ${local} return m.has('a') }
+      const owner = new Sound()
+      ${setup}
+      console.log(play(owner))
+    `
+    const result = compile({ rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]) })
+    assert.deepEqual(result.diagnostics.diagnostics, [])
+    return result
+  }
+  const generic = '<T extends S>(s:T)'
+  assert.ok(check(generic, 'const m=s.clips;').source)
+  for (const result of [check(generic, "const m:S['clips']=s.clips;"), check('(s:S)', 'const m=s.clips;')]) {
+    assert.equal(result.source, null)
+    assert.ok(result.refusals.some((row) => row.stage === 'certify' && row.key.startsWith('conversion:keyed-collection(')))
+  }
+  const write = 'clips={has:()=>false};'
+  for (const result of [
+    check(generic, `s.${write} const m=s.clips;`),
+    check(generic, 'const m=s.clips;', `const alias:S=owner; alias.${write}`)
+  ]) {
+    assert.equal(result.certificate, null)
+    assert.ok(result.refusals.some((row) => row.stage === 'certify' && row.key.startsWith('conversion:tagged-union(')))
+  }
+})
+
+test('a closure captures the concrete class from a generic constructor slot', () => {
+  const entry = resolve('test/runtime/generic-structural-member-receiver.runtime.ts')
+  const source = `
+    export {}
+    class Renderer { level=1; run(n:number){this.level+=n} }
+    class Game { playing=true }
+    class App<R extends Pick<Renderer,'level'>> {
+      renderer:R
+      game=new Game()
+      constructor(renderer:R){this.renderer=renderer}
+    }
+    interface View { renderer:{level:number;run(n:number):void};game:{playing:boolean} }
+    function visit<T extends View>(s:T) {
+      const r=s.renderer,g=s.game
+      return () => {if(g.playing)r.run(3);return r.level}
+    }
+    const app=new App(new Renderer())
+    console.log(visit(app)())
+  `
+  const result = compile({ rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]), includeIr: true })
+  assert.deepEqual(result.diagnostics.diagnostics, [])
+  assert.ok(result.source)
+  const receivers = (result.irBodies ?? [])
+    .flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
+    .flatMap((op) => {
+      if (op.kind !== 'get') return []
+      const origin = result.graph.results.get(op.lineage)
+      if (!origin || result.textOfNode(nodeOfOperation(origin)) !== 'r.run') return []
+      return [op.receiver.representation.kind]
+    })
+  assert.deepEqual(receivers, ['class-ref'])
+})
 
 test('receiver unions name a copy only when every substituted arm agrees', () => {
   const source = `

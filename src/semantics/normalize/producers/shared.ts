@@ -18,7 +18,7 @@ import { implementationSignatureOf, physicalOverloadTypeAt } from '../structural
 import { inheritedImplementationOf } from '../merged-declaration.js'
 export { unwrapErasedExpression as unwrapErased } from './erasure.js'
 import { unwrapErasedExpression } from './erasure.js'
-import { heritageCopyOf } from '../structural-generics.js'
+import { heritageCopyOf, substitutedReceiverMemberOf } from '../structural-generics.js'
 
 /**
  * Helpers every producer needs, kept in one place.
@@ -247,12 +247,7 @@ const calleeValueDeclarationAt = (context: ProducerContext, node: ts.Expression)
  */
 export const substitutedReceiverMemberType = (context: ProducerContext, node: ts.Expression): ts.Type | null => {
   if (!ts.isPropertyAccessExpression(node)) return null
-  const receiver = context.checker.getTypeAtLocation(node.expression)
-  if ((receiver.flags & ts.TypeFlags.TypeParameter) === 0) return null
-  const bound = context.types.substituteTypeParameter(receiver)
-  if (bound === receiver) return null
-  const member = bound.getProperty(node.name.text)
-  return member ? context.checker.getTypeOfSymbolAtLocation(member, node) : null
+  return substitutedReceiverMemberOf(context.checker, context.types.substituteTypeParameter, node)?.type ?? null
 }
 
 const physicalMemberOverloadTypeAt = (context: ProducerContext, node: ts.Expression): ts.Type | null => {
