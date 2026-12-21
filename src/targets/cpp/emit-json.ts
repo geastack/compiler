@@ -1337,6 +1337,7 @@ export const renderJsonStructDeclarations = (
   reactive: { readonly cell: string | null; readonly fields: ReadonlyMap<DeclarationId, ReadonlySet<string>> }
 ): {
   readonly declarations: readonly string[]
+  readonly unionForwards: readonly string[]
   /**
    * The structs a JSON overload reads or writes.
    *
@@ -1378,23 +1379,27 @@ export const renderJsonStructDeclarations = (
   // refusal. Unconditional rather than only-when-recursive because the cost is
   // two lines per struct and the alternative is a second rule deciding when
   // they are needed.
-  const forwards = [...names, ...unionNames, ...valueUnionNames, ...recursiveNames.map((name) => `gea::Ref<${name}>`)].flatMap((name) => [
+  const forwardPair = (name: string): string[] => [
     `inline void gea_json_write(std::string& out, const ${name}& value);`,
     `inline void gea_json_read(gea::json::Reader& reader, ${name}& out);`
-  ])
+  ]
+  const forwards = [...names, ...recursiveNames.map((name) => `gea::Ref<${name}>`)].flatMap(forwardPair)
+  const unionForwards = [...unionNames, ...valueUnionNames].flatMap(forwardPair)
   const classForwards = classNames.map((name) => `inline void gea_json_write(std::string& out, const ${name}& value);`)
   const declarations = [
     ...forwards,
     ...classForwards,
     ...names.map((name) => renderJsonRecordOverloads(collected.structs.get(name) as JsonStructEntry)),
     ...classNames.map((name) => renderJsonClassOverload(collected.classes.get(name) as JsonClassEntry)),
+    ...(unionForwards.length === 0 ? [] : ['namespace gea_json_unions {', 'using ::gea_json_write;', 'using ::gea_json_read;']),
     ...unionNames.map((name) => renderJsonNullableUnionOverloads(collected.nullableUnions.get(name) as JsonNullableUnionEntry)),
     ...valueUnionNames.map((name) => renderJsonValueUnionOverloads(collected.valueUnions.get(name) as JsonValueUnionEntry)),
+    ...(unionForwards.length === 0 ? [] : ['}  // namespace gea_json_unions']),
     ...recursiveNames.map((name) =>
       renderJsonRecursiveContainerOverloads(collected.recursiveContainers.get(name) as JsonRecursiveContainerEntry)
     )
   ]
-  return { declarations, structNames: new Set([...names, ...classChainStructs]) }
+  return { declarations, unionForwards, structNames: new Set([...names, ...classChainStructs]) }
 }
 
 /**

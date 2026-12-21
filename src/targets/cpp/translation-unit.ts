@@ -2658,6 +2658,25 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // resolution needs. Only when isolated: at global scope a `using ::name;`
   // would name a member of the namespace it appears in, which is ill-formed.
   const jsonUsing = isolate && jsonStructs.declarations.length > 0 ? ['using ::gea_json_write;\nusing ::gea_json_read;'] : []
+  // A union alias does not associate its declaring namespace with the
+  // underlying gea::TaggedUnion type. Runtime container templates therefore
+  // cannot find a generated scalar-union overload by argument-dependent
+  // lookup. Import just the union pairs into gea before the first template
+  // instantiation, keeping each definition inside its program's isolation.
+  if (jsonStructs.unionForwards.length > 0) {
+    const qualifier = isolate && namespaceName !== null ? `::${namespaceName}` : ''
+    jsonUsing.push(
+      'namespace gea_json_unions {',
+      ...jsonStructs.unionForwards,
+      '}  // namespace gea_json_unions',
+      ...(isolate ? [namespaceClose] : []),
+      'namespace gea {',
+      `using ${qualifier}::gea_json_unions::gea_json_write;`,
+      `using ${qualifier}::gea_json_unions::gea_json_read;`,
+      '}  // namespace gea',
+      ...(isolate ? [namespaceOpen] : [])
+    )
+  }
 
   // A host-method alias cell is never written or read as storage -- both ends
   // name the host member instead (`buildHostMethodAliasIndex`) -- so declaring
