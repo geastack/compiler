@@ -31967,6 +31967,28 @@ inline bool dynamicRecordHasField(const Value& value, const std::string& key) {
   return value.hasProperty(PropertyKey::string(key));
 }
 
+// A compiler-declared unique-symbol field is addressed by the runtime Symbol
+// identity registered for its declaration, never by its diagnostic spelling.
+// An uninitialized declaration has no key yet and therefore cannot satisfy a
+// required-field check or accidentally alias another symbol.
+template <LiteralText Marker>
+inline bool dynamicRecordHasDeclaredSymbolField(const Value& value) {
+  const std::uint32_t id = declaredSymbolId<Marker>();
+  if (id == 0) return false;
+  using Document = gea::Ref<gea::Dictionary<gea::Value>>;
+  if (value.payloadType() == payloadTypeTagFor<Document>()) return false;
+  return value.hasProperty(PropertyKey::symbol(Symbol(id)));
+}
+
+template <LiteralText Marker>
+inline Value dynamicRecordDeclaredSymbolField(const Value& value) {
+  const std::uint32_t id = declaredSymbolId<Marker>();
+  if (id == 0) return Value();
+  using Document = gea::Ref<gea::Dictionary<gea::Value>>;
+  if (value.payloadType() == payloadTypeTagFor<Document>()) return Value();
+  return value.getProperty(PropertyKey::symbol(Symbol(id)));
+}
+
 }  // namespace detail
 
 inline gea::Ref<void> Value::expandoAnchor() const {
