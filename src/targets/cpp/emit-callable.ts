@@ -823,12 +823,13 @@ const emitUnionMethodCall = (ctx: EmitContext, lines: string[], operation: CallO
       entry === undefined || copies === null
         ? `${cppBodyName(arm.callable)}(${called.join(', ')})`
         : `${entry.name}(${copiedBorrowArguments(called, receiver === null ? 0 : 1, entry, copies).join(', ')})`
+    const frame = entry !== undefined && copies !== null ? entry.abi : abi
     const shadowCall = `gea_shadow_callable.callWithReceiver(${['gea::NativeCallReceiver::object(' + self + ')', ...padded.slice(1)].join(', ')})`
     const invocation = !shadowed
       ? direct
       : `[&](const auto& ${self}) { using gea_shadow_result = std::remove_cvref_t<decltype(${direct})>; ` +
         `if (gea::detail::nativeExpandoPresent(${self})) [[unlikely]] { if (const auto gea_shadow = gea::detail::nativeExpandoOwnValue(${self}, ${cppStringLiteral(memberKey!)})) { ` +
-        `auto gea_shadow_callable = gea::detail::DynamicCarrier<${cppTypeOf({ kind: 'function-value-dispatch', abi: { ...abi, receiver: null } })}>::in(*gea_shadow, 0); ` +
+        `auto gea_shadow_callable = gea::detail::DynamicCarrier<${cppTypeOf({ kind: 'function-value-dispatch', abi: { ...frame, receiver: null } })}>::in(*gea_shadow, 0); ` +
         `if constexpr (std::is_void_v<gea_shadow_result>) { ${shadowCall}; return; } else return static_cast<gea_shadow_result>(${shadowCall}); } } ` +
         `return ${direct}; }(${receiver})`
     let body: string
@@ -1902,10 +1903,12 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     // them to the slot's own, which a family widens past the resolved
     // method's (`removeListener(event: string)` under a base taking
     // `string | symbol`), and the shadow is handed those same arguments.
-    convention: CallableAbi | null = abiOfCallee(operation.callee.representation)
+    // Direct calls also use the body's actual result. An optional chain
+    // adds undefined to the expression, outside this guarded invocation.
+    convention: CallableAbi = physicalFrame
   ): string => {
     const held = convention
-    if (shadowGuard === undefined || held === null || held.receiver === null)
+    if (shadowGuard === undefined || held.receiver === null)
       throw createCppEmitBlockedError(
         'call-abi:expando-shadow',
         'a call a dynamic write may shadow has no receiver-taking method convention'
