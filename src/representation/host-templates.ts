@@ -134,4 +134,5 @@ export const typedArraySetSourceOf = (carrier: Representation): 'typed-array' | 
 /** Whether `set` copies from this source: a single source, or a union whose every arm is one. */
 export const typedArraySetSourceAccepted = (carrier: Representation): boolean =>
   typedArraySetSourceOf(carrier) !== null ||
-  (carrier.kind === 'tagged-union' && carrier.arms.every((arm) => typedArraySetSourceOf(arm.value) !== null))
+  (carrier.kind === 'optional' && typedArraySetSourceAccepted(carrier.payload)) ||
+  (carrier.kind === 'tagged-union' && carrier.arms.length > 0 && carrier.arms.every((arm) => typedArraySetSourceAccepted(arm.value)))

@@ -10,6 +10,7 @@ import { canonicalIndexLiteral } from '../representation/array-index.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { storedCarrier } from '../representation/primitives.js'
+import { typedArrayTagNames } from '../representation/native-data-properties.js'
 import { isNativeError } from '../representation/prototype-domains.js'
 import { hostReceiverProtocolOf } from '../representation/host-templates.js'
 import { isCanonicalNumberPropertyKeyText, representationKey, type RecordField, type Representation } from '../representation/model.js'
@@ -238,6 +239,27 @@ const arrayFromElementOf = (
   return undefinedValue
 }
 
+const typedArrayConstructors = new Set(Object.values(typedArrayTagNames).map((tag) => tag + 'Constructor'))
+
+/** A mapped typed array can read absent elements only on the fresh, index-free literal proved above. */
+export const typedArrayFromLengthOnly = (
+  operation: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody | undefined,
+  aliases?: ReadonlyMap<DeclarationId, HostMethodAlias>
+): boolean => {
+  if (operation.result?.representation.kind !== 'typed-array' || operation.arguments.length !== 2 || operation.argumentsAreSpread)
+    return false
+  const kind = operation.arguments[0]?.representation.kind
+  if (kind !== 'record' && kind !== 'record-with-index' && kind !== 'native-record-ref') return false
+  const host = hostTemplateMemberOf(operation, definitionOf, aliases)
+  return (
+    host?.member === 'from' &&
+    typedArrayConstructors.has(host.protocol) &&
+    arrayFromElementOf(operation, definitionOf, body) === undefinedValue
+  )
+}
+
 /**
  * The native slice of an Array arm returns a fresh plain array of its own
  * element type. An extension sidecar on the receiver stays there. Each arm
@@ -398,9 +420,16 @@ export const hostTemplateConversionInputsOf = (
     }
   }
   const host = hostTemplateMemberOf(operation, definitionOf, aliases)
-  if (host?.protocol === 'ArrayConstructor' && host.member === 'from') {
+  if (
+    host?.member === 'from' &&
+    (host.protocol === 'ArrayConstructor' || typedArrayFromLengthOnly(operation, definitionOf, body, aliases))
+  ) {
     const callback = operation.arguments[1]?.representation
-    const element = callback ? arrayFromElementOf(operation, definitionOf, body) : null
+    const element = !callback
+      ? null
+      : host.protocol === 'ArrayConstructor'
+        ? arrayFromElementOf(operation, definitionOf, body)
+        : undefinedValue
     if (element && callback?.kind === 'function-value-dispatch' && callback.abi.receiver === null && callback.abi.parameters[0])
       add('prototype-callback', element, callback.abi.parameters[0].value)
   }

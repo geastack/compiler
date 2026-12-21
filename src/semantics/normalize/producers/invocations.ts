@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { typedArrayInstanceInterfaceNames } from '../../host-protocols.js'
 import { containsArrayOperandArm, projectTextOperand } from './text-operand-view.js'
 import { staticRequireOutcomeOf } from '../commonjs-require.js'
 import { isTransformedOwnKeyCaptureCall } from '../../source-transform-capture.js'
@@ -723,6 +724,39 @@ const argumentFormalOf =
     return declaration && isFunctionLikeSourceDeclaration(declaration) ? { callee: declaration, index } : null
   }
 
+/** A built-in TypedArray.set reads its first argument as an indexed view.
+ * The same checked selection as a direct numeric read leaves the holder's
+ * storage wide, and a real alias write still prevents this selection. */
+const typedArraySetInputOf = (
+  context: ProducerContext,
+  node: ts.CallExpression,
+  input: ts.Expression,
+  entry: SemanticOperand
+): StructuralTypeId | null => {
+  if (
+    entry.ordinal !== 0 ||
+    entry.asserted ||
+    entry.jsdocAsserted ||
+    !ts.isPropertyAccessExpression(input) ||
+    ts.isOptionalChain(node) ||
+    !ts.isPropertyAccessExpression(node.expression) ||
+    node.expression.name.text !== 'set'
+  )
+    return null
+  const view = context.types.mutableConstructedReceiverAt?.(input, entry.type, true)
+  if (!view) return null
+  const declarations = context.checker.getSymbolAtLocation(node.expression.name)?.declarations
+  return declarations?.length &&
+    declarations.every(
+      (declaration) =>
+        declaration.getSourceFile().hasNoDefaultLib &&
+        ts.isInterfaceDeclaration(declaration.parent) &&
+        typedArrayInstanceInterfaceNames.includes(declaration.parent.name.text)
+    )
+    ? view
+    : null
+}
+
 /** See `SemanticOperand.readOnlyArrayArgument`: an argument the call may take as an element-wise copy. */
 const readOnlyArrayArgumentsOf = (
   context: ProducerContext,
@@ -737,6 +771,8 @@ const readOnlyArrayArgumentsOf = (
     if (!argument) return entry
     const unshared = unsharedArrayArgument(context.checker, argument)
     if (!ts.isCallExpression(node)) return unshared ? { ...entry, unsharedFreshArray: true as const } : entry
+    const view = typedArraySetInputOf(context, node, argument, entry)
+    if (view) return { ...entry, type: view, constructedTypedArrayInput: true as const }
     const readonly = !unshared && readOnlyArrayArgumentAt(context.checker, argument, formalOf)
     const shape = context.table.reusable(entry.type) && !context.table.isOpen(entry.type) ? context.table.get(entry.type).shape : null
     const guarded = shape?.kind === 'union' && context.hasArrayGuardAt?.(argument) === true

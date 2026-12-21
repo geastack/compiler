@@ -1537,13 +1537,14 @@ const isArrayText = (ctx: EmitContext, operation: CallOperation): string => {
 }
 
 /** The statically named `length` field of an ArrayLike record. */
-const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand): string => {
+const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand, typed = false): string => {
   const carrier = source.representation
+  const invalid = (message: string) =>
+    typed
+      ? createCppEmitBlockedError('host-member-call:TypedArrayConstructor.from', 'TypedArray.from ' + message)
+      : createCppEmitBlockedError('host-member-call:ArrayConstructor.from', 'Array.from ' + message)
   if (carrier.kind !== 'record' && carrier.kind !== 'record-with-index' && carrier.kind !== 'native-record-ref') {
-    throw createCppEmitBlockedError(
-      'host-member-call:ArrayConstructor.from',
-      `Array.from expected a static ArrayLike record and received "${representationKey(carrier)}"`
-    )
+    throw invalid(`expected a static ArrayLike record and received "${representationKey(carrier)}"`)
   }
   const fields =
     carrier.kind === 'native-record-ref' && carrier.native === null
@@ -1553,10 +1554,7 @@ const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand): string => {
         : carrier.fields
   const length = fields?.find((field) => field.key === 'length')
   if (!length || length.value.kind !== 'scalar' || length.value.domain !== 'number') {
-    throw createCppEmitBlockedError(
-      'host-member-call:ArrayConstructor.from',
-      `Array.from received an ArrayLike carrier "${representationKey(carrier)}" whose statically known length is not a number`
-    )
+    throw invalid(`received an ArrayLike carrier "${representationKey(carrier)}" whose statically known length is not a number`)
   }
   return `${operandText(ctx, source)}${memberAccessOperator(carrier.ownership)}${cppRecordFieldName('length')}`
 }
@@ -1793,6 +1791,23 @@ const typedArrayFromText = (ctx: EmitContext, operation: CallOperation): string 
   if (carrier.kind === 'array-object') return `gea::runtime::array::typedArrayFromArray<${target}>(${args})`
   if (carrier.kind === 'typed-array') return `gea::runtime::array::typedArrayFromTypedArray<${target}>(${args})`
   if (carrier.kind === 'string' && callback) return `gea::runtime::array::typedArrayFromString<${target}>(${args})`
+  if (operation.typedArrayFromLengthOnly && callback) {
+    const handed = operation.conversionRecipes?.find((recipe) => recipe.role === 'prototype-callback')?.source
+    const mapper = handed
+      ? elementAdaptedCallbackText(ctx, 'from', '23.2.2.1', handed, callback, null, undefined, /* handsArray= */ false)
+      : operandText(ctx, callback)
+    return `gea::runtime::array::typedArrayFromArray<${target}>(gea::runtime::array::fromLength(${arrayLikeLengthText(ctx, source, true)}, ${mapper}))`
+  }
+  if (!callback && carrier.kind === 'iterator' && carrier.element.kind === 'scalar' && carrier.element.domain === 'number') {
+    return `gea::runtime::array::typedArrayFromArray<${target}>(gea::runtime::array::fromIterator(${args}))`
+  }
+  if (!callback && carrier.kind === 'tagged-union') {
+    const leaves = unionPropertyLeaves(carrier, 'gea_from_view')
+    if (leaves.length > 0 && leaves.every((leaf) => leaf.representation.kind === 'typed-array')) {
+      const branches = leaves.map((leaf) => `gea::runtime::array::typedArrayFromTypedArray<${target}>(${leaf.text})`)
+      return `([&]() { const auto& gea_from_view = ${args}; return ${dispatchedLeafExpression(leaves, branches)}; }())`
+    }
+  }
   throw createCppEmitBlockedError(
     'host-member-call:TypedArrayConstructor.from',
     `"TypedArray.from" of a "${representationKey(carrier)}" source${callback ? '' : ' without a mapper'} is not implemented`

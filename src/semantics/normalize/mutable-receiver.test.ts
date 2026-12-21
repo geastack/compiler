@@ -53,6 +53,26 @@ test('a monomorphic call checks its receiver without changing the open writer st
   assert.equal(reads.get('u.buffer.value[1]')?.[0], 'typed-array')
 })
 
+test('only an unmodified constructed view supplies the narrow source of a native set', () => {
+  const copy = 'const out = new Float32Array(2); out.set(u.buffer.value); console.log(out[0]);'
+  const result = check(table + copy)
+  assert.ok(result.certificate)
+  assert.ok(result.source)
+  const claims = [...result.graph.operations.values()].flatMap((operation) =>
+    operation.family === 'invocation' ? operation.operands.filter((operand) => operand.constructedTypedArrayInput === true) : []
+  )
+  assert.equal(claims.length, 1)
+  for (const body of [
+    table + 't.buffer!.value = false;' + copy,
+    table + 'const own = {set(view:Float32Array){console.log(view.length)}}; own.set(u.buffer.value);',
+    table + 'const out = new Float32Array(2); out.set(t.buffer!.value as Float32Array);'
+  ]) {
+    const invalid = check(body)
+    for (const operation of invalid.graph.operations.values())
+      if (operation.family === 'invocation') assert.ok(operation.operands.every((operand) => !operand.constructedTypedArrayInput))
+  }
+})
+
 test('a real alias write or explicitly asserted sum cannot authenticate a monomorphic call', () => {
   for (const source of [
     'const slot={value:new A()}; const alias:Cell=slot; alias.value=new B(); slot.value.copy(new A());',

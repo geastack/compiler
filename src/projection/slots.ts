@@ -617,6 +617,10 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
     // convention (`calleeRenderingOf`): its receiver is the template's own
     // subject and its arguments enter C++ overloads in their own carriers.
     if (operation.internalMethod === 'call' && calleeRenderingOf(input, operation) === 'template') {
+      if (role === 'argument' && operand.ordinal === 0 && operand.constructedTypedArrayInput) {
+        const view = input.deriver.derive(operand.type)
+        if (view.kind === 'typed-array') return slot(view, 'formal')
+      }
       return role === 'receiver' ? raw('receiver') : role === 'spread-argument' ? raw('spread-range') : raw('host-overload')
     }
     const constructs = operation.internalMethod === 'construct' || operation.resultDivergence.kind === 'super-constructor-initialization'

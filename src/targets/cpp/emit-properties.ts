@@ -1090,7 +1090,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     lines.push(`${bufferName} = ${sharedArrayBufferAccess};`)
     return
   }
-  const dataViewAccess = dataViewAccessText(ctx, operation.receiver, operation.key, operation.result.id)
+  const dataViewAccess = dataViewAccessText(ctx, operation)
   if (dataViewAccess !== null) {
     if (dataViewAccess === '') return
     const viewName = defineValue(ctx, operation.result)

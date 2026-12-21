@@ -112,6 +112,8 @@ export interface SemanticOperand {
   readonly asserted?: true
   /** This actual passed the sealed Array.isArray guard for the same binding revision. */
   readonly guardedArrayArgument?: true
+  /** This indexed copy reads a monomorphic constructed view from a wider field slot. */
+  readonly constructedTypedArrayInput?: true
   /** Closed source proof selects existing native leaves before text conversion. */
   readonly guardedTextOperand?: { readonly kind: 'typeof'; readonly types: readonly string[] } | { readonly kind: 'non-array' }
   /**

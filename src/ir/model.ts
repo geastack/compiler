@@ -370,6 +370,8 @@ export interface CallOperation extends IrOperationBase {
   /** An authenticated borrowed own-key query uses ToPropertyKey before ToObject. */
   readonly borrowedOwnKeyCall?: true
   readonly stockArrayPushApply?: true
+  /** Immediate index-free literal whose typed array mapper sees undefined at every index. */
+  readonly typedArrayFromLengthOnly?: true
   /**
    * `JSON.parse(text) as T`: for each interface family layout `T` reaches,
    * keyed by carrier shape id, the keys the members `T` names declare. The

@@ -18,7 +18,7 @@ import { operationConversionInputsOf, operationConversionsOf } from './operation
 import { deferredMethodValuesOf, nativeMethodSourceInputsOf, prototypeMethodCarrierOf } from './native-method-frames.js'
 import { spreadCopyConversionPlanOf } from './spread-conversions.js'
 import { settledVirtualCallFramesOf } from './virtual-call-frames.js'
-import { hostObjectWalkPlanOf } from './host-template-conversions.js'
+import { hostObjectWalkPlanOf, typedArrayFromLengthOnly } from './host-template-conversions.js'
 import { buildHostMethodAliasIndex } from './host-method-aliases.js'
 import { createReadOnlyDictionaryAuthority } from './read-only-dictionary.js'
 import { mergeConversionPlanOf } from './merge-conversions.js'
@@ -268,6 +268,9 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         return {
           ...operation,
           conversionRecipes,
+          ...(typedArrayFromLengthOnly(operation, (value) => definitions.get(value) ?? null, body, hostMethodAliases)
+            ? { typedArrayFromLengthOnly: true as const }
+            : {}),
           ...(nonNormalReceiverProof === undefined ? {} : { nonNormalReceiverProof }),
           ...(hostObjectWalkPlan === undefined ? {} : { hostObjectWalkPlan })
         }

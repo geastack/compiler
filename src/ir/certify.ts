@@ -105,7 +105,7 @@ import { hostNamespaceReadsOf, hostNamespaceCensusMatches, type HostNamespaceCen
 import type { HostSpellings } from '../targets/cpp/host/host-members.js'
 import { programConversionInputsOf, programConversionRecipesMatch, type ProgramConversionRecipe } from './program-conversions.js'
 import { spreadCopyConversionPlanMatches } from './spread-conversions.js'
-import { hostObjectWalkPlanMatches, nativeArrayDescriptorSnapshotRequired } from './host-template-conversions.js'
+import { hostObjectWalkPlanMatches, nativeArrayDescriptorSnapshotRequired, typedArrayFromLengthOnly } from './host-template-conversions.js'
 import { nativeCallableSourceMatches } from './native-callable-argument.js'
 import {
   actualHostAliasTemplateOf,
@@ -1989,7 +1989,8 @@ const internalConversionDemandsOf = (operation: IrOperation, ctx: CertifyContext
   const actual = operation.conversionRecipes ?? []
   const flagsAuthentic =
     operation.kind !== 'call' ||
-    intrinsicCallFlagsMatch(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf)
+    (intrinsicCallFlagsMatch(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf) &&
+      (!operation.typedArrayFromLengthOnly || typedArrayFromLengthOnly(operation, ctx.definitionOf, ctx.body, ctx.hostMethodAliases)))
   const unionTargetAuthentic = operation.kind !== 'call' || nativeUnionMethodTargetMatches(operation, ctx.classes, ctx.definitionOf)
   // Filled rather than joined from `actual.map(...)` and a literal: a native
   // build carries the two as different layouts of `CapabilityDemand[]`, and the
