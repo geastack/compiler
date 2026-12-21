@@ -366,3 +366,66 @@ test('a factory result published to an earlier reader cannot borrow a later inst
   assert.equal(result.certificate, null)
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
+
+const liftedMethod = readFileSync(resolve('test/runtime/native-function-optional-method-data.runtime.ts'), 'utf8')
+
+test('lifting a receiver-independent closed method preserves both the optional entry and Function identity', () => {
+  const result = compileSource(liftedMethod)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation, receipt }) => operation.kind === 'get' && receipt.key === 'join')
+  assert.equal(reads.length, 4)
+  for (const { receipt } of reads) {
+    assert.equal(receipt.storage.kind, 'optional')
+    assert.ok(receipt.optionalRead)
+    assert.equal(receipt.materialization, null)
+  }
+})
+
+test('an optional method that depends on its original receiver cannot borrow the receiver-independent write', () => {
+  const result = compileSource(
+    liftedMethod
+      .replace('interface Job {', 'interface Job { amount: number')
+      .replace('  join(): void', '  join(this: Job): void')
+      .replace('const job = {\n  join() {\n    counter++', 'const job = {\n  amount: 1,\n  join(this: Job) {\n    counter += this.amount')
+      .replaceAll('join?.()', 'join?.call(job)')
+  )
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('invoking a closed class-held native function with a scalar does not publish it to an open consumer', () => {
+  const result = compileSource(`
+    export {}
+    function make(initial: number) {
+      function handler(by: number): number { return initial += by }
+      handler.pixels = new Float32Array([initial, initial + 1])
+      handler.settings = () => ({ active: initial > 0 })
+      handler.reset = (value: number) => { initial = value }
+      return handler
+    }
+    class User {
+      readonly h: ReturnType<typeof make>
+      constructor(n: number) { this.h = make(n) }
+      run() {
+        const h = this.h
+        if (h.settings().active) h.reset(h.pixels[0]!)
+        return h(1)
+      }
+    }
+    const u = new User(3)
+    if (u.run() !== 4) throw Error('value')
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ operation }) => operation.kind === 'get')
+      .map(({ receipt }) => receipt.key)
+      .sort(),
+    ['pixels', 'reset', 'settings']
+  )
+})

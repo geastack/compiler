@@ -5,7 +5,7 @@ import type { BindingPlacement } from '../projection/bindings.js'
 import type { ClassLayout } from '../projection/classes.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
-import { representationKey, type Representation } from '../representation/model.js'
+import { abiKey, representationKey, type Representation } from '../representation/model.js'
 import {
   callableDataDefinitionDescriptorIsData,
   nativeCallableDataCarrierHasStorageIdentity,
@@ -80,6 +80,67 @@ const supportedPayload = (value: Representation, callable = false): boolean =>
     : value.kind === 'tagged-union'
       ? value.arms.every((arm) => supportedPayload(arm.value, callable))
       : (callable || !isNativeCallableCarrier(value.kind)) && value.kind !== 'dynamic' && nativeCallableDataCarrierHasStorageIdentity(value)
+
+/** A lifted method read keeps both the source's physical native ABI and
+ * the optional absence. A declared optional Function alone proves neither.
+ * Both SSA arms and the method's exact source frame must still be present. */
+const closedOptionalFieldOf = (
+  input: NativeCallableDataWriteInput,
+  definitions: ReadonlyMap<IrValueId, IrOperation>,
+  operand: IrOperand
+): boolean => {
+  const phi = definitions.get(operand.value)
+  const type = operand.representation
+  if (
+    phi?.kind !== 'phi' ||
+    phi.incoming.length !== 2 ||
+    type.kind !== 'optional' ||
+    type.absence !== 'undefined' ||
+    type.payload.kind !== 'function-value-dispatch' ||
+    type.payload.abi.receiver !== null ||
+    representationKey(phi.result.representation) !== representationKey(type)
+  )
+    return false
+  const flow = input.callableFlow
+  const sources = flow.callableIdentityOrigins.get(operand.value)
+  if (sources?.length !== 1 || !flow.ignoredLogicalReceiverValues.has(operand.value)) return false
+  const physical = input.deriver.nativeCallableConventions(sources[0]!)
+  if (!physical || abiKey(physical.call) !== abiKey(type.payload.abi)) return false
+  let present = false,
+    absent = false
+  for (const { value } of phi.incoming) {
+    const transfer = definitions.get(value.value)
+    if (
+      transfer?.kind !== 'convert' ||
+      representationKey(value.representation) !== representationKey(type) ||
+      representationKey(transfer.result.representation) !== representationKey(type)
+    )
+      return false
+    const node = input.conversions.nodeById(transfer.conversionUse)
+    if (
+      !node ||
+      representationKey(node.source) !== representationKey(transfer.source.representation) ||
+      representationKey(node.target) !== representationKey(type) ||
+      !recipeHasNormalResult(node, input.conversions.nodeById) ||
+      !recipePreservesNativePayload(node, input.conversions.nodeById) ||
+      !recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)
+    )
+      return false
+    const actual = definitions.get(transfer.source.value)
+    if (actual?.kind === 'constant' && actual.literal === 'undefined' && transfer.source.representation.kind === 'undefined') absent = true
+    else if (
+      actual?.kind === 'get' &&
+      representationKey(actual.result.representation) === representationKey(type.payload) &&
+      representationKey(transfer.source.representation) === representationKey(type.payload)
+    ) {
+      const source = flow.callables.get(actual.result.id)
+      if (source?.kind !== 'exact' || source.functionId !== sources[0] || !flow.ignoredLogicalReceiverValues.has(actual.result.id))
+        return false
+      present = true
+    } else return false
+  }
+  return absent && present
+}
 
 /** Actual evaluated operands, rather than a signature or source key spelling,
  * authenticate a native write. The ordinary descriptor engine retains setter,
@@ -271,22 +332,24 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
       continue
     const held = ownTable ? null : owners.storageAt(operation, semantic, actual.receiver, actual.key)
     // A native function field has an invocation frame as well as an object
-    // identity. Require the actual allocated closure and its exact physical
-    // frame at the only writer. An asserted Function or an adapter with the
+    // identity. Require an exact physical frame at the only writer,
+    // either a direct closure or a proven lifted method read. An asserted Function or an adapter with the
     // same public signature cannot authenticate this entry.
     if (!ownTable && !supportedPayload(actual.value.representation)) {
       const allocation = definitions.get(actual.value.value)
       const frame = held?.storage.writers.length === 1 ? held.storage.writers[0] : undefined
+      const direct =
+        actual.value.representation.kind === 'function-value-dispatch' &&
+        actual.value.representation.abi.receiver === null &&
+        allocation?.kind === 'allocate-callable' &&
+        frame?.writer.value?.callable === allocation.functionId &&
+        representationKey(allocation.result.representation) === representationKey(frame.source)
       if (
         operation.kind !== 'set' ||
         prototypeProtocol !== 'absent' ||
-        actual.value.representation.kind !== 'function-value-dispatch' ||
-        actual.value.representation.abi.receiver !== null ||
-        allocation?.kind !== 'allocate-callable' ||
         frame?.writer.mutation.operation !== semantic ||
-        frame.writer.value?.callable !== allocation.functionId ||
         representationKey(frame.source) !== representationKey(actual.value.representation) ||
-        representationKey(allocation.result.representation) !== representationKey(frame.source) ||
+        (!direct && !(frame.writer.value?.callable === null && closedOptionalFieldOf(input, definitions, actual.value))) ||
         owners.dynamicObservationAt(operation, semantic, actual.receiver, actual.key) !== false
       )
         continue

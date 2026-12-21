@@ -1,4 +1,5 @@
 import type { ConversionCensus } from '../conversion/nodes.js'
+import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
 import { nativeCallableIdentityTransportMatches } from '../conversion/native-callable-adapter.js'
 import { nativeClassReferenceTransportMatches } from '../conversion/native-class-reference.js'
 import type { DeclarationId, FunctionId, IrValueId, OperationId, PhysicalBodyId, SemanticResultId } from '../identity/ids.js'
@@ -164,11 +165,29 @@ const createOwnerAuthority = (
     if (members.some((member) => member.key === name && member.callable === source)) closedInstallations.add(semantic.id)
   }
   const closedOperandTransfers = new Set<OperationId>()
+  const closedNativeCalls = new Map<IrOperation, FunctionId>()
   for (const operation of operations) {
     if (operation.kind !== 'call' || operation.argumentsAreSpread) continue
     const semantic = semanticOf(operation)
     const callee = semantic?.family === 'invocation' ? operandOf(semantic, 'callee') : undefined
-    const actual = callableProducerOf(operation.callee)
+    // Class field storage may add an absence arm to the native callee.
+    // Peel only an injection of the same physical Function payload, never
+    // an optional narrowing or a change of callable frame.
+    const lifted = producers.get(operation.callee.value)
+    const actual =
+      callableProducerOf(operation.callee) ??
+      (lifted?.kind === 'convert' &&
+      operation.callee.representation.kind === 'optional' &&
+      representationKey(lifted.result.representation) === representationKey(operation.callee.representation) &&
+      lifted.source.representation.kind === 'function-value-dispatch' &&
+      representationKey(lifted.source.representation) === representationKey(operation.callee.representation.payload) &&
+      nativePayloadTransportMatches(
+        lifted.source.representation,
+        lifted.result.representation,
+        input.conversions.nodeById(lifted.conversionUse)
+      )
+        ? callableProducerOf(lifted.source)
+        : null)
     const source = actual === null ? undefined : semanticOf(actual)
     const authentic =
       actual?.kind === 'binding-read'
@@ -208,6 +227,18 @@ const createOwnerAuthority = (
     )
       continue
     closedOperandTransfers.add(semantic.id)
+    // Calling a complete native Function frame on scalar inputs sends
+    // neither the Function nor a containing object to an unknown observer.
+    // Keep this keyed by the physical call, not by the shared semantic site.
+    if (
+      identities?.length === 1 &&
+      entry?.kind === 'exact' &&
+      entry.functionId === identities[0] &&
+      operation.receiver === null &&
+      flow.ignoredLogicalReceiverValues.has(operation.callee.value) &&
+      operation.arguments.every(({ representation }) => ['scalar', 'undefined', 'null', 'string', 'symbol'].includes(representation.kind))
+    )
+      closedNativeCalls.set(operation, entry.functionId)
   }
   const census = refineCallableOwnDataCensus(input.nativeCallableData.census, input.graph, {
     origins,
@@ -347,6 +378,7 @@ const createOwnerAuthority = (
   // container publication, opaque call or implicit entry remains a blocker.
   const nativeObservation = (operation: IrOperation, functionId: FunctionId): boolean => {
     const semantic = semanticOf(operation)
+    if (closedNativeCalls.get(operation) === functionId) return true
     if (operation.kind === 'call' && builtinCalls.has(operation))
       return actualOwners.get(operation.callee.value)?.includes(functionId) === true
     if (operation.kind === 'get' && operation.lineage !== null)
