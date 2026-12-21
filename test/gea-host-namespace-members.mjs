@@ -2469,7 +2469,7 @@ test('checked native overload receives its evaluated native sum without adapting
         export {};
         let count = 0;
         function pseudo() { count++; return "::before"; }
-        function measure(node: import('${resolve(coreRoot, 'packages/core/index.js')}').Node | null | undefined) {
+        function measure(node: import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node | null | undefined) {
           try { console.log(getComputedStyle(node, pseudo()).display); }
           catch { console.log("caught"); }
         }
@@ -2512,8 +2512,8 @@ test('checked native overload dispatches a required optional around distinct nat
         entry,
         `// @ts-nocheck
       export {};
-      type Node = import('${resolve(coreRoot, 'packages/core/index.js')}').Node;
-      type Button = import('${resolve(coreRoot, 'packages/core/index.js')}').ButtonElement;
+      type Node = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node;
+      type Button = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).ButtonElement;
       let count = 0;
       function pseudo() { count++; return "::before"; }
       function measure(node: Node | Button | null) {
@@ -2592,8 +2592,8 @@ test('a shared provider method preserves native receiver arms and nullish lookup
           entry,
           `// @ts-nocheck
       export {};
-      type Node = import('${resolve(coreRoot, 'packages/core/index.js')}').Node;
-      type Button = import('${resolve(coreRoot, 'packages/core/index.js')}').ButtonElement;
+      type Node = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node;
+      type Button = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).ButtonElement;
       const root = document.createElement('button');
       root.appendChild(document.createTextNode('label'));
       let count = 0;
