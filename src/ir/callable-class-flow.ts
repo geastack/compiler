@@ -4354,9 +4354,9 @@ const solveNativeCallableFlow = (
   if (openWritePlans.size > 0)
     for (const operation of operations) {
       if (operation.kind !== 'set') continue
-      const open = nativeFieldViewOpenWriteHomesOf(operation.receiver.representation, openWritePlans, deriver, sourcePlansOf)
-      if (open === null) continue
       const constant = keyOf(operation.key)
+      const open = nativeFieldViewOpenWriteHomesOf(operation.receiver.representation, openWritePlans, deriver, sourcePlansOf, constant)
+      if (open === null) continue
       const forwarded = forwardedAbsentKeysOf(operation.receiver.representation)
       const keys: (string | null)[] = []
       if (constant !== null) keys.push(constant)

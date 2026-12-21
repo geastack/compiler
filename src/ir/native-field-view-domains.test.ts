@@ -414,6 +414,34 @@ test('a key no live descriptor names reads each original allocation expando, nev
   assert.equal(domain.absentRoutesOf(record('uninstalled', text), 'missing'), null)
 })
 
+test('a writable class slot needs no expando beside a forwarded record key', () => {
+  const target = record('public', number)
+  const plain = { ...record('private', number), fields: [] }
+  const instance: Representation = {
+    kind: 'class-ref',
+    declaration: 'owner' as DeclarationId,
+    shapeId: 'owner',
+    ancestors: [],
+    ownership: 'shared-refcount'
+  }
+  const plans = (write: Representation | null, forward = false): ReadonlyMap<string, readonly NativeFieldViewPlan[]> =>
+    new Map([
+      [
+        target.shapeId,
+        [
+          { source: plain, target, fields: [{ key: 'shown', read: number, write: null, descriptorForward: true }] },
+          { source: instance, target, fields: [{ key: 'shown', read: number, write, ...(forward ? { descriptorForward: true } : {}) }] }
+        ]
+      ]
+    ])
+  const open = nativeFieldViewOpenWriteHomesOf(target, plans(number), null, undefined, 'shown')
+  assert.deepEqual(open?.homes, [target, plain])
+  assert.equal(nativeFieldViewOpenWriteHomesOf(target, plans(number), null), null)
+  assert.equal(nativeFieldViewOpenWriteHomesOf(target, plans(number), null, undefined, 'other'), null)
+  assert.equal(nativeFieldViewOpenWriteHomesOf(target, plans(null), null, undefined, 'shown'), null)
+  assert.equal(nativeFieldViewOpenWriteHomesOf(target, plans(number, true), null, undefined, 'shown'), null)
+})
+
 test('an open-key store lands in the plain allocation and each original source behind its views, or is refused', () => {
   const source = record('actual', number)
   const target = record('public', text)
