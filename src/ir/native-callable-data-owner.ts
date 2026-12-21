@@ -30,6 +30,7 @@ import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
 import { intrinsicCallArgumentMatches, intrinsicCallFlagsMatch } from './intrinsic-call-facts.js'
 import { setValues } from '../collection-lists.js'
 import { nativeArrayInsertionOf } from './native-array-insertion.js'
+import { nativeCallableMapAccessOf } from './native-callable-map.js'
 
 /** Exact native source identities augment the canonical owner/writer census;
  * they do not grant an executable physical call frame or a stock-chain proof.
@@ -234,6 +235,29 @@ const createOwnerAuthority = (
     if (operation.kind !== 'call' || operation.argumentsAreSpread) continue
     const semantic = semanticOf(operation)
     const callee = semantic?.family === 'invocation' ? operandOf(semantic, 'callee') : undefined
+    // A native map stores the actual callback, without invoking it. Later
+    // calls, aliases and map exposure are accounted for by native heap flow.
+    if (
+      semantic?.family === 'invocation' &&
+      operation.arguments.length === 2 &&
+      operation.arguments[1]?.representation.kind === 'function-value-dispatch'
+    ) {
+      const access = nativeCallableMapAccessOf(operation, (id) => producers.get(id) ?? null, input.classes)
+      const receiver = operandOf(semantic, 'receiver')
+      if (
+        access?.stored &&
+        callee?.source.kind === 'result' &&
+        access.read.lineage === callee.source.result &&
+        receiver?.source.kind === 'result' &&
+        producers.get(access.read.receiver.value)?.lineage === receiver.source.result &&
+        semantic.operands.filter((operand) => operand.role === 'argument').length === 2 &&
+        [0, 1].every((ordinal) => intrinsicCallArgumentMatches(operation, semantic, ordinal, (id) => producers.get(id) ?? null)) &&
+        flow.callableIdentityOrigins.get(access.stored.value)?.length === 1
+      ) {
+        closedOperandTransfers.add(semantic.id)
+        continue
+      }
+    }
     // The native array insertion retains the original Function reference.
     // Validate the packed arguments against the source call before accepting
     // this transfer. Every later escape through the heap is still checked.
@@ -290,10 +314,46 @@ const createOwnerAuthority = (
         ? callableProducerOf(lifted.source)
         : null)
     const source = actual === null ? undefined : semanticOf(actual)
+    // An arrow lifted from a declared class field may be invoked directly
+    // through its owner. The callee and source call must name the same read
+    // on that receiver. Only a closed frame which ignores that receiver may
+    // qualify. A method, accessor, rebound function or foreign field cannot.
+    const nativeFieldRead = (): boolean => {
+      if (
+        actual?.kind !== 'get' ||
+        actual.receiver.representation.kind !== 'class-ref' ||
+        source?.family !== 'property' ||
+        source.internalMethod !== 'get' ||
+        semantic?.family !== 'invocation' ||
+        operation.receiver !== null ||
+        operation.thisArgument !== undefined ||
+        !flow.ignoredLogicalReceiverValues.has(operation.callee.value) ||
+        resultOf(source, 'value')?.id !== actual.lineage
+      )
+        return false
+      const receiver = operandOf(source, 'receiver')
+      const methodReceiver = operandOf(semantic, 'receiver')
+      const key = operandOf(source, 'key')
+      const field = producers.get(actual.key.value)
+      return (
+        receiver?.source.kind === 'result' &&
+        methodReceiver?.source.kind === 'result' &&
+        receiver.source.result === methodReceiver.source.result &&
+        producers.get(actual.receiver.value)?.lineage === receiver.source.result &&
+        key?.source.kind === 'constant' &&
+        key.source.literal === 'string' &&
+        field?.kind === 'constant' &&
+        field.literal === 'string' &&
+        key.source.text === field.text &&
+        classMemberOf(input.classes, actual.receiver.representation.declaration, field.text)?.kind === 'field'
+      )
+    }
     const authentic =
       actual?.kind === 'binding-read'
         ? source?.family === 'binding' && source.action === 'read' && source.declaration === actual.declaration
-        : actual?.kind === 'allocate-callable' && source?.family === 'allocation' && source.callable === actual.functionId
+        : actual?.kind === 'get'
+          ? nativeFieldRead()
+          : actual?.kind === 'allocate-callable' && source?.family === 'allocation' && source.callable === actual.functionId
     // The field-read target projection omits ordinary local callee reads.
     // Their complete original identities belong to the same source solver;
     // no signature, asserted target or failed identity query replaces them.

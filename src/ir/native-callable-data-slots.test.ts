@@ -451,3 +451,48 @@ test('a stored callback observed by opaque code cannot rely on its original inst
   assert.equal(result.certificate, null)
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
+
+const fieldCallback = readFileSync(resolve('test/runtime/native-function-class-field-data.runtime.ts'), 'utf8')
+
+test('a receiver-free callback stored in a native class field can use its original scalar frame', () => {
+  const result = compileSource(fieldCallback)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const writes = operationsOf(result).filter((operation) => operation.kind === 'set' && operation.nativeCallableDataWrite)
+  assert.equal(writes.length, 2)
+})
+
+test('publishing a class field callback remains observable even after an authentic call', () => {
+  const result = compileSource(fieldCallback + '\nconsole.log(renderer.update)\n')
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+const cachedCallback = readFileSync(resolve('test/runtime/native-function-map-data.runtime.ts'), 'utf8')
+
+test('a native map retains callback identity and storage across lookup', () => {
+  for (const source of [cachedCallback, cachedCallback.replace('new WeakMap', 'new Map')]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.ok(result.certificate, JSON.stringify(result.refusals))
+    assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+    const reads = receiptsOf(result).filter(({ operation }) => operation.kind === 'get')
+    assert.match(result.source, /\(\*gea_data_value\)\.isUndefined\(\)/)
+    assert.deepEqual(reads.map(({ receipt }) => receipt.key).sort(), ['active', 'active', 'active', 'initial'])
+    for (const { receipt } of reads) assert.equal(receipt.materialization, null)
+  }
+})
+
+test('publishing a callback cache or obtaining values through opaque code cannot preserve owner proof', () => {
+  for (const source of [
+    cachedCallback.replace('const cached =', 'console.log(actions); const cached ='),
+    cachedCallback.replace('const cached =', 'declare function alternate(): Action; actions.set(first,alternate()); const cached =')
+  ]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.equal(result.certificate, null)
+    assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+  }
+})

@@ -464,6 +464,11 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
         }
         continue
       }
+      // Function properties live in an identity-bearing descriptor table.
+      // Keep the installed record's handle even if its own fields are flat:
+      // that table cannot transport an unboxed structural copy.
+      if (value && operation.internalMethod === 'set' && signatureShapesOf(receiver.type).length > 0)
+        objectCoresOf(graph, value.type, disqualified)
       if (value)
         for (const slot of slotTypesOf(graph, receiver.type, key?.kind === 'constant' ? key.text : null)) entersView(value.type, slot)
       // `define-own-property` is how an object LITERAL installs its own fields,

@@ -309,7 +309,7 @@ export const nativeCallableOptionalDataReadsOf = (
       installation: installation!.id,
       conversion: write!.storageConversion
     }))
-    if (!carriesUndefined(operation.result.representation)) {
+    {
       // A single, closed data writer excludes deletion or descriptor
       // replacement. Cross-frame reads must load the actual owner's table,
       // never the installing frame's value, even across repeated factory calls.
@@ -339,6 +339,8 @@ export const nativeCallableOptionalDataReadsOf = (
           continue
         }
       }
+    }
+    if (!carriesUndefined(operation.result.representation)) {
       // Optional owners still have to throw on absence. They may only
       // use the actual table read above, never a borrowed present value.
       if (operation.receiver.representation.kind === 'optional') continue

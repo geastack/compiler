@@ -130,6 +130,14 @@ export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOpe
         ...(operation.nativeObjectDataSlot.materialization === undefined ? [] : [operation.nativeObjectDataSlot.materialization])
       ]
     : []),
+  // A Function property read can adapt its stored record into a live view
+  // inside the read itself, without a separate convert operation.
+  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.optionalRead
+    ? [operation.nativeCallableDataSlot.optionalRead.present]
+    : []),
+  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.presentRead
+    ? [operation.nativeCallableDataSlot.presentRead.conversion]
+    : []),
   ...(operation.kind === 'convert' ? [operation.conversionUse] : []),
   // CopyDataProperties installs a live view when a narrow record is
   // copied into a wider slot or dictionary entry. Its conversion lives

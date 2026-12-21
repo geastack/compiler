@@ -61,7 +61,8 @@ export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: 
   }
   if (!receipt.optionalRead) return null
   const absent = convert(receipt.optionalRead.absent, cppUndefinedValue)
-  const present = convert(receipt.optionalRead.present, '*gea_data_value')
+  // The certified conversion may read a member of the unwrapped payload.
+  const present = convert(receipt.optionalRead.present, '(*gea_data_value)')
   return (
     `([&]() -> ${cppTypeOf(operation.result.representation)} { const auto& gea_data_owner = ${operandText(ctx, operation.receiver)}; ` +
     `const gea::PropertyKey gea_data_key = ${propertyKeyText(ctx, operation.key, 'native Function optional data read')}; ` +
