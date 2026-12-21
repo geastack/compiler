@@ -262,7 +262,7 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
     const ownTable = proved === null && owners.ownTableAt(operation, semantic, actual.receiver, actual.key)
     const prototypeProtocol = ownTable ? 'own-table' : proved
     if (traced !== null) process.stderr.write(`[NATIVE-CALLABLE-MEMBER] ${semantic.id} prototype protocol=${prototypeProtocol ?? 'open'}\n`)
-    if (prototypeProtocol === null || (!ownTable && !supportedPayload(actual.value.representation))) continue
+    if (prototypeProtocol === null) continue
     if (
       ![actual.receiver, actual.key, actual.value].every((operand, index) =>
         matches(operand, operandOf(semantic, roles[index]![0], roles[index]![1]))
@@ -270,6 +270,27 @@ const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): 
     )
       continue
     const held = ownTable ? null : owners.storageAt(operation, semantic, actual.receiver, actual.key)
+    // A native function field has an invocation frame as well as an object
+    // identity. Require the actual allocated closure and its exact physical
+    // frame at the only writer. An asserted Function or an adapter with the
+    // same public signature cannot authenticate this entry.
+    if (!ownTable && !supportedPayload(actual.value.representation)) {
+      const allocation = definitions.get(actual.value.value)
+      const frame = held?.storage.writers.length === 1 ? held.storage.writers[0] : undefined
+      if (
+        operation.kind !== 'set' ||
+        prototypeProtocol !== 'absent' ||
+        actual.value.representation.kind !== 'function-value-dispatch' ||
+        actual.value.representation.abi.receiver !== null ||
+        allocation?.kind !== 'allocate-callable' ||
+        frame?.writer.mutation.operation !== semantic ||
+        frame.writer.value?.callable !== allocation.functionId ||
+        representationKey(frame.source) !== representationKey(actual.value.representation) ||
+        representationKey(allocation.result.representation) !== representationKey(frame.source) ||
+        owners.dynamicObservationAt(operation, semantic, actual.receiver, actual.key) !== false
+      )
+        continue
+    }
     let storedValue = actual.value
     const seen = new Set<IrValueId>()
     while (held !== null && !seen.has(storedValue.value)) {

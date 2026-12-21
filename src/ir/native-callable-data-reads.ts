@@ -4,15 +4,16 @@ import {
   recipePreservesNativePayload
 } from '../conversion/recipe-closure.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
-import type { IrValueId, PhysicalBodyId, SemanticResultId } from '../identity/ids.js'
+import type { FunctionId, IrValueId, PhysicalBodyId, SemanticResultId } from '../identity/ids.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import { carriesUndefined, representationKey } from '../representation/model.js'
 import { operandOf } from '../semantics/model/operands.js'
-import { allOperationsOf, type IrBody, type IrOperation } from './model.js'
+import { bodyOperationIndexOf } from './body-operation-index.js'
+import { allOperationsOf, type GetOperation, type IrBody, type IrOperation } from './model.js'
 import { nativeCallableDataOwnerAuthorityOf } from './native-callable-data-owner.js'
 import type { NativeCallableDataSlot, NativeCallableDataSlotInput } from './native-callable-data-slots.js'
-import { nativeCallableDataWritesOf } from './native-callable-data-write.js'
-import { resultOfIrOperation } from './queries.js'
+import { nativeCallableDataWritesOf, type NativeCallableDataWrite } from './native-callable-data-write.js'
+import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 import { nativeHostMethodReadMatches } from './intrinsic-call-facts.js'
 import { nativeHostMethodReadProofsOf } from './native-host-method-reads.js'
 import { nativeCallableIdentityTransportMatches } from '../conversion/native-callable-adapter.js'
@@ -135,6 +136,87 @@ export interface NativeCallableReadPositions {
   readonly positions: ReadonlyMap<IrOperation, { readonly block: object; readonly index: number }>
 }
 
+/** A caller cannot reuse a factory's SSA locals. It may read the real
+ * descriptor when every instance from the one allocation site is initialized
+ * before its first publication. A local alias is private only if no remote
+ * body (including a captured closure) can read it. */
+const returnedAllocationOf = (
+  input: NativeCallableDataSlotInput,
+  aliases: NativeCallableReadPositions,
+  writes: ReadonlyMap<IrOperation, NativeCallableDataWrite>,
+  read: GetOperation,
+  installation: IrOperation,
+  owner: FunctionId
+): IrValueId | null => {
+  const sources = input.callableFlow.callableIdentityOrigins.get(read.receiver.value)
+  if (installation.kind !== 'set' || sources?.length !== 1 || sources[0] !== owner) return null
+  const allocationId = aliases.rootOf(installation.receiver.value)
+  if (allocationId === null) return null
+  const index = bodyOperationIndexOf(input.bodies)
+  const allocation = index.definitions.get(allocationId)
+  if (allocation?.kind !== 'allocate-callable' || allocation.functionId !== owner) return null
+  const start = index.positions.get(allocation)
+  const installed = index.positions.get(installation)
+  if (
+    !start ||
+    !installed ||
+    start.block !== installed.block ||
+    start.index >= installed.index ||
+    index.positions.get(read)?.body === start.body
+  )
+    return null
+  const local = index.definitions.get(installation.receiver.value)
+  if (local?.kind !== 'binding-read' || input.placements.get(local.declaration)?.storage.kind !== 'local') return null
+  const assignments = index.writes.get(local.declaration)
+  if (assignments?.length !== 1 || assignments[0]!.value.value !== allocationId) return null
+  const assign = assignments[0]!
+  const assigned = index.positions.get(assign)
+  if (!assigned || assigned.block !== start.block || assigned.index <= start.index || assigned.index >= installed.index) return null
+  // Exclude specialized copies of the source function and every other
+  // access to this local, including implicit captures in another body.
+  for (const operation of index.operations) {
+    if (operation.kind === 'allocate-callable' && operation.functionId === owner && operation !== allocation) return null
+    if (
+      operation.kind === 'binding-read' &&
+      operation.declaration === local.declaration &&
+      index.positions.get(operation)?.block !== start.block
+    )
+      return null
+  }
+  const block = [...start.body.blocks.values()].find((candidate) => candidate === start.block)
+  if (!block) return null
+  const returned = block.terminator
+  if (
+    returned.kind !== 'return' ||
+    returned.value === null ||
+    !input.callableFlow.closedCallableReturns.has(returned) ||
+    aliases.rootOf(returned.value.value) !== allocationId
+  )
+    return null
+  const privateValues = new Set<IrValueId>([allocationId])
+  for (const operation of block.operations.slice(start.index + 1, installed.index)) {
+    if (operation === assign) continue
+    if (operation.kind === 'binding-read' && operation.declaration === local.declaration) {
+      if (aliases.rootOf(operation.result.id) !== allocationId) return null
+      privateValues.add(operation.result.id)
+      continue
+    }
+    if (!operandsOfIrOperation(operation).some((operand) => privateValues.has(operand.value))) continue
+    // A previous certified own-data installation does not publish its
+    // receiver. Its Set result can still represent that receiver.
+    if (
+      operation.kind !== 'set' ||
+      !privateValues.has(operation.receiver.value) ||
+      privateValues.has(operation.value.value) ||
+      privateValues.has(operation.key.value) ||
+      writes.get(operation)?.prototypeProtocol !== 'absent'
+    )
+      return null
+    if (operation.result !== null) privateValues.add(operation.result.id)
+  }
+  return allocationId
+}
+
 /** An optional read observes actual own-property presence. The common source
  * writer domain cannot prove that another allocation of the same source Fn
  * owns the key; its missing-property result remains undefined.
@@ -220,6 +302,35 @@ export const nativeCallableOptionalDataReadsOf = (
       conversion: write!.storageConversion
     }))
     if (!carriesUndefined(operation.result.representation)) {
+      // A single, closed data writer excludes deletion or descriptor
+      // replacement. Cross-frame reads must load the actual owner's table,
+      // never the installing frame's value, even across repeated factory calls.
+      const soleOwner = held.owners.length === 1 ? held.owners[0] : undefined
+      if (
+        aliases &&
+        soleOwner !== undefined &&
+        installed.length === 1 &&
+        installed[0]?.actual &&
+        writer.mutation.kind === 'set' &&
+        held.storage.schema.writers.length === 1 &&
+        representationKey(storage) === representationKey(operation.result.representation)
+      ) {
+        const ownerAllocation = returnedAllocationOf(input, aliases, writes, operation, installed[0].actual, soleOwner)
+        if (ownerAllocation !== null) {
+          result.set(operation, {
+            owner: soleOwner,
+            ownerSource: receiver.source.result,
+            ownerAllocation,
+            key: key.text,
+            storage,
+            installation: installation.id,
+            writer: writer.mutation.operation.id,
+            value: write.storedValue,
+            materialization: null
+          })
+          continue
+        }
+      }
       const owner = aliases?.rootOf(operation.receiver.value)
       const at = aliases?.positions.get(operation)
       const allocation = owner === null || owner === undefined ? undefined : definitions.get(owner)

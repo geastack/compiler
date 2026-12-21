@@ -326,3 +326,43 @@ test('a closed typed Function slot cannot fall back to boxed storage when inheri
   assert.equal(result.certificate, null)
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
+
+const returned = readFileSync(resolve('test/runtime/native-function-factory-data.runtime.ts'), 'utf8')
+
+test('a closed factory installs native data and closure fields on each result before it escapes', () => {
+  const result = compileSource(returned)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation }) => operation.kind === 'get')
+  assert.deepEqual(reads.map(({ receipt }) => receipt.key).sort(), ['enabled', 'pixels', 'pixels', 'reset'])
+  for (const { receipt } of reads) {
+    // Cross-frame reads must use the live owner table, never another body's SSA operand.
+    assert.equal(receipt.presentRead, undefined)
+    assert.equal(receipt.optionalRead, undefined)
+    assert.equal(receipt.materialization, null)
+  }
+  assert.match(result.source!, /gea::callableNativeDataGet/)
+  assert.doesNotMatch(result.source!, /gea::callableDynamicSet/)
+})
+
+test('a conditional factory write cannot prove that every returned Function has the field', () => {
+  const result = compileSource(returned.replace('handler.pixels =', 'if (initial > 0) handler.pixels ='))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a factory result published to an earlier reader cannot borrow a later installation', () => {
+  const result = compileSource(
+    returned.replace('handler.pixels =', 'read(handler); handler.pixels =') +
+      `
+    function read(input: ReturnType<typeof make>) {
+      console.log(input.pixels[0])
+    }
+  `
+  )
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
