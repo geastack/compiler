@@ -498,6 +498,8 @@ const promiseAllText = (ctx: EmitContext, operation: CallOperation): string => {
   if (elements.kind === 'record') {
     const tupleText = promiseAllNeverFulfillingTupleText(ctx, operation, argument, elements)
     if (tupleText !== null) return tupleText
+    const fulfilled = promiseAllFixedTupleText(ctx, operation, argument, elements)
+    if (fulfilled !== null) return fulfilled
   }
   if (elements.kind !== 'array-object') {
     throw createCppEmitBlockedError(
@@ -511,6 +513,71 @@ const promiseAllText = (ctx: EmitContext, operation: CallOperation): string => {
   const result = operation.result?.representation
   if (result?.kind === 'promise' && result.value.kind === 'record') return promiseAllIntoTupleText(ctx, all, elements.element, result.value)
   return all
+}
+
+/**
+ * A heterogeneous input tuple has a different native Promise type at each
+ * index. Register every reaction before returning, write to that index on
+ * fulfillment and resolve in the last reaction job. Every rejection targets
+ * the same result immediately, even when an earlier element is still pending.
+ * Only exact payloads enter the tuple. A conversion needing a runtime guard
+ * on a future completion cannot rely on the caller's control flow.
+ */
+const promiseAllFixedTupleText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  argument: IrOperand,
+  input: Extract<Representation, { kind: 'record' }>
+): string | null => {
+  const result = operation.result?.representation
+  if (result?.kind !== 'promise' || result.value.kind !== 'record') return null
+  const output = result.value
+  if (
+    !ctx.deriver.isTupleShape(input.shapeId as StructuralTypeId) ||
+    !ctx.deriver.isTupleShape(output.shapeId as StructuralTypeId) ||
+    input.fields.length !== output.fields.length ||
+    input.accessors.length !== 0 ||
+    output.accessors.length !== 0
+  )
+    return null
+  const read = memberAccessOperator(input.ownership)
+  const shared = output.ownership === 'shared-refcount'
+  const storage = shared ? 'gea::makeRef' : 'std::make_shared'
+  const publish = shared ? 'gea_values' : 'std::move(*gea_values)'
+  const steps: string[] = []
+  for (const [index, field] of input.fields.entries()) {
+    const target = output.fields[index]
+    if (field.key !== String(index) || !field.required || !target?.required || target.key !== field.key) return null
+    const promise = field.value.kind === 'promise' ? field.value : nativePromiseBaseOf(field.value)
+    if (promise === null || neverFulfills(promise)) return null
+    const payload = promise.value
+    const empty = payload.kind === 'void'
+    if (
+      empty
+        ? target.value.kind !== 'undefined' && target.value.kind !== 'void'
+        : representationKey(payload) !== representationKey(target.value)
+    )
+      return null
+    const parameter = empty ? '' : `const ${cppTypeOf(payload)}& gea_value`
+    const member = cppRecordFieldName(field.key)
+    const store = empty ? '' : `gea_values->${member} = gea_value; `
+    const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllFixedTupleText', field.value)
+    steps.push(
+      `(${resolver})(gea_source${read}${member}).observe([gea_result, gea_values, gea_remaining](${parameter}) mutable { ` +
+        `${store}if (--*gea_remaining == 0) gea_result.resolve(${publish}); }, ` +
+        '[gea_result](std::exception_ptr gea_reason) mutable { gea_result.reject(gea_reason); });'
+    )
+  }
+  const resultType = cppTypeOf(result)
+  const reactions =
+    steps.length === 0
+      ? `gea_result.resolve(${publish});`
+      : `const auto gea_remaining = std::make_shared<std::size_t>(${steps.length}); ${steps.join(' ')}`
+  return (
+    `[&]() -> ${resultType} { const auto& gea_source = ${operandText(ctx, argument)}; ` +
+    `${resultType} gea_result; auto gea_values = ${storage}<${cppRecordStructName(output.shapeId)}>(); ` +
+    `${reactions} return gea_result; }()`
+  )
 }
 
 /**
