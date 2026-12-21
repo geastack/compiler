@@ -235,18 +235,25 @@ const objectLiteralKeyOperand = (
  * mints from the same node: `sourceForValue`/`citeExpressionResult` do this
  * for every ordinary expression already, and this is that same rule stated
  * for a method, which is not an expression and so has no entry through that
- * path. The ordinal is 0 because the census gives a `MethodDeclaration` the
- * allocation family exactly once, so `mintOperationId` only ever assigns it
- * one identity.
+ * path. Each visited copy of a method has exactly one allocation, ordinal 0.
  */
 const methodValueOf = (
   method: ts.MethodDeclaration,
   context: ProducerContext
-): { readonly source: OperandSource; readonly type: StructuralTypeId } => {
-  const allocationId = operationId(context.identities.nodeIdOf(method), 'allocation', 0)
+): { readonly source: OperandSource; readonly type: StructuralTypeId } | { readonly blocked: string } => {
+  // The census visits a generic method only under its admitted copies.
+  // Cite that allocation, with its own closed type, when there is exactly
+  // one. Multiple copies cannot be installed by picking an arbitrary arm.
+  const copies = context.specializations.isGeneric(method)
+    ? context.specializations.specializationsOf(method).filter((copy) => context.specializations.admittedUnder(method, copy, context.path))
+    : null
+  if (copies && copies.length !== 1) return { blocked: 'a generic object literal method requires one admitted allocation' }
+  const only = copies?.[0]
+  const path = only && [...context.path, { owner: method, ordinal: only.ordinal }]
+  const allocationId = operationId(context.identities.nodeIdOf(method, path), 'allocation', 0)
   return {
     source: { kind: 'result', result: semanticResultId(allocationId, 'value') },
-    type: context.types.typeAt(method)
+    type: path ? context.types.forSpecialization(path).valueTypeAt(method) : context.types.typeAt(method)
   }
 }
 
@@ -509,6 +516,7 @@ const definePropertiesOf = (
           const valueNode = ts.isPropertyAssignment(property) ? property.initializer : (property as ts.ShorthandPropertyAssignment).name
           return { source: sourceForValue(context, valueNode), type: context.types.typeAt(valueNode) }
         })()
+    if ('blocked' in value) return value
     const operands: SemanticOperand[] = [
       operand('receiver', 0, { kind: 'result', result: receiver }, receiverType, { kind: 'provenance' }),
       key.operand,

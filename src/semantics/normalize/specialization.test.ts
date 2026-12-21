@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import ts from '#typescript'
+import { compile } from '../../compiler.js'
 import { emptyNamespacePathCensus } from './namespace-paths.js'
 import { wholeProgram } from './reachability.js'
 import { censusSpecializations } from './specialization.js'
@@ -31,4 +32,48 @@ test('receiver unions name a copy only when every substituted arm agrees', () =>
   assert.deepEqual(withArgument(checker.getNumberType()), closed)
   assert.equal(withArgument(checker.getStringType()), null)
   assert.equal(census.specializationOfInstance(receiver), null)
+})
+
+const compilePublication = (member: string, extra = '') => {
+  const entry = resolve('test/runtime/generic-object-array-method.runtime.ts')
+  const source = `
+    export {}
+    interface Sample { x: number; enabled?: boolean }
+    class Point { x = 1 }
+    class Axis { x = 2; scale = 3 }
+    function controller() {
+      const state = { value: 0 }
+      function update<S extends Sample>(points: S[]) {
+        for (const point of points) state.value += point.x
+      }
+      return { state, ${member} }
+    }
+    const handler = controller()
+    handler.update([new Point()])
+    ${extra}
+    console.log(handler.state.value)
+  `
+  return compile({
+    rootFileNames: [entry],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    sourceOverlay: new Map([[entry, source]])
+  })
+}
+
+test('an inferred generic data property publishes the same unique copy as its call', () => {
+  for (const member of ['update', 'update: update']) {
+    const result = compilePublication(member)
+    assert.ok(result.diagnostics.clean)
+    assert.ok(result.certificate)
+    assert.ok(result.source)
+  }
+})
+
+test('a generic literal method never chooses one of two incompatible allocations', () => {
+  const method = 'update<S extends Sample>(points: S[]) { for (const point of points) state.value += point.x }'
+  const single = compilePublication(method)
+  assert.ok(single.certificate)
+  const multiple = compilePublication(method, 'handler.update([new Axis()])')
+  assert.equal(multiple.certificate, null)
+  assert.ok(multiple.diagnostics.diagnostics.some((row) => row.message.includes('requires one admitted allocation')))
 })

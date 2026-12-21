@@ -1,6 +1,7 @@
 import ts from '#typescript'
 import { checkerUnionOf } from '../checker-union.js'
 import { genericFunctionChoiceMembersOf } from './generic-function-choice.js'
+import { emptyInstantiationCensus, type InstantiationCensus } from './instantiation.js'
 import type { ProgramReachability } from './reachability.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
 import { layoutRelevantParameterIndices, parametersInInstanceStorage, storedDataDiffers } from './structural-layout-relevance.js'
@@ -840,7 +841,8 @@ export const censusSpecializations = (
   checker: ts.TypeChecker,
   sourceFiles: readonly ts.SourceFile[],
   reachable: ProgramReachability,
-  namespacePaths: NamespacePathCensus
+  namespacePaths: NamespacePathCensus,
+  instantiations: InstantiationCensus = emptyInstantiationCensus
 ): SpecializationCensus => {
   const containsHole = (type: ts.Type, depth = 0): boolean => containsHoleIn(checker, type, depth)
   const joinOf = (types: readonly ts.Type[]): ts.Type | null => {
@@ -2087,6 +2089,30 @@ export const censusSpecializations = (
       }
       if (own.size === parameters.length) {
         recordTuple(subject, own, node)
+        return
+      }
+    }
+    // A data property inferred from a generic function uses the program's
+    // unique instantiation of its signature (createTypeParameterSubstitution).
+    // Read the same copy here. In { update }, a second closure over S's
+    // constraint would accept Constraint[] where the slot holds (S[]) => void.
+    // Array storage cannot adapt that mismatch without changing identity.
+    const holder = node.parent
+    if (
+      !contextual &&
+      instantiated === open &&
+      ((ts.isShorthandPropertyAssignment(holder) && holder.name === node) ||
+        (ts.isPropertyAssignment(holder) && holder.initializer === node))
+    ) {
+      const parameters = typeParametersOf(subject)
+      const fillings = new Map<ts.Symbol, ts.Type>()
+      for (const parameter of parameters) {
+        const symbol = checker.getSymbolAtLocation(parameter.name)
+        const filling = instantiations.bindingOf(parameter)
+        if (symbol && filling && !containsHole(filling)) fillings.set(symbol, filling)
+      }
+      if (fillings.size === parameters.length) {
+        recordTuple(subject, fillings, node)
         return
       }
     }

@@ -1661,7 +1661,7 @@ const runFrontendAttempt = (
     buildIsAlwaysStrict(compiled.program.getCompilerOptions()),
     new Set([...(input.nativeTypes?.keys() ?? [])].filter((name) => !input.nativeTypesByDeclaration?.has(name)))
   )
-  const specializations = censusSpecializations(compiled.checker, compiled.sourceFiles, reachable, namespacePaths)
+  const specializations = censusSpecializations(compiled.checker, compiled.sourceFiles, reachable, namespacePaths, instantiations)
   timing.mark('instantiations-and-specializations')
   // `GEA_SPECIALIZATIONS_DEBUG=<name>` prints what each copy (`@<ordinal>`) of
   // the named generic declaration is filled with. A copy's identity is an

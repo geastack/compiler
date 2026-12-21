@@ -642,6 +642,7 @@ generic-method-parameters-rest.runtime.ts.cpp a464a321fbf4
 generic-method-under-a-later-class-copy.ts.cpp 9ac4fdf4d53d
 generic-nested-hole-filling.ts.cpp cd3e4f27261d
 generic-object-alias-instantiations-are-distinct.runtime.ts.cpp e516869b9663
+generic-object-array-method.runtime.ts.cpp 050b5fbb8502
 generic-options-resolver-reads-a-key-its-literal-record-lacks.runtime.ts.cpp 4c887d97cc7b
 generic-override-copy-through-class-union-arm.runtime.ts.cpp c4f1d4619385
 generic-reader-family-at-any-and-concrete-copies.runtime.ts.cpp 44c1510abca0
@@ -985,6 +986,7 @@ native-constructor-choice-field-flow.ts.cpp e5560bbddf81
 native-default-merge-field-flow.ts.cpp 567dd65cd950
 native-defined-callable-field.ts.cpp 6727867a8c2a
 native-derived-prototype-read.runtime.js.cpp 62bbe9dadc4a
+native-derived-setter-domain.runtime.ts.cpp b7b889ceb394
 native-dictionary-accessors.ts.cpp 2e3254075672
 native-dictionary-field-flow.ts.cpp 5aa2dc15d274
 native-document-nested-entry.runtime.ts.cpp 40158b5d1da8
