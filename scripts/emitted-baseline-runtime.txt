@@ -87,6 +87,7 @@ asserted-record-into-class-union-argument.runtime.js.cpp eb6640730469
 asserted-subclass-over-base-class-member-uses-checked-downcast.runtime.ts.cpp 0a626f5edec1
 asserted-union-arm-is-checked-not-read-unchecked.runtime.ts.cpp f3253891fe5b
 asserted-union-of-classes-into-interface-view.runtime.ts.cpp ba1650a106f1
+assign-closed-member-destination.runtime.ts.cpp 358672de70b6
 assign-copies-only-keys-the-sources-hold.runtime.ts.cpp 38235765d9bf
 assign-defaults-target-passed-to-untyped-helper.runtime.js.cpp 88b01b823fc9
 assign-defaults-target-reads-keys-only-the-source-states.runtime.js.cpp b72b0f25e010
@@ -998,6 +999,7 @@ native-field-operation-demand.ts.cpp ed8d57fc18a8
 native-field-owner.runtime.js.cpp 58bac168e57f
 native-function-constructor-linked-records.runtime.js.cpp 835f203ccefe
 native-function-data-slots.runtime.ts.cpp da4a4d464aad
+native-function-factory-data.runtime.ts.cpp bf0d6a762fbb
 native-function-logical-receiver.runtime.ts.cpp 43caa300f661
 native-function-own-call-inferred-locals.runtime.ts.cpp 20577378b3f4
 native-function-source.js.cpp 77f055e5557d
@@ -1019,6 +1021,7 @@ native-nullish-operations.ts.cpp 5a262bb920a3
 native-object-freeze.ts.cpp c0e90654d6f9
 native-omitted-explicit-receiver.runtime.js.cpp 4bae43648ae2
 native-optional-call-frame.ts.cpp cbb4d8f84983
+native-optional-prototype-method.runtime.ts.cpp 9bd5b3002aa0
 native-optional-record-dynamic-hook.ts.cpp a71c4f179ae3
 native-optional-record-presence.ts.cpp 652f871483e2
 native-parameter-dynamic-forward.runtime.js.cpp b9730ca9562d
@@ -1252,6 +1255,7 @@ primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
 printer-drift.txt 2e368a2a5b1d
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
+promise-all-fixed-heterogeneous-tuple.runtime.ts.cpp 6d134838e5e6
 promise-all-over-a-generator.ts.cpp 3a9f81f60107
 promise-all-settled-array-order.runtime.ts.cpp d88b9725b242
 promise-cache-keyed-by-a-generic-key.ts.cpp 1ea0004f4562
@@ -1572,6 +1576,7 @@ typed-array-store-loop-reads-its-length-once.runtime.ts.cpp cd51e04226e8
 typed-array-table-read-by-char-code.runtime.ts.cpp 957f59f9cbb2
 typed-array-to-string-tag-getter.runtime.ts.cpp 7d8f5115f985
 typed-array-truthiness-is-always-true.runtime.ts.cpp d31372236ff2
+typed-array-view-methods.runtime.ts.cpp 56e09f6af593
 typed-array-whole-fill-and-float-into-integer-store.runtime.ts.cpp 335fa09ce34a
 typed-array-window-integer-terms-keep-fast-path.ts.cpp a1a699f6bb0f
 typed-array-window-narrow-terms.ts.cpp c8eac5613399

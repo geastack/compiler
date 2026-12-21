@@ -2139,6 +2139,7 @@ export const censusGlobalHostMutations = (
   const deferredDescriptorTargets = new Set<ts.Expression>()
   type ReflectiveWrite = { readonly keys: readonly MutationKey[]; readonly surface: boolean; readonly opaque: boolean }
   const deferredReflectiveWrites = new Map<ts.Expression, ReflectiveWrite>()
+  const openBulkDestinations = new Map<ts.Expression, { member: ts.PropertyAccessExpression; call: ts.CallExpression }>()
   const deferReflectiveWrite = (target: ts.Expression, keys: readonly MutationKey[], kind: 'surface' | 'opaque'): void => {
     if (keys.length === 0) return
     const previous = deferredReflectiveWrites.get(target)
@@ -6662,6 +6663,12 @@ export const censusGlobalHostMutations = (
     else taintReceiverKeys(target, keys, target, 'opaque mutator receiver', 'dynamic mutator key')
   }
   const recordReflectiveWrite = (target: ts.Expression, write: ReflectiveWrite): void => {
+    const bulk = openBulkDestinations.get(target)
+    if (bulk) {
+      if (mayAliasGlobal(target)) markWildcard(bulk.call, 'unknown bulk-mutator keys')
+      else markIntrinsicWildcard(bulk.call, 'unknown bulk-mutator keys')
+      return
+    }
     if (write.surface)
       for (const key of write.keys) {
         noteWritten(key)
@@ -7988,7 +7995,19 @@ export const censusGlobalHostMutations = (
         if (mayMutateReflectedSurface(target)) {
           const keys = mutatorTargetKeys(node, mutator)
           if (keys.some((key) => key.kind === 'every')) {
-            if (mayAliasGlobal(target)) markWildcard(node, 'unknown bulk-mutator keys')
+            const member = unwrapErasedExpression(target)
+            if (
+              ts.isPropertyAccessExpression(member) &&
+              !ts.isPropertyAccessChain(member) &&
+              ts.isIdentifier(member.expression) &&
+              !aliasFacts(target).global &&
+              !isIntrinsicSurface(target, false)
+            ) {
+              // The source's key set is open, but the destination may be
+              // a closed own data slot. Defer only this surface question.
+              openBulkDestinations.set(target, { member, call: node })
+              deferReflectiveWrite(target, keys, 'opaque')
+            } else if (mayAliasGlobal(target)) markWildcard(node, 'unknown bulk-mutator keys')
             else markIntrinsicWildcard(node, 'unknown bulk-mutator keys')
           } else taintMutationKeys(target, keys)
         }
@@ -11722,6 +11741,30 @@ export const censusGlobalHostMutations = (
           : `${displayPath(reportSite.fileName)}:${reportSite.getLineAndCharacterOfPosition(receiver.getStart(reportSite)).line + 1}`
       const reflective = deferredReflectiveWrites.get(receiver)
       deferredReflectiveWrites.delete(receiver)
+      const bulk = openBulkDestinations.get(receiver)
+      if (reflective && bulk) {
+        // Only this member's complete writer set can exempt an open-key
+        // copy. A program-wide list of initializers sharing the same name
+        // would also clear unrelated, externally supplied receivers.
+        const proof = invocationLedger.capture(() => {
+          if (trustSeed.rejectedCallableProofs.has(receiver) || dynamicCodeCalleeExists()) return false
+          const sources =
+            closedValueOriginAuthorityOf(checker, flow, bulk.member).fieldValuesOf(bulk.member) ??
+            sourceValueSessionOf(checker, flow).guardedConstructorWriterSourcesOf(bulk.member, 'all-origins')
+          if (!sources?.length) return false
+          let allocated = false
+          for (const source of sources) {
+            const origin = unwrapErasedExpression(source)
+            if (isVacuousOrigin(flow, origin)) continue
+            if (!ts.isObjectLiteralExpression(origin) && !ts.isArrayLiteralExpression(origin)) return false
+            allocated = true
+          }
+          return allocated
+        })
+        if (proof.value) retainRequirements(receiver, proof.requirements)
+        else recordReflectiveWrite(receiver, reflective)
+        continue
+      }
       if ((reflective || deferredDescriptorTargets.has(receiver)) && !trustSeed.rejectedCallableProofs.has(receiver)) {
         const guard = stockReflectFallbackGuardOf(checker, receiver)
         const symbol = guard && checker.getSymbolAtLocation(guard.expression)

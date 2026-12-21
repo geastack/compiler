@@ -1474,6 +1474,62 @@ test('an unknown-key reflective write that cannot reach the global object leaves
   assert.equal(escaped.hasGlobalSurfaceWildcard?.(), true)
 })
 
+test('open-key bulk assignments on closed member allocations preserve the realm', () => {
+  const taint = globalHostMutationAuditOf(
+    `export {}
+    declare function getPatch(): Record<string, number>
+    const patch=getPatch()
+    class Model { attributes: Record<string, number>; constructor(){ this.attributes={} } }
+    function replace(other:Model){other.attributes=getPatch()}
+    let active:Model|null=null
+    for(let i=0;i<2;++i){
+      if(!active){
+        active=new Model()
+        Object.assign(active.attributes, patch)
+      }
+    }
+    replace(new Model())`,
+    [],
+    [],
+    undefined,
+    true,
+    new Map(),
+    false,
+    true
+  ).taint
+  assert.equal(taint.has('*'), false)
+  assert.equal(taint.surfaceKeys.every, false)
+})
+
+test('open-key bulk assignments keep the wildcard for global and unproved external receivers', () => {
+  for (const write of [
+    'Object.assign(globalThis, patch)',
+    'Object.assign(external().attributes, patch)',
+    'const active = Math.random() ? new Model() : external(); Object.assign(active.attributes, patch)',
+    'const active = { get attributes(){ return external().attributes } }; Object.assign(active.attributes, patch)',
+    'const active: {attributes:object}=new Model(); const alias=active; alias.attributes=external().attributes; Object.assign(active.attributes, patch)',
+    'function merge<T extends object>(model:{attributes:T}){ Object.assign(model.attributes,patch) } merge(external())'
+  ]) {
+    const taint = globalHostMutationAuditOf(
+      `export {}
+      declare function getPatch():Record<string,number>
+      const patch=getPatch()
+      declare function external(): {attributes:object}
+      const unrelated={attributes:{}}
+      class Model { attributes: Record<string,number>; constructor(){ this.attributes={} } }
+      ${write}`,
+      [],
+      [],
+      undefined,
+      true,
+      new Map(),
+      false,
+      true
+    ).taint
+    assert.ok(taint.has('*') && taint.surfaceKeys.every, write)
+  }
+})
+
 test('a genuinely opaque method receiver remains fail-closed', () => {
   assertWildcardHostTaint(`
     declare const opaque: unknown
