@@ -738,6 +738,29 @@ export const typedArrayCallText = (
       return view;
     }(${receiver})`
   }
+  if (member === 'copyWithin') {
+    // Fold relative indices exactly as subarray does. setFrom already handles
+    // overlap, shared storage, byte offsets and equal-element bit copies.
+    const index = (i: number, fallback: string): string => {
+      const arg = args[i]
+      if (!arg || arg.representation.kind === 'undefined') return fallback
+      if (arg.representation.kind !== 'scalar' || arg.representation.domain !== 'number')
+        throw createCppEmitBlockedError('host-member-call:TypedArray.copyWithin', 'copyWithin requires numeric indices')
+      return operandText(ctx, arg)
+    }
+    return `[](auto view, double target, double start, double end) {
+      view->buffer()->requireAttached();
+      const auto length = view->size();
+      const auto to = gea::detail::relativeIndex(target, length);
+      const auto from = gea::detail::relativeIndex(start, length);
+      const auto stop = gea::detail::relativeIndex(end, length);
+      if (from < stop && to < length) {
+        const auto count = std::min(stop - from, length - to);
+        view->setFrom(*view->subarray(from, from + count), to);
+      }
+      return view;
+    }(${receiver}, ${index(0, '0.0')}, ${index(1, '0.0')}, ${index(2, 'std::numeric_limits<double>::infinity()')})`
+  }
   if (member === 'subarray' || member === 'slice') {
     return `${receiver}->${member}(${rangeStart(0)}, ${rangeEnd(1)})`
   }

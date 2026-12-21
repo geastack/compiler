@@ -1458,9 +1458,17 @@ const renderPrototypeMethodCall = (
       }
       const receiver = `${receiverText}.get<${index}>()`
       const invocation = typedArrayCallText(ctx, read.member, receiver, typedArrayElementSpelling(arm.value), operation.arguments)
-      if (operation.result === null || operation.result.representation.kind === 'void') return invocation
+      // Even discarded branches of a C++ conditional need a common type.
+      // View-returning methods preserve each arm's own element width.
+      if (operation.result === null || operation.result.representation.kind === 'void') return `static_cast<void>(${invocation})`
       const source: Representation =
-        read.member === 'set' ? { kind: 'undefined' } : read.member === 'toBase64' ? { kind: 'string' } : arm.value
+        read.member === 'set'
+          ? { kind: 'undefined' }
+          : read.member === 'toBase64' || read.member === 'toString'
+            ? { kind: 'string' }
+            : read.member === 'some'
+              ? { kind: 'scalar', domain: 'boolean' }
+              : arm.value
       const converted = alignedValueText(ctx, 'prototype/emit-prototype-invoke.ts:682', source, operation.result.representation, invocation)
       if (converted === null) {
         throw createCppEmitBlockedError(

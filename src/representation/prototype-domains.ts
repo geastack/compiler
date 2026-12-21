@@ -207,6 +207,7 @@ export const iteratorPrototypeMethods: ReadonlySet<string> = new Set(['next', 'r
 export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set([
   'set',
   'subarray',
+  'copyWithin',
   'slice',
   'fill',
   'sort',
@@ -221,7 +222,6 @@ export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set([
 const typedArrayInheritedMethods: ReadonlySet<string> = new Set([
   ...typedArrayPrototypeMethods,
   'at',
-  'copyWithin',
   'entries',
   'every',
   'filter',
