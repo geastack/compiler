@@ -982,7 +982,30 @@ export const resolvedCalleeSignatureType = (context: ProducerContext, node: ts.E
       presentReturn
     )
   const frameTypes = copyBoundFrameTypesAt(context, call, declaration) ?? calleeTypes
-  return frameTypes.resolvedSignatureTypeOf(signature, ts.isNewExpression(call) ? 'construct' : 'call', presentReturn)
+  const resolved = frameTypes.resolvedSignatureTypeOf(signature, ts.isNewExpression(call) ? 'construct' : 'call', presentReturn)
+  // `hook.read && hook.read(index)` performs two Gets. The checker
+  // narrows the second to a function, but a getter can change its answer
+  // and a union receiver can still name classes without the method.
+  // Retain the resolved signature and the method's declared absence until
+  // EvaluateCall, which checks the callee after evaluating the arguments.
+  if (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isCallExpression(call) &&
+    call.expression === node &&
+    !isShortCircuitingCall(call) &&
+    signature.declaration &&
+    ts.isMethodSignature(signature.declaration) &&
+    signature.declaration.questionToken
+  ) {
+    const member = context.checker.getSymbolAtLocation(node.name)
+    if (member && member.flags & ts.SymbolFlags.Optional) {
+      const stated = context.checker.getTypeOfSymbol(member)
+      const narrowed = context.checker.getTypeAtLocation(node)
+      if (stated !== narrowed && context.checker.getNonNullableType(stated) === narrowed)
+        return context.table.intern({ kind: 'union', members: [resolved, context.types.typeOf(context.checker.getUndefinedType())] })
+    }
+  }
+  return resolved
 }
 
 export const calleeAwareTypeAt = (context: ProducerContext, node: ts.Expression): StructuralTypeId => {
