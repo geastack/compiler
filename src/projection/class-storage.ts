@@ -7,7 +7,7 @@ import { operandOf } from '../semantics/model/operands.js'
 import type { ClassLayout } from './classes.js'
 import type { SlotCensus } from './slots.js'
 import { abiOfCallee } from './callee.js'
-import { recordFieldsOfShape } from './fields.js'
+import { classMemberOf, recordFieldsOfShape } from './fields.js'
 
 /** Physical slots are separate from the flattened checker view and overlay evidence. */
 export interface NativeClassStorage {
@@ -187,6 +187,10 @@ export const projectNativeClassStorage = (
     const own = raw.filter((field) => {
       if (inheritedKeys.has(field.key)) return false
       const evidence = declared.get(field.key)
+      // The checker can infer a field from `this.x = value` in a constructor
+      // even when x selects a prototype setter. That assignment does not
+      // define an own slot and its input type is not the getter's result.
+      if (evidence === undefined && classMemberOf(classes, declaration, field.key)?.kind === 'accessor') return false
       if (evidence?.syntheticSubclassMemberOverlay && !uses.get(declaration)?.has(field.key)) {
         omittedOverlays.push(field.key)
         return false

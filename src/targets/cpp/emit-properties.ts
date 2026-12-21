@@ -73,7 +73,7 @@ import {
 } from './types.js'
 import { isNativeError } from './error-types.js'
 import { cppVirtualMemberName } from './virtual-methods.js'
-import { virtualSetterFrameOf } from '../../projection/fields.js'
+import { virtualSetterDispatchOf } from '../../projection/fields.js'
 import {
   recordAccessorsOfShape,
   declaredFieldRepresentationOf,
@@ -2791,15 +2791,17 @@ const emitFieldStoreLines = (
   const setterDispatch =
     setter === null
       ? undefined
-      : virtualSetterFrameOf(
+      : virtualSetterDispatchOf(
           ctx.classes,
           ctx.virtualDispatch,
           operation.receiver.representation,
           fieldName,
           directSetter,
-          dispatchesStatically(ctx, operation.receiver)
+          operation.value.representation,
+          dispatchesStatically(ctx, operation.receiver),
+          (callable) => ctx.abiOfCallable(callable)
         )
-  const setterParameter = (setterDispatch ?? directSetter)?.parameters[0]?.value
+  const setterParameter = (setterDispatch?.frame ?? directSetter)?.parameters[0]?.value
   if (setter !== null && !setterParameter) {
     throw createCppEmitBlockedError(`call-abi:accessor-setter:${fieldName}`, `setter "${fieldName}" has no emitted parameter convention`)
   }
@@ -2862,7 +2864,16 @@ const emitFieldStoreLines = (
   // overridden getter does: `rule.weight = v` on a receiver typed as the base
   // must reach the subclass's own setter, and binding the base's body would
   // write the wrong one with nothing to show for it at compile time.
-  if (setter !== null && setterDispatch !== undefined) {
+  if (setter !== null && setterDispatch?.overrides) {
+    const branches = setterDispatch.overrides.map(
+      ({ allocation, owner, setter: selected }) =>
+        `if (gea::host::hasNativeClassLayoutRef<${cppClassName(allocation)}>(gea_set_receiver)) { ` +
+        `${cppBodyName(selected)}(gea::host::downcastClassRef<${cppClassName(owner)}>(gea_set_receiver), ${valueText}); }`
+    )
+    lines.push(
+      `{ const auto& gea_set_receiver = ${receiverText}; ${branches.join(' else ')} else { ${cppBodyName(setter)}(gea_set_receiver, ${valueText}); } }`
+    )
+  } else if (setter !== null && setterDispatch !== undefined) {
     lines.push(`${receiverText}->${cppVirtualMemberName(fieldName, 'set')}(${valueText});`)
   } else if (setter !== null) {
     const environment = accessorEnvironmentArguments(ctx, operation.receiver.representation, fieldName, setter, 'setter', receiverText)

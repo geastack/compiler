@@ -13,7 +13,7 @@ import {
   isSuperReceiver,
   recordFieldsOfShape,
   recordIndexesOfShape,
-  virtualSetterFrameOf
+  virtualSetterDispatchOf
 } from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
@@ -325,8 +325,19 @@ export const operationConversionInputsOf = (
         const setter = member?.kind === 'accessor' ? member.accessor.setter : null
         const direct = setter ? abis.get(setter) : undefined
         const isSuper = isSuperReceiver(body?.abi, receiver, definitionOf?.(operation.receiver.value)?.kind === 'receiver')
-        const dispatch = setter ? virtualSetterFrameOf(classes, virtualFrames, receiver, keyText, direct, isSuper) : undefined
-        const slot = (dispatch ?? direct)?.parameters[0]?.value
+        const dispatch = setter
+          ? virtualSetterDispatchOf(
+              classes,
+              virtualFrames,
+              receiver,
+              keyText,
+              direct,
+              operation.value.representation,
+              isSuper,
+              (callable) => abis.get(callable)
+            )
+          : undefined
+        const slot = (dispatch?.frame ?? direct)?.parameters[0]?.value
         if (slot) add('field-write', operation.value.representation, slot)
       }
       if (

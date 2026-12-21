@@ -7,6 +7,7 @@ import {
   classDynamicMethodShadowOf,
   classFamilyOverridesOf,
   classPresentMethodArmsOf,
+  extendsClass,
   methodCopyHeldBy,
   virtualDispatchKey
 } from './dispatch.js'
@@ -507,33 +508,66 @@ export const isSuperReceiver = (frame: CallableAbi | null | undefined, receiver:
   receiver.kind === 'class-ref' &&
   frame.receiver.declaration !== receiver.declaration
 
-/**
- * A virtual setter takes the family's parameter. The adapter then converts
- * it to the overriding body's own parameter. Doing the latter conversion at
- * the call site as well would pass a widened value into the narrower slot.
- * With no overrides below a receiver that accepts more than the family, call
- * its body directly so its full input domain remains available.
- */
-export const virtualSetterFrameOf = (
+interface SetterArm {
+  readonly allocation: DeclarationId
+  readonly owner: DeclarationId
+  readonly setter: FunctionId
+}
+
+interface VirtualSetterDispatch {
+  readonly frame: CallableAbi
+  /** null dispatches through the root virtual member. */
+  readonly overrides: readonly SetterArm[] | null
+}
+
+/** The root entry normally adapts the argument to the overriding body. But a
+ * derived setter can accept a wider union than the root. When every setter
+ * below that receiver accepts its exact frame, dispatch that frame directly
+ * by allocation, without first projecting the value back into the root type. */
+export const virtualSetterDispatchOf = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   frames: ReadonlyMap<string, CallableAbi> | undefined,
   receiver: Representation,
   key: string,
   direct: CallableAbi | null | undefined,
-  isSuper: boolean
-): CallableAbi | undefined => {
+  written: Representation,
+  isSuper: boolean,
+  abiOf: (callable: FunctionId) => CallableAbi | null | undefined
+): VirtualSetterDispatch | undefined => {
   if (isSuper || receiver.kind !== 'class-ref') return undefined
   const frame = frames?.get(virtualDispatchKey(receiver.declaration, key, 'set'))
-  const entry = frame?.parameters[0]?.value
+  if (!frame) return undefined
+  const root = { frame, overrides: null }
+  const entry = frame.parameters[0]?.value
   const formal = direct?.parameters[0]?.value
-  if (
-    entry &&
-    formal &&
-    representationKey(entry) !== representationKey(formal) &&
-    classFamilyOverridesOf(classes, receiver.declaration, key).length === 0
-  )
-    return undefined
-  return frame
+  if (!entry || !direct || !formal || representationKey(entry) === representationKey(formal)) return root
+  if (classFamilyOverridesOf(classes, receiver.declaration, key).length === 0) return undefined
+  if (representationKey(entry) === representationKey(written)) return root
+  const domain = formal.kind === 'optional' ? formal.payload : formal
+  if (receiver.ownership !== 'shared-refcount' || domain.kind !== 'tagged-union') return root
+  const base = classMemberOf(classes, receiver.declaration, key)
+  if (base?.kind !== 'accessor' || base.accessor.setter === null) return root
+  const overrides: SetterArm[] = []
+  for (const [allocation, layout] of classes) {
+    if (layout.uninstantiable || layout.allocationAbsent || !extendsClass(classes, allocation, receiver.declaration)) continue
+    const member = classMemberOf(classes, allocation, key)
+    if (layout.nativeBase !== null || member?.kind !== 'accessor' || member.accessor.setter === null) return root
+    const setter = member.accessor.setter
+    if (setter === base.accessor.setter) continue
+    const abi = abiOf(setter)
+    if (
+      !abi ||
+      abi.receiver?.kind !== 'class-ref' ||
+      abi.receiver.declaration !== member.owner ||
+      abi.parameters.length !== 1 ||
+      abi.restFrom !== null ||
+      abi.argumentsFrame !== direct.argumentsFrame ||
+      representationKey(abi.parameters[0]!.value) !== representationKey(formal)
+    )
+      return root
+    overrides.push({ allocation, owner: member.owner, setter })
+  }
+  return overrides.length === 0 ? undefined : { frame: direct, overrides }
 }
 
 /** The one physical slot shared by own shadows of an inherited method. */
