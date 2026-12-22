@@ -66,6 +66,22 @@ test('a named native record can use a plain field layout when no separate plain-
   assert.match(source!, /makeDocumentViewWithOrigin/)
   assert.match(source!, /count/)
   assert.doesNotMatch(source!, /unboxValue<Ref<gea_record_HostResultWithoutPlainLayoutCallback>>/)
+
+  const promise: Representation = { kind: 'promise', value: named }
+  const adoption = census.nodeFor(dynamic, promise)
+  assert.ok(
+    'materializer' in adoption.capability &&
+      adoption.capability.materializer.dynamicWrapper?.kind === 'promise'
+  )
+  const adoptionSource = recipeText({ ...siteOf(census), layouts: minimalLayouts }, adoption, 'hostPromise')
+  assert.match(adoptionSource!, /promiseFromDynamic<Ref<gea_record_HostResultWithoutPlainLayoutCallback>>/)
+  assert.match(adoptionSource!, /unboxDynamicDictionary/)
+  assert.match(adoptionSource!, /makeDocumentViewWithOrigin/)
+  assert.match(adoptionSource!, /count/)
+  assert.doesNotMatch(
+    adoptionSource!,
+    /unboxValue<Ref<gea_record_HostResultWithoutPlainLayoutCallback>>/
+  )
 })
 
 test('a shared document view cites checked future entry reads and total writes without sampling an allocation', () => {
