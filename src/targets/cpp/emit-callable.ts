@@ -123,7 +123,10 @@ const hostResultConversion = (
   target: Representation
 ): { readonly ctx: EmitContext; readonly operation: CallOperation; readonly source: Representation; readonly target: Representation } | undefined => {
   const recipe = operation.conversionRecipes?.find(
-    (value) => value.role === 'call-result' && representationKey(value.target) === representationKey(target)
+    (value) =>
+      value.role === 'call-result' &&
+      value.source.kind === 'dynamic' &&
+      representationKey(value.target) === representationKey(target)
   )
   return recipe === undefined ? undefined : { ctx, operation, source: recipe.source, target: recipe.target }
 }
