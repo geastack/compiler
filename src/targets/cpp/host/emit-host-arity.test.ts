@@ -65,7 +65,10 @@ test('a dynamic host Promise<Record> result rebuilds the declared record', () =>
   assert.match(result, /gea::detail::promiseFromDynamic</)
   assert.match(result, /gea_settled/)
   assert.match(result, /count/)
-  assert.match(result, /payloadTypeTagFor/)
+  assert.match(
+    result,
+    /payloadTypeTagFor<Ref<gea_record_HostResult>>\(\)\) return gea::detail::unboxValue<Ref<gea_record_HostResult>>\(/
+  )
 })
 
 test('a dynamic host Promise<Record> preserves exact shared records nested in the declared record', () => {
@@ -88,7 +91,14 @@ test('a dynamic host Promise<Record> preserves exact shared records nested in th
   }
   const promise: Representation = { kind: 'promise', value: record }
   const result = hostResultText(promise, 'host.evaluate()', dynamicHostCall, layouts)
-  assert.match(result, /payloadTypeTagFor/)
   assert.match(result, /child/)
   assert.match(result, /count/)
+  assert.match(
+    result,
+    /payloadTypeTagFor<Ref<gea_record_HostOuter>>\(\)\) return gea::detail::unboxValue<Ref<gea_record_HostOuter>>\(/
+  )
+  assert.match(
+    result,
+    /payloadTypeTagFor<Ref<gea_record_HostChild>>\(\)\) return gea::detail::unboxValue<Ref<gea_record_HostChild>>\(/
+  )
 })
