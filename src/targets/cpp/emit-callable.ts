@@ -8,16 +8,6 @@ import { transferWhere } from '../../ir/transfer.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
 import { operationConversionText } from './emit-certified-conversion.js'
 
-const hostResultConversion = (
-  ctx: EmitContext,
-  operation: CallOperation,
-  target: Representation
-): { readonly ctx: EmitContext; readonly operation: CallOperation; readonly source: Representation; readonly target: Representation } | undefined => {
-  const recipe = operation.conversionRecipes?.find(
-    (value) => value.role === 'call-result' && representationKey(value.target) === representationKey(target)
-  )
-  return recipe === undefined ? undefined : { ctx, operation, source: recipe.source, target: recipe.target }
-}
 import { functionConstructorArgumentKindOf } from '../../representation/function-constructor.js'
 import { nativeSumWidenable } from './emit-sum-widening.js'
 import { nativeHeldFieldViewReadText } from './emit-native-field-view.js'
@@ -126,6 +116,17 @@ import {
   cppResultTypeOf,
   cppUndefinedValue
 } from './types.js'
+
+const hostResultConversion = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  target: Representation
+): { readonly ctx: EmitContext; readonly operation: CallOperation; readonly source: Representation; readonly target: Representation } | undefined => {
+  const recipe = operation.conversionRecipes?.find(
+    (value) => value.role === 'call-result' && representationKey(value.target) === representationKey(target)
+  )
+  return recipe === undefined ? undefined : { ctx, operation, source: recipe.source, target: recipe.target }
+}
 
 /** `Function.prototype.bind` preserves the native call ABI and captures only evaluated prefix values. */
 export const emitBindCallable = (ctx: EmitContext, lines: string[], operation: BindCallableOperation): void => {
@@ -1328,7 +1329,8 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     const hostMember = read === undefined ? undefined : hostMemberOf(ctx.hosts.members, read.protocol, read.member)
     const dynamicHostResult = hostMember?.kind === 'method' && hostMember.result === 'dynamic'
     const spelling = dynamicHostResult ? { kind: 'path' as const, text: hostCall, result: 'dynamic' as const } : undefined
-    lines.push(`${defineValue(ctx, operation.result)} = ${hostResultText(
+    lines.push(
+      `${defineValue(ctx, operation.result)} = ${hostResultText(
         operation.result.representation,
         hostCall,
         spelling,
@@ -1336,7 +1338,8 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
         operation.result.representation.kind === 'promise'
           ? hostResultConversion(ctx, operation, operation.result.representation)
           : undefined
-      )};`)
+      )};`
+    )
     return
   }
   // A String/Array.prototype method read defers the same way a host member's
