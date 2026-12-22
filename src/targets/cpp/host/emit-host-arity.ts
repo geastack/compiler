@@ -69,7 +69,7 @@ export interface HostArityCall {
   /** Layouts used to reconstruct named records settled from a dynamic Promise. */
   readonly layouts: RecordLayoutPolicy
   /** Certified result conversion published by the originating IR call, when available. */
-  readonly conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation }
+  readonly conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation; readonly target: Representation }
 }
 
 /**
@@ -185,7 +185,7 @@ export const hostResultText = (
   text: string,
   spelling?: HostCallSpelling,
   layouts?: RecordLayoutPolicy,
-  conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation }
+  conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation; readonly target: Representation }
 ): string => {
   // A host that states `result: 'dynamic'` answers in a `gea::Value` and the
   // program holds whatever the compiler proved -- so the crossing back is the
@@ -199,7 +199,7 @@ export const hostResultText = (
           conversion.operation,
           'call-result',
           conversion.source,
-          representation,
+          conversion.target,
           text
         )
         if (adopted === null) throw createCppEmitBlockedError(

@@ -1699,7 +1699,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
         conversion:
           hostFunction.result === 'dynamic' && operation.callee.representation.kind === 'dynamic' &&
           operation.result?.representation.kind === 'promise'
-            ? { ctx, operation, source: operation.callee.representation }
+            ? { ctx, operation, source: operation.callee.representation, target: operation.result.representation }
             : undefined
       })
     )
