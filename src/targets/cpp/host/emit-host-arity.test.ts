@@ -65,4 +65,30 @@ test('a dynamic host Promise<Record> result rebuilds the declared record', () =>
   assert.match(result, /gea::detail::promiseFromDynamic</)
   assert.match(result, /gea_settled/)
   assert.match(result, /count/)
+  assert.match(result, /payloadTypeTagFor/)
+})
+
+test('a dynamic host Promise<Record> preserves exact shared records nested in the declared record', () => {
+  const childFields = [{ key: 'count', value: { kind: 'scalar', domain: 'number' } as const, required: true }]
+  const outerFields = [{
+    key: 'child',
+    value: { kind: 'native-record-ref', shapeId: 'HostChild', ownership: 'shared-refcount', native: null } as const,
+    required: true
+  }]
+  const record: Representation = {
+    kind: 'native-record-ref',
+    shapeId: 'HostOuter',
+    ownership: 'shared-refcount',
+    native: null
+  }
+  const layouts: RecordLayoutPolicy = {
+    forShape: (shapeId) => shapeId === 'HostOuter' ? outerFields : shapeId === 'HostChild' ? childFields : null,
+    indexesForShape: () => [],
+    accessorsForShape: () => []
+  }
+  const promise: Representation = { kind: 'promise', value: record }
+  const result = hostResultText(promise, 'host.evaluate()', dynamicHostCall, layouts)
+  assert.match(result, /payloadTypeTagFor/)
+  assert.match(result, /child/)
+  assert.match(result, /count/)
 })

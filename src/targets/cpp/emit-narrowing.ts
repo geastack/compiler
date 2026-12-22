@@ -1334,7 +1334,8 @@ export const dynamicPromiseAdoptionText = (
       layouts,
       { kind: 'dynamic', reason: 'declared-any-never-narrowed' },
       result.value,
-      'gea_settled'
+      'gea_settled',
+      true
     )
     if (settled !== null)
       return `gea::detail::promiseFromDynamic<${settledType}>(${text}, [](const gea::Value& gea_settled) { return ${settledType}(${settled}); })`
@@ -4625,7 +4626,7 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     const fields = target.fields.map((field, index) => {
       const present = `gea_dynamic_record_present_${index}`
       const value = `gea_dynamic_record_value_${index}`
-      const unboxed = field.value.kind === 'dynamic' ? value : unboxedLoadText(field.value, value)
+      const unboxed = field.value.kind === 'dynamic' ? value : unboxedLoadText(field.value, value, undefined, freshObject)
       // A member the integer census narrowed is a `long long`, and a braced
       // initializer refuses the `double` a box unboxes to. The census admitted
       // this rebuild because the box carries exactly this struct, which the
@@ -4681,8 +4682,12 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
       const presences = fields.filter(({ field }) => !field.required).map(({ present }) => present)
       return `${structName}{${[...reads, ...presences].join(', ')}}`
     }
+    const exactSharedPayload = shared && freshObject
+      ? `if (${holder}.tag() == gea::Value::Tag::Object && ${holder}.payloadType() == gea::detail::payloadTypeTagFor<${targetType}>()) ` +
+        `return gea::detail::unboxValue<${targetType}>(${holder}, gea::Value::Tag::Object, "dynamic record"); `
+      : ''
     const body =
-      `if (${holder}.tag() != gea::Value::Tag::Object && ${holder}.tag() != gea::Value::Tag::Function) ` +
+      `${exactSharedPayload}if (${holder}.tag() != gea::Value::Tag::Object && ${holder}.tag() != gea::Value::Tag::Function) ` +
       `${refused('an assertion to a record requires an object')} ` +
       `${fields.map(({ field, present }) => cppRecordFieldKeyIsSymbol(field.key)
         ? `const bool ${present} = gea::detail::dynamicRecordHasDeclaredSymbolField<${cppStringLiteral(field.key)}>(${holder});`
@@ -5731,11 +5736,12 @@ const dynamicNamedRecordText = (
   layouts: RecordLayoutPolicy,
   source: Representation,
   target: Representation,
-  text: string
+  text: string,
+  freshObject = false
 ): string | null => {
   if (source.kind !== 'dynamic' || source.reason === 'untyped-callable') return null
   const expanded = expandedNamedRecords(layouts, target, new Set())
-  return expanded === null ? null : unboxedLoadText(expanded, text)
+  return expanded === null ? null : unboxedLoadText(expanded, text, undefined, freshObject)
 }
 
 /**
