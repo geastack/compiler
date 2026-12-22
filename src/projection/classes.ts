@@ -43,6 +43,12 @@ export interface ClassField {
   readonly representation: Representation | null
   /** The field exists only to type a base-typed duck-property read; it was not declared by the program's class. */
   readonly syntheticSubclassMemberOverlay: boolean
+  /**
+   * Declared `declare`: the class restates the key's type and defines no own
+   * property, so the member an ancestor installs under the key still answers
+   * every read of it.
+   */
+  readonly ambient?: true
 }
 
 /**
@@ -1049,7 +1055,8 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
         const storage = operandOf(operation, 'field-storage')
         return storage ? input.deriver.derive(storage.type) : null
       })(),
-      syntheticSubclassMemberOverlay: operation.syntheticSubclassMemberOverlay === true
+      syntheticSubclassMemberOverlay: operation.syntheticSubclassMemberOverlay === true,
+      ...(operation.ambient === true ? { ambient: true as const } : {})
     })
     target.set(operation.classDeclaration, bucket)
   }
@@ -1364,9 +1371,21 @@ export const publishClassMethodOverrides = (
     for (const name of names) {
       // A real own field/accessor hides the prototype method and owns its own
       // storage contract. A method override in a subclass shares the root slot.
+      // A `declare` field over a method defines nothing, so a write over it
+      // reaches the method it restates and creates the own property there
+      // (`fields.ts`'s `ambientOverInheritedBehaviour`, the same rule: over an
+      // `abstract` method, which installs nothing, the field is the member).
+      const restatesBehaviour = (from: number): boolean => {
+        for (const above of chain.slice(from + 1)) {
+          if (above.fields.some((field) => field.key === name && field.ambient !== true)) return false
+          if (above.accessors.some((accessor) => accessor.key === name)) return true
+          if (above.methods.some((method) => method.key === name && method.abstract !== true)) return true
+        }
+        return false
+      }
       const visible = chain.find(
-        (layout) =>
-          layout.fields.some((field) => field.key === name) ||
+        (layout, index) =>
+          layout.fields.some((field) => field.key === name && (field.ambient !== true || !restatesBehaviour(index))) ||
           layout.accessors.some((field) => field.key === name) ||
           layout.methods.some((method) => method.key === name)
       )

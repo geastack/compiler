@@ -95,7 +95,8 @@ import {
   publishClassStaticFieldStorage,
   publishConstructorViewShapes,
   publishConstantFieldInitializers,
-  publishLazyArrowFieldPlans
+  publishLazyArrowFieldPlans,
+  publishShadowDefinedFlags
 } from './class-layout.js'
 import {
   classStaticFieldStorageRows,
@@ -2295,6 +2296,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     virtualVerdict,
     instanceReparentTargetsOf(input.bodies, input.classes)
   )
+  publishShadowDefinedFlags(input.classes, virtuals.shadowDefinedFlags)
   // Which classes a box can hold, by the reflection census's own verdict. A
   // prototype property is read through a `gea::Value` only where an instance
   // reached a dynamic carrier the census could not see through -- the

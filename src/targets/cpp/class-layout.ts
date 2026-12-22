@@ -5,7 +5,7 @@ import { allOperationsOf } from '../../ir/model.js'
 import { censusClassStaticFieldSlots, censusConstructorViewShapes, staticStorageOwnerOf } from '../../ir/class-static-fields.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import type { CaptureIndex, EmitContext } from './emit-context.js'
-import type { ClassField, ClassLayout, ClassMethod } from '../../projection/classes.js'
+import { constructedBaseOf, type ClassField, type ClassLayout, type ClassMethod } from '../../projection/classes.js'
 import { classFamilyOverridesOf } from '../../projection/dispatch.js'
 export { classFamilyOverridesOf }
 import { classMemberOf, classStaticMemberOf, type ClassMemberSite } from '../../projection/fields.js'
@@ -55,7 +55,20 @@ export const cppFieldInitializerStatements = (
   storedFieldOf: (field: ClassField) => Pick<RecordField, 'value' | 'required'> | null
 ): readonly string[] | string => {
   const statements: string[] = []
+  // Whether an earlier initializer of this class ran code that could have
+  // stored into a later field's slot (`x = this.setup()` assigning `this.mark`).
+  let ownCodeRan = false
+  // A field that shadows an inherited method or accessor defines its own
+  // property only once its initializer has run; until then the dispatch
+  // member answers with the inherited one (`shadowDefinedFlagOf`). The flag is
+  // raised after the field's store, whichever way that store was spelled.
+  let raiseDefined: string | null = null
   for (const field of fields) {
+    if (raiseDefined !== null) statements.push(raiseDefined)
+    const defined = shadowDefinedFlagOf(site.classes, classDeclaration, field.key)
+    raiseDefined = defined === null ? null : `${receiver}->${defined} = true;`
+    const writtenBefore = ownCodeRan || ancestorConstructionMayWrite(site.classes, classDeclaration, field.key)
+    if (field.initializer && !initializerRunsNoCode(site.classes, classDeclaration, field.key)) ownCodeRan = true
     // A field with no initializer keeps the struct's own default: the language
     // installs `undefined` there, and this carrier cannot hold one, so writing
     // anything would be inventing a value.
@@ -67,7 +80,20 @@ export const cppFieldInitializerStatements = (
     // exactly the "no initializer" default the `continue` above already
     // grants a field the language itself never initializes; the difference
     // is that THIS field's default is temporary, not permanent.
-    if (lazyArrowFieldPlanOf(site.classes, classDeclaration, field.key) !== null) continue
+    //
+    // That default is only still there when nothing stored into the slot
+    // first. If something may have, the language's initializer overwrites that
+    // store here, so the slot is put back to the unmaterialized default --
+    // which the first read then materializes, exactly as on a fresh instance.
+    if (lazyArrowFieldPlanOf(site.classes, classDeclaration, field.key) !== null) {
+      if (writtenBefore) {
+        const member = `${receiver}->${cppRecordFieldName(field.key)}`
+        const storage = storedFieldOf(field)
+        const clearPresence = storage !== null && !storage.required ? ` ${receiver}->${cppRecordFieldPresenceName(field.key)} = false;` : ''
+        statements.push(`{ ${member} = decltype(${member}){};${clearPresence} }`)
+      }
+      continue
+    }
     const initialized = `${cppBodyName(field.initializer)}(${receiver})`
     const storage = storedFieldOf(field)
     if (storage === null || field.representation === null) {
@@ -91,10 +117,12 @@ export const cppFieldInitializerStatements = (
     // no side effect to lose), its representation must already be the
     // storage's (no conversion to skip), the field must be required (an
     // optional's presence bit is `false` by declaration and would still need
-    // setting), and the constant must be the carrier's own value-initialized
-    // value.
+    // setting), the constant must be the carrier's own value-initialized
+    // value, and nothing may have stored into the slot before this point (a
+    // base's `n = 5` that this class's `n = 0` re-initializes).
     const constant = constantFieldInitializerOf(site.classes, classDeclaration, field.key)
     if (
+      !writtenBefore &&
       constant !== null &&
       storage.required &&
       representationKey(field.representation) === representationKey(stored) &&
@@ -124,7 +152,46 @@ export const cppFieldInitializerStatements = (
     }
     statements.push(`{ auto ${local} = ${initialized}; ${receiver}->${cppRecordFieldName(field.key)} = ${converted};${markPresent} }`)
   }
+  if (raiseDefined !== null) statements.push(raiseDefined)
   return statements
+}
+
+/** An initializer evaluating it runs nothing: one constant, or a lazy arrow field's deferred allocation. */
+const initializerRunsNoCode = (classes: ReadonlyMap<DeclarationId, ClassLayout>, declaration: DeclarationId, key: string): boolean =>
+  constantFieldInitializerOf(classes, declaration, key) !== null || lazyArrowFieldPlanOf(classes, declaration, key) !== null
+
+/**
+ * Whether the base construction that precedes `declaration`'s own field
+ * initializers may already have stored into the instance's `key` slot.
+ *
+ * Narrower than "has a base" on purpose: a base chain of plain field holders
+ * -- no written constructor, every initializer a constant or a lazy arrow,
+ * none of them for `key` -- runs no code and stores nothing there, and that
+ * keeps the default-constant elision above for the common shape of a subclass
+ * adding defaults to a data base class. Anything else may store into the slot:
+ * a base initializer for the same key, a constructor body (a direct store,
+ * `Object.assign(this, ...)`, a call to a method the subclass overrides), a
+ * computed initializer, or a native or unknown base whose construction this
+ * cannot see.
+ */
+const ancestorConstructionMayWrite = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): boolean => {
+  const own = classes.get(declaration)
+  if (own === undefined) return true
+  if (own.nativeBase !== null) return true
+  for (let current = constructedBaseOf(own); current !== null;) {
+    const layout = classes.get(current)
+    if (layout === undefined || layout.nativeBase !== null || layout.constructor !== null) return true
+    for (const field of layout.fields) {
+      if (field.initializer === null) continue
+      if (field.key === key || !initializerRunsNoCode(classes, current, field.key)) return true
+    }
+    current = constructedBaseOf(layout)
+  }
+  return false
 }
 
 /**
@@ -180,6 +247,48 @@ export interface LazyArrowFieldPlan {
    * travels" from "the receiver travels in its lexical environment".
    */
   readonly bodyReceiverRepresentation: Representation | null
+}
+
+const shadowDefinedFlagSidecar = new WeakMap<ReadonlyMap<DeclarationId, ClassLayout>, ReadonlySet<string>>()
+
+/**
+ * Publishes the fields whose dispatch members fall back to an inherited method
+ * or accessor until the field is defined (`virtual-methods.ts`'s
+ * `virtualMethodEmission` decides which). Called once, before any body
+ * renders -- mirrors `publishLazyArrowFieldPlans`.
+ */
+export const publishShadowDefinedFlags = (classes: ReadonlyMap<DeclarationId, ClassLayout>, flagged: ReadonlySet<string>): void => {
+  shadowDefinedFlagSidecar.set(classes, flagged)
+}
+
+/** The identity `publishShadowDefinedFlags` keys one class's field by. */
+export const shadowDefinedFlagKey = (declaration: DeclarationId, key: string): string => `${declaration}\u0000${key}`
+
+/** The per-instance member that says a shadowing field has been defined. */
+export const cppShadowDefinedFlagName = (key: string): string => `gea_defined_${cppRecordFieldName(key)}`
+
+/** The flag `declaration`'s own field `key` raises when its initializer has run, or `null` when it has none. */
+export const shadowDefinedFlagOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): string | null =>
+  shadowDefinedFlagSidecar.get(classes)?.has(shadowDefinedFlagKey(declaration, key)) === true ? cppShadowDefinedFlagName(key) : null
+
+/**
+ * The flag a store of `key` through a receiver of `representation` raises:
+ * the flag of the field the store writes, which an ordinary store defines as
+ * an own property just as its initializer does. `null` when the store writes
+ * no flagged field.
+ */
+export const shadowDefinedFlagOfStore = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  representation: Representation,
+  key: string
+): string | null => {
+  if (representation.kind !== 'class-ref') return null
+  const site = classMemberOf(classes, representation.declaration, key)
+  return site?.kind === 'field' ? shadowDefinedFlagOf(classes, site.owner, key) : null
 }
 
 const lazyArrowFieldSidecar = new WeakMap<
@@ -511,11 +620,87 @@ export const censusLazyArrowFields = (
   const bodyBySourceOwner = new Map<FunctionId | RegionId, IrBody>()
   for (const body of bodies) bodyBySourceOwner.set(body.sourceOwner, body)
 
+  // A subclass that initializes a field an ancestor also declares
+  // (`class B extends S { mark = ... }`) fills the ancestor's storage, but a
+  // read typed as the ancestor resolves the ancestor's plan: with an
+  // initializer there, `const s: S = new B()` ran S's arrow; with none
+  // (`mark!: ...`), it read the empty slot and aborted "not callable". Only
+  // storage knows the class the object was built as, so every initializer of
+  // such a key stays eager -- the ancestor's too: a read typed as the subclass
+  // resolves the subclass's (now absent) plan, and one that runs before the
+  // subclass's initializer (a base constructor calling an override) must find
+  // what the ancestor stored there, not an empty slot. A subclass that only
+  // restates the key (`declare mark: ...`) shares the ancestor's storage too,
+  // and a read typed as it finds no plan of its own, so the ancestor's stays
+  // eager for it as well.
+  const contested = new Set<string>()
+  const keysOf = (declaration: DeclarationId): ReadonlySet<string> =>
+    new Set((classes.get(declaration)?.fields ?? []).map((field) => field.key))
+  for (const [declaration, layout] of classes) {
+    const own = keysOf(declaration)
+    if (own.size === 0) continue
+    const seen = new Set<DeclarationId>([declaration])
+    for (let ancestor = layout.base; ancestor !== null && !seen.has(ancestor); ancestor = classes.get(ancestor)?.base ?? null) {
+      seen.add(ancestor)
+      for (const key of keysOf(ancestor)) {
+        if (!own.has(key)) continue
+        contested.add(`${declaration}\u0000${key}`)
+        contested.add(`${ancestor}\u0000${key}`)
+      }
+    }
+  }
+
+  // A lazy field's empty slot means "not materialized yet", so a read that
+  // runs before its initializer -- a base constructor calling an override, an
+  // earlier initializer calling a method -- materialized the arrow and ran it
+  // where JavaScript finds no property and throws. A field stays lazy only
+  // when no code can run before its initializer: every earlier initializer of
+  // its class and every initializer of its bases only allocates or names a
+  // constant, and no base has a written constructor or a base this cannot see.
+  // Otherwise it is eager, whose slot is empty until the initializer stores.
+  const runsNoCode = (initializer: FunctionId | null): boolean => {
+    if (initializer === null) return true
+    const thunk = bodyBySourceOwner.get(initializer)
+    if (thunk === undefined || thunk.blocks.size !== 1) return false
+    const only = [...thunk.blocks.values()][0]!
+    return (
+      only.terminator.kind === 'return' &&
+      only.operations.every(
+        (operation) => operation.kind === 'allocate-callable' || operation.kind === 'receiver' || operation.kind === 'constant'
+      )
+    )
+  }
+  const baseConstructionRunsNoCode = (layout: ClassLayout): boolean => {
+    if (layout.nativeBase !== null) return false
+    const seen = new Set<DeclarationId>()
+    for (let current = constructedBaseOf(layout); current !== null;) {
+      if (seen.has(current)) return false
+      seen.add(current)
+      const base = classes.get(current)
+      if (base === undefined || base.nativeBase !== null || base.constructor !== null) return false
+      if (!base.fields.every((field) => runsNoCode(field.initializer))) return false
+      current = constructedBaseOf(base)
+    }
+    return true
+  }
+
   const result = new Map<DeclarationId, Map<string, LazyArrowFieldPlan>>()
   for (const [declaration, layout] of classes) {
+    const baseQuiet = baseConstructionRunsNoCode(layout)
+    let earlierQuiet = true
     for (const field of layout.fields) {
+      const readableBefore = !baseQuiet || !earlierQuiet
+      earlierQuiet &&= runsNoCode(field.initializer)
+      if (readableBefore) continue
       if (field.initializer === null || field.representation === null || callableObjectAbi(field.representation) === null) continue
       if (field.representation.kind === 'function-value-dispatch' && field.representation.recursive) continue
+      if (contested.has(`${declaration}\u0000${field.key}`)) continue
+      // A field over an inherited method or accessor is read through the
+      // family's virtual member (`virtualMethodFamiliesOf`'s field
+      // implementors), which returns the raw slot: a lazy slot is empty there
+      // until a read typed as this class alone has filled it.
+      const inherited = layout.base === null ? null : classMemberOf(classes, layout.base, field.key)?.kind
+      if (inherited === 'method' || inherited === 'accessor') continue
       const thunkBody = bodyBySourceOwner.get(field.initializer)
       if (!thunkBody) continue
       // Finding an arrow somewhere inside `new Client({ callback: () => ... })`
@@ -607,6 +792,7 @@ export const fieldDeclaringStructOf = (
  */
 export const dispatchesStatically = (ctx: EmitContext, receiver: IrOperand): boolean => {
   const frameReceiver = ctx.abi?.receiver
+  if (ctx.superReceiverValues.has(receiver.value)) return true
   return (
     ctx.receiverValues.has(receiver.value) &&
     frameReceiver?.kind === 'class-ref' &&

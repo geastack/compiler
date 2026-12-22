@@ -53,6 +53,7 @@ import {
   fieldDeclaringStructOf,
   lazyArrowFieldGetPlanOf,
   lazyMaterializedFieldText,
+  shadowDefinedFlagOfStore,
   structNameOfReceiver,
   isConstructorViewShape,
   type LazyArrowFieldPlan
@@ -73,6 +74,7 @@ import {
 } from './types.js'
 import { isNativeError } from './error-types.js'
 import { cppVirtualMemberName, virtualDispatchKey } from './virtual-methods.js'
+import { classAccessorSetterHiddenBelow } from '../../projection/dispatch.js'
 import {
   recordAccessorsOfShape,
   declaredFieldRepresentationOf,
@@ -2054,6 +2056,13 @@ export const emitFieldStore = (
     return
   }
   emitFieldStoreLines(ctx, lines, operation, label)
+  // A store defines the field as an own property, as its initializer does: a
+  // `this.m = ...` that runs before the initializer (an earlier initializer
+  // calling a method that assigns it) must make the dispatch member answer
+  // with the stored value from then on, not the inherited method.
+  const flaggedKey = ctx.staticKeyTexts.get(operation.key.value)
+  const definedFlag = flaggedKey === undefined ? null : shadowDefinedFlagOfStore(ctx.classes, operation.receiver.representation, flaggedKey)
+  if (definedFlag !== null) lines.push(`${operandText(ctx, operation.receiver)}->${definedFlag} = true;`)
   // REPLACING a revision-backed field, before the store-INTO-it rule below.
   // `this.items = builder.items` is the largest change such a field can
   // undergo -- every element at once -- and it was the one change nothing
@@ -2853,6 +2862,33 @@ const emitFieldStoreLines = (
     setter === null || operation.receiver.representation.kind !== 'class-ref'
       ? undefined
       : ctx.virtualDispatch.get(virtualDispatchKey(operation.receiver.representation.declaration, fieldName, 'set'))
+  if (setter !== null && operation.receiver.representation.kind === 'class-ref' && !dispatchesStatically(ctx, operation.receiver)) {
+    const receiverClass = operation.receiver.representation.declaration
+    const overriding = classFamilyOverridesOf(ctx.classes, receiverClass, fieldName)
+    // The read side's rule (`emit-class-properties.ts`), for the write: a
+    // setter some subclass redeclares or hides cannot be bound directly.
+    if (overriding.length > 0 && setterDispatch === undefined) {
+      throw createCppEmitBlockedError(
+        `property-access:${representationKey(operation.receiver.representation)}:set:false`,
+        `"${fieldName}" of class ${receiverClass} is redeclared by ${overriding.join(', ')}, so a write through a receiver typed as ` +
+          `${receiverClass} needs dynamic dispatch, which this unit emitted no member for; binding one setter would run it for every instance of a subclass`
+      )
+    }
+    // The dispatch member of a class whose accessor has only a getter throws,
+    // which is the strict-code answer. Sloppy code discards the failed write
+    // instead, and the member is not told which kind of code called it.
+    const hiding =
+      setterDispatch === undefined || operation.kind !== 'set' || operation.strict
+        ? []
+        : classAccessorSetterHiddenBelow(ctx.classes, receiverClass, fieldName)
+    if (hiding.length > 0) {
+      throw createCppEmitBlockedError(
+        `property-access:${representationKey(operation.receiver.representation)}:set:false`,
+        `sloppy-mode write of "${fieldName}" through ${receiverClass} may reach an instance of ${hiding.join(', ')}, whose accessor has only a getter; ` +
+          'the failed write is discarded there, which the dispatched setter, shared with strict callers, does not render'
+      )
+    }
+  }
   if (setter !== null && setterDispatch !== undefined && !dispatchesStatically(ctx, operation.receiver)) {
     lines.push(`${receiverText}->${cppVirtualMemberName(fieldName, 'set')}(${valueText});`)
   } else if (setter !== null) {

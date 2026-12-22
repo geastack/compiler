@@ -54,6 +54,8 @@ import {
   classDynamicMethodShadowOf,
   classFamilyMayAllocate,
   classMethodFamilyHasNativeBody,
+  classFieldImplementorAt,
+  classMethodFieldShadowerOf,
   classMethodReadMayMissAbstractly,
   classMethodValueArmsOf,
   classPrototypeMethodKeysOf,
@@ -706,9 +708,12 @@ export const classMemberText = (ctx: EmitContext, operation: GetOperation): Clas
   )?.entry
   const dispatchable = dispatchAbi !== undefined
   if (overriding.length > 0 && !isSuperAccess && !dispatchable) {
+    const fields = overriding.filter((declaration) => ctx.classes.get(declaration)?.fields.some((field) => field.key === key))
+    const shadow =
+      fields.length === 0 ? '' : ` (as an own field by ${fields.join(', ')}, which shadows the ${site.kind} on each such instance)`
     throw createCppEmitBlockedError(
       `property-access:${representationKey(receiver)}:get:false`,
-      `"${key}" of class ${site.owner} is redeclared by ${overriding.join(', ')}, so a receiver typed as ${receiver.declaration} needs dynamic dispatch, which this unit emitted no member for; binding one body would run ${site.owner}'s for every instance of a subclass`
+      `"${key}" of class ${site.owner} is redeclared by ${overriding.join(', ')}${shadow}, so a receiver typed as ${receiver.declaration} needs dynamic dispatch, which this unit emitted no member for; binding one body would run ${site.owner}'s for every instance of a subclass`
     )
   }
   // An accessor-backed member is read by *calling* its getter, not by taking a
@@ -843,10 +848,39 @@ export const virtualCalleeClaim = (
   ctx: EmitContext,
   operation: GetOperation
 ): { readonly member: string; readonly abi: CallableAbi } | null => {
-  const receiver = operation.receiver.representation
-  if (receiver.kind !== 'class-ref') return null
   const key = ctx.staticKeyTexts.get(operation.key.value)
   if (key === undefined) return null
+  // An `optional` receiver is claimed on the rule `ir/call-dispatch.ts`'s
+  // `classReceiverOf` resolved its call by: only where a subclass's own field
+  // shadows the method, which no read-time selection can name.
+  const read = operation.receiver.representation
+  const receiver =
+    read.kind === 'class-ref'
+      ? read
+      : read.kind === 'optional' &&
+          read.payload.kind === 'class-ref' &&
+          classMethodFieldShadowerOf(ctx.classes, read.payload.declaration, key) !== null
+        ? read.payload
+        : null
+  if (receiver === null) return null
+  // A field implementor's own read, typed as its class, is dispatched too
+  // (`ir/call-dispatch.ts`'s `resolveClassMethod`): its member answers with
+  // the inherited method until the field is defined.
+  const fieldImplementor =
+    read.kind === 'class-ref' &&
+    classFieldImplementorAt(ctx.classes, receiver.declaration, key) !== null &&
+    !dispatchesStatically(ctx, operation.receiver)
+  if (fieldImplementor) {
+    const found = virtualDispatchFor(
+      ctx.virtualDispatch,
+      receiver.declaration,
+      key,
+      'call',
+      abiOfCallee(operation.result.representation),
+      (abi) => abi
+    )
+    return found === undefined ? null : { member: cppVirtualMemberName(key, 'call', found.copy), abi: found.entry }
+  }
   if (classMemberOf(ctx.classes, receiver.declaration, key)?.kind !== 'method') return null
   if (classFamilyOverridesOf(ctx.classes, receiver.declaration, key).length === 0) return null
   if (dispatchesStatically(ctx, operation.receiver)) return null

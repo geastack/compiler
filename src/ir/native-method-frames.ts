@@ -146,10 +146,10 @@ export const nativeMethodSourceInputsOf = (
   const union = operation.receiver.representation.kind === 'tagged-union'
   for (const receiver of receiverArmsOf(operation.receiver.representation)) {
     if (receiver.kind !== 'class-ref') continue
+    const defined = definition(operation.receiver.value)
     const staticDispatch =
-      definition(operation.receiver.value)?.kind === 'receiver' &&
-      body?.abi?.receiver?.kind === 'class-ref' &&
-      body.abi.receiver.declaration !== receiver.declaration
+      defined?.kind === 'receiver' &&
+      (defined.super === true || (body?.abi?.receiver?.kind === 'class-ref' && body.abi.receiver.declaration !== receiver.declaration))
     const keys =
       keyText === null
         ? (operation.provenKeyTexts ?? (target.kind === 'dynamic' ? classPrototypeMethodKeysOf(classes, receiver.declaration) : []))

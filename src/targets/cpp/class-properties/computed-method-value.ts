@@ -1,7 +1,7 @@
 import type { GetOperation } from '../../../ir/model.js'
 import type { ClassMethod } from '../../../projection/classes.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
-import { classAbstractMemberMissesAt, classPrototypeMethodValueArmsOf } from '../../../projection/dispatch.js'
+import { classAbstractMemberMissesAt, classMethodFieldShadowerOf, classPrototypeMethodValueArmsOf } from '../../../projection/dispatch.js'
 import {
   heldMethodCopyOf as projectedHeldMethodCopyOf,
   publishedMethodCopyOf as projectedPublishedMethodCopyOf
@@ -48,6 +48,12 @@ export const overriddenMethodValueText = (
     arms !== null &&
     arms.some((arm) => arm.method !== null) &&
     arms.every((arm) => (arm.method !== null && arm.owner !== null) || classAbstractMemberMissesAt(ctx.classes, arm.allocation, key))
+  const shadower = !complete && receiver.kind === 'class-ref' ? classMethodFieldShadowerOf(ctx.classes, receiver.declaration, key) : null
+  if (shadower !== null)
+    throw createCppEmitBlockedError(
+      'property-access:computed-class-method-virtual',
+      `method "${key}" is read as a value, and ${shadower}'s own field shadows it with a value no prototype selection holds`
+    )
   if (!complete)
     throw createCppEmitBlockedError(
       'property-access:computed-class-method-virtual',
