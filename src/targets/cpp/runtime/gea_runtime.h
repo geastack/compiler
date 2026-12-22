@@ -35678,8 +35678,15 @@ T readDeclaredField(const gea::Ref<Receiver>& receiver, const char* key, Slot&& 
 }
 }  // namespace record
 
-template <typename T, typename Each>
-bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bool always = false) {
+template <typename T>
+bool readStoredOwnField(const gea::Ref<T>& source, const PropertyKey& key, NativeFieldRead& read) {
+  if constexpr (requires { source->gea_readOwnFieldNative(key, read); })
+    return source->gea_readOwnFieldNative(key, read);
+  return false;
+}
+
+template <typename T, typename Each, typename CopyData = std::nullptr_t>
+bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bool always = false, CopyData copyData = nullptr) {
   static_assert(!detail::NativeOwnAccessors<T> || detail::NativeFieldTable<T>,
                 "a record with own accessors must carry the property protocol: its emitted copy has no arm that runs a getter");
   if constexpr (detail::NativeFieldTable<T>) {
@@ -35688,7 +35695,13 @@ bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bo
       for (const PropertyKey& key : nativeOwnPropertyKeys(source)) {
         if (key.isSymbol()) continue;
         const Optional<PropertyDescriptor> descriptor = nativeOwnPropertyDescriptor(source, key);
-        if (descriptor.has_value() && descriptor->enumerable) each(key.text(), nativeDynamicGet(source, key));
+        if (!descriptor.has_value() || !descriptor->enumerable) continue;
+        // A typed dictionary can retain a stored record view. Boxing the
+        // view exposes its origin, which need not have the same layout.
+        if constexpr (!std::is_same_v<CopyData, std::nullptr_t>) {
+          if (!descriptor->isAccessor() && !detail::copiesThroughNativeView(source) && copyData(key)) continue;
+        }
+        each(key.text(), nativeDynamicGet(source, key));
       }
       return true;
     }

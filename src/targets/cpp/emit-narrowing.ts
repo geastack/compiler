@@ -24,7 +24,6 @@ import {
 import type {
   AbiParameter,
   CallableAbi,
-  Ownership,
   RecordField,
   RecordIndexSidecar,
   Representation,
@@ -2679,7 +2678,7 @@ export const recastedIndexedRecordToDictionaryText = (
  * dictionary's carrier.
  */
 const creationOrderedDictionaryCopyText = (
-  source: { readonly ownership: Ownership },
+  source: Extract<Representation, { kind: 'record' | 'record-with-index' }>,
   target: Extract<Representation, { kind: 'dictionary' }>
 ): string => {
   if (source.ownership !== 'shared-refcount' || target.key !== 'string') return ''
@@ -2690,9 +2689,28 @@ const creationOrderedDictionaryCopyText = (
   const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `gea::Dictionary<${cppTypeOf(target.value)}>`
   const shared = target.ownership === 'shared-refcount'
   const construct = shared ? `auto gea_ordered = gea::makeRef<${storage}>();` : `${storage} gea_ordered{};`
+  // Preserve an already projected record reference when the source holds
+  // exactly the dictionary's carrier. Other fields, accessors and dynamic
+  // entries continue through the checked conversion above.
+  const slot = `gea_ordered${shared ? '->' : '.'}operator[]`
+  let direct = ''
+  if ((target.value.kind === 'record' || target.value.kind === 'native-record-ref') && target.value.ownership === 'shared-refcount') {
+    const index = source.kind === 'record-with-index' ? source.indexes[0] : undefined
+    const sidecar = `gea_from->${cppRecordIndexSidecarName}`
+    const indexed =
+      index && index.key === 'string' && representationKey(index.value) === representationKey(target.value)
+        ? `if (${sidecar}.has(gea_key.text())) { ${slot}(gea_key.text()) = ${sidecar}.read(gea_key.text()); return true; } `
+        : ''
+    direct =
+      `, false, [&](const gea::PropertyKey& gea_key) { ` +
+      `std::optional<${cppTypeOf(target.value)}> gea_exact; gea::NativeFieldRead gea_read(gea_exact); ` +
+      `if (gea::readStoredOwnField(gea_from, gea_key, gea_read) && gea_exact) { ${slot}(gea_key.text()) = *gea_exact; return true; } ` +
+      indexed +
+      'return false; }'
+  }
   return (
     `{ ${construct} if (gea::copyOwnPropertiesInCreationOrder(gea_from, [&](const std::string& gea_key, const gea::Value& gea_value) { ` +
-    `gea_ordered${shared ? '->' : '.'}operator[](gea_key) = ${converted}; })) return gea_ordered; } `
+    `${slot}(gea_key) = ${converted}; }${direct})) return gea_ordered; } `
   )
 }
 
