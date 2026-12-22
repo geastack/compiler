@@ -702,6 +702,13 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
     return
   }
   const operands = operation.operands
+  if (operation.form === 'equality' && ctx.objectPrototypeTests.size) {
+    const query = operands.find((operand) => ctx.objectPrototypeTests.has(operand.value))
+    if (query) {
+      lines.push(`${defineValue(ctx, operation.result)} = ${operation.operator === '!==' ? '!' : ''}(${operandText(ctx, query)});`)
+      return
+    }
+  }
   if (operation.nativeEquality) {
     const left = operands[0]
     const right = operands[1]
@@ -3418,6 +3425,7 @@ export const emitBody = (
     conversionSources: origins.conversionSources,
     conversionUses: origins.conversionUses,
     callCallees: origins.callCallees,
+    objectPrototypeTests: origins.objectPrototypeTests,
     calleeOnlyValues: origins.calleeOnlyValues,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(

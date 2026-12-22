@@ -3257,16 +3257,28 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     )
     // Spelled after the alias session ends, so each is its full type.
     const omitted = dynamicProtocolOmittedTypes()
+    // At an erased boundary only emitted data records have the intrinsic
+    // Object prototype by construction. A class with identical fields still
+    // inherits from its own prototype. Host types opt in via their carrier.
+    const records: string[] = []
+    if (nativeHandleTags.has(cppNativeHandleTag('Object.prototype', 1))) {
+      const classes = new Set([...input.classes.keys()].map(cppClassName))
+      const prefix = isolate && namespaceName !== null ? `${namespaceName}::` : ''
+      for (const name of new Set([...structs.structNames, ...jsonStructs.structNames]))
+        if (!classes.has(name)) records.push(`${prefix}${name}`)
+      records.sort()
+    }
     const block = [
       ...forwards,
       ...aliases.map(({ name, spelling }) => `using ${name} = ${spelling};`),
       ...functions.map(({ signature, sourceOwner }) => `${sourceOwner === undefined ? unitFunctionLinkage : ''}${signature};`),
-      ...(omitted.length === 0 && argumentViews.length === 0
+      ...(omitted.length === 0 && argumentViews.length === 0 && records.length === 0
         ? []
         : [
             ...(isolate ? [namespaceClose] : []),
             'namespace gea::detail {',
             ...omitted.map((type) => `template <> inline constexpr bool dynamicProtocolOmitted<${type}> = true;`),
+            ...records.map((type) => `template <> inline constexpr bool ordinaryRecordPayload<${type}> = true;`),
             ...argumentViews,
             '}  // namespace gea::detail',
             ...(isolate ? [namespaceOpen] : [])

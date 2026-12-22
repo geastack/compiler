@@ -22262,6 +22262,7 @@ struct ValueMetadata {
   const void* (*hostOwnerIdentity)(const void*);
   bool (*nativeViewValue)(const void*, Value&);
   const NativeDocumentOps* document;
+  bool (*objectPrototype)(const void*) = nullptr;
 };
 inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nullptr, nullptr, -1, false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr};
 
@@ -22279,6 +22280,28 @@ inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nul
 template <typename T>
 inline constexpr bool dynamicProtocolOmitted = false;
 
+// Published before program record definitions beside dynamicProtocolOmitted.
+// The compiler also stores object literals with open string keys as dictionaries.
+template <typename T>
+inline constexpr bool ordinaryRecordPayload = false;
+template <typename V>
+inline constexpr bool ordinaryRecordPayload<Dictionary<V>> = true;
+
+template <typename T>
+bool hasIntrinsicRecordPrototype(const void* payload) {
+  const T& ref = *static_cast<const T*>(payload);
+  using Target = typename T::element_type;
+  if constexpr (ordinaryRecordPayload<Target>) return true;
+  if constexpr (requires { ref->gea_method_state; }) {
+    // A literal may borrow a class's data layout while retaining a distinct
+    // allocation identity. A root class's prototype also inherits from Object.
+    if (refPayloadIdentity(ref) == &PlainObjectOperationsFor<Target>::table) return true;
+    const auto& state = ref->gea_method_state;
+    return state && state->prototypeObject.get() == ref.get() && !state->parent;
+  }
+  return false;
+}
+
 template <typename T, int RestFrom = -1, bool ActualArguments = false>
 const ValueMetadata* valueMetadataFor() {
   static const ValueMetadata metadata = [] {
@@ -22290,7 +22313,10 @@ const ValueMetadata* valueMetadataFor() {
     bool (*viewValue)(const void*, Value&) = nullptr;
     const NativeDocumentOps* document = nullptr;
     const NativeArrayOps* elements = nullptr;
+    bool (*objectPrototype)(const void*) = nullptr;
     if constexpr (IsRefPayload<T>::value) {
+      if constexpr (ordinaryRecordPayload<typename T::element_type> || requires(const T& ref) { ref->gea_method_state; })
+        objectPrototype = &hasIntrinsicRecordPrototype<T>;
       if constexpr (!dynamicProtocolOmitted<typename T::element_type>) {
         document = nativeDocumentOpsFor<typename T::element_type>();
         elements = nativeArrayOpsFor<T>();
@@ -22320,7 +22346,7 @@ const ValueMetadata* valueMetadataFor() {
     return ValueMetadata{nativeFieldOpsFor<T>(), nativePrototypeOpsFor<T>(), calls,
                          elements, payloadTypeTagFor<T>(), RestFrom, ActualArguments,
                          IsArrayPayload<T>::value, IsMapPayload<T>::value, IsSetPayload<T>::value, IsNativeErrorRefPayload<T>::value,
-                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document};
+                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document, objectPrototype};
   }();
   return &metadata;
 }
@@ -22843,6 +22869,9 @@ class Value {
   /** The original native object at an explicit dynamic boundary; typed payload recovery still names this view. */
   bool nativeViewValue(Value& out) const { return metadata_->nativeViewValue != nullptr && metadata_->nativeViewValue(payload(), out); }
   const detail::NativeDocumentOps* nativeDocumentOperations() const { return metadata_->document; }
+  bool hasIntrinsicRecordPrototype() const {
+    return metadata_->objectPrototype && metadata_->objectPrototype(payload());
+  }
 
   /**
    * ECMA-262 7.3.14 Call, for the one payload this header can perform it on.
@@ -23767,6 +23796,7 @@ class DynamicObject {
 
   /** 10.1.2 -- the `[[Prototype]]` slot. Null for `Object.create(null)` and for the root of every chain this runtime builds. */
   const gea::Ref<DynamicObject>& prototype() const { return prototype_; }
+  bool hasExplicitNullPrototype() const { return explicitNullPrototype_; }
 
   void retainNativePrototype(NativePrototypeView view) {
     nativePrototypeView_ = std::make_unique<NativePrototypeView>(std::move(view));
@@ -23786,6 +23816,7 @@ class DynamicObject {
     for (const DynamicObject* cursor = next.get(); cursor != nullptr; cursor = cursor->prototype_.get()) {
       if (cursor == this) return false;
     }
+    explicitNullPrototype_ = !next;
     prototype_ = std::move(next);
     return true;
   }
@@ -24376,6 +24407,7 @@ class DynamicObject {
   bool extensible_ = true;
   bool nativeFieldsFrozen_ = false;
   bool nativeExpando_ = false;
+  bool explicitNullPrototype_ = false;
 };
 
 /**
@@ -54063,6 +54095,32 @@ inline std::vector<PropertyKey> ownKeys(const Value& receiver) { return receiver
  */
 namespace gea::host::ObjectConstructor {
 
+/** Object.create(null) is distinguishable from a literal even with no own properties. */
+inline gea::Value createNullPrototype() {
+  auto result = gea::Value::object();
+  result.asDynamicObject()->setPrototype({});
+  return result;
+}
+
+template <typename T>
+inline gea::Ref<T> createNullPrototype() {
+  auto result = gea::makeRef<T>();
+  gea::detail::expandoFor(result.template staticCast<void>(), true)->setPrototype({});
+  return result;
+}
+
+/** The direct prototype identity observation, captured before any later effects. */
+inline bool hasObjectPrototype(const gea::Value& target) {
+  if (target.tag() == gea::Value::Tag::Null || target.tag() == gea::Value::Tag::Undefined)
+    gea::host::throwRuntimeError("TypeError", "Cannot convert undefined or null to object");
+  if (target.tag() != gea::Value::Tag::Object) return false;
+  if (const auto ordinary = target.asDynamicObject())
+    return !ordinary->prototype() && !ordinary->hasExplicitNullPrototype();
+  if (const auto* native = gea::detail::findNativeExpando(target.identity()))
+    if (native->prototype() || native->hasExplicitNullPrototype()) return false;
+  return target.hasIntrinsicRecordPrototype();
+}
+
 /** The `Object.keys` of a statically known shape: the emitter already knows the field list, so this only wraps it in the array carrier the result's `array-object<string>` names. */
 inline gea::Ref<gea::ArrayObject<std::string>> staticKeys(std::vector<std::string> names) {
   return gea::detail::hostArrayResult(std::move(names));
@@ -54359,7 +54417,7 @@ inline gea::Value getPrototypeOf(const gea::Value& target) {
   const auto ordinary = target.asDynamicObject();
   const auto* native = !ordinary && target.tag() == gea::Value::Tag::Object
       ? gea::detail::findNativeExpando(target.identity()) : nullptr;
-  const auto& table = native && native->prototype() ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
+  const auto& table = native && (native->prototype() || native->hasExplicitNullPrototype()) ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
   const gea::Ref<gea::DynamicObject> proto = table.prototype();
   if (!proto) return gea::Value::box(gea::Value::Tag::Null, nullptr);
   return gea::DynamicObject::observePrototype(proto);

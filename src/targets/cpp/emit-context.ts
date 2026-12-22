@@ -897,6 +897,7 @@ export interface EmitBodyFacts {
    * depended on.
    */
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
+  readonly objectPrototypeTests: ReadonlySet<IrValueId>
   /** See `EmitContext.calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /** See `EmitContext.recordFieldSources`. */
@@ -1503,6 +1504,7 @@ export interface EmitContext {
    */
   readonly functionSourceSnapshotNames: ReadonlyMap<IrValueId, string>
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
+  readonly objectPrototypeTests: ReadonlySet<IrValueId>
   /** Values read only as a call's callee -- `ir/facts.ts`'s `calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /**
@@ -2461,6 +2463,7 @@ export const createEmitContext = (
     functionSourceReads: bodyFacts.functionSourceReads,
     functionSourceSnapshotNames: bodyFacts.functionSourceSnapshotNames,
     callCallees: bodyFacts.callCallees,
+    objectPrototypeTests: bodyFacts.objectPrototypeTests,
     calleeOnlyValues: bodyFacts.calleeOnlyValues,
     conversionSources: bodyFacts.conversionSources,
     conversionUses: bodyFacts.conversionUses,
@@ -2631,13 +2634,15 @@ export const createEmitContext = (
  * something this does not.
  */
 export const storageTypeOf = (ctx: EmitContext, value: IrValueId, representation: Representation): string =>
-  ctx.typeQueryValues.has(value)
-    ? 'gea::Value::Tag'
-    : ctx.integerValues.has(value)
-      ? declaredIntegerTypeOf(ctx.declaredWidths.get(value))
-      : ctx.float32.values.has(value)
-        ? cppNarrowedFloatType
-        : cppTypeOf(representation)
+  ctx.objectPrototypeTests.has(value)
+    ? 'bool'
+    : ctx.typeQueryValues.has(value)
+      ? 'gea::Value::Tag'
+      : ctx.integerValues.has(value)
+        ? declaredIntegerTypeOf(ctx.declaredWidths.get(value))
+        : ctx.float32.values.has(value)
+          ? cppNarrowedFloatType
+          : cppTypeOf(representation)
 
 /**
  * The C++ integer an `int`/`i32` annotation holds its values in: `int32_t` for

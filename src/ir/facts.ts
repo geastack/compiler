@@ -409,6 +409,8 @@ export interface BodyValueOrigins {
    * the call.
    */
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
+  /** Dynamic prototype queries observed only as strict identity with the Object intrinsic's prototype. */
+  readonly objectPrototypeTests: ReadonlySet<IrValueId>
   /**
    * Every value whose EVERY read in this body is as a call's callee -- a host
    * function read and called on the spot (`Math.pow(x)`), never compared,
@@ -581,6 +583,7 @@ export const bodyValueOriginsOf = (
   const conversionSources = new Map<IrValueId, IrOperand>()
   const conversionUses = new Map<IrValueId, ConversionNodeId>()
   const callCallees = new Map<IrValueId, IrValueId>()
+  const dynamicObjectQueries = new Set<IrValueId>()
   const recordFieldSources = new Map<IrValueId, ReadonlyMap<string, IrOperand>>()
   const thunkValues = new Map<IrValueId, FunctionId>()
   const staticKeyTexts = new Map<IrValueId, string>()
@@ -685,6 +688,13 @@ export const bodyValueOriginsOf = (
       } else if (operation.kind === 'constant') staticKeyTexts.set(operation.result.id, operation.text)
       else if (operation.kind === 'call') {
         if (operation.result) callCallees.set(operation.result.id, operation.callee.value)
+        if (
+          operation.result?.representation.kind === 'dynamic' &&
+          operation.arguments.length === 1 &&
+          operation.arguments[0]?.representation.kind === 'dynamic' &&
+          !operation.argumentsAreSpread
+        )
+          dynamicObjectQueries.add(operation.result.id)
       } else if (operation.kind === 'allocate-callable') {
         const carrier = operation.result.representation
         const payload = carrier.kind === 'optional' ? carrier.payload : carrier
@@ -730,7 +740,37 @@ export const bodyValueOriginsOf = (
     }
   }
 
+  // The actual prototype may be a native class prototype whose members cannot
+  // escape into an ordinary object. When the SSA result's only observation is
+  // identity with %Object.prototype%, snapshot that bit at the call itself.
+  // Both member reads must be from the authenticated Object constructor.
+  const objectPrototypeTests = new Set<IrValueId>()
+  const intrinsicRead = (id: IrValueId | undefined, member: string): boolean => {
+    const read = id && propertyReadOrigins.get(id)
+    if (!read) return false
+    const receiver = read.receiver.representation
+    return (
+      receiver.kind === 'native-handle' &&
+      (receiver.native ?? receiver.protocol) === 'ObjectConstructor' &&
+      staticKeyTexts.get(read.key.value) === member
+    )
+  }
+  if (dynamicObjectQueries.size)
+    for (const comparison of computeOrigins.values()) {
+      if (comparison.form !== 'equality' || (comparison.operator !== '===' && comparison.operator !== '!==')) continue
+      const [left, right] = comparison.operands
+      if (!left || !right) continue
+      const [query, prototype] = dynamicObjectQueries.has(left.value) ? [left, right] : [right, left]
+      if (
+        dynamicObjectQueries.has(query.value) &&
+        reads.get(query.value) === 1 &&
+        intrinsicRead(callCallees.get(query.value), 'getPrototypeOf') &&
+        intrinsicRead(prototype.value, 'prototype')
+      )
+        objectPrototypeTests.add(query.value)
+    }
   return {
+    objectPrototypeTests,
     computeOrigins,
     propertyReadOrigins,
     staticKeyTexts,

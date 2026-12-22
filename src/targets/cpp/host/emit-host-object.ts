@@ -1073,6 +1073,8 @@ const integrityText = (
 const getPrototypeOfText = (ctx: EmitContext, operation: CallOperation): string => {
   const member = 'getPrototypeOf'
   const view = objectViewOf(ctx, member, targetOf(ctx, member, operation), 'object')
+  if (view.kind === 'dynamic' && operation.result && ctx.objectPrototypeTests.has(operation.result.id))
+    return `gea::host::ObjectConstructor::hasObjectPrototype(${view.receiver})`
   if (view.kind === 'dynamic') return `gea::host::ObjectConstructor::getPrototypeOf(${view.receiver})`
   if (view.kind === 'dictionary') {
     return refuseDictionaryArm(member, view, 'a native Dictionary carries no [[Prototype]] slot this backend models')
@@ -2350,12 +2352,9 @@ export const getOwnPropertyDescriptorText = (ctx: EmitContext, operation: CallOp
  * it takes a PROTOTYPE, not a target, so it asks no receiver question and
  * routes through none of the three primitives.
  *
- * `gea::Value::object()` (gea_runtime.h) already IS "a fresh ordinary object
- * with a null `[[Prototype]]`" -- the exact effect 10.1.13's own
- * OrdinaryObjectCreate has for `Object.create(null)`, since every
- * `DynamicObject` this runtime constructs starts with a null prototype and
- * nothing here ever installs a non-null one. So the null-proto call is not an
- * approximation, it is the operation's own real answer.
+ * The absent explicit chain on a literal means the realm's Object prototype.
+ * Record an explicit null instead, including for a typed allocation that can
+ * later cross a dynamic boundary.
  *
  * A non-null prototype or a second (`propertiesObject`) argument refuses by
  * name: a real prototype chain needs `setPrototype` wired to a SOURCE object
@@ -2399,7 +2398,7 @@ const createText = (operation: CallOperation): string => {
   // Object.create(null)` did.
   if (result !== null && (result.kind === 'dictionary' || result.kind === 'record' || result.kind === 'record-with-index')) {
     const storage = cppTypeOf(result, 'owned')
-    return result.ownership === 'shared-refcount' ? `gea::makeRef<${storage}>()` : `${storage}{}`
+    return result.ownership === 'shared-refcount' ? `gea::host::ObjectConstructor::createNullPrototype<${storage}>()` : `${storage}{}`
   }
   // A NAMED shape is the same empty struct: a function fills
   // `const options = Object.create(null)` and returns it as a named
@@ -2408,9 +2407,9 @@ const createText = (operation: CallOperation): string => {
   // the host's own struct when one is stated -- since `gea::Value::object()`
   // is not a value of it at all.
   if (result !== null && result.kind === 'native-record-ref' && result.ownership === 'shared-refcount') {
-    return `gea::makeRef<${result.native ?? cppRecordStructName(result.shapeId)}>()`
+    return `gea::host::ObjectConstructor::createNullPrototype<${result.native ?? cppRecordStructName(result.shapeId)}>()`
   }
-  return 'gea::Value::object()'
+  return 'gea::host::ObjectConstructor::createNullPrototype()'
 }
 
 /**
