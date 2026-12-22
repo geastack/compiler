@@ -1695,7 +1695,12 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
                 representation:
                   hostFunction.result === 'dynamic' ? resolvedRecordRefs(operation.result.representation) : operation.result.representation
               }
-            : null
+            : null,
+        conversion:
+          hostFunction.result === 'dynamic' && operation.callee.representation.kind === 'dynamic' &&
+          operation.result?.representation.kind === 'promise'
+            ? { ctx, operation, source: operation.callee.representation }
+            : undefined
       })
     )
     if (operation.result && voidResult) defineValueAlias(ctx, operation.result, '(void)0')

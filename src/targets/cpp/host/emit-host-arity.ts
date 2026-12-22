@@ -6,6 +6,9 @@ import { fillHostTemplate, hostCallName, hostMemberOf, type HostCallSpelling } f
 import { unboxedReadText } from '../emit-dynamic-properties.js'
 import { dynamicPromiseAdoptionText } from '../emit-narrowing.js'
 import type { RecordLayoutPolicy } from '../../../representation/policies.js'
+import type { IrOperationBase } from '../../../ir/model.js'
+import { operationConversionText } from '../emit-certified-conversion.js'
+import type { ConversionSite } from '../emit-narrowing.js'
 
 /**
  * A host call whose trailing arguments the program may omit.
@@ -65,6 +68,8 @@ export interface HostArityCall {
   readonly result: { readonly name: string; readonly representation: Representation } | null
   /** Layouts used to reconstruct named records settled from a dynamic Promise. */
   readonly layouts: RecordLayoutPolicy
+  /** Certified result conversion published by the originating IR call, when available. */
+  readonly conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation }
 }
 
 /**
@@ -179,7 +184,8 @@ export const hostResultText = (
   representation: Representation,
   text: string,
   spelling?: HostCallSpelling,
-  layouts?: RecordLayoutPolicy
+  layouts?: RecordLayoutPolicy,
+  conversion?: { readonly ctx: ConversionSite; readonly operation: IrOperationBase; readonly source: Representation }
 ): string => {
   // A host that states `result: 'dynamic'` answers in a `gea::Value` and the
   // program holds whatever the compiler proved -- so the crossing back is the
@@ -187,6 +193,21 @@ export const hostResultText = (
   // program's own carrier is dynamic too.
   if (spelling?.result === 'dynamic') {
     if (representation.kind === 'promise') {
+      if (conversion !== undefined) {
+        const adopted = operationConversionText(
+          conversion.ctx,
+          conversion.operation,
+          'call-result',
+          conversion.source,
+          representation,
+          text
+        )
+        if (adopted === null) throw createCppEmitBlockedError(
+          `host-invocation:${hostCallName(spelling)}`,
+          'the certified dynamic host result conversion did not produce a Promise adoption'
+        )
+        return adopted
+      }
       const adopted = dynamicPromiseAdoptionText(representation, text, layouts)
       if (adopted === null) {
         throw createCppEmitBlockedError(
@@ -272,7 +293,7 @@ const callLines = (call: HostArityCall, passed: readonly HostCallArgument[], ind
       call.spelling,
       passed.map((argument) => hostArgumentText(argument.representation, argument.text, call.spelling.arrayArguments))
     )
-    const bound = call.result === null ? null : hostResultText(call.result.representation, text, call.spelling, call.layouts)
+    const bound = call.result === null ? null : hostResultText(call.result.representation, text, call.spelling, call.layouts, call.conversion)
     return [`${indent}${call.result === null ? `${text};` : `${call.result.name} = ${bound};`}`]
   }
   // Bound once, then branched on: the argument's text is an expression, and
