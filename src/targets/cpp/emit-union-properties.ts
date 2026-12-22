@@ -1364,11 +1364,15 @@ const nativeHostLeafSetText = (
   const protocol = hostReceiverProtocolOf(leaf.representation)?.protocol
   const row = protocol === undefined ? undefined : hostMemberOf(ctx.hosts.members, protocol, key)
   if (row?.kind !== 'property' || row.store === null || row.sidecar) return null
+  // A concrete host handle has the same setter contract as a direct store.
+  // A getter can be absent (e.g. a write-only listener) or have a different
+  // carrier. Preserve the separate numeric field rule for record-backed rows.
   const read = row.resultRepresentation ?? row.unionResultRepresentation
   const value =
     row.storeArgument === 'nullable-dom-string'
       ? nullableDomStringStoreValueText(ctx, valueType, valueText)
-      : read?.kind === 'scalar' && read.domain === 'number' && valueType.kind === 'scalar' && valueType.domain === 'number'
+      : (leaf.representation.kind === 'native-handle' && leaf.representation.native !== null) ||
+          (read?.kind === 'scalar' && read.domain === 'number' && valueType.kind === 'scalar' && valueType.domain === 'number')
         ? valueText
         : null
   return value === null ? null : fillHostTemplate(row.store, leaf.text, [], null, value)

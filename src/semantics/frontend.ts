@@ -4258,6 +4258,53 @@ const runFrontendAttempt = (
     sealedNominalOwnerLayoutAt(owner)
     return sealedTraversalSnapshots.get(snapshot) ?? null
   }
+  // An immutable structural annotation describes the available properties, but
+  // cannot replace a host object with a record. Retain the concrete protocol
+  // arms of the initializer alongside the annotated layout of its record arm.
+  const structuralHostChoiceAt = (node: ts.Node): ts.Type | null => {
+    if (!hostMutationFactsSealed || !hosts.protocols.size) return null
+    const binding = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? valueFlow.targetOf(node)?.declaration : undefined
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      !ts.isIdentifier(binding.name) ||
+      !binding.type ||
+      !binding.initializer ||
+      !ts.isVariableDeclarationList(binding.parent) ||
+      (binding.parent.flags & ts.NodeFlags.Const) === 0
+    )
+      return null
+    const checker = compiled.checker
+    const source = checker.getTypeAtLocation(binding.initializer)
+    if (!source.isUnion()) return null
+    const contract = checker.getTypeFromTypeNode(binding.type)
+    const native = (type: ts.Type): boolean => {
+      const symbol = type.getSymbol()
+      const declaration = symbol && identities.symbolDeclarationId(symbol, binding)
+      return !!declaration && hosts.protocols.get(declaration)?.native != null
+    }
+    if (
+      !(contract.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) ||
+      contract.isClass() ||
+      native(contract) ||
+      !checker.isTypeAssignableTo(source, contract) ||
+      (ts.isIdentifier(node) && !checker.isTypeAssignableTo(contract, checker.getTypeAtLocation(node)))
+    )
+      return null
+    const handles = source.types.filter(native)
+    if (
+      !handles.length ||
+      handles.length === source.types.length ||
+      source.types.some(
+        (arm) =>
+          !handles.includes(arm) &&
+          arm !== contract &&
+          ((arm.flags & ts.TypeFlags.Object) === 0 || ((arm as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) === 0)
+      )
+    )
+      return null
+    return checkerUnionOf(checker, [...handles, contract])
+  }
   const typedHostGetterKeys = new Set(
     [
       ...(input.hostScalarGetterResults?.keys() ?? []),
@@ -4313,6 +4360,7 @@ const runFrontendAttempt = (
     (call) => receiptUnderIntrinsicObligations(() => sourceAccessorDescriptorOf(compiled.checker, valueFlow, call)),
     (node) =>
       (hostMutationFactsSealed ? numericArrayStorageAt(node) : null) ??
+      structuralHostChoiceAt(node) ??
       sealedOwnDataSourceLayoutAt(node) ??
       projectedNativeCallbackRelayParameterAt(node) ??
       projectedNativeTraversalEntryTypeAt(node) ??
