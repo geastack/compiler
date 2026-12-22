@@ -653,9 +653,16 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
         // same question: `this._c = c` into a `{...} | null` field selected
         // the record arm of a `record | Vector3` parameter unchecked and
         // stored the Vector3's bytes as the record.
+        // A subset of the source tags may still accept the other class
+        // instances through a structural record arm. Prefer a complete
+        // recast when the planner can account for every source arm.
         if (
           source.kind === 'tagged-union' &&
-          (nativeRecord.kind === 'record' || (nativeRecord.kind === 'native-record-ref' && nativeRecord.native === null)) &&
+          (nativeRecord.kind === 'record' ||
+            (nativeRecord.kind === 'native-record-ref' && nativeRecord.native === null) ||
+            (target.kind === 'tagged-union' &&
+              target.arms.some((arm) => containsSharedStructuralRecord(arm.value)) &&
+              source.arms.some((arm) => arm.value.kind === 'class-ref' && exactArmIndexOf(target, arm.value) === null))) &&
           (capability.materializer.armSelection !== undefined || capability.materializer.nativeSelection !== undefined)
         ) {
           const complete = input.registry.structuralRecipe?.(
@@ -668,7 +675,8 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
             dictionaryReadFor,
             checkedFrameNarrowingFor
           )
-          if (complete?.recordView?.view.kind === 'dispatch') capability = { kind: 'static', materializer: complete }
+          if (complete?.recordView?.view.kind === 'dispatch' || complete?.recordView?.view.kind === 'recast-union')
+            capability = { kind: 'static', materializer: complete }
         }
         // A dynamic object read as a typed table of records: the boxed round
         // trip admits only a table this program boxed, and the copying unbox
