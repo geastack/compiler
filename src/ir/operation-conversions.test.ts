@@ -812,3 +812,30 @@ test('an asserted record enters a class-or-primitive slot only through its view 
   // No class home: nothing for a record to be a view of.
   assert.equal(census.assertedViewFor(record, sum(number, string)), null)
 })
+
+test('a dynamic host call publishes a certified conversion for its Promise result', () => {
+  const record: Representation = {
+    kind: 'record',
+    shapeId: 'dynamic-host-promise-result',
+    ownership: 'shared-refcount',
+    fields: [{ key: 'count', value: number, required: true }],
+    accessors: []
+  }
+  const promised: Representation = { kind: 'promise', value: record }
+  const operation: IrOperation = {
+    kind: 'call',
+    lineage: 'dynamic-host-promise-result' as never,
+    callee: operand(dynamic),
+    receiver: null,
+    arguments: [],
+    result: result(promised)
+  }
+
+  const inputs = operationConversionInputsOf(operation, null, deriver, new Map(), true)
+  assert.deepEqual(inputs, [{ role: 'call-result', source: dynamic, target: promised }])
+
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const recipes = operationConversionsOf(inputs, census)
+  assert.deepEqual(recipes.map(({ role, source, target }) => ({ role, source, target })), inputs)
+  assert.equal(operationConversionsMatch(inputs, recipes, census), true)
+})
