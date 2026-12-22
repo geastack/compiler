@@ -285,8 +285,12 @@ const recordViewText = (ctx: RecordViewSite, plan: RecordViewPlan, text: string)
         plan.payload === null ? structuralLeafText(ctx, plan.source, arm.value, present) : recordViewText(ctx, plan.payload, present)
       if (converted === null) return null
       const union = cppTypeOf(plan.target)
-      if (plan.absentIndex === undefined) return `${union}::ofArm<${plan.index}>(${converted})`
-      return `(${text}.has_value() ? ${union}::ofArm<${plan.index}>(${converted}) : ${union}::ofArm<${plan.absentIndex}>(${union}::ArmType<${plan.absentIndex}>{}))`
+      const absent = (index: number): string => `${union}::ofArm<${index}>(${union}::ArmType<${index}>{})`
+      let built = `${union}::ofArm<${plan.index}>(${converted})`
+      if (plan.nullIndex !== undefined) built = `(${present} == nullptr ? ${absent(plan.nullIndex)} : ${built})`
+      if (plan.undefinedIndex !== undefined) built = `(${present}.isUndefined() ? ${absent(plan.undefinedIndex)} : ${built})`
+      if (plan.absentIndex === undefined) return built
+      return `(${text}.has_value() ? ${built} : ${absent(plan.absentIndex)})`
     }
     case 'optional': {
       const built = recordViewText(ctx, plan.payload, plan.sourceOptional ? `(*${text})` : text)
