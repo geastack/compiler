@@ -1416,10 +1416,10 @@ const dynamicMapArmViewStoreText = (held: Representation, written: Representatio
 }
 
 /** `renderedWidenedStoreText` with its source evaluated once -- see `evaluated-once.ts`. */
-export const widenedStoreText = (held: Representation, written: Representation, text: string): string | null =>
-  evaluatedOnceText(text, (operand) => renderedWidenedStoreText(held, written, operand))
+export const widenedStoreText = (held: Representation, written: Representation, text: string, known?: FunctionId): string | null =>
+  evaluatedOnceText(text, (operand) => renderedWidenedStoreText(held, written, operand, known))
 
-const renderedWidenedStoreText = (held: Representation, written: Representation, text: string): string | null => {
+const renderedWidenedStoreText = (held: Representation, written: Representation, text: string, known?: FunctionId): string | null => {
   if (representationKey(held) === representationKey(written)) return null
   const remappedSet = genericFunctionSetWideningText(written, held, text)
   if (remappedSet !== null) return remappedSet
@@ -1572,7 +1572,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
   // gate below because a bare callable cell never reaches the arm loop, and
   // `emitBindingWrite` renders a store through this function rather than
   // through `convertedValueText`, so the pair has no other way in.
-  const adaptedStore = resultAdaptedCallableText(written, held, text)
+  const adaptedStore = resultAdaptedCallableText(written, held, text, undefined, known)
   if (adaptedStore !== null) return adaptedStore
   if (held.kind !== 'tagged-union') return null
   // A bare tagged union has no `has_value()` of its own: it cannot keep an
@@ -1703,7 +1703,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
     // rather than passing it through -- see `resultAdapterOf`. `H =
     // Handler | MiddlewareHandler` reaches its arm exactly here: same frame,
     // a result the arm declares `any`.
-    const adaptedArm = resultAdaptedCallableText(written, arm.value, text)
+    const adaptedArm = resultAdaptedCallableText(written, arm.value, text, undefined, known)
     if (adaptedArm !== null) return `${cppTypeOf(held)}::ofArm<${armIndex}>(${adaptedArm})`
     // A record recasts into a dictionary/array-object ARM the same way
     // `convertedValueText`'s own top level recasts it directly -- identity above never matches an object literal against either.
@@ -5996,7 +5996,22 @@ const expandedNamedRecords = (layouts: RecordLayoutPolicy, target: Representatio
 export const recipeText = (ctx: ConversionSite, node: ConversionNode, text: string): string | null => {
   if (ctx.conversionIsCertified !== undefined && (ctx.conversions.nodeById(node.id) !== node || !ctx.conversionIsCertified(node.id)))
     throw createCppEmitBlockedError(`conversion:${node.id}`, 'the conversion dispatcher requires the exact certified recipe')
-  return evaluatedOnceText(text, (operand) => renderedRecipeText(ctx, node, operand))
+  return evaluatedOnceText(text, (operand) => knownArmRecipeText(ctx, node, operand) ?? renderedRecipeText(ctx, node, operand))
+}
+
+/**
+ * A union widening whose callable source the emitter knows runs one function:
+ * the same arm, with the adapter calling that function's thunk on the
+ * environment the source already has instead of holding a copy in a block.
+ */
+const knownArmRecipeText = (ctx: ConversionSite, node: ConversionNode, text: string): string | null => {
+  if (node.target.kind !== 'tagged-union' || !('abi' in node.source)) return null
+  const known = ctx.knownCallableEntry?.(text) ?? null
+  const knownAbi = known === null ? null : ctx.abiOfCallable?.(known)
+  if (known === null || !knownAbi || abiKey(knownAbi) !== abiKey(node.source.abi)) return null
+  const widened = widenedStoreText(node.target, node.source, text)
+  if (widened === null || renderedRecipeText(ctx, node, text) !== widened) return null
+  return widenedStoreText(node.target, node.source, text, known)
 }
 
 /**
