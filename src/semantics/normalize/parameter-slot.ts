@@ -4,6 +4,7 @@ import type { StructuralTypeId } from '../../identity/ids.js'
 import { impliedPatternParameterOf, isUnusableEvidence, widestOf, withoutUndefinedMember } from './derived-expression-type.js'
 import type { ParameterBindingCensus } from './parameter-bindings.js'
 import type { IdentityTable } from './identities.js'
+import { isClassInstanceType } from './class-instance-record-statement.js'
 
 /**
  * Whether an overload IMPLEMENTATION's required parameter is one some overload
@@ -131,10 +132,9 @@ export interface ParameterSlotFlags {
  *  - UNANNOTATED only (`declaration.type === undefined`) -- an explicit
  *    `...args: [string, number]` is the program stating a real, closed
  *    shape, and this must never override that;
- *  - the checker's answer must be a tuple with at least one NON-required
- *    element. A checker-inferred CLOSED tuple (every position required) is
- *    left exactly alone -- that is a real, settled arity, not an artifact of
- *    contextual matching against a shorter signature.
+ *  - a closed contextual tuple normally keeps its settled arity. A class
+ *    method replacement can also use a homogeneous forwarding array, or
+ *    one admitting the absence allowed by the actual method's defaults.
  *
  * `null` means "the checker's own answer stands", the same safe default
  * every function in this file shares.
@@ -171,7 +171,11 @@ export const declaredClosedTupleRestElementsOf = (
   return allRequired ? elements : null
 }
 
-export const restParameterArrayTypeOf = (checker: ts.TypeChecker, declaration: ts.ParameterDeclaration): ts.Type | null => {
+export const restParameterArrayTypeOf = (
+  checker: ts.TypeChecker,
+  declaration: ts.ParameterDeclaration,
+  layoutTypeAt: (node: ts.Node) => ts.Type
+): ts.Type | null => {
   if (declaration.dotDotDotToken === undefined || declaration.type !== undefined) return null
   // STATED, not HOLDS: this asks what the checker's own CONTEXTUAL TYPING
   // produced for this unannotated rest parameter -- a `ts.TupleTypeReference`
@@ -191,6 +195,32 @@ export const restParameterArrayTypeOf = (checker: ts.TypeChecker, declaration: t
   const elements = checker.getTypeArguments(reference)
   if (elements.length === 0) return null
   const allRequired = elements.every((_, index) => (target.elementFlags[index] ?? ts.ElementFlags.Required) === ts.ElementFlags.Required)
+  // An override receives actual dispatch arguments. Its contextual tuple
+  // may state a required parameter where the implementation has a default.
+  // Preserve that absence in the rest array so forwarding it still runs
+  // the original default initializer.
+  const fn = declaration.parent
+  const write = fn.parent
+  if (
+    (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) &&
+    ts.isBinaryExpression(write) &&
+    write.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    write.right === fn &&
+    ts.isPropertyAccessExpression(write.left)
+  ) {
+    const holder = layoutTypeAt(write.left.expression)
+    const member = isClassInstanceType(holder) ? checker.getPropertyOfType(holder, write.left.name.text) : null
+    const method = member?.valueDeclaration
+    if (member?.declarations?.length === 1 && method && ts.isMethodDeclaration(method) && method.body && !method.typeParameters) {
+      const positions = valueParametersOf(method).slice(valueParametersOf(fn).indexOf(declaration))
+      const element = restTupleElementTypeOf(checker, elements)
+      if (positions.length === elements.length && element && positions.every((slot) => !slot.dotDotDotToken)) {
+        if (positions.some((slot) => slot.initializer || slot.questionToken))
+          return checker.getNullableType(element, ts.TypeFlags.Undefined)
+        if (elements.every((entry) => entry === element)) return element
+      }
+    }
+  }
   if (allRequired) return null
   return restTupleElementTypeOf(checker, elements)
 }
@@ -387,29 +417,23 @@ export const parameterSlotTypeOf = (
  *  - the parameter must be UNANNOTATED (`declaration.type === undefined`).
  *    An explicit `...args: [string, number]` is the program stating a real,
  *    closed shape, and this must not override that;
- *  - the checker's type must be a tuple whose elements are NOT all
- *    `Required` -- a checker-inferred CLOSED tuple (every position
- *    required, one arity) is left alone: `tuple-spread.ts` already expands
- *    that positionally, and collapsing it here would throw away real
- *    per-position typing a sound expansion could still use.
+ *  - `restParameterArrayTypeOf` decides when the checker's contextual
+ *    tuple describes a forwarding array. Its class method check also
+ *    accounts for default arguments hidden by a structural contract.
  *
- * The array's element type is `widestOf` the tuple's own elements -- the
- * same join two `return` statements or two branches of a conditional must
- * already agree through (`derived-expression-type.ts`). When every element
- * genuinely joins under one type, using it keeps a well-typed forwarding
- * array native instead of boxing it. When no single element type covers
- * every position (`widestOf` refuses), this refuses too, rather than
- * inventing a join the checker never stated -- the existing tuple/record
- * path is the fallback, unchanged.
+ * `tuple-spread.ts` still expands each closed position using that
+ * position's own type. Only the array storage needs the joined element.
  */
-export const restParameterArrayElementAt = (checker: ts.TypeChecker, identities: IdentityTable, node: ts.Node): ts.Type | null => {
+export const restParameterArrayElementAt = (
+  checker: ts.TypeChecker,
+  identities: IdentityTable,
+  node: ts.Node,
+  layoutTypeAt: (node: ts.Node) => ts.Type
+): ts.Type | null => {
   const declaration = restParameterDeclarationAt(checker, identities, node)
   if (!declaration) return null
-  // The core test -- unannotated, checker-tupled, not every element
-  // required -- is shared with the signature side of this same question;
-  // see `parameter-slot.ts`'s `restParameterArrayTypeOf` for why there is
-  // only one function answering it.
-  return restParameterArrayTypeOf(checker, declaration)
+  // Use the same contextual tuple and receiver as the signature.
+  return restParameterArrayTypeOf(checker, declaration, layoutTypeAt)
 }
 
 /**

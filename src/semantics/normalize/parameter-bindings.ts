@@ -111,7 +111,7 @@ import { readsStatedDynamicValue } from './stated-dynamic-value.js'
 import { isUnreducedTypeForm } from './unreduced-type-form.js'
 import { noHostProvidedNames, valueSymbolAt } from './unresolvable-names.js'
 import { isHomelessRecordArm, recordArmUnionStatementOf, recordHomeArmsAtRead } from './record-home-arms.js'
-import { classInstanceArmsPassed, plainRecordStatementOf } from './class-instance-record-statement.js'
+import { classInstanceArmsPassed, concreteMethodReceiverFieldOf, plainRecordStatementOf } from './class-instance-record-statement.js'
 import { overrideFieldArmsOf, overrideRecordStatementOf } from './override-field-arms.js'
 import type { SpecializationCensus } from './specialization.js'
 import { forEachReachableStatement, type ProgramReachability } from './reachability.js'
@@ -224,6 +224,8 @@ export interface ParameterBindingCensus {
   readonly typeAt: (node: ts.Node) => ts.Type | null
   /** The source-proved native values of a named Get, independent of its receiver's lifetime type. */
   readonly guardedNativeFieldTypeAt?: (access: ts.PropertyAccessExpression) => ts.Type | null
+  /** Single non-generic class proven by all stores to a structural contract. */
+  readonly interfaceClassByContract?: ReadonlyMap<ts.Symbol, ts.Type>
   /** Source truth used to exclude a store when determining a parameter carrier. */
   readonly guardedParameterStoreTruthAt?: (expression: ts.Expression) => boolean | null
   /**
@@ -912,6 +914,7 @@ export interface ParameterBindingProgramIndex {
   readonly siblingMemberDeclarations: ReadonlyMap<ts.Declaration, readonly ts.SignatureDeclaration[]>
   /** Bodies carried by closed structural interface slots; their callers share the physical method frame. */
   readonly interfaceMemberBodies: ReadonlyMap<ts.Declaration, readonly ts.SignatureDeclaration[]>
+  readonly interfaceClassByContract: ReadonlyMap<ts.Symbol, ts.Type>
 }
 
 export const indexParameterBindingProgram = (
@@ -1201,12 +1204,16 @@ export const indexParameterBindingProgram = (
   })()
 
   const interfaceMemberBodies = new Map<ts.Declaration, readonly ts.SignatureDeclaration[]>()
+  const interfaceClassByContract = new Map<ts.Symbol, ts.Type>()
   // The interface carrier census already proves that every store into these
   // contracts holds one of these classes. Its physical methods must receive
   // the contract's call-site evidence even when receiver escape analysis cannot
   // independently close the whole object graph. This adds evidence only; the
   // method's existing escape obligation still decides whether narrowing is safe.
   for (const [contract, implementations] of interfaceFlowImplementorsOf(checker, files)) {
+    const single = implementations.length === 1 ? implementations[0] : undefined
+    const symbol = checker.getSymbolAtLocation(contract.name)
+    if (symbol && single && !single.typeParameters) interfaceClassByContract.set(symbol, checker.getTypeAtLocation(single))
     for (const member of contract.members) {
       if (!ts.isMethodSignature(member)) continue
       const symbol = checker.getSymbolAtLocation(member.name)
@@ -1244,7 +1251,8 @@ export const indexParameterBindingProgram = (
     aliasEvidence,
     overridesOfBaseMethod,
     siblingMemberDeclarations,
-    interfaceMemberBodies
+    interfaceMemberBodies,
+    interfaceClassByContract
   })
 }
 
@@ -5690,6 +5698,38 @@ export const censusParameterBindings = (
     }
     const classes = classInstanceArmsPassed(checker, site.stated, passed).filter((arm) => !carriesUnsubstitutedGeneric(checker, arm))
     if (classes.length === 0) continue
+    // A structural field which exposes methods must keep the actual receiver
+    // when the complete incoming cell has a single class. A union containing
+    // a fictitious record arm would project that receiver through a structural
+    // view before a later alias can install an own method on the object.
+    const single = classes.length === 1 ? classes[0] : undefined
+    if (
+      single &&
+      protocolLedger &&
+      !widened &&
+      !site.parameter.initializer &&
+      !site.parameter.questionToken &&
+      !site.stated.isUnionOrIntersection() &&
+      checker.isTypeAssignableTo(single, site.stated) &&
+      checker.getPropertiesOfType(site.stated).some((property) => {
+        const type = checker.getTypeOfSymbolAtLocation(property, site.parameter)
+        return concreteMethodReceiverFieldOf(checker, single, property.name, type, site.parameter) !== null
+      })
+    ) {
+      const proof = protocolLedger.capture(() => {
+        const session = sourceValueSessionOf(checker, valueFlow)
+        const entries = session.closedParameterEntrySourcesOf(site.parameter)
+        const values = entries?.length ? session.parameterValuesOf(site.parameter) : null
+        return values?.length && exactSourceNominalValueTypeOf(checker, valueFlow, values) === single ? entries : null
+      })
+      if (proof.value && proof.requirements.every(protocolLedger.accepts)) {
+        bindings.set(site.parameter, single)
+        statedBindings.set(site.parameter, single)
+        argumentsByParameter.set(site.parameter, new Set(proof.value))
+        protocolRequirements.set(site.parameter, proof.requirements)
+        continue
+      }
+    }
     const declaredArms = site.stated.isUnion() ? site.stated.types : [site.stated]
     const absence = widened ? [checker.getUndefinedType()] : []
     recordHomeArms.set(site.parameter, withDeclaredAbsenceArms(site.parameter, [...declaredArms, ...classes, ...absence]))
@@ -6446,6 +6486,7 @@ export const censusParameterBindings = (
       return type && parameterTypeOf(parameter) === type ? type : null
     },
     implicitArgumentsTupleAt: (owner) => implicitTuples.get(owner) ?? null,
+    interfaceClassByContract: index.interfaceClassByContract,
     restElementTypeAt: (parameter) => restElementTypes.get(parameter) ?? null,
     ...(mixedConstructorFields.size === 0
       ? {}

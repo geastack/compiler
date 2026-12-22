@@ -363,7 +363,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // signature's declared parameter type and the body's own binding of it
     // agree, and `derive.ts`'s `abiOf` -- which trusts a rest parameter's
     // slot is already the Array the language binds it to -- finds one there.
-    const restArray = isParameter ? restParameterArrayTypeOf(checker, declaration) : null
+    const restArray = isParameter ? restParameterArrayTypeOf(checker, declaration, input.layoutTypeAt) : null
     // Real call-site evidence for an UNANNOTATED rest parameter --
     // `parameter-bindings.ts`'s `restElementTypeAt`, joined over every
     // reachable caller's actual arguments at or past this parameter's own

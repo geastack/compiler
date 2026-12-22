@@ -22,6 +22,7 @@ import { emptyParameterBindingCensus, type ParameterBindingCensus } from './para
 import { unsharedArrayResultBodyOf } from './unshared-array-result.js'
 import { memoizedTypeAt } from '../stable-checker.js'
 import { KeySet } from './nullable-memo.js'
+import { concreteMethodReadOf, concreteMethodReceiverFieldOf } from './class-instance-record-statement.js'
 
 /**
  * Which type an object or array literal is laid out as.
@@ -952,6 +953,54 @@ export const createLayoutTypeResolver = (
     return implementation ? checker.getTypeOfSymbolAtLocation(implementation, node) : null
   }
 
+  // An inferred const alias of a class's data field keeps the object itself.
+  // Re-read that field from the physical receiver: the checker only knows the
+  // structural annotation on the original parameter, including for all later
+  // references to a destructured name. A getter, optional field, initializer
+  // default or reassignable binding cannot use this agreement.
+  const classFieldAliasAt = (node: ts.Node, cell: ts.Declaration | undefined): ts.Type | null => {
+    const alias = ts.isIdentifier(node)
+      ? cell
+      : ts.isPropertyAccessExpression(node) && ts.isVariableDeclaration(node.parent) && node.parent.initializer === node
+        ? node.parent
+        : node
+    if (!alias || (!ts.isBindingElement(alias) && !ts.isVariableDeclaration(alias)) || !ts.isIdentifier(alias.name)) return null
+    const declaration = ts.isVariableDeclaration(alias) ? alias : alias.parent.parent
+    if (
+      !ts.isVariableDeclaration(declaration) ||
+      !ts.isVariableDeclarationList(declaration.parent) ||
+      !(declaration.parent.flags & ts.NodeFlags.Const) ||
+      declaration.type ||
+      !declaration.initializer ||
+      ts.getJSDocType(declaration)
+    )
+      return null
+    let receiver: ts.Expression
+    let key: string
+    if (ts.isBindingElement(alias)) {
+      if (!ts.isObjectBindingPattern(alias.parent) || alias.initializer || alias.dotDotDotToken) return null
+      const property = alias.propertyName ?? alias.name
+      if (!ts.isIdentifier(property) && !ts.isStringLiteral(property)) return null
+      key = property.text
+      receiver = declaration.initializer
+    } else {
+      const read = declaration.initializer
+      if (!ts.isPropertyAccessExpression(read) || ts.isPropertyAccessChain(read)) return null
+      key = read.name.text
+      receiver = read.expression
+    }
+    if (!ts.isIdentifier(receiver)) return null
+    const stated = checker.getTypeAtLocation(node)
+    if (!(stated.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) || ((stated.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0)
+      return null
+    const holder = layoutTypeAt(receiver)
+    const symbol = holder.getSymbol()
+    const owner = (symbol && parameters.interfaceClassByContract?.get(symbol)) ?? holder
+    if (stated.isUnion() && stated.types.every((arm) => arm.getCallSignatures().length === 1))
+      return concreteMethodReadOf(checker, owner, key, node)
+    return concreteMethodReceiverFieldOf(checker, owner, key, stated, receiver)
+  }
+
   const layoutTypeOf = (node: ts.Node): ts.Type => {
     const inherited = inheritedImplementationTypeOf(node)
     if (inherited) return inherited
@@ -1002,6 +1051,21 @@ export const createLayoutTypeResolver = (
     // authority, not a safer one.
     const narrowedByStatement = parameters.statedTypeAt(node)
     if (narrowedByStatement) return narrowedByStatement
+    const heldField = classFieldAliasAt(node, choiceCell)
+    if (heldField) return heldField
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      !ts.isPropertyAccessChain(node) &&
+      ts.isIdentifier(node.expression) &&
+      ts.isPropertyAccessExpression(node.parent) &&
+      node.parent.expression === node
+    ) {
+      const owner = layoutTypeAt(node.expression)
+      if (owner !== checker.getTypeAtLocation(node.expression)) {
+        const method = concreteMethodReadOf(checker, owner, node.name.text, node)
+        if (method) return method
+      }
+    }
     const spreadConditionalArray = spreadConditionalArrayTypeOf(node)
     if (spreadConditionalArray) return spreadConditionalArray
     // ...and the member reads THROUGH it. A narrowed parameter that nothing

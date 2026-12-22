@@ -60,8 +60,55 @@ export const classInstanceArmsPassed = (checker: ts.TypeChecker, declared: ts.Ty
 const presentMembersOf = (type: ts.Type): readonly ts.Type[] =>
   (type.isUnion() ? type.types : [type]).filter((member) => (member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) === 0)
 
-const isClassInstanceType = (type: ts.Type): boolean =>
+export const isClassInstanceType = (type: ts.Type): boolean =>
   (type.flags & ts.TypeFlags.Object) !== 0 && ((type.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0
+
+/** A required class field exposed through a structural method contract. A
+ * union's combined method symbol may only carry the transient property flag,
+ * so ask its constituent contracts rather than that synthetic symbol. */
+export const concreteMethodReceiverFieldOf = (
+  checker: ts.TypeChecker,
+  owner: ts.Type,
+  key: string,
+  stated: ts.Type,
+  location: ts.Node
+): ts.Type | null => {
+  if (!isClassInstanceType(owner) || isClassInstanceType(stated)) return null
+  const member = checker.getPropertyOfType(owner, key)
+  if (!member?.valueDeclaration || !ts.isPropertyDeclaration(member.valueDeclaration) || member.flags & ts.SymbolFlags.Optional) return null
+  const actual = checker.getTypeOfSymbolAtLocation(member, location)
+  if (!isClassInstanceType(actual) || !checker.isTypeAssignableTo(actual, stated)) return null
+  const contracts = stated.isUnion() ? stated.types : [stated]
+  return contracts.some(
+    (contract) =>
+      !isClassInstanceType(contract) &&
+      (contract.flags & ts.TypeFlags.Object) !== 0 &&
+      contract.getProperties().some((method) => method.flags & ts.SymbolFlags.Method)
+  )
+    ? actual
+    : null
+}
+
+/** Reading the method off a proved instance must preserve the same frame
+ * when it is stored or immediately bound. Reject optional and overloaded
+ * methods, whose lookup can expose other callable conventions. */
+export const concreteMethodReadOf = (checker: ts.TypeChecker, owner: ts.Type, key: string, location: ts.Node): ts.Type | null => {
+  if (!isClassInstanceType(owner)) return null
+  const member = checker.getPropertyOfType(owner, key)
+  const method = member?.valueDeclaration
+  if (
+    !member ||
+    !method ||
+    !ts.isMethodDeclaration(method) ||
+    !method.body ||
+    method.typeParameters ||
+    member.flags & ts.SymbolFlags.Optional ||
+    member.declarations?.length !== 1
+  )
+    return null
+  const actual = checker.getTypeOfSymbolAtLocation(member, location)
+  return actual.getCallSignatures().length === 1 && checker.isTypeAssignableTo(actual, checker.getTypeAtLocation(location)) ? actual : null
+}
 
 const isPlainDataRecordType = (checker: ts.TypeChecker, type: ts.Type): boolean => {
   if ((type.flags & ts.TypeFlags.Object) === 0 || type.isIntersection() || isClassInstanceType(type)) return false

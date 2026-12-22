@@ -13,6 +13,7 @@ import {
 } from './structural-rules.js'
 import type { ValueFlowIndex } from './flow/model.js'
 import { recurrentRecordFactoryResultsOf, sourceValueSessionOf } from './flow/source-value-session.js'
+import { concreteMethodReadOf } from './class-instance-record-statement.js'
 import { stockArrayEffectMemberOf, stockArrayPushApplySyntax } from './stock-array-operation.js'
 import { callableCompletionSummaryOf } from './flow/callable-completions.js'
 import { returnedRecordBindingOf } from './flow/source-record-data.js'
@@ -1737,6 +1738,25 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    // A structural return annotation can omit keys the concrete method
+    // actually returned. CopyDataProperties visits those keys as well.
+    name: 'object-literal-spreading-a-bound-result',
+    forms: [ts.SyntaxKind.ObjectLiteralExpression, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      const literal = ts.isObjectLiteralExpression(node) ? node : this.openSpreadCellInitializerOf(node)
+      if (!literal) return null
+      for (const property of literal.properties) {
+        if (!ts.isSpreadAssignment(property)) continue
+        const source = property.expression
+        const local = ts.isIdentifier(source) ? this.flow?.targetOf(source)?.declaration : null
+        const call = local && inferredConstBinding(local) ? local.initializer : source
+        if (!call || !this.boundRecordInvocationResultAt(call)) continue
+        return this.spreadLiteralShapeOf(literal)
+      }
+      return null
+    }
+  },
+  {
     name: 'object-literal-spreading-a-non-public-class-field',
     // The cell a `const` literal initializes is the literal's own object,
     // exactly as for an open source.
@@ -2097,7 +2117,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       const restElement =
         censusRestElementAt(this.checker, this.identities, this.parameters, node) ??
         restParameterUnionOfTuplesElementAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type)) ??
-        restParameterArrayElementAt(this.checker, this.identities, node)
+        restParameterArrayElementAt(this.checker, this.identities, node, this.layoutTypeAt)
       if (restElement) return this.table.intern({ kind: 'array', element: this.typeOf(restElement), readonly: false, extension: [] })
       const copyImage = restParameterCopyImageAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type))
       return copyImage ? this.typeOf(copyImage) : null
@@ -8371,6 +8391,7 @@ class StructuralView extends StructuralViewInputs {
   readonly freshCopyCallResultAt = (call: ts.Node): StructuralTypeId | null =>
     this.directInferredCallResultAt(call, (declaration) => this.freshCopyCallableResultAt(declaration))
   readonly closedRecordCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.boundRecordInvocationResultAt(call) ??
     this.directInferredCallResultAt(
       call,
       (declaration) => this.moduleDataCellReturnAt(declaration) ?? this.privateRecordFactoryResultAt(declaration)
@@ -8411,11 +8432,47 @@ class StructuralView extends StructuralViewInputs {
     return this.table.intern({ ...shape, call: shape.call.map((call) => ({ ...call, thisParameter: null })) })
   }
 
+  private boundClassMethodAt(node: ts.CallExpression): ts.Type | null {
+    if (!ts.isPropertyAccessExpression(node.expression)) return null
+    const receiver = unwrapErasedExpression(node.expression.expression)
+    if (
+      ts.isPropertyAccessExpression(receiver) &&
+      !ts.isCallChain(node) &&
+      node.arguments.length === 1 &&
+      !ts.isSpreadElement(node.arguments[0]!)
+    ) {
+      // Binding just `this` keeps a concrete method's default/optional
+      // arguments even when its structural contract marks them required.
+      const actual = this.layoutTypeAt(receiver)
+      if (
+        actual !== this.checker.getTypeAtLocation(receiver) &&
+        actual === concreteMethodReadOf(this.checker, this.layoutTypeAt(receiver.expression), receiver.name.text, receiver)
+      )
+        return actual
+    }
+    return null
+  }
+
+  boundRecordInvocationResultAt(call: ts.Node): StructuralTypeId | null {
+    if (!ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isIdentifier(call.expression)) return null
+    const local = this.flow?.targetOf(call.expression)?.declaration
+    if (!local || !inferredConstBinding(local) || !local.initializer || !ts.isCallExpression(local.initializer)) return null
+    const bind = local.initializer
+    if (!this.builtinBindSignatureAt(bind.expression)) return null
+    const actual = this.boundClassMethodAt(bind)?.getCallSignatures()[0]?.getReturnType()
+    if (!actual || !(actual.flags & ts.TypeFlags.Object)) return null
+    const stated = this.checker.getTypeAtLocation(call)
+    if (!(stated.flags & ts.TypeFlags.Object) || stated === actual || !this.checker.isTypeAssignableTo(actual, stated)) return null
+    return actual.getProperties().some((member) => !this.checker.getPropertyOfType(stated, member.name)) ? this.typeOf(actual) : null
+  }
+
   boundCallResultAt(node: ts.Node): StructuralTypeId | null {
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !this.builtinBindSignatureAt(node.expression))
       return null
     const applied = this.finiteAppliedBindFrameAt(node)
     if (applied) return applied.result
+    const actual = this.boundClassMethodAt(node)
+    if (actual) return this.withoutReceiver(this.typeOf(actual))
     const stated = this.withoutReceiver(this.typeOf(this.checker.getTypeAtLocation(node)))
     const flow = this.flow
     const member = node.expression
