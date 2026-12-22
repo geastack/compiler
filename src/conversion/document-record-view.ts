@@ -161,7 +161,9 @@ export const documentRecordViewPlanOf = (
       ? target.fields
       : indexes.length !== 0
         ? layouts.forShape(target.shapeId)
-        : layouts.plainFieldsForShape?.(target.shapeId)
+        : layouts.plainFieldsForShape === undefined
+          ? layouts.forShape(target.shapeId)
+          : layouts.plainFieldsForShape(target.shapeId)
   // A declared symbol member is a key like any other here: every adapter
   // delegates by PropertyKey to the original Document, whose symbol entries
   // live in its own expando, and the emitter names the symbol by the marker

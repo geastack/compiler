@@ -45,6 +45,29 @@ const siteOf = (conversions: ReturnType<typeof censusOf>): ConversionSite => ({
   owner: 'document-field-view'
 })
 
+test('a named native record can use a plain field layout when no separate plain-layout callback is installed', () => {
+  const fields = [{ key: 'count', value: { kind: 'scalar', domain: 'number' } as const, required: true }]
+  const named: Representation = {
+    kind: 'native-record-ref',
+    shapeId: 'HostResultWithoutPlainLayoutCallback',
+    ownership: 'shared-refcount',
+    native: null
+  }
+  const minimalLayouts = {
+    forShape: (shapeId: string) => shapeId === named.shapeId ? fields : null,
+    indexesForShape: () => [],
+    accessorsForShape: () => []
+  }
+  const census = createConversionNodes({ registry: createCppConversionRegistry(minimalLayouts), nodes: new Map() })
+  const node = census.nodeFor(dynamic, named)
+  assert.ok('materializer' in node.capability && node.capability.materializer.documentRecordView)
+  const source = recipeText({ ...siteOf(census), layouts: minimalLayouts }, node, 'settled')
+  assert.match(source!, /unboxDynamicDictionary/)
+  assert.match(source!, /makeDocumentViewWithOrigin/)
+  assert.match(source!, /count/)
+  assert.doesNotMatch(source!, /unboxValue<Ref<gea_record_HostResultWithoutPlainLayoutCallback>>/)
+})
+
 test('a shared document view cites checked future entry reads and total writes without sampling an allocation', () => {
   const census = censusOf()
   const node = census.nodeFor(document, record)
