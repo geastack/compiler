@@ -268,6 +268,9 @@ export const emitBindingRead = (ctx: EmitContext, lines: string[], operation: Bi
     ctx.declaredBindings.add(operation.declaration)
   }
   const cellText = cellValueText(cell)
+  const directCallable = ctx.directCallableBindings.get(operation.declaration)
+  if (directCallable !== undefined && held && representationKey(held) === representationKey(read))
+    ctx.callableEntryTexts.set(cellText, directCallable)
   // A read whose OWN carrier has exactly one value needs no load: `undefined`
   // and `void` are storage-free (`representation/primitives.ts`), so whatever
   // the cell holds, the value this read produces is that one value. Do this
