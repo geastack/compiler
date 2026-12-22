@@ -174,6 +174,16 @@ std::string readText(const gea::Ref<View>& view, const PropertyKey& key) {
 }
 
 int main() {
+  // A missing entry selects undefined even when a different arm comes first.
+  using Entry = gea::TaggedUnion<double, std::nullptr_t, gea::Undefined>;
+  const auto numbers = gea::makeRef<gea::Dictionary<double>>();
+  const auto entries = gea::dictionary::nativeReadOnlyView<gea::Dictionary<Entry>>(
+      numbers, [](double value) { return Entry::ofArm<0>(value); });
+  assert(entries->read("absent").is<2>());
+  assert(!entries->has("absent"));
+  (*numbers)["present"] = 0.0;
+  assert(entries->read("present").is<0>());
+  mustThrow([] { gea::detail::absentViewEntry<gea::TaggedUnion<double, std::nullptr_t>>(); });
   const auto title = PropertyKey::string("title");
   const auto computed = PropertyKey::string("computed");
   const auto source = gea::makeRef<Owner>();

@@ -16,6 +16,8 @@ V absentViewEntry() {
   if constexpr (std::is_same_v<V, Value>) return Value();
   else if constexpr (is_optional_v<V>) return V();
   else if constexpr (IsRefPayload<V>::value) return V::undefined();
+  else if constexpr (ResultWidensIntoArm<Undefined, V>::value)
+    return V::template ofArm<ResultWidensIntoArm<Undefined, V>::index>(Undefined{});
   else host::throwRuntimeError("TypeError", "a dictionary view has no entry for this key and its entry carrier has no absence");
 }
 
