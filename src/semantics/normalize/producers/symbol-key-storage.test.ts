@@ -113,6 +113,7 @@ test('module-level unique symbols remain valid fixed class member keys', () => {
       ]
     ])
   })
+  assert.ok(result.certificate, 'module-evaluated symbol identities must remain eligible for native class layout')
   assert.ok(
     !result.diagnostics.diagnostics.some((entry) =>
       entry.message.includes('function-local unique symbol') && entry.message.includes('fixed class member key')
