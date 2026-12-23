@@ -50,6 +50,20 @@ const isStaticMember = (node: ts.ClassElement): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
 
 /**
+ * Whether a unique-symbol declaration is evaluated inside a fresh executable
+ * scope. Its declaration identity is stable in the source tree, but the Symbol
+ * value is not: evaluating a factory again creates a different key. Class
+ * fields and methods cannot use the declaration identity as a shared native
+ * layout key in that case.
+ */
+const isFunctionLocalSymbolDeclaration = (declaration: ts.Declaration): boolean => {
+  for (let current: ts.Node | undefined = declaration.parent; current; current = current.parent) {
+    if (ts.isFunctionLike(current) || ts.isClassStaticBlockDeclaration(current)) return true
+  }
+  return false
+}
+
+/**
  * Whether `node`'s heritage clause is present, and therefore whether
  * `bind-class-value` is this class's first or second minted operation.
  *
@@ -195,8 +209,14 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
       // `this[S]` read had no member to find. `properties.ts` resolves the
       // read's key through the same `uniqueSymbolKeyTextOf`, so the two
       // sides name one member.
-      const symbolKey = uniqueSymbolKeyTextOf(context, context.types.typeAt(name.expression))
+      const keyType = context.types.typeAt(name.expression)
+      const symbolKey = uniqueSymbolKeyTextOf(context, keyType)
       if (symbolKey !== null) {
+        const keySymbol = context.checker.getSymbolAtLocation(name.expression)
+        const keyDeclaration = keySymbol ? context.identities.declarationOfSymbol(keySymbol) : null
+        if (keyDeclaration && isFunctionLocalSymbolDeclaration(keyDeclaration)) {
+          return { blocked: 'a function-local unique symbol has a per-evaluation runtime identity and cannot be used as a fixed class member key' }
+        }
         return { operands: [operand('key', 0, { kind: 'constant', text: symbolKey, literal: 'string' }, staticKeyType)] }
       }
       const cited = citeExpressionResult(name.expression, context)

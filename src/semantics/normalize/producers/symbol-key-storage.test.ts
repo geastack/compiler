@@ -36,3 +36,33 @@ test('symbol data storage cannot erase a neighboring string accessor', () => {
   assert.equal(result.certificate, null)
   assert.ok(result.diagnostics.diagnostics.some((entry) => entry.message.includes('preserves both index storage and accessor descriptors')))
 })
+
+test('function-local unique symbols cannot become fixed class member keys', () => {
+  const entry = resolve('test/runtime/native-symbol-property-identity.runtime.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `function makeClass() {
+          const key: unique symbol = Symbol('key')
+          return class Local {
+            [key]: number = 1
+            [key + Symbol() as any]() { return this[key] }
+          }
+        }
+        const First = makeClass()
+        const Second = makeClass()
+        console.log(new First(), new Second())`
+      ]
+    ])
+  })
+  assert.equal(result.certificate, null)
+  assert.ok(
+    result.diagnostics.diagnostics.some((entry) =>
+      entry.message.includes('function-local unique symbol') && entry.message.includes('fixed class member key')
+    ),
+    'the class lifecycle must refuse a per-evaluation symbol identity before native layout'
+  )
+})
