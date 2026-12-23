@@ -65,3 +65,58 @@ test('function-local unique symbols cannot become fixed class member keys', () =
     'the class lifecycle must refuse a per-evaluation symbol identity before native layout'
   )
 })
+
+test('function-local unique symbols cannot become fixed class method keys', () => {
+  const entry = resolve('test/runtime/native-symbol-property-identity.runtime.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `function makeClass() {
+          const key: unique symbol = Symbol('key')
+          return class Local {
+            [key]() { return 1 }
+          }
+        }
+        const First = makeClass()
+        const Second = makeClass()
+        console.log(new First(), new Second())`
+      ]
+    ])
+  })
+  assert.equal(result.certificate, null)
+  assert.ok(
+    result.diagnostics.diagnostics.some((entry) =>
+      entry.message.includes('function-local unique symbol') && entry.message.includes('fixed class member key')
+    ),
+    'the class lifecycle must refuse a per-evaluation symbol identity before native layout'
+  )
+})
+
+test('module-level unique symbols remain valid fixed class member keys', () => {
+  const entry = resolve('test/runtime/native-symbol-property-identity.runtime.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `const fieldKey: unique symbol = Symbol('field')
+        const methodKey: unique symbol = Symbol('method')
+        class Stable {
+          [fieldKey]: number = 1
+          [methodKey]() { return this[fieldKey] }
+        }
+        console.log(new Stable())`
+      ]
+    ])
+  })
+  assert.ok(
+    !result.diagnostics.diagnostics.some((entry) =>
+      entry.message.includes('function-local unique symbol') && entry.message.includes('fixed class member key')
+    ),
+    'module-evaluated symbol identities must remain eligible for fixed class layout keys'
+  )
+})
