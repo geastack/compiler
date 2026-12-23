@@ -850,7 +850,7 @@ key-order-cases.ts.cpp 961f34c2a391
 key-order-unobserved-record-copies-values-and-observed-chain-keeps-order.runtime.ts.cpp 24157490278a
 keyed-collection-seeded-from-map-and-iterator.ts.cpp ec45bf09f48d
 keyed-read-of-optional-fields-narrowed-by-a-loop-key.runtime.ts.cpp 99206715ff3e
-keyed-table-and-union-array-reads-answer-once.runtime.ts.cpp cfb1be82da79
+keyed-table-and-union-array-reads-answer-once.runtime.ts.cpp 22cc7deb6e47
 labeled-break-skips-unreachable-expression.runtime.ts.cpp bd1aabc78e82
 last-transferring-use-moves-after-in-place-reads.runtime.ts.cpp 602083111415
 layout-copied-spread-of-a-live-view-copies-its-originals-fields.runtime.js.cpp 8b716a6c501e
@@ -1089,6 +1089,7 @@ nullish-property-access-order.runtime.js.cpp 060fa2319b7e
 nullish-record-field-through-array.runtime.js.cpp d8cb6adf1a1e
 nullish-union.ts.cpp fc13291c7b97
 number-format-exact-ties-round-up.runtime.ts.cpp 1dd31f0d3a83
+number-key-reads-a-string-index-signature.runtime.ts.cpp 58e7e52ec9e1
 number-keyed-index-signature-with-any-key.runtime.ts.cpp b17bf98adbfd
 number-of-class-with-value-of.runtime.ts.cpp 25713a7a7bac
 number-predicates-over-a-dynamic-argument.runtime.ts.cpp f7c30578b103
@@ -1349,7 +1350,7 @@ rest-conditional-array-or-tuple-arms.runtime.ts.cpp a07b0a089e7c
 rest-forwarding-spread-argument.ts.cpp 314777777637
 rest-method-viewed-as-a-record-field-on-a-class-with-runtime-keyed-writes.runtime.ts.cpp cc0ecd31f7c1
 rest-parameter-rebase.ts.cpp 749eb8d7d071
-rest-parameter-union-of-tuples-mixed.ts.cpp f213c18b2ff1
+rest-parameter-union-of-tuples-mixed.ts.cpp 64ee2f9267fd
 rest-parameter-union-of-tuples.ts.cpp fbb711369a9e
 rest-tuple-element-union-keeps-every-member.ts.cpp a5f980ae44e3
 rest-tuple-spread.ts.cpp f605b3f0f677
@@ -1578,6 +1579,8 @@ typeof-runtime-string.ts.cpp da9b50fcc2df
 typeof-self-guards-a-host-scope-handle.runtime.js.cpp 246f7e0b7178
 typeof-then-discriminates-a-union.ts.cpp 95b96f1f5dc0
 typescript-function-arguments-object.runtime.ts.cpp 443c3fe449a2
+unannotated-local-index-read-flows-into-undefined-home.runtime.ts.cpp 3326170f5c0a
+unannotated-local-index-read-keeps-bare-carrier.runtime.ts.cpp 924b76069e39
 unbound-native-method-absence-transport.runtime.ts.cpp cde8a1fbc971
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062

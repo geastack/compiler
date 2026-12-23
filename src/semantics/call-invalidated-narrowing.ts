@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import { FlowFlags } from './ts-internals.js'
+import { type Flow, FlowFlags, flowOf, switchStatementOf, syntaxOf } from './flow-graph.js'
 import { checkerUnionOf } from './checker-union.js'
 import { NullableMemo } from './normalize/nullable-memo.js'
 
@@ -29,18 +29,6 @@ import { NullableMemo } from './normalize/nullable-memo.js'
  * narrowing the checker made.
  */
 
-// A switch clause's flow `node` is the clause's data record, not a syntax
-// node. Stated as its own arm so each reader selects the one it expects: a
-// syntax node has no conversion into a record natively.
-type SwitchClauseData = { readonly switchStatement: ts.SwitchStatement }
-
-type Flow = {
-  readonly flags: number
-  readonly antecedent?: Flow
-  readonly antecedents?: readonly Flow[]
-  readonly node?: ts.Node | SwitchClauseData
-}
-
 type Target =
   | { readonly kind: 'property'; readonly name: string; readonly unknownWriters: boolean }
   | { readonly kind: 'binding'; readonly symbol: ts.Symbol }
@@ -51,19 +39,6 @@ type Contribution =
   | { readonly kind: 'declared' }
   | { readonly kind: 'condition'; readonly condition: ts.Expression; readonly assumeTrue: boolean; readonly inner: ts.Node | null }
   | { readonly kind: 'assignment'; readonly target: ts.Node }
-
-const flowOf = (node: ts.Node): Flow | undefined => (node as unknown as { readonly flowNode?: Flow }).flowNode
-
-const switchStatementOf = (flow: Flow): ts.SwitchStatement | undefined => {
-  const data = flow.node
-  return data !== undefined && 'switchStatement' in data ? data.switchStatement : undefined
-}
-
-// No syntax node carries a `switchStatement`, so this never hides one.
-const syntaxOf = (flow: Flow): ts.Node | undefined => {
-  const node = flow.node
-  return node === undefined || 'switchStatement' in node ? undefined : node
-}
 
 const skipOuter = (node: ts.Node): ts.Node => {
   let current = node
