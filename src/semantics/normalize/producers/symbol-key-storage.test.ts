@@ -122,7 +122,6 @@ test('module-level unique symbols remain valid fixed class member keys', () => {
   )
 })
 
-
 test('function-local aliases of module-level unique symbols retain the stable class member key', () => {
   const entry = resolve('test/runtime/native-symbol-property-identity.runtime.ts')
   const result = compile({

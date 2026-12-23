@@ -212,6 +212,8 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
       const keyType = context.types.typeAt(name.expression)
       const symbolKey = uniqueSymbolKeyTextOf(context, keyType)
       if (symbolKey !== null) {
+        // The binding may be a local alias; classify the unique-symbol identity
+        // carried by its type, not the declaration of that alias binding.
         const keySymbol = context.checker.getTypeAtLocation(name.expression).getSymbol()
         const keyDeclaration = keySymbol ? context.identities.declarationOfSymbol(keySymbol) : null
         if (keyDeclaration && isFunctionLocalSymbolDeclaration(keyDeclaration)) {
