@@ -212,7 +212,7 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
       const keyType = context.types.typeAt(name.expression)
       const symbolKey = uniqueSymbolKeyTextOf(context, keyType)
       if (symbolKey !== null) {
-        const keySymbol = context.checker.getSymbolAtLocation(name.expression)
+        const keySymbol = context.checker.getTypeAtLocation(name.expression).getSymbol()
         const keyDeclaration = keySymbol ? context.identities.declarationOfSymbol(keySymbol) : null
         if (keyDeclaration && isFunctionLocalSymbolDeclaration(keyDeclaration)) {
           return { blocked: 'a function-local unique symbol has a per-evaluation runtime identity and cannot be used as a fixed class member key' }

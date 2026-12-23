@@ -121,3 +121,35 @@ test('module-level unique symbols remain valid fixed class member keys', () => {
     'module-evaluated symbol identities must remain eligible for fixed class layout keys'
   )
 })
+
+
+test('function-local aliases of module-level unique symbols retain the stable class member key', () => {
+  const entry = resolve('test/runtime/native-symbol-property-identity.runtime.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `const stableKey: unique symbol = Symbol('stable')
+        function makeClass() {
+          const localKey: typeof stableKey = stableKey
+          return class Local {
+            [localKey]: number = 1
+          }
+        }
+        console.log(new (makeClass())())`
+      ]
+    ])
+  })
+  assert.ok(
+    result.certificate,
+    'a function-local binding that aliases a module-evaluated unique symbol must retain the original stable key'
+  )
+  assert.ok(
+    !result.diagnostics.diagnostics.some((entry) =>
+      entry.message.includes('function-local unique symbol') && entry.message.includes('fixed class member key')
+    ),
+    'the local alias must not be mistaken for a fresh per-evaluation Symbol'
+  )
+})
