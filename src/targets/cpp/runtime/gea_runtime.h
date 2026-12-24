@@ -12517,6 +12517,7 @@ class ArrayBuffer {
     unalign();
     if (usingHeap_) result = std::move(heap_);
     else result.assign(data_, data_ + size_);
+    if (lent_) [[unlikely]] giveBack();
     size_ = 0;
     data_ = inline_;
     usingHeap_ = false;
@@ -12574,8 +12575,16 @@ class ArrayBuffer {
     if (usingHeap_) return;
     heap_.assign(data_, data_ + size_);
     usingHeap_ = true;
+    if (lent_) [[unlikely]] giveBack();
   }
 
+  // Whoever calls this points `data_` somewhere else, or is the destructor.
+  [[gnu::cold, gnu::noinline]] void giveBack() noexcept {
+    Release release;
+    std::memcpy(&release, inline_, sizeof(release));
+    lent_ = false;
+    release(data_);
+  }
 
 
   static constexpr std::size_t kAlignment = 16;
@@ -12595,6 +12604,7 @@ class ArrayBuffer {
   std::size_t size_ = 0;
   bool usingHeap_ = false;
   bool detached_ = false;
+  bool lent_ = false;
   std::uint8_t lead_ = 0;
 };
 
