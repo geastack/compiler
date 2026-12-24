@@ -899,7 +899,7 @@ test('dynamic string-or-Function stores view the physical FunctionValue arm as V
   }
   const target = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
   const text = widenedStoreText(target, source, 'source')
-  assert.match(text, /is<1>\(\) \? static_cast<gea::Value>\(source\.get<1>\(\)\)/)
+  assert.match(text, /is<1>\(\) \? static_cast<gea::Value>\(source\.template get<1>\(\)\)/)
 })
 
 test('dynamic string boundaries assert an exact tag while String explicitly coerces', () => {
@@ -1380,6 +1380,7 @@ test('TemplateStringsArray allocation uses one native Array identity with a raw 
     integerValues: new Set(),
     float32: { values: new Set(), bindings: new Set(), arithmetic: new Set() },
     typeQueryValues: new Set(),
+    objectPrototypeTests: new Set(),
     nextValueOrdinal: 0
   }
   const lines = []
@@ -1464,6 +1465,7 @@ test('template object identity is keyed only by parse site across specialization
     integerValues: new Set(),
     float32: { values: new Set(), bindings: new Set(), arithmetic: new Set() },
     typeQueryValues: new Set(),
+    objectPrototypeTests: new Set(),
     nextValueOrdinal: 0
   }
   const operationAt = (site, specialization, result) => ({
