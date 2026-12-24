@@ -843,6 +843,98 @@ const rewriteClaims = (
   return { text: out + text.slice(cursor, to), next: index }
 }
 
+/**
+ * Destructuring snapshots a prop before the slot thunk exists. Keep a named
+ * receiver for JSX reads, retaining ordinary locals for callbacks and callees
+ * (turning fn() into props.fn() would change its receiver). Only straight-line
+ * component bodies with simple, immutable parameters are eligible.
+ */
+const exposeComponentProps = (file: ts.SourceFile): string | null => {
+  const edits: { start: number; end: number; text: string }[] = []
+  const owner = '__geaProps'
+  const visit = (node: ts.Node): void => {
+    if (!ts.isFunctionDeclaration(node) && !ts.isArrowFunction(node)) {
+      ts.forEachChild(node, visit)
+      return
+    }
+    const name = ts.isArrowFunction(node) && ts.isVariableDeclaration(node.parent) ? node.parent.name : node.name
+    const parameter = node.parameters[0]
+    const body = node.body
+    if (
+      !name ||
+      !ts.isIdentifier(name) ||
+      !/^[A-Z]/.test(name.text) ||
+      !body ||
+      !ts.isBlock(body) ||
+      node.parameters.length !== 1 ||
+      !parameter ||
+      !ts.isObjectBindingPattern(parameter.name) ||
+      body.statements.some((statement) => !ts.isReturnStatement(statement) && !ts.isVariableStatement(statement)) ||
+      !containsJsx(body) ||
+      node.getText(file).includes(owner)
+    )
+      return
+    const keys = new Map<string, string>()
+    for (const field of parameter.name.elements) {
+      const key = field.propertyName ?? field.name
+      if (!ts.isIdentifier(field.name) || !ts.isIdentifier(key) || field.initializer || field.dotDotDotToken) return
+      keys.set(field.name.text, key.text)
+    }
+    const changes: typeof edits = []
+    const locals = new Set<string>()
+    let mutable = false
+    const walk = (child: ts.Node, inSlot: boolean, nested: boolean): void => {
+      if (ts.isTypeNode(child)) return
+      if (
+        (ts.isBinaryExpression(child) &&
+          child.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          child.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+        ts.isPostfixUnaryExpression(child) ||
+        (ts.isPrefixUnaryExpression(child) &&
+          (child.operator === ts.SyntaxKind.PlusPlusToken || child.operator === ts.SyntaxKind.MinusMinusToken))
+      )
+        mutable = true
+      if (ts.isIdentifier(child) && keys.has(child.text)) {
+        const parent = child.parent
+        if (!isValueRead(child)) {
+          if (ts.isShorthandPropertyAssignment(parent)) locals.add(child.text)
+          return
+        }
+        if (
+          !inSlot ||
+          nested ||
+          (ts.isCallExpression(parent) && parent.expression === child) ||
+          ts.isTaggedTemplateExpression(parent) ||
+          ts.isJsxOpeningElement(parent) ||
+          ts.isJsxClosingElement(parent) ||
+          ts.isJsxSelfClosingElement(parent)
+        )
+          locals.add(child.text)
+        else changes.push({ start: child.getStart(file), end: child.end, text: owner + '.' + keys.get(child.text) })
+      }
+      ts.forEachChild(child, (part) =>
+        walk(part, inSlot || ts.isJsxExpression(child), nested || ts.isFunctionLike(child) || ts.isClassLike(child))
+      )
+    }
+    walk(body, false, false)
+    if (mutable || !changes.length) return
+    edits.push({ start: parameter.name.getStart(file), end: parameter.name.end, text: owner })
+    const retained = parameter.name.elements.filter((field) => ts.isIdentifier(field.name) && locals.has(field.name.text))
+    if (retained.length)
+      edits.push({
+        start: body.getStart(file) + 1,
+        end: body.getStart(file) + 1,
+        text: 'const { ' + retained.map((field) => field.getText(file)).join(', ') + ' } = ' + owner + '; '
+      })
+    edits.push(...changes)
+  }
+  visit(file)
+  if (!edits.length) return null
+  let text = file.text
+  for (const edit of edits.reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return text
+}
+
 // A virtual list owns the lifetime of the mapped nodes. Turn a direct JSX
 // map into an indexed factory before normal slot lifting, so no eager array
 // of nodes is ever constructed. Explicit content geometry denotes the older
@@ -925,7 +1017,9 @@ export const geaReactiveSlotTransform = ({ fileName, text }: PluginSourceFile): 
   const parse = (input: string) => ts.createSourceFile(fileName, input, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
   const input = parse(text)
   const lazy = virtualRows(input)
-  const file = lazy === null ? input : parse(lazy)
+  const original = lazy === null ? input : parse(lazy)
+  const normalized = exposeComponentProps(original)
+  const file = normalized === null ? original : parse(normalized)
   text = file.text
   const claimed = claimedExpressionsOf(file)
   if (claimed.length === 0) return lazy

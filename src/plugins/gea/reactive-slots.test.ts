@@ -176,6 +176,36 @@ function Page() {
   assert.deepEqual(semanticErrorsOf(out), [], out)
 })
 
+test('forwarded props and render arguments stay live without rebinding a callback', () => {
+  const out = rewrite(`
+function List({ offset: y, draw }: Props) {
+  return <Row offset={y} draw={draw} />
+}
+function Row({ offset, draw }: Props) {
+  return <div style={{ top: offset }}>{draw(offset)}</div>
+}`)
+  assertParses(out)
+  assert.match(out, /__geaProps\.offset/)
+  assert.match(out, /draw\(__geaProps\.offset\)/)
+  assert.doesNotMatch(out, /__geaProps\.draw\(/)
+})
+
+test('a shadowed parameter remains local and mutable or defaulted props are left intact', () => {
+  const out = rewrite(`function Row({ index }: Props) {
+    return <div onClick={(index) => log(index)}>{index}</div>
+  }`)
+  assertParses(out)
+  assert.ok(out.includes('(index) => log(index)'))
+  assert.ok(out.includes('__geaProps.index'))
+  for (const text of [
+    'function Row({ index = 1 }: Props) { return <div>{index}</div> }',
+    'function Row({ index }: Props) { return <div>{index++}</div> }',
+    'function Row({ index }: Props) { const __geaProps = 1; return <div>{index}</div> }'
+  ]) {
+    assert.equal(geaReactiveSlotTransform({ fileName: 'row.tsx', text }), null)
+  }
+})
+
 test('a direct virtual list map supplies a lazy row factory with the original array index', () => {
   const out = rewrite(`function List() {
     return <virtual-list itemHeight={36} slotCount={8}>{items.map((item, index) => <Row value={item} index={index} />)}</virtual-list>

@@ -856,7 +856,11 @@ const isListChild = (representation: Representation): boolean => representation.
  * it is also why a node-valued thunk needs its own predicate rather than the
  * default one.
  */
-const isNodeChild = (representation: Representation): boolean => representation.kind === 'native-handle'
+// An explicitly annotated JSX callback can carry the same element as a
+// nominal host record. Its return value needs the same subtree subscription.
+const isNodeChild = (representation: Representation): boolean =>
+  representation.kind === 'native-handle' ||
+  (representation.kind === 'native-record-ref' && representation.native === 'gea::embedded::ui::NodeHandle')
 
 /**
  * A CONDITIONAL subtree child -- `{companion.view === 7 && <div class="page"/>}`
@@ -895,6 +899,27 @@ const isOptionalNodeChild = (representation: Representation): boolean => {
     return false
   }
   return nodes === 1
+}
+
+/**
+ * A reactive child whose union mixes node(s) and list(s), such as
+ * `{items.length === 0 ? <Empty/> : items.map(...)}`.
+ */
+const isChildUnion = (representation: Representation): boolean => {
+  if (representation.kind !== 'tagged-union') return false
+  let lists = 0
+  for (const arm of representation.arms) {
+    const value = arm.value
+    if (value.kind === 'array-object') {
+      lists += 1
+      continue
+    }
+    if (value.kind === 'native-handle') continue
+    if (value.kind === 'null' || value.kind === 'undefined' || value.kind === 'void') continue
+    if (value.kind === 'scalar' && value.domain === 'boolean') continue
+    return false
+  }
+  return lists >= 1
 }
 
 /**
@@ -980,6 +1005,16 @@ export const emitElementChild = (ctx: EmitContext, lines: string[], operation: E
       ...reactiveApplyBlock(
         `gea::jsx::reactiveOptionalNodeApply(${operandText(ctx, operation.node)}, ${conditional.thunk}, ${operandText(ctx, operation.child)})`,
         conditional.subscriptions
+      )
+    )
+    return
+  }
+  const childUnion = reactiveThunkPlan(ctx, operandText(ctx, operation.node), operation.child, isChildUnion, 'node')
+  if (childUnion) {
+    lines.push(
+      ...reactiveApplyBlock(
+        `gea::jsx::reactiveChildUnionApply(${operandText(ctx, operation.node)}, ${childUnion.thunk}, ${operandText(ctx, operation.child)})`,
+        childUnion.subscriptions
       )
     )
     return

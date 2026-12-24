@@ -51719,6 +51719,24 @@ void bindNodeListener(Node& node, const std::string& name, Invoke invoke) {
     gea::embedded::ui::Document::instance().addEventListener(name.c_str(), std::move(run));
     return;
   }
+  if (name == "blur" || name == "focus") {
+    // An element's `blur` and `focus` are the engine's `focusout` and `focusin`
+    // seen only by the element that lost or took focus: they do not bubble. The
+    // engine itself knows `blur` only as a window event, so handing it the name
+    // registered nothing and the handler never ran.
+    const char* native = name == "blur" ? "focusout" : "focusin";
+    const auto listenerId = target.addEventListener(
+      native, gea::framework::events::explicitEventCallback([](auto& target, auto& name, auto& run, gea::framework::events::PointerEvent& event) {
+        if (event.targetId != target.id()) return;
+        auto projected = std::exchange(event.subscriberTypeName, name);
+        run(event);
+        event.subscriberTypeName = std::move(projected);
+      }, target, name, std::move(run)));
+    recordNodeSubscription(target.id(), [target, native, listenerId]() {
+      target.removeEventListener(native, listenerId);
+    });
+    return;
+  }
   if (name == "keydown" || name == "keyup" || name == "scroll") {
     // The native root dispatcher now walks the real allocation-bound node
     // path. Document delegation bypassed that path and outlived raw removal.
@@ -53418,6 +53436,65 @@ std::function<void()> reactiveOptionalNodeApply(Node& node, Thunk thunk, const P
     *current = placed;
     *rendered = static_cast<bool>(next);
   };
+  auto scheduled = gea::makeRef<bool>(false);
+  return [rebuild, scheduled, alive]() mutable {
+    if (!*alive || *scheduled) return;
+    *scheduled = true;
+    detail::queueMicrotask([rebuild, scheduled]() mutable {
+      *scheduled = false;
+      rebuild();
+    });
+  };
+}
+
+template <typename Node, typename Arm>
+void appendChildUnionArm(Node& node, std::vector<Node>& rows, const Arm& arm, const Node& before) {
+  using Bare = std::decay_t<Arm>;
+  if constexpr (std::is_same_v<Bare, Node>) {
+    if (arm) appendListRow(node, rows, arm, before);
+  } else if constexpr (requires { arm->slots(); }) {
+    if (arm) {
+      for (const auto& slot : arm->slots()) {
+        if (slot.present) appendListRow(node, rows, slot.value, before);
+      }
+    }
+  }
+}
+
+template <typename Node, typename C, std::size_t... Indexes>
+void appendChildUnionLiveArm(Node& node, std::vector<Node>& rows, const C& value, const Node& before, std::index_sequence<Indexes...>) {
+  ((value.index() == Indexes ? (void)appendChildUnionArm(node, rows, value.template get<Indexes>(), before) : void()), ...);
+}
+
+template <typename Node, typename Thunk, typename Produced>
+std::function<void()> reactiveChildUnionApply(Node& node, Thunk thunk, const Produced& first) {
+  auto rows = gea::makeRef<std::vector<Node>>();
+  auto pending = gea::makeRef<Produced>(first);
+  auto hasPending = gea::makeRef<bool>(true);
+  auto anchor = gea::makeRef<Node>();
+  auto alive = detail::nodeLiveToken(node);
+  auto rebuild = [node, rows, thunk, pending, hasPending, anchor, alive]() mutable {
+    if (!*alive) return;
+    if (!*anchor) {
+      *anchor = detail::createSlotAnchor<Node>();
+      if (rows->empty()) detail::appendNode(node, *anchor);
+      else node.insertBefore(*anchor, rows->front());
+    }
+    for (auto& previous : *rows) {
+      detail::releaseSubtreeSubscriptions(previous);
+      previous.remove();
+    }
+    rows->clear();
+    const auto produced = *hasPending ? *pending : thunk.call();
+    *hasPending = false;
+    *pending = Produced();
+    appendChildUnionLiveArm(node, *rows, produced, *anchor, std::make_index_sequence<Produced::arity>{});
+    if (!rows->empty()) {
+      anchor->remove();
+      *anchor = Node();
+    }
+  };
+  rebuild();
   auto scheduled = gea::makeRef<bool>(false);
   return [rebuild, scheduled, alive]() mutable {
     if (!*alive || *scheduled) return;

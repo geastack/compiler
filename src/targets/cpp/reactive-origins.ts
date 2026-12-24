@@ -131,13 +131,11 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
         continue
       }
       if (operation.kind === 'phi' && !primitive(operation.result.representation)) {
-        for (const edge of operation.incoming) {
-          const origin = origins.get(edge.value.value)
-          if (origin !== undefined) {
-            origins.set(operation.result.id, origin)
-            break
-          }
-        }
+        const merged = mergedPhiOrigin(
+          operation.incoming.map((edge) => origins.get(edge.value.value)),
+          byResult
+        )
+        if (merged !== undefined) origins.set(operation.result.id, merged)
         continue
       }
       if (operation.kind === 'binding-write') {
@@ -147,4 +145,49 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
     }
   }
   return { origins, bindingOrigins, fieldReads }
+}
+
+/**
+ * The origin of a value that is one of several fields' objects
+ * (`gen === 1 ? store.w1 : store.w2`): a store through it ticks every one of
+ * them, as a store through a getter that answers several fields does
+ * (`ReactiveRevisionOrigin.also`). Which one it held is decided at run time,
+ * and a tick of a revision no slot is stale on costs one re-read, where a
+ * missing one leaves the slot showing the old value.
+ *
+ * Each tick is spelled through its own origin's receiver, at the store, after
+ * the branches have joined, so a receiver has to mean the same object there as
+ * in its own branch: the method's own `this`, or a read of one same binding.
+ * Merges of anything else keep their first origin only, as before.
+ */
+const mergedPhiOrigin = (
+  incoming: readonly (ReactiveRevisionOrigin | undefined)[],
+  byResult: ReadonlyMap<IrValueId, IrOperation>
+): ReactiveRevisionOrigin | undefined => {
+  const known = incoming.filter((origin): origin is ReactiveRevisionOrigin => origin !== undefined)
+  const first = known[0]
+  if (first === undefined) return undefined
+  const receiverSource = (origin: ReactiveRevisionOrigin): string | null => {
+    const producer = byResult.get(origin.receiver.value)
+    if (producer?.kind === 'receiver') return 'receiver'
+    if (producer?.kind === 'binding-read') return `binding:${producer.declaration}`
+    return null
+  }
+  const source = receiverSource(first)
+  if (source === null) return first
+  const flat = known.flatMap((origin) => [origin, ...(origin.also ?? [])])
+  if (flat.some((origin) => receiverSource(origin) !== source)) return first
+  const distinct = flat.filter(
+    (origin, index) => flat.findIndex((other) => other.struct === origin.struct && other.key === origin.key) === index
+  )
+  if (distinct.length === 1) return first
+  const [head, ...rest] = distinct
+  if (head === undefined) return first
+  return {
+    struct: head.struct,
+    key: head.key,
+    receiver: head.receiver,
+    also: rest.map((origin) => ({ struct: origin.struct, key: origin.key, receiver: origin.receiver })),
+    ...(known.some((origin) => origin.throughAccessor === true) ? { throughAccessor: true as const } : {})
+  }
 }

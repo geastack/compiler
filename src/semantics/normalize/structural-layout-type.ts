@@ -1351,6 +1351,29 @@ export const createLayoutTypeResolver = (
       )
       candidate = assignable.length === 1 ? (assignable[0] ?? null) : null
     }
+    // An object literal that is an arm of a conditional returned from an
+    // unannotated concise arrow (e.g. a reactive JSX slot IIFE
+    // `(() => (cond ? { ... } : {}))()`) receives the outer attribute's
+    // contextual type (`Style`) from TypeScript, while the conditional, the
+    // arrow's signature return type, and the call expression all keep the
+    // inferred union of the literal arms. Adopting `Style` on the arms alone
+    // splits the authority and triggers a `native-record-ref(Style) ->
+    // tagged-union` conversion refusal. Keep the literal's own shape when the
+    // enclosing unannotated concise arrow returns a union distinct from `candidate`.
+    if (ts.isObjectLiteralExpression(node) && candidate !== null && candidate !== own) {
+      let current: ts.Node = node
+      while (ts.isParenthesizedExpression(current.parent)) current = current.parent
+      if (ts.isConditionalExpression(current.parent) && (current.parent.whenTrue === current || current.parent.whenFalse === current)) {
+        let enclosing: ts.Node = current.parent
+        while (ts.isParenthesizedExpression(enclosing.parent)) enclosing = enclosing.parent
+        const arrow = enclosing.parent
+        if (ts.isArrowFunction(arrow) && arrow.body === enclosing && !arrow.type) {
+          const sig = checker.getSignatureFromDeclaration(arrow)
+          const ret = sig ? checker.getReturnTypeOfSignature(sig) : null
+          if (ret && ret.isUnion() && ret !== candidate) return own
+        }
+      }
+    }
     if (candidate === null && contextual.isUnion() && ts.isObjectLiteralExpression(node)) {
       // A literal that SPREADS a source with no statically known own-property
       // set (a union, or a type with an index signature) is the one case
