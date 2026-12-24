@@ -34352,6 +34352,14 @@ struct NativeViewOrigin {
   // Serialization observes the original native allocation, never this view's
   // default-initialized slots and never a boxed copy of the typed source.
   void (*writeJSON)(std::string&, const gea::Ref<void>&) = nullptr;
+
+  // An indexed record materialized with all of its fields and index owns
+  // these slots. It retains the original for identity and lifetime, but has
+  // no delegation for its own keys or descriptors. A partial route remains
+  // an error, as does a live view that loses its own-property callbacks.
+  bool ownsIndexedSlots() const {
+    return ownKeys == nullptr && ownDescriptor == nullptr && read == nullptr && !documentEntries && descriptorSnapshot == nullptr;
+  }
 };
 
 inline const NativeViewOrigin* nativeViewRoute(const gea::Ref<void>& view) {
@@ -34403,14 +34411,12 @@ inline bool ownDocumentViewKeys(const Ref<void>& view, std::vector<PropertyKey>&
 /**
  * A live view's own properties ARE its original object's: the view is that
  * object seen through a narrower layout, whose own slots are never sampled.
- * Every view is allocated with an own-descriptor and own-key route to its
- * original (`makeViewWithOrigin`), so a view without one has lost its
- * original, and answering from the view's own slots or from a boxed copy of
- * the original would be a guess.
+ * A materialized indexed record instead answers from its own populated
+ * fields. Only delegating views require the original descriptor route.
  */
 inline bool ownNativeViewDescriptor(const Ref<void>& view, const PropertyKey& key, Optional<PropertyDescriptor>& answer) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return false;
+  if (route == nullptr || route->ownsIndexedSlots()) return false;
   if (ownDocumentViewDescriptor(view, key, answer)) return true;
   if (route->ownDescriptor == nullptr) host::throwRuntimeError("TypeError", "a native view has no original own-descriptor route");
   answer = Optional<PropertyDescriptor>();
@@ -34429,7 +34435,7 @@ inline bool ownNativeViewDescriptor(const Ref<void>& view, const PropertyKey& ke
  */
 inline std::optional<bool> readNativeViewValue(const Ref<void>& view, const PropertyKey& key, Value& answer) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return std::nullopt;
+  if (route == nullptr || route->ownsIndexedSlots()) return std::nullopt;
   Optional<PropertyDescriptor> found;
   ownNativeViewDescriptor(view, key, found);
   if (!found.has_value()) return false;
@@ -34446,7 +34452,7 @@ inline std::optional<bool> readNativeViewValue(const Ref<void>& view, const Prop
 
 inline bool ownNativeViewKeys(const Ref<void>& view, std::vector<PropertyKey>& answer, bool enumerableOnly) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return false;
+  if (route == nullptr || route->ownsIndexedSlots()) return false;
   if (ownDocumentViewKeys(view, answer, enumerableOnly)) return true;
   if (route->ownKeys == nullptr || route->ownDescriptor == nullptr)
     host::throwRuntimeError("TypeError", "a native view has no original own-key route");
@@ -34662,8 +34668,8 @@ gea::Ref<View> makeViewWithOrigin(const gea::Ref<Source>& source, Arguments&&...
   origin->writeJSON = &json::writeNativeViewSource<Source>;
   origin->document = sourceOrigin == nullptr ? detail::nativeDocumentOpsFor<Source>() : sourceOrigin->document;
   origin->documentEntries = sourceOrigin != nullptr && sourceOrigin->documentEntries;
-  if (sourceOrigin != nullptr) {
-    // A view of a view forwards to its source's routes, which every view has.
+  if (sourceOrigin != nullptr && !sourceOrigin->ownsIndexedSlots()) {
+    // A view of a delegating view follows the same original routes.
     origin->descriptorSnapshot = sourceOrigin->descriptorSnapshot;
     origin->ownDescriptor = +[](const Ref<void>& source, const PropertyKey& key, PropertyDescriptor& answer) {
       Optional<PropertyDescriptor> descriptor;
@@ -34696,7 +34702,32 @@ gea::Ref<View> makeViewWithOrigin(const gea::Ref<Source>& source, Arguments&&...
 #if defined(GEA_PROFILE_ALLOCATIONS)
   detail::profileRefCreated<View>(Operations::blockSize, object);
 #endif
-  return gea::Ref<View>::adopt(object);
+  auto result = gea::Ref<View>::adopt(object);
+  if constexpr (sizeof...(Arguments) != 0 && requires {
+                  source->gea_dynamic;
+                  object->gea_dynamic;
+                  Source::gea_eachOwnField(*source, [](std::string_view, const bool&, const NativeIndexAttributes&) { return false; });
+                } && detail::NativeFieldTable<Source> && detail::NativeFieldTable<View> &&
+                !detail::NativeOwnAccessors<Source> && !detail::NativeOwnAccessors<View>) {
+    // An indexed-to-indexed conversion transfers every named field (or
+    // spills it to the target index), and the complete dynamic sidecar.
+    // Forward nonordinary descriptors to the original. The populated slots
+    // have assignment attributes and cannot represent a hidden field.
+    if ((sourceOrigin == nullptr || sourceOrigin->ownsIndexedSlots()) && nativeOwnFieldsWritable(source) && nativeIsExtensible(source) &&
+        !detail::eachNativeDeclaredField(*source, [](std::size_t, std::string_view, const bool& present, const NativeIndexAttributes& attributes) {
+          return present && (!attributes.writable || !attributes.enumerable || !attributes.configurable);
+        })) {
+      // Preserve insertion order before later writes append keys.
+      const auto keys = nativeOwnPropertyKeys(source);
+      if (!keys.empty()) {
+        auto& order = detail::nativeOwnKeyOrderFor(Ref<void>(result));
+        for (const auto& key : keys) order.create(key);
+      }
+      origin->ownKeys = nullptr;
+      origin->ownDescriptor = nullptr;
+    }
+  }
+  return result;
 }
 
 /** Field values are never sampled at view allocation; both ownership edges are traced. */
@@ -35558,11 +35589,15 @@ void refuseUncopyableExpando(const gea::Ref<T>& source) {
   gea::detail::abortAfterFlush();
 }
 
-/** A view's own struct slots are inert: its properties live behind its routes, so no static slot copy may read it. */
+/** Live views read through the origin. A materialized indexed record instead
+ * carries the declared slots and the complete index, including any source
+ * fields spilled into it. A write to one of those slots must survive a copy. */
 template <typename T>
 bool copiesThroughNativeView(const gea::Ref<T>& source) {
   const auto slot = refHeaderOf(const_cast<void*>(static_cast<const void*>(source.get())))->operations->nativeViewOriginSlot;
-  return slot != nullptr && slot(source.get()) != nullptr;
+  if (slot == nullptr) return false;
+  const auto* route = static_cast<const record::NativeViewOrigin*>(slot(source.get()));
+  return route != nullptr && !route->ownsIndexedSlots();
 }
 }  // namespace detail
 
