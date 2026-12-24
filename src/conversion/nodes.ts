@@ -21,7 +21,7 @@ import { nativeObjectSamplePlanOf } from './native-object-sample.js'
 import { nativeDescriptorSnapshotPlanOf } from './native-descriptor-snapshot.js'
 import { nativeLogicalReceiverRecipeOf } from './native-logical-receiver.js'
 import { abiOfCallee } from '../projection/callee.js'
-import { dynamicWrapperDependenciesOf, dynamicWrapperPlanOf } from './dynamic-wrapper.js'
+import { dynamicWrapperDependenciesOf, dynamicWrapperPlanOf, nullableOwnedRecordArm } from './dynamic-wrapper.js'
 import { nativeSumPayloadCapabilityMatches } from './native-sum.js'
 import { nativeCallableIdentityTransportMatches, nativeCallablePrefixAdapterMatches } from './native-callable-adapter.js'
 
@@ -550,7 +550,7 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       }
       if (
         source.kind === 'dynamic' &&
-        (containsSharedStructuralRecord(target) || containsArray(target)) &&
+        (containsSharedStructuralRecord(target) || containsArray(target) || nullableOwnedRecordArm(target) !== null) &&
         (target.kind === 'optional' || target.kind === 'promise' || target.kind === 'tagged-union') &&
         !nativeSumPayloadCapabilityMatches(source, target, capability) &&
         !('materializer' in capability && capability.materializer.documentRecordView) &&
