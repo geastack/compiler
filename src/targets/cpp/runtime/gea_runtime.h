@@ -335,19 +335,39 @@ T& realmSlot(Factory factory) {
   // nodes the host's container code had allocated for that value leaked.
   // Lifetime 2 (state that must outlive static destruction) is never
   // destroyed at the root, as a root slot never was.
-  if (activeRuntimeRealm == nullptr) {
-    if constexpr (Lifetime >= 2) {
-      static T* const root = factory();
-      return *root;
-    } else {
-      static const std::unique_ptr<T> root(factory());
-      return *root;
-    }
+  if constexpr (Lifetime >= 2) {
+    static T* const root = factory();
+    rootRealmSlot<Tag, T, Lifetime>.store(root, std::memory_order_release);
+    return *root;
+  } else {
+    struct Owner {
+      std::unique_ptr<T> value;
+      ~Owner() { rootRealmSlot<Tag, T, Lifetime>.store(nullptr, std::memory_order_release); }
+    };
+    static const Owner root{std::unique_ptr<T>(factory())};
+    rootRealmSlot<Tag, T, Lifetime>.store(root.value.get(), std::memory_order_release);
+    return *root.value;
   }
-  // Allocate one index per specialization across all realms. Hot lookups
-  // read the current realm's table without hashing, locking, or allocating.
-  static const std::size_t index = allocateRuntimeRealmSlot();
-  return activeRuntimeRealm->slot<T>(index, factory, Lifetime);
+}
+
+template <typename Tag, typename T, int Lifetime>
+[[gnu::noinline, gnu::cold]] std::size_t numberRealmSlot() {
+  static const std::size_t number = allocateRuntimeRealmSlot() + 1;
+  realmSlotNumber<Tag, T, Lifetime>.store(number, std::memory_order_release);
+  return number;
+}
+
+template <typename Tag, typename T, int Lifetime = 0, typename Factory>
+T& realmSlot(Factory factory) {
+  if (activeRuntimeRealm == nullptr) {
+    if (T* const root = rootRealmSlot<Tag, T, Lifetime>.load(std::memory_order_acquire)) [[likely]] return *root;
+    return createRootRealmSlot<Tag, T, Lifetime>(factory);
+  }
+  // One index per specialization across all realms. Hot lookups read the
+  // current realm's table without hashing, locking, or allocating.
+  std::size_t number = realmSlotNumber<Tag, T, Lifetime>.load(std::memory_order_acquire);
+  if (number == 0) [[unlikely]] number = numberRealmSlot<Tag, T, Lifetime>();
+  return activeRuntimeRealm->slot<T>(number - 1, factory, Lifetime);
 }
 
 template <typename Tag, typename T, int Lifetime = 0>
