@@ -2,7 +2,9 @@ import { pcmMapOfLoop } from '../../ir/pcm-loops.js'
 import { typedCopyOfLoop } from '../../ir/copy-loops.js'
 import { int8DotOfLoop } from '../../ir/dot-loops.js'
 import { int8GemvOfLoop } from '../../ir/gemv-loops.js'
+import { laneLoopOf, type LaneElement, type LaneLinear, type LaneLoop } from '../../ir/lane-loops.js'
 import { realmBindingName } from './realm-storage.js'
+import { literalCellText } from './literal-cells.js'
 import { regexpRoleOf } from './prototype/emit-prototype-regexp.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
 import type { DeclarationId, IrValueId } from '../../identity/ids.js'
@@ -46,6 +48,7 @@ import {
   type DotFillLoop,
   GemvFillLoop,
   type CopyFillLoop,
+  type LanesFillLoop,
   storageTypeOf,
   type EmitBodyPrepassFacts
 } from './emit-context.js'
@@ -832,7 +835,8 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
       // that literal, with no cell of its own to name.
       const literal = (operand: IrOperand | null): string | null => {
         if (operand === null) return null
-        const text = numericConstants.get(operand.value)
+        const cell = bindingReads.get(operand.value)
+        const text = numericConstants.get(operand.value) ?? (cell === undefined ? undefined : literalCellText(ctx.placements, cell))
         if (text === undefined || text.trim() !== text || text === '') return null
         const value = Number(text)
         return Number.isInteger(value) && Math.abs(value) < 2 ** 31 && String(value) === text ? text : null
@@ -895,11 +899,13 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           : null
       if (copy !== null) {
         const counterCell = denseCellName(ctx, counter)
+        const right = copy.multiplyHigh ? reference(copy.multiplyHigh) : null
         const gain = copy.scale?.gain
         const gainText = gain ? name(gain) : '1'
         const texts = [name(copy.bound), reference(copy.to), name(copy.toOffset), reference(copy.from), name(copy.fromOffset)]
         if (
           counterCell &&
+          (!copy.multiplyHigh || right !== null) &&
           gainText !== null &&
           (!gain || literal(gain) !== null || integralOperand(gain)) &&
           texts.every((text) => text !== null) &&
@@ -909,6 +915,7 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           const entries = (graph.predecessors.get(loop.header) ?? []).filter((block) => !loop.blocks.has(block))
           prepass.fillLoops.set(loop.header, {
             kind: 'copy',
+            multiplyHigh: right,
             scale: copy.scale ? { gain: gainText, shift: copy.scale.shift } : null,
             exit,
             preheader: entries.length === 1 ? entries[0]! : null,
@@ -964,6 +971,29 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
           continue
         }
       }
+      if (ctx.integerBindings.has(counter) && (ctx.integerValues.has(bound.value) || literal(bound) !== null)) {
+        const entries = (graph.predecessors.get(loop.header) ?? []).filter((block) => !loop.blocks.has(block))
+        const counterCell = denseCellName(ctx, counter)
+        const lanes =
+          counterCell !== null && entries.length === 1
+            ? laneLoopOf(body, loop, counter, bound, (operand) => {
+                const text = literal(operand)
+                return text === null ? null : Number(text)
+              })
+            : null
+        const fill = lanes === null || typeof lanes === 'string' ? null : lanesFillOf(lanes, { name, reference, integralOperand, literal })
+        if (fill !== null && counterCell !== null && name(bound) !== null) {
+          prepass.fillLoops.set(loop.header, {
+            kind: 'lanes',
+            exit,
+            preheader: entries[0]!,
+            counter: counterCell,
+            bound: name(bound)!,
+            ...fill
+          })
+          continue
+        }
+      }
       const pcm = pcmMapOfLoop(body, loop, counter, roundCallees)
       const source = pcm && reference(pcm.source)
       const target = pcm && reference(pcm.target)
@@ -983,6 +1013,50 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
         })
     }
   }
+}
+
+/** A lane program in the runtime's spelling, or `null` where one of its operands has no integer name before the loop. */
+const lanesFillOf = (
+  loop: LaneLoop,
+  names: {
+    readonly name: (operand: IrOperand) => string | null
+    readonly reference: (operand: IrOperand) => string | null
+    readonly integralOperand: (operand: IrOperand) => boolean
+    readonly literal: (operand: IrOperand) => string | null
+  }
+): Pick<LanesFillLoop, 'program' | 'windows' | 'scalars' | 'tables'> | null => {
+  let named = true
+  const linear = ({ terms, constant, mask }: LaneLinear): string => {
+    const texts = terms.map(({ operand, negated }) => {
+      const text = names.name(operand)
+      if (text === null || (names.literal(operand) === null && !names.integralOperand(operand))) named = false
+      return `.${negated ? 'minus' : 'plus'}(${text})`
+    })
+    return `gea::lanes::Sum(${constant})${texts.join('')}${mask === undefined ? '.value()' : `.low(${mask})`}`
+  }
+  const array = (operand: IrOperand): string => {
+    const text = names.reference(operand)
+    if (text === null) named = false
+    return `*${text}`
+  }
+  const element = (kind: LaneElement): string => `gea::lanes::Element::${kind === 'int16' ? 'i16' : 'u8'}`
+  const sizes = [...[loop.nodes, loop.terms, loop.streams, loop.scalars, loop.tables].map((list) => list.length), loop.bases].join(', ')
+  const nodes = loop.nodes.map(({ op, a, b, c, value }) => `{gea::lanes::Op::${op}, ${a}, ${b}, ${c}, ${value}}`)
+  const terms = loop.terms.map(({ a, b, weight }) => `{${a}, ${b}, ${weight}}`)
+  const streams = loop.streams.map(
+    ({ element: kind, written, offset, stride, every, base }) =>
+      `{${element(kind)}, ${written}, ${offset.constant}, ${stride}, ${every}, ${base}}`
+  )
+  const program = `gea::lanes::Program<${sizes}>{{${nodes.join(', ')}}, {${terms.join(', ')}}, {${streams.join(', ')}}, {${loop.tables
+    .map((table) => element(table.element))
+    .join(', ')}}}`
+  const windows = Array.from({ length: loop.bases }, (_, base) => {
+    const { array: from, offset } = loop.streams.find((stream) => stream.base === base)!
+    return `gea::lanes::windowOf(${array(from)}, ${linear({ ...offset, constant: 0 })})`
+  })
+  const scalars = loop.scalars.map(linear)
+  const tables = loop.tables.map((table) => `gea::lanes::tableOf(${array(table.array)}, ${linear(table.base)})`)
+  return named ? { program, windows, scalars, tables } : null
 }
 
 /** What `collectFillLoop` is told about the loop it is judging, so it re-derives none of it. */
@@ -1146,7 +1220,7 @@ export const emitFillLoop = (ctx: EmitContext, lines: string[], fill: FillLoop, 
     emitDotLoop(ctx, lines, fill, exitLabel)
     return
   }
-  if (fill.kind === 'gemv' || fill.kind === 'copy') {
+  if (fill.kind === 'gemv' || fill.kind === 'copy' || fill.kind === 'lanes') {
     if (fill.preheader === null) emitPreheaderGuard(lines, fill, exitLabel)
     return
   }
@@ -1329,16 +1403,34 @@ const denseHolderOf = (ctx: EmitContext, lines: string[], reference: DenseRefere
 /** The guard of a matrix-vector nest or copy loop this block enters (`GemvFillLoop.preheader`), asked before its windows are set up. */
 export const emitGemvEntries = (ctx: EmitContext, lines: string[], blockId: IrBlockId, labels: ReadonlyMap<IrBlockId, string>): void => {
   for (const fill of ctx.fillLoops.values())
-    if ((fill.kind === 'gemv' || fill.kind === 'copy') && fill.preheader === blockId) {
+    if ((fill.kind === 'gemv' || fill.kind === 'copy' || fill.kind === 'lanes') && fill.preheader === blockId) {
       const exit = labels.get(fill.exit)
       if (exit === undefined) throw new Error(`${fill.kind} loop exit ${fill.exit} has no label`)
       emitPreheaderGuard(lines, fill, exit)
     }
 }
 
-const emitPreheaderGuard = (lines: string[], fill: GemvFillLoop | CopyFillLoop, exitLabel: string): void => {
+const emitPreheaderGuard = (lines: string[], fill: GemvFillLoop | CopyFillLoop | LanesFillLoop, exitLabel: string): void => {
   if (fill.kind === 'gemv') {
     emitGemvLoop(lines, fill, exitLabel)
+    return
+  }
+  if (fill.kind === 'lanes') {
+    lines.push(
+      `if (gea::lanes::run<${fill.program}>(gea::lanes::Sum(0).plus(${fill.counter}).value(), gea::lanes::Sum(0).plus(${fill.bound}).value(), {{${fill.windows.join(', ')}}}, {{${fill.scalars.join(', ')}}}, {{${fill.tables.join(', ')}}})) {
+    ${fill.counter} = ${fill.bound};
+    goto ${exitLabel};
+  }`
+    )
+    return
+  }
+  if (fill.multiplyHigh) {
+    lines.push(
+      `if (gea::denseMultiplyHighGuarded(*${fill.to}, *${fill.from}, *${fill.multiplyHigh}, ${fill.counter}, ${fill.bound})) {
+    ${fill.counter} = ${fill.bound};
+    goto ${exitLabel};
+  }`
+    )
     return
   }
   const kernel = fill.scale ? 'denseScaleGuarded' : 'denseCopyGuarded'
@@ -1352,6 +1444,38 @@ const emitPreheaderGuard = (lines: string[], fill: GemvFillLoop | CopyFillLoop, 
 }
 
 export const emitDenseSetup = (ctx: EmitContext, lines: string[], blockId: IrBlockId): void => {
+  const initialized = new Set<string>()
+  const prefixes = new Map<string, string>()
+  const flags = new Map<string, string[]>()
+  for (const { owner, preheader, name, view } of ctx.stableIndexLimits.values()) {
+    if (preheader !== blockId || initialized.has(name)) continue
+    initialized.add(name)
+    const array = denseCellName(ctx, owner)
+    if (!array) throw new Error('Missing local array for a borrowed index')
+    if (view) {
+      if (view.mask === null) {
+        lines.push(`${name} = ${view.guard} && ${array} && !${array}->sharedBuffer() ? ${array}->attachedData() : nullptr;`)
+        lines.push(`${name}_size = ${name} ? ${array}->size() : 0;`)
+        if (view.prefix) {
+          prefixes.set(name, view.prefix)
+          lines.push(`${view.prefix}_size = std::min(${view.prefix}_size, ${name}_size);`)
+        }
+        continue
+      }
+      lines.push(
+        `${name} = ${view.guard} && ${array} && !${array}->sharedBuffer() && ${array}->size() > ${view.mask}u ? ${array}->attachedData() : nullptr;`
+      )
+      if (view.flag !== undefined) flags.set(view.flag, [...(flags.get(view.flag) ?? []), `${name} != nullptr`])
+      continue
+    }
+    // Keep the exceptional getter result alive in one slot per traversal.
+    // The ordinary path needs no per-iteration optional cleanup.
+    lines.push(`${name}_fallback.reset();`)
+    lines.push(`${name} = ${array} && ${array}->plainDenseThrough(0) ? ${array}->cells.size() : 0;`)
+    lines.push(`${name}_base = ${name} ? ${array}->cells.data() : nullptr;`)
+  }
+  for (const [name, prefix] of prefixes) lines.push(`${name}_size = ${prefix}_size;`)
+  for (const [flag, conditions] of flags) lines.push(`${flag} = ${conditions.join(' && ')};`)
   const groups = [...ctx.denseGroups.values()].filter((group) => group.preheader === blockId)
   const rows = ctx.denseArrays.filter((array) => array.rows !== undefined && array.preheader === blockId)
   if (groups.length === 0 && rows.length === 0) return

@@ -83,6 +83,7 @@ inline void gea_profile_print_backtrace(void* const* frames, int count) { ::back
 #include <tuple>
 #include <utility>
 #include "gea_pcm.h"
+#include "gea_lanes.h"
 #if defined(_WIN32)
 #include <fcntl.h> // _O_BINARY
 #include <io.h>    // _setmode, _fileno
@@ -320,8 +321,19 @@ inline std::size_t allocateRuntimeRealmSlot() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-template <typename Tag, typename T, int Lifetime = 0, typename Factory>
-T& realmSlot(Factory factory) {
+// What a slot's guarded statics have answered. Passing a function-local static
+// is one load where a byte can be read atomically, but a lock wherever it
+// cannot: ESP-IDF turns hardware atomics off for external RAM, and there each
+// object made and each one dropped took several. These are constants to begin
+// with and need no guard, so the statics are only asked for a first answer.
+template <typename Tag, typename T, int Lifetime>
+inline constinit std::atomic<T*> rootRealmSlot{nullptr};
+// One more than the index, for zero to mean none.
+template <typename Tag, typename T, int Lifetime>
+inline constinit std::atomic<std::size_t> realmSlotNumber{0};
+
+template <typename Tag, typename T, int Lifetime, typename Factory>
+[[gnu::noinline, gnu::cold]] T& createRootRealmSlot(Factory factory) {
   // The root realm's value is this specialization's own static, bound the way
   // every runtime singleton is. A specialization the host program shares with
   // code it loads (the collector, the pools) stays one instance. One private
@@ -669,6 +681,19 @@ template <bool Terms>
 }
 
 }  // namespace detail
+
+/**
+ * The address `By` cells past `cell`, as part of the access that uses it.
+ *
+ * Written `cell + By`, a compiler folds the sum into the one that made `cell`,
+ * and a store to each neighbour of one cell then computes its own address from
+ * the start of the array. An element of an array that starts at `cell` keeps
+ * `cell` in a register and the distance in the instruction.
+ */
+template <std::size_t By, typename T>
+[[gnu::always_inline]] inline T* cellBeside(T* cell) {
+  return &(*reinterpret_cast<T(*)[By + 1]>(cell))[By];
+}
 
 // A checked typed window's Number index (`DenseArray.checked`): a whole
 // number inside the element count the preheader took, so it names an element.
@@ -6130,10 +6155,22 @@ struct Ref : detail::RefStorage {
   }
 
   T* get() const { return pointer(); }
-  [[gnu::always_inline]] T* operator->() const {
-    if (!ownsObject()) [[unlikely]] detail::throwNullDereference(isUndefined());
-    return static_cast<T*>(erased_);
+ private:
+  [[gnu::always_inline]] static T* checkedPointer(void* word) {
+    const auto bits = reinterpret_cast<std::uintptr_t>(word);
+    if (bits <= 2) [[unlikely]] detail::throwNullDereference(bits == 2);
+    return static_cast<T*>(word);
   }
+
+ public:
+  // Valid only while a proven borrow keeps its owner alive. Delay the
+  // null/undefined check until a member is actually accessed.
+  struct Borrowed {
+    void* word = nullptr;
+    [[gnu::always_inline]] T* operator->() const { return checkedPointer(word); }
+  };
+  [[gnu::always_inline]] Borrowed borrow() const { return {erased_}; }
+  [[gnu::always_inline]] T* operator->() const { return checkedPointer(erased_); }
   /** `add_lvalue_reference_t` rather than `T&`, for the same reason `std::shared_ptr` spells it that way: `Ref<void>` is the box's own storage, and `void&` is not a type. */
   [[gnu::always_inline]] typename std::add_lvalue_reference<T>::type operator*() const {
     if (!ownsObject()) [[unlikely]] detail::throwNullDereference(isUndefined());
@@ -7321,6 +7358,29 @@ template <typename Held, typename Left, typename Right>
 [[gnu::always_inline]] inline Held wrappingMultiply(Left left, Right right) {
   using Unsigned = std::make_unsigned_t<Held>;
   return static_cast<Held>(static_cast<Unsigned>(static_cast<Held>(left)) * static_cast<Unsigned>(static_cast<Held>(right)));
+}
+
+template <unsigned Shift>
+[[gnu::always_inline]] inline long long roundedWideProduct(std::int32_t x, std::int32_t y) {
+  static_assert(Shift > 0 && Shift < 32);
+  const auto product = static_cast<long long>(x) * y;
+  return (product >> Shift) + ((static_cast<std::uint32_t>(product) >> (Shift - 1)) & 1u);
+}
+
+// Recombine the signed high part and unsigned residue only when the
+// biased low product fits int32. Otherwise preserve the source's >> wrap.
+template <unsigned Shift>
+[[gnu::always_inline]] inline long long splitRoundedProduct(std::int32_t x, long long y) {
+  static_assert(Shift > 0 && Shift < 31);
+  constexpr auto limit = 1LL << (31 - Shift);
+  constexpr auto bias = 1u << (Shift - 1);
+  if (y >= -limit && y < limit) [[likely]] {
+    const auto product = static_cast<long long>(x) * static_cast<std::int32_t>(y);
+    return (product >> Shift) + ((static_cast<std::uint32_t>(product) >> (Shift - 1)) & 1u);
+  }
+  const auto residue = static_cast<std::uint32_t>(x) & ((1u << Shift) - 1u);
+  const auto low = static_cast<std::int32_t>(residue * static_cast<std::uint32_t>(y) + bias);
+  return wrappingAdd<long long>(wrappingMultiply<long long>(x >> Shift, y), low >> Shift);
 }
 
 inline long long integerRemainder(long long dividend, long long divisor) {
@@ -11386,6 +11446,40 @@ struct ArrayObject {
   [[gnu::always_inline]] bool plainDenseThrough(long long last) const {
     return !liveSource && !indexedDescriptors && static_cast<unsigned long long>(last) < cells.size() && holes.empty() && undefineds.empty();
   }
+  // Keep the result of a getter (or a missing element) alive independently
+  // of the array. Only ordinary dense storage can lend its cell directly.
+  [[gnu::always_inline]] const Element& borrowElementAtIndex(long long index, std::optional<Element>& fallback) const {
+    if (plainDenseThrough(index)) [[likely]] return cells[static_cast<std::size_t>(index)].value;
+    return fallback.emplace(readElementAtIndexSlow(index));
+  }
+  // The loop proved that a nonzero dense prefix stays valid. Narrow
+  // integer indices fit a machine word, even on a 32-bit target. Test
+  // their sign separately and widen only at the fallback boundary.
+  [[gnu::always_inline]] const Element& borrowElementWithLimit(auto index, std::size_t limit, const Cell* base,
+                                                             std::optional<Element>& fallback) const {
+    if constexpr (std::is_integral_v<decltype(index)> && sizeof(index) <= sizeof(std::size_t)) {
+      if (index >= 0 && static_cast<std::size_t>(index) < limit) [[likely]]
+        return base[static_cast<std::size_t>(index)].value;
+    } else {
+      if (static_cast<unsigned long long>(static_cast<long long>(index)) < limit) [[likely]]
+        return base[static_cast<std::size_t>(static_cast<long long>(index))].value;
+    }
+    return borrowElementFallback(index, fallback);
+  }
+  // The dense case was already handled by a dominating shape guard.
+  // Keep the exceptional lookup, including refcount cleanup, off the hot path.
+  [[gnu::cold, gnu::noinline]] const Element& borrowElementFallback(auto index, std::optional<Element>& fallback) const {
+    return borrowElementAtIndex(index, fallback);
+  }
+  // Narrow integral indices on dense numeric arrays need only a machine-word
+  // comparison. Missing cells and accessors still go through the full path.
+  template <typename Index> requires (std::is_arithmetic_v<Element> && std::is_integral_v<Index> && sizeof(Index) <= sizeof(std::size_t))
+  [[gnu::always_inline]] Element readElementAtIndex(Index index) const {
+    if (!liveSource && !indexedDescriptors && index >= 0 && static_cast<std::size_t>(index) < cells.size() &&
+        holes.empty() && undefineds.empty()) [[likely]]
+      return cells[static_cast<std::size_t>(index)].value;
+    return readElementAtIndexSlow(static_cast<long long>(index));
+  }
   [[gnu::always_inline]] Element readElementAtIndex(long long index) const {
     if (!liveSource && !indexedDescriptors && static_cast<unsigned long long>(index) < cells.size() && holes.empty() &&
         undefineds.empty()) [[likely]]
@@ -11426,6 +11520,17 @@ struct ArrayObject {
   /** `setElement`'s integer-keyed twin, with Array's own extension rule unchanged. */
   template <typename CompleteElement = Element>
   [[gnu::always_inline]] void setElementAtIndex(long long index, ElementParam<CompleteElement> value) requires (std::is_same_v<CompleteElement, Element>) {
+    if constexpr (std::is_arithmetic_v<CompleteElement>) {
+      if (!liveSource && !indexedDescriptors && !frozen && static_cast<unsigned long long>(index) < cells.size() &&
+          holes.empty() && undefineds.empty()) [[likely]] {
+        cells[static_cast<std::size_t>(index)].value = value;
+        return;
+      }
+    }
+    setIndexedElementGeneral<CompleteElement>(index, value);
+  }
+  template <typename CompleteElement>
+  void setIndexedElementGeneral(long long index, ElementParam<CompleteElement> value) {
     requireMutable();
     if (liveSource || indexedDescriptors) {
       if (index < 0 || index >= 4294967295ll) detail::failNonCanonicalIndex(static_cast<double>(index));
@@ -11907,6 +12012,52 @@ template <typename Input, typename Weights, typename Accumulators, typename Begi
   const std::uint32_t weightBegin = static_cast<std::uint32_t>(weightOffset) + static_cast<std::uint32_t>(begin) * static_cast<std::uint32_t>(stride);
   denseGemvInt8(inputData + inputBegin, weightData + weightBegin, stride, static_cast<std::int32_t>(count), accumulatorData + accumulatorOffset,
                 width);
+  return true;
+}
+
+// (a[i] * b[i]) >>> 16 is exact in Number for all uint16 operands.
+// Both input runs must be safe to read before a vector store. In-place
+// squaring is valid, but a forward dependency needs the original JS loop.
+template <typename View>
+inline bool denseMultiplyHighGuarded(View& out, View& left, View& right, std::int64_t begin, std::int64_t end) {
+  static_assert(std::is_same_v<typename View::value_type, std::uint16_t>);
+  if (begin < 0 || end <= begin || end > INT32_MAX || out.sharedBuffer() || left.sharedBuffer() || right.sharedBuffer()) return false;
+  const auto limit = static_cast<std::size_t>(end);
+  if (limit > out.size() || limit > left.size() || limit > right.size()) return false;
+  auto* dst = out.attachedData() + begin;
+  const auto* a = left.attachedData() + begin;
+  const auto* b = right.attachedData() + begin;
+  auto count = static_cast<std::size_t>(end - begin);
+  const auto d = reinterpret_cast<std::uintptr_t>(dst);
+  const auto l = reinterpret_cast<std::uintptr_t>(a);
+  const auto r = reinterpret_cast<std::uintptr_t>(b);
+  if ((d > l && d - l < count * sizeof(*dst)) || (d > r && d - r < count * sizeof(*dst))) return false;
+  const auto one = [&]() {
+    *dst++ = static_cast<std::uint16_t>((static_cast<std::uint32_t>(*a++) * *b++) >> 16);
+    --count;
+  };
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  if ((((d ^ l) | (d ^ r)) & 15u) != 0) return false;
+  while (count && (reinterpret_cast<std::uintptr_t>(dst) & 15u)) one();
+  while (count >= 8) {
+    const int blocks = std::min<std::size_t>(count / 8, 32);
+    const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+    asm volatile(
+        "wsr.sar %[shift]\n"
+        "loopnez %[blocks], 1f\n"
+        "ee.vld.128.ip q0, %[a], 16\n"
+        "ee.vld.128.ip q1, %[b], 16\n"
+        "ee.vmul.u16 q2, q0, q1\n"
+        "ee.vst.128.ip q2, %[dst], 16\n"
+        "1: nop\n"
+        : [a] "+&r"(a), [b] "+&r"(b), [dst] "+&r"(dst)
+        : [blocks] "r"(blocks), [shift] "r"(16)
+        : "memory");
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+    count -= blocks * 8;
+  }
+#endif
+  while (count) one();
   return true;
 }
 
@@ -12496,6 +12647,24 @@ class ArrayBuffer {
    * view of a fixed block does) or transferring copies it out first.
    */
   ArrayBuffer(Borrowed, std::uint8_t* bytes, std::size_t byteLength) noexcept : data_(bytes), size_(byteLength) {}
+
+  /** Tag for the constructor below. */
+  struct Lent {};
+  using Release = void (*)(void*);
+
+  /**
+   * Views a block that goes back to its host with the last view of it: memory
+   * there is little of, such as a chip's own RAM. The bytes a small buffer
+   * would lie in are free here and hold the way back, so that no other buffer
+   * grows for it.
+   */
+  ArrayBuffer(Lent, std::uint8_t* bytes, std::size_t byteLength, Release release) noexcept : data_(bytes), size_(byteLength), lent_(true) {
+    std::memcpy(inline_, &release, sizeof(release));
+  }
+
+  ~ArrayBuffer() {
+    if (lent_) [[unlikely]] giveBack();
+  }
 
   ArrayBuffer(const ArrayBuffer&) = delete;
   ArrayBuffer& operator=(const ArrayBuffer&) = delete;
@@ -13212,9 +13381,9 @@ class TypedArray {
   [[gnu::always_inline]] const T* attachedData() const { return reinterpret_cast<const T*>(base_); }
   [[gnu::always_inline]] T* attachedData() { return reinterpret_cast<T*>(base_); }
 
-  // The caller owns an admitted NON-SHARED dense window. Shared views are
-  // excluded before emission because only instance access can enter their
-  // backing-store mutex. The element is accessed through a `may_alias` type:
+  // Dense windows exclude shared views. Indexed access also uses these
+  // helpers, taking the backing-store mutex first for shared views.
+  // The element is accessed through a `may_alias` type:
   // differently typed views of one ArrayBuffer overlap, and a plain T*
   // dereference would let the C++ optimizer assume they are disjoint. It is
   // NOT a byte memcpy: GCC for rv32 expands a 4-byte memcpy into a `float` as
@@ -13301,12 +13470,48 @@ class TypedArray {
    * unsigned compare is the whole range check. A binary decoder's byte loops
    * read every byte of every message through this.
    */
-  [[gnu::always_inline]] double elementAtIndex(long long key) const { return static_cast<double>(readUnchecked(requireIndexAt(key))); }
+  [[gnu::always_inline]] double elementAtIndex(auto key) const { return static_cast<double>(readIndexed(key)); }
   /** `elementAtIndex` of an integer view, read into the integer a narrowed result is: no round trip through `double`. */
-  [[gnu::always_inline]] long long elementIntegerAtIndex(long long key) const
+  // A multi-byte view cannot hold more than SIZE_MAX/2 elements.
+  // On 32-bit machines a negative word converted to size_t is therefore
+  // outside every such view. Never truncate a wider key to a machine word.
+  [[gnu::always_inline]] static bool columnContains(auto key, std::size_t length) {
+    if constexpr (sizeof(T) >= 2 && sizeof(key) <= sizeof(std::size_t) && std::is_integral_v<decltype(key)>)
+      return static_cast<std::size_t>(key) < length;
+    return static_cast<unsigned long long>(key) < length;
+  }
+  // Evaluate the index exactly once, including on a failed guard.
+  [[gnu::always_inline]] static long long readColumn(const auto& receiver, const T* data, std::size_t size, auto index) {
+    if (columnContains(index, size)) [[likely]]
+      return readIntegerInBounds(data, static_cast<std::size_t>(index));
+    return receiver->readColumnSlow(index);
+  }
+  // Shared buffers and failed bounds guards retain the complete indexed
+  // semantics without duplicating the ordinary-view fast path at every site.
+  [[gnu::cold, gnu::noinline]] long long readColumnSlow(auto key) const {
+    return elementIntegerAtIndex(key);
+  }
+  [[gnu::cold, gnu::noinline]] void writeColumnSlow(auto key, auto value) {
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<decltype(value), float>) setElementFloatAtIndex(key, value);
+    else setElementIntegerAtIndex(key, value);
+  }
+  // The masked-window preheader already checked the ordinary fast path.
+  // A short, detached or shared view still needs the live index semantics.
+  [[gnu::cold, gnu::noinline]] long long readMaskedFallback(std::int32_t key) const
     requires(std::is_integral_v<T> || std::is_same_v<T, ClampedUint8>)
   {
-    const T value = readUnchecked(requireIndexAt(key));
+    return elementIntegerAtIndex(key);
+  }
+  [[gnu::cold, gnu::noinline]] float readMaskedFallback(std::int32_t key) const
+    requires(std::is_same_v<T, float>)
+  {
+    return elementFloatAtIndex(key);
+  }
+
+  [[gnu::always_inline]] long long elementIntegerAtIndex(auto key) const
+    requires(std::is_integral_v<T> || std::is_same_v<T, ClampedUint8>)
+  {
+    const T value = readIndexed(key);
     if constexpr (std::is_same_v<T, ClampedUint8>) return value.bits;
     else return static_cast<long long>(value);
   }
@@ -13328,27 +13533,24 @@ class TypedArray {
   /** `hasElement`'s integer-keyed twin, for the key `elementAtIndex` takes. */
   [[gnu::always_inline]] bool hasElementAtIndex(long long key) const { return static_cast<unsigned long long>(key) < size(); }
   /** `setElement`'s integer-keyed twin: an index outside the view drops the write, as `setElement` does. */
-  [[gnu::always_inline]] void setElementAtIndex(long long key, double value) {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayElement<T>(value));
+  [[gnu::always_inline]] void setElementAtIndex(auto key, double value) {
+    writeIndexed(key, detail::typedArrayElement<T>(value));
   }
   /** `elementAtIndex` of a float32 view, read as the `float` a float32 result is held in. */
-  [[gnu::always_inline]] float elementFloatAtIndex(long long key) const
+  [[gnu::always_inline]] float elementFloatAtIndex(auto key) const
     requires(std::is_same_v<T, float>)
   {
-    return readUnchecked(requireIndexAt(key));
+    return readIndexed(key);
   }
   /** `setElementAtIndex` of a float32 view for a value already held as a `float`. */
-  [[gnu::always_inline]] void setElementFloatAtIndex(long long key, float value)
+  [[gnu::always_inline]] void setElementFloatAtIndex(auto key, float value)
     requires(std::is_same_v<T, float>)
   {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), value);
+    writeIndexed(key, value);
   }
   /** `setElementAtIndex` for an integer value (`detail::typedArrayIntegerElement`). */
-  [[gnu::always_inline]] void setElementIntegerAtIndex(long long key, long long value) {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayIntegerElement<T>(value));
+  [[gnu::always_inline]] void setElementIntegerAtIndex(auto key, long long value) {
+    writeIndexed(key, detail::typedArrayIntegerElement<T>(value));
   }
   /** `setElementAtIndex` of an integer view for a `float` value (`writeFloatAsIntegerInBounds`'s rule). */
   [[gnu::always_inline]] void setElementFloatAsIntegerAtIndex(long long key, float value)
@@ -13710,6 +13912,37 @@ class TypedArray {
     return index;
   }
 
+  // Ordinary in-range accesses need only the view length and the backing
+  // buffer's live detach flag. Shared, missing and detached views take the
+  // original checked path, including synchronization and error reporting.
+  [[gnu::always_inline]] bool directIndex(auto key) const {
+    // Preserve the key width through the hot check on 32-bit targets. Narrow
+    // negative indices must still miss even if the buffer exceeds INT32_MAX.
+    using K = decltype(key);
+    if constexpr (std::is_integral_v<K> && sizeof(K) <= sizeof(std::size_t)) {
+      if constexpr (std::is_signed_v<K>) if (key < 0) return false;
+      return static_cast<std::size_t>(key) < length_ && ordinary_.buffer && !ordinary_.buffer->detached();
+    }
+    return static_cast<unsigned long long>(static_cast<long long>(key)) < length_ && ordinary_.buffer && !ordinary_.buffer->detached();
+  }
+  [[gnu::always_inline]] T readIndexed(auto key) const {
+    if (directIndex(key)) [[likely]] return readInBounds(attachedData(), static_cast<std::size_t>(static_cast<long long>(key)));
+    return readIndexedSlow(key);
+  }
+  // Widen only inside the slow callee. Otherwise the high word of a
+  // signed index can remain live (and spill) throughout the fast loop.
+  [[gnu::cold, gnu::noinline]] T readIndexedSlow(auto key) const {
+    return readUnchecked(requireIndexAt(key));
+  }
+  [[gnu::always_inline]] void writeIndexed(auto key, T value) {
+    if (directIndex(key)) [[likely]] storeElement(attachedData(), static_cast<std::size_t>(static_cast<long long>(key)), value);
+    else writeIndexedSlow(key, value);
+  }
+  [[gnu::cold, gnu::noinline]] void writeIndexedSlow(auto raw, T value) {
+    const long long key = raw;
+    if (static_cast<unsigned long long>(key) < size()) writeUnchecked(static_cast<std::size_t>(key), value);
+  }
+
   [[gnu::always_inline]] std::size_t requireIndexAt(long long key) const {
     if (static_cast<unsigned long long>(key) >= size()) [[unlikely]] {
       failIndexAt(key);
@@ -13750,14 +13983,14 @@ class TypedArray {
   [[gnu::always_inline]] void writeUnchecked(std::size_t index, T value) {
     bytes_->requireAttached();
     if (!sharedBuffer_) [[likely]] {
-      std::memcpy(base_ + index * sizeof(T), &value, sizeof(T));
+      storeElement(attachedData(), index, value);
       return;
     }
     writeSharedUnchecked(index, value);
   }
   [[gnu::noinline]] void writeSharedUnchecked(std::size_t index, T value) {
     std::lock_guard lock(sharedBuffer_->memoryMutex());
-    std::memcpy(base_ + index * sizeof(T), &value, sizeof(T));
+    storeElement(attachedData(), index, value);
   }
 
   static std::size_t checkedByteCount(std::size_t length) {
@@ -13799,7 +14032,24 @@ class TypedArray {
   // released on the next line, once per subarray and host byte result.
   struct AdoptedStorage {};
   explicit TypedArray(AdoptedStorage) noexcept {}
-  void refreshBase() { base_ = bytes_ ? bytes_->data() + byteOffset_ : nullptr; }
+  void refreshBase() {
+    base_ = bytes_ ? bytes_->data() + byteOffset_ : nullptr;
+    ordinary_.buffer = sharedBuffer_ ? nullptr : bytes_.get();
+  }
+
+  // Borrowed from bytes_. Copying the view copies its owner too. Moving it
+  // must clear the cache on the source before its owner can be destroyed.
+  struct OrdinaryBacking {
+    const ArrayBuffer* buffer = nullptr;
+    OrdinaryBacking() = default;
+    OrdinaryBacking(const OrdinaryBacking&) = default;
+    OrdinaryBacking& operator=(const OrdinaryBacking&) = default;
+    OrdinaryBacking(OrdinaryBacking&& from) noexcept : buffer(std::exchange(from.buffer, nullptr)) {}
+    OrdinaryBacking& operator=(OrdinaryBacking&& from) noexcept {
+      buffer = std::exchange(from.buffer, nullptr);
+      return *this;
+    }
+  } ordinary_;
 
   gea::Ref<ArrayBuffer> bytes_;
   gea::Ref<SharedArrayBuffer> sharedBuffer_;
@@ -41987,6 +42237,37 @@ struct Pattern {
     return cachedStdRegex(gea::runtime::string::utf16RegexUnits(source), flags);
   }
 
+  static bool searchStdRegex(
+      RegexUnits::const_iterator first,
+      RegexUnits::const_iterator last,
+      Utf16Match &match,
+      const Utf16Regex &regex,
+      std::regex_constants::match_flag_type flags) {
+    return std::regex_search(first, last, match, regex, flags);
+  }
+
+  /**
+   * The two `std::regex` operations a pattern runs, held by the pattern itself.
+   *
+   * `String.prototype.replace` on a value of unknown type can be handed a
+   * RegExp, so that code is in programs that never construct one. Calling
+   * `std::regex` from there by name links the engine and, through it, all of
+   * the C++ library's locale support: 190 KB of a firmware image. Only a
+   * constructor names this table, so the engine is linked by the programs
+   * that can make a pattern to run.
+   */
+  struct Engine {
+    const Utf16Regex &(*compile)(const RegexUnits &, std::regex::flag_type);
+    bool (*search)(
+        RegexUnits::const_iterator,
+        RegexUnits::const_iterator,
+        Utf16Match &,
+        const Utf16Regex &,
+        std::regex_constants::match_flag_type);
+  };
+  static constexpr Engine stdEngine{&Pattern::cachedStdRegex, &Pattern::searchStdRegex};
+  const Engine *engine = &stdEngine;
+
   const RegexUnits &matcherSource() const {
     if (unicode) return unicodeCompiledSource;
     static thread_local RegexUnits source;
@@ -48395,6 +48676,7 @@ inline bool isInteger(double value) { return std::isfinite(value) && std::trunc(
 bool isInteger(bool) = delete;
 
 /** 21.1.2.2, the same shape. */
+inline bool isFinite(float value) { return std::isfinite(value); }
 inline bool isFinite(double value) { return std::isfinite(value); }
 bool isFinite(bool) = delete;
 

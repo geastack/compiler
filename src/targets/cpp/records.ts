@@ -3293,6 +3293,12 @@ export const cppReactiveRevisionFieldName = (key: string): string => `${cppRecor
  * and paid for it with N per-field heap allocations where the whole struct
  * needed at most one -- see `RecordTail`'s own comment in the runtime header).
  */
+// The census proves integer storage for ordinary Numbers, which require
+// the full safe-integer range. A declared i32 already has a narrower ABI.
+// Keep it for both the physical member and its reactive payload.
+const fieldNumberType = (field: RecordField, narrowed: boolean): string =>
+  narrowed && !(field.value.kind === 'scalar' && field.value.integerWidth === 'int32') ? cppNarrowedIntegerType : cppTypeOf(field.value)
+
 // Native field protocols carry the cell's value, while writes must still notify
 // through the physical cell. Share the storage decision with every protocol.
 const fieldCellPayloadType = (
@@ -3302,7 +3308,7 @@ const fieldCellPayloadType = (
   narrowed: boolean
 ): string | undefined => {
   if (reactive.cell === null || !celled.has(field.key) || !representationCanCell(field.value)) return undefined
-  return narrowed ? cppNarrowedIntegerType : cppTypeOf(field.value)
+  return fieldNumberType(field, narrowed)
 }
 
 /**
@@ -3327,7 +3333,7 @@ const classFieldUndefinedDefault = (classDispatch: boolean, field: RecordField, 
 }
 
 const fieldStorageType = (field: RecordField, reactive: ReactiveCellPlan, celled: ReadonlySet<string>, narrowed: boolean): string => {
-  const inner = narrowed ? cppNarrowedIntegerType : cppTypeOf(field.value)
+  const inner = fieldNumberType(field, narrowed)
   const payload = fieldCellPayloadType(field, reactive, celled, narrowed)
   return payload === undefined ? inner : `${reactive.cell}<${payload}>`
 }

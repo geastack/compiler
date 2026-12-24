@@ -26423,7 +26423,7 @@ const createSession = (
         let known = familyInstances?.get(holder)
         if (known === undefined) {
           const family = sourceClassFamilyOf(checker, flow, new Set([holder]))
-          if (family === null) known = null
+          if (family === null || [...family.values()].some((type) => !classConstructorKeepsInstanceOf(checker, flow, type))) known = null
           else {
             const instances = new Set<ts.NewExpression>()
             for (const owner of family.keys()) for (const instance of constructionsOf(owner)) instances.add(instance)

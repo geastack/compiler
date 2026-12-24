@@ -2304,6 +2304,10 @@ const renderHostCall = (ctx: EmitContext, operation: CallOperation, strings?: Re
     // value: no double to round, and no software double conversion on a core
     // whose FPU is single-precision only.
     const only = operation.arguments[0]
+    // The float census proves both the input precision and the rounding
+    // of every use. The normal host sqrt keeps its double contract.
+    if (read.protocol === 'Math' && read.member === 'sqrt' && only && operation.result && ctx.float32.values.has(operation.result.id))
+      return `std::sqrt(static_cast<float>(${operandText(ctx, only)}))`
     if (
       read.protocol === 'Math' &&
       read.member === 'fround' &&

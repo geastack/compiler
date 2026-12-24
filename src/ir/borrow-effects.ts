@@ -79,7 +79,7 @@ export const borrowSafeOperationsOf = (
 ): ReadonlySet<IrNonTerminatorOperation> => {
   const keys = stringConstantsOf(body)
   const nativeCharacterReads = new Set<IrValueId>()
-  const mathReads = new Set<IrValueId>()
+  const numericReads = new Set<IrValueId>()
   const safe = new Set<IrNonTerminatorOperation>()
   for (const block of body.blocks.values()) {
     for (const operation of block.operations) {
@@ -92,10 +92,10 @@ export const borrowSafeOperationsOf = (
         operation.kind === 'get' &&
         receiver?.kind === 'native-handle' &&
         receiver.native === null &&
-        receiver.protocol === 'Math' &&
-        pureNumericMath.has(keys.get(operation.key.value) ?? '')
+        ((receiver.protocol === 'Math' && pureNumericMath.has(keys.get(operation.key.value) ?? '')) ||
+          (receiver.protocol === 'NumberConstructor' && keys.get(operation.key.value) === 'isFinite'))
       )
-        mathReads.add(operation.result.id)
+        numericReads.add(operation.result.id)
     }
   }
   for (const block of body.blocks.values()) {
@@ -132,7 +132,7 @@ export const borrowSafeOperationsOf = (
           const receiver = operation.receiver.representation
           const key = keys.get(operation.key.value)
           if (
-            mathReads.has(operation.result.id) ||
+            numericReads.has(operation.result.id) ||
             (receiver.kind === 'string' && (key === 'length' || key === 'charCodeAt')) ||
             (receiver.kind === 'typed-array' && (key === 'length' || number(operation.key.representation)))
           )
@@ -165,7 +165,7 @@ export const borrowSafeOperationsOf = (
           if (
             safeCallees.has(operation.callee.value) ||
             assumedCallees.has(operation.callee.value) ||
-            (mathReads.has(operation.callee.value) && operation.arguments.every((argument) => number(argument.representation))) ||
+            (numericReads.has(operation.callee.value) && operation.arguments.every((argument) => number(argument.representation))) ||
             (nativeCharacterReads.has(operation.callee.value) &&
               operation.arguments.length === 1 &&
               operation.arguments.every((argument) => number(argument.representation)))

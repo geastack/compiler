@@ -103,8 +103,9 @@ export interface IntegerNarrowing {
   /**
    * `/` and `%` results computed by a guarded integer division over values
    * derived from `int`/`i32` bindings (`IntegerStorageFacts.declaredCells`): a
-   * `/` whose quotient only ever lands in such a binding, whose store truncates
-   * it anyway, and a `%` whose divisor is not a known non-zero constant.
+   * `/` whose quotient only ever lands where it is truncated anyway -- in such a
+   * binding's store, or in a 32-bit operator, as `(a / b) | 0` spells it -- and
+   * a `%` whose divisor is not a known non-zero constant.
    */
   readonly integerDivisions: ReadonlySet<IrValueId>
   /**
@@ -113,6 +114,12 @@ export interface IntegerNarrowing {
    * `MIN % -1` test, which -1, being odd, still needs.
    */
   readonly nonZeroDivisors: ReadonlySet<IrValueId>
+  /**
+   * The `integerDivisions` whose operands are both signed 32-bit integers. The
+   * bitwise operators answer in a `long long`, and a 64-bit division is a
+   * library call on a 32-bit core where the 32-bit one is an instruction.
+   */
+  readonly narrowDivisions: ReadonlySet<IrValueId>
   /**
    * The narrowed values an `int`/`i32` annotation put there, each with its
    * machine width. Their `+ - *`, negation and updates WRAP at that width --
@@ -136,6 +143,7 @@ export const emptyIntegerNarrowing: IntegerNarrowing = {
   roundingArithmetic: new Set(),
   integerDivisions: new Set(),
   nonZeroDivisors: new Set(),
+  narrowDivisions: new Set(),
   declaredWidths: new Map<IrValueId, DeclaredIntegerWidth>(),
   exactNumericConversions: new Set(),
   declaredBindings: new Map<DeclarationId, DeclaredIntegerWidth>()
@@ -203,10 +211,17 @@ export interface IntegerStorageFacts {
 /** The machine integer an `int`/`i32` annotation opts a binding into. */
 export type DeclaredIntegerWidth = 'int64' | 'int32'
 
+/** Whether a whole number converted to this carrier is still that number. */
+const conversionKeepsInteger = (to: Representation, value: number): boolean => {
+  if (to.kind !== 'scalar' || to.domain !== 'number' || to.floatWidth !== undefined) return false
+  return to.integerWidth !== 'int32' || (value | 0) === value
+}
+
 /**
  * Which cells hold one integer literal at every read, program-wide: exactly
  * one `binding-write` across all `bodies`, and its value a number constant
- * that is a safe integer.
+ * that is a safe integer. `const MASK: i32 = 8191` narrows its literal on the
+ * way into the cell, and the cell holds the same number.
  */
 export const programCellConstantsOf = (bodies: readonly IrBody[]): ReadonlyMap<DeclarationId, number> => {
   const writes = new Map<DeclarationId, number>()
@@ -218,6 +233,11 @@ export const programCellConstantsOf = (bodies: readonly IrBody[]): ReadonlyMap<D
         if (operation.kind === 'constant' && operation.literal === 'number') {
           const value = integerText(operation.text)
           if (value !== null) constantValues.set(operation.result.id, value)
+        }
+        if (operation.kind === 'convert') {
+          const value = constantValues.get(operation.source.value)
+          if (value !== undefined && conversionKeepsInteger(operation.result.representation, value))
+            constantValues.set(operation.result.id, value)
         }
       }
     }
@@ -951,7 +971,12 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
     valueRepresentations,
     integral,
     constants,
-    isNumberScalarValue
+    isNumberScalarValue,
+    (value) =>
+      imulResults.has(value) ||
+      clz32Results.has(value) ||
+      (typedArrayReads.get(value) ?? Number.POSITIVE_INFINITY) <= 2 ** 31 ||
+      (valueRepresentations.get(value) as { readonly integerWidth?: string } | undefined)?.integerWidth === 'int32'
   )
 
   const odd = oddValuesOf(body, graph, readsCell, computes, phis, numericConversions, constants)
@@ -1057,6 +1082,7 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
     roundingArithmetic,
     integerDivisions: declared.divisions,
     nonZeroDivisors,
+    narrowDivisions: declared.narrowDivisions,
     declaredWidths,
     exactNumericConversions,
     declaredBindings
@@ -1078,8 +1104,10 @@ const fitsInt32 = (magnitude: Magnitude | null | undefined): boolean =>
  * value narrows when it is DERIVED from a declared cell -- a read of one, or
  * `+ - * %`, negation, an update or a phi over such a value -- and every other
  * operand is an integer too. `/` joins only where its quotient lands nowhere
- * but declared cells: those truncate it at the store, so dividing in the
- * integers gives the same answer, and anywhere else `7 / 2` is still 3.5.
+ * but declared cells and 32-bit operators: those truncate it, so dividing in
+ * the integers gives the same answer, and anywhere else `7 / 2` is still 3.5.
+ * Under an operator both sides have to be 32 bits wide, where the truncated
+ * double quotient and the integer one agree for every pair of operands.
  */
 const declaredIntegerValuesOf = (
   body: IrBody,
@@ -1091,10 +1119,15 @@ const declaredIntegerValuesOf = (
   valueRepresentations: ReadonlyMap<IrValueId, Representation>,
   integral: ReadonlySet<IrValueId>,
   constants: ReadonlyMap<IrValueId, number>,
-  isNumberScalarValue: (value: IrValueId) => boolean
+  isNumberScalarValue: (value: IrValueId) => boolean,
+  /** A read or a call whose answer is always a signed 32-bit integer. */
+  answersInt32: (value: IrValueId) => boolean,
+  /** Quotients an earlier attempt could not prove 32 bits wide. */
+  wideQuotients: ReadonlySet<IrValueId> = new Set()
 ): {
   readonly values: ReadonlySet<IrValueId>
   readonly divisions: ReadonlySet<IrValueId>
+  readonly narrowDivisions: ReadonlySet<IrValueId>
   readonly widths: ReadonlyMap<IrValueId, DeclaredIntegerWidth>
 } => {
   const arithmetic: ReadonlySet<string> = new Set(['+', '-', '*', '%', '/'])
@@ -1116,14 +1149,14 @@ const declaredIntegerValuesOf = (
   }
 
   // Who consumes each value: a `/` qualifies only when every consumer is a
-  // declared store or a phi that itself only reaches declared stores.
+  // declared store, a 32-bit operator, or a phi that itself only reaches those.
   const consumers = new Map<
     IrValueId,
-    { readonly phi: IrValueId | null; readonly store: DeclarationId | null; readonly arithmetic?: IrValueId }[]
+    { readonly phi: IrValueId | null; readonly store: DeclarationId | null; readonly arithmetic?: IrValueId; readonly bitwise?: true }[]
   >()
   const consumed = (
     value: IrValueId,
-    use: { readonly phi: IrValueId | null; readonly store: DeclarationId | null; readonly arithmetic?: IrValueId }
+    use: { readonly phi: IrValueId | null; readonly store: DeclarationId | null; readonly arithmetic?: IrValueId; readonly bitwise?: true }
   ): void => {
     const list = consumers.get(value) ?? []
     list.push(use)
@@ -1150,18 +1183,22 @@ const declaredIntegerValuesOf = (
           consumed(operand.value, { phi: null, store: null, arithmetic: operation.result.id })
         continue
       }
-      for (const operand of operandsOfIrOperation(operation)) consumed(operand.value, { phi: null, store: null })
+      const bitwise = operation.kind === 'compute' && bitwiseOperators.has(operation.operator) && isNumberScalarValue(operation.result.id)
+      for (const operand of operandsOfIrOperation(operation))
+        consumed(operand.value, bitwise ? { phi: null, store: null, bitwise } : { phi: null, store: null })
     }
   }
-  const landsOnlyInDeclared = (value: IrValueId, seen: Set<IrValueId> = new Set<IrValueId>()): boolean => {
+  const landsTruncated = (value: IrValueId, underOperators: boolean, seen: Set<IrValueId> = new Set<IrValueId>()): boolean => {
     if (seen.has(value)) return true
     seen.add(value)
     const uses = consumers.get(value) ?? []
     return (
       uses.length > 0 &&
-      uses.every((use) =>
-        use.store !== null ? declaredCells.has(use.store) : use.phi !== null ? landsOnlyInDeclared(use.phi, seen) : false
-      )
+      uses.every((use) => {
+        if (use.store !== null) return declaredCells.has(use.store)
+        if (use.phi !== null) return landsTruncated(use.phi, underOperators, seen)
+        return underOperators && use.bitwise === true
+      })
     )
   }
 
@@ -1193,7 +1230,7 @@ const declaredIntegerValuesOf = (
       const keeps =
         operands !== null &&
         operands.every((operand) => integer(operand.value)) &&
-        (compute?.operator !== '/' || landsOnlyInDeclared(value))
+        (compute?.operator !== '/' || landsTruncated(value, !wideQuotients.has(value)))
       const carrier = valueRepresentations.get(value)
       const machineView =
         !numericConversions.has(value) ||
@@ -1249,9 +1286,37 @@ const declaredIntegerValuesOf = (
       settling = true
     }
   }
+  const signed32 = (value: IrValueId, seen: Set<IrValueId> = new Set<IrValueId>()): boolean => {
+    if (int32Range(value) || narrow.has(value) || answersInt32(value) || seen.has(value)) return true
+    seen.add(value)
+    const compute = computes.get(value)
+    if (compute !== undefined) return bitwiseOperators.has(compute.operator) && compute.operator !== '>>>'
+    const sources = numericConversions.has(value) ? [numericConversions.get(value)!] : phis.get(value)
+    return sources !== undefined && sources.every((source) => signed32(source.value, seen))
+  }
+  const narrowDivisions = new Set<IrValueId>()
+  for (const value of divisions) if (computes.get(value)?.operands.every((operand) => signed32(operand.value))) narrowDivisions.add(value)
+  const wide = [...divisions].filter(
+    (value) => computes.get(value)?.operator === '/' && !narrowDivisions.has(value) && !landsTruncated(value, false)
+  )
+  if (wide.length > 0)
+    return declaredIntegerValuesOf(
+      body,
+      declaredCells,
+      readsCell,
+      computes,
+      phis,
+      numericConversions,
+      valueRepresentations,
+      integral,
+      constants,
+      isNumberScalarValue,
+      answersInt32,
+      new Set([...wideQuotients, ...wide])
+    )
   const widths = new Map<IrValueId, DeclaredIntegerWidth>()
   for (const value of held) widths.set(value, narrow.has(value) ? 'int32' : 'int64')
-  return { values: held, divisions, widths }
+  return { values: held, divisions, narrowDivisions, widths }
 }
 
 /**

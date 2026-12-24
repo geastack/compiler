@@ -306,6 +306,13 @@ export interface DenseAccess {
    * window exists to remove. A mask (`x & M`) is never negative and needs none.
    */
   readonly signed: boolean
+  /** The cell a masked index starts from, and how far past it this one lies. */
+  readonly displacement?: IndexDisplacement
+}
+
+export interface IndexDisplacement {
+  readonly cell: DeclarationId
+  readonly by: number
 }
 
 export interface DenseLoopPlan {
@@ -368,7 +375,8 @@ export const publishDenseLoopPlan = (
       codeFreeGetOf(body, plainFieldRead, codeFreeFieldRead),
       frameCellOf(placements, body)
     ),
-    (receiver, key) => plainFieldRead(receiver, key) && codeFreeFieldRead(receiver, key)
+    (receiver, key) => plainFieldRead(receiver, key) && codeFreeFieldRead(receiver, key),
+    programConstants
   )
   const seal = (reference: DenseReference): DenseReference | null => {
     if (reference.kind === 'element') {
@@ -582,7 +590,8 @@ export const admittedDenseLoopPlanOf = (
 export const denseLoopsOf = (
   body: IrBody,
   hoists: HoistPlan = loopInvariantHoistsOf(body),
-  plainFieldRead: PlainFieldRead = () => false
+  plainFieldRead: PlainFieldRead = () => false,
+  programConstants: ReadonlyMap<DeclarationId, number> = new Map<DeclarationId, number>()
 ): DenseLoopPlan => {
   // A try region renders as one assembled chunk, so a preheader inside one has
   // no single place for the setup to land -- the same restriction `hoist.ts`
@@ -613,7 +622,21 @@ export const denseLoopsOf = (
         operationOf.set(result.id, operation)
       }
       if (operation.kind === 'constant') constantTexts.set(operation.result.id, operation.text)
-      if (operation.kind === 'binding-read') readsCell.set(operation.result.id, operation.declaration)
+      if (operation.kind === 'binding-read') {
+        readsCell.set(operation.result.id, operation.declaration)
+        // `table[v & MASK]` with a module's `const MASK = 8191` bounds its
+        // index as well as the literal does.
+        const constant = programConstants.get(operation.declaration)
+        if (constant !== undefined) constantTexts.set(operation.result.id, String(constant))
+      }
+      // ...and an `i32` constant beside a Number sum is widened first.
+      if (operation.kind === 'convert' && operation.source.representation.kind === 'scalar') {
+        const to = operation.result.representation
+        const text = constantTexts.get(operation.source.value)
+        const widened = to.kind === 'scalar' && to.domain === 'number' && to.integerWidth === undefined && to.floatWidth === undefined
+        if (text !== undefined && widened && operation.source.representation.integerWidth !== undefined)
+          constantTexts.set(operation.result.id, text)
+      }
       if (operation.kind === 'binding-write') {
         const written = cellWrites.get(operation.declaration) ?? []
         written.push({ value: operation.value, block: blockId })
@@ -701,7 +724,8 @@ export const denseLoopsOf = (
       usesOf,
       operationOf,
       definedOutside,
-      invariantOperand
+      invariantOperand,
+      dominance
     })
   )
 
@@ -820,7 +844,13 @@ export const denseLoopsOf = (
       for (const operation of operations) {
         const flag = flagAt(blockOfOperation.get(operation) ?? loop.preheader)
         if (flag === null) continue
-        accesses.set(operation, { array: ordinal, flag, signed: candidate.signed.includes(operation) })
+        const displacement = candidate.displaced.get(operation)
+        accesses.set(operation, {
+          array: ordinal,
+          flag,
+          signed: candidate.signed.includes(operation),
+          ...(displacement === undefined ? {} : { displacement })
+        })
       }
     }
   }
@@ -889,9 +919,7 @@ interface FoldedWindow {
   readonly bases: readonly DenseOffset[]
 }
 
-interface FoldContext extends WindowContext {
-  readonly dominance: DominatorTree
-}
+type FoldContext = WindowContext
 
 /**
  * The inner loop's windows as checks its enclosing loop's preheader can run,
@@ -1241,6 +1269,7 @@ interface WindowCandidate {
   readonly bases: readonly DenseOffset[]
   readonly operations: readonly IrNonTerminatorOperation[]
   readonly signed: readonly IrNonTerminatorOperation[]
+  readonly displaced: ReadonlyMap<IrNonTerminatorOperation, IndexDisplacement>
   readonly checked: boolean
 }
 
@@ -1258,6 +1287,7 @@ interface WindowRecord {
   readonly operations: IrNonTerminatorOperation[]
   /** The accesses whose index is a remainder and may be negative (`DenseAccess.signed`). */
   readonly signed: IrNonTerminatorOperation[]
+  readonly displaced: Map<IrNonTerminatorOperation, IndexDisplacement>
   /** Some access's index is not the counter plus invariants (`DenseArray.checked`). */
   checked: boolean
   sound: boolean
@@ -1338,6 +1368,7 @@ interface WindowContext {
   readonly operationOf: ReadonlyMap<IrValueId, IrNonTerminatorOperation>
   readonly counter: DeclarationId
   readonly definedOutside: (value: IrValueId, blocks: ReadonlySet<IrBlockId>) => boolean
+  readonly dominance: DominatorTree
   /** What the preheader may name for this operand, looking through the loop's trivial phis; `null` when it varies. */
   readonly invariantOperand: (operand: IrOperand, blocks: ReadonlySet<IrBlockId>) => IrOperand | null
 }
@@ -1359,6 +1390,30 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
   const noteUnsound = (key: string): void => {
     const found = byReference.get(key)
     if (found) found.sound = false
+  }
+
+  // How many elements an index needs when a mask or a literal modulus bounds
+  // it, whatever the counter does.
+  const reachOf = (key: IrOperand, operations: readonly IrNonTerminatorOperation[], at: number, block: IrBlockId): number | null =>
+    constantModulusOf(key, context, operations, at) ?? maskedReachOf(key, context, blocks, nativeOnly ? block : null)
+
+  // A window is proved one way: by the counter, or by reaches like that. A view
+  // indexed in both ways checks each access instead of having no window.
+  const bounded = new Map<string, boolean>()
+  const mixed = new Set<string>()
+  for (const blockId of blocks) {
+    const operations = body.blocks.get(blockId)?.operations ?? []
+    for (const [at, operation] of operations.entries()) {
+      if (operation.kind !== 'get' && operation.kind !== 'set') continue
+      if (operation.receiver.representation.kind !== 'typed-array') continue
+      if (operation.kind === 'get' && context.constantTexts.get(operation.key.value) === 'length') continue
+      const held = heldArrayOf(operation.receiver, context, blocks)
+      if (held === null) continue
+      const key = referenceKey(held.reference)
+      const reaches = reachOf(operation.key, operations, at, blockId) !== null
+      if ((bounded.get(key) ?? reaches) !== reaches) mixed.add(key)
+      bounded.set(key, reaches)
+    }
   }
 
   for (const blockId of body.blockOrder) {
@@ -1390,14 +1445,19 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
       // that spells both is better served by the shape that checks less.
       const ownLength = wrapsOwnLength(operation.key, receiver, context)
       const at = block.operations.indexOf(operation)
-      const modulus = ownLength ? null : constantModulusOf(operation.key, context, block.operations, at)
+      const modulus = ownLength || mixed.has(key) ? null : reachOf(operation.key, block.operations, at, blockId)
       const wrapped = ownLength || modulus !== null
-      const signed = ownLength || (modulus !== null && !isMaskKey(operation.key, context, block.operations, at))
+      const signed =
+        ownLength ||
+        (modulus !== null &&
+          constantModulusOf(operation.key, context, block.operations, at) !== null &&
+          !isMaskKey(operation.key, context, block.operations, at))
       // A typed array has no own-length remainder form here (its length is not
       // `cells`), but a constant reach is checked against its `size()` like any
       // other window.
       if (typed !== null && ((wrapped && modulus === null) || held.reference.kind === 'element')) continue
-      const base = wrapped ? null : indexBaseOf(operation.key, context, blocks)
+      const displacement = modulus === null || !nativeOnly ? null : displacementOf(operation.key, context, blocks, blockId)
+      const base = wrapped ? null : indexBaseOf(operation.key, context, blocks, nativeOnly ? blockId : null)
       const found = byReference.get(key)
       // An unbounded index into a typed view still takes the view once; the
       // access checks itself against the length the preheader read.
@@ -1412,6 +1472,7 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
             bases: [],
             operations: [operation],
             signed: [],
+            displaced: new Map(),
             checked: true,
             sound: true
           })
@@ -1434,6 +1495,7 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
             bases: [],
             operations: [],
             signed: [],
+            displaced: new Map(),
             checked: false,
             sound: false
           })
@@ -1449,6 +1511,7 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
           bases: [base],
           operations: [operation],
           signed: signed ? [operation] : [],
+          displaced: new Map(displacement === null ? [] : [[operation, displacement]]),
           checked: false,
           sound: true
         })
@@ -1457,13 +1520,12 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
       // Different addends each contribute a range check to the one cumulative
       // preheader flag. Selecting only one would leave the others unchecked.
       // Wrapped and ordinary accesses still need different geometry proofs.
-      // Two constant moduli in one window would need the LARGER checked at the
-      // preheader, and taking the larger of a pair says nothing about a third
-      // that arrives later. Widening the window is a change of proof, not of
-      // bookkeeping, so a second modulus takes the window down exactly as a
-      // second base does.
-      if (found.wrapped !== wrapped || found.modulus !== modulus) found.sound = false
+      // Constant reaches may differ: the preheader checks the largest of them,
+      // which covers every access whose own reach is smaller. The array's own
+      // length and a constant are two proofs, and one window has one.
+      if (found.wrapped !== wrapped || (found.modulus === null) !== (modulus === null)) found.sound = false
       else {
+        if (modulus !== null && found.modulus !== null) found.modulus = Math.max(found.modulus, modulus)
         const same = (known: DenseOffset): boolean =>
           known === null || base === null
             ? known === base
@@ -1484,6 +1546,7 @@ const windowsOfLoop = (blocks: ReadonlySet<IrBlockId>, body: IrBody, context: Wi
         }
         found.operations.push(operation)
         if (signed) found.signed.push(operation)
+        if (displacement !== null) found.displaced.set(operation, displacement)
       }
     }
   }
@@ -1603,6 +1666,99 @@ const constantMaskReachOf = (operands: readonly IrOperand[], context: WindowCont
 }
 
 /**
+ * `const at = v & 8191; grid[at] + grid[at + 1] + grid[at + 80]` -- one masked
+ * cell and its neighbours, a fixed distance away.
+ *
+ * A sum of masks and literals is never negative and never more than the sum of
+ * what each can be, so it is bounded as well as one mask is, by one element
+ * more than that. Masking every neighbour instead computes its index anew for
+ * each access, where an address with a displacement is one instruction. `null`
+ * for an index no mask takes part in: a bare literal says nothing the counter's
+ * own window should give way to.
+ */
+const maskedReachOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet<IrBlockId>, access: IrBlockId | null): number | null => {
+  let masked = false
+  const largestOf = (operand: IrOperand, depth: number): number | null => {
+    const text = context.constantTexts.get(operand.value)
+    if (text !== undefined) {
+      const value = Number(text)
+      return Number.isSafeInteger(value) && value >= 0 ? value : null
+    }
+    if (depth > 5) return null
+    const shared = sharedIndexOf(operand, context, blocks, access)
+    if (shared !== undefined) return largestOf(shared, depth + 1)
+    const operation = context.operationOf.get(operand.value)
+    if (operation?.kind === 'convert')
+      return wholeNumberCarrier(operation.source.representation) && wholeNumberCarrier(operation.result.representation)
+        ? largestOf(operation.source, depth + 1)
+        : null
+    if (operation?.kind !== 'compute' || operation.form !== 'binary') return null
+    if (operation.operator === '&') {
+      const reach = constantMaskReachOf(operation.operands, context)
+      if (reach === null) return null
+      masked = true
+      return reach - 1
+    }
+    const [left, right] = operation.operands
+    if (operation.operator !== '+' || !left || !right) return null
+    const first = largestOf(left, depth + 1)
+    const second = first === null ? null : largestOf(right, depth + 1)
+    // Never past an `i32`: no sum of these wraps on the way to its cell.
+    return first === null || second === null || first + second > 0x7ffffffe ? null : first + second
+  }
+  const largest = largestOf(key, 0)
+  return largest === null || !masked ? null : largest + 1
+}
+
+/**
+ * How far an index lies past a cell this same turn wrote.
+ *
+ * Written as `at + 80`, each neighbour's address is worked out from the start of
+ * the array; written as a distance from the cell's own address, it is a
+ * displacement in the load or store. Only asked of an index `maskedReachOf`
+ * bounds, whose terms are never negative and whose sum never wraps, so the two
+ * name the same element.
+ */
+const displacementOf = (
+  key: IrOperand,
+  context: WindowContext,
+  blocks: ReadonlySet<IrBlockId>,
+  access: IrBlockId
+): IndexDisplacement | null => {
+  let operand = key
+  let by = 0
+  for (let depth = 0; depth <= 5; depth += 1) {
+    if (by > 0 && sharedIndexOf(operand, context, blocks, access) !== undefined) {
+      const cell = cellReadThroughWidening(operand, context)
+      return cell === undefined ? null : { cell, by }
+    }
+    const operation = context.operationOf.get(operand.value)
+    if (operation?.kind === 'convert') {
+      if (!wholeNumberCarrier(operation.source.representation) || !wholeNumberCarrier(operation.result.representation)) return null
+      operand = operation.source
+      continue
+    }
+    if (operation?.kind !== 'compute' || operation.form !== 'binary' || operation.operator !== '+') return null
+    const [left, right] = operation.operands
+    if (!left || !right) return null
+    const literalLeft = context.constantTexts.has(left.value)
+    const text = context.constantTexts.get(literalLeft ? left.value : right.value)
+    const value = text === undefined ? Number.NaN : Number(text)
+    if (!Number.isSafeInteger(value) || value < 0) return null
+    by += value
+    operand = literalLeft ? right : left
+  }
+  return null
+}
+
+/** A Number, or an `i32` view of one: what an index in range is unchanged by. */
+const wholeNumberCarrier = (representation: Representation): boolean =>
+  representation.kind === 'scalar' &&
+  representation.domain === 'number' &&
+  representation.floatWidth === undefined &&
+  (representation.integerWidth === undefined || representation.integerWidth === 'int32')
+
+/**
  * Where an index's value was computed, seeing through a binding.
  *
  * `const slot = i % 16; table[slot] = v; return table[(slot + 1) % 16]` writes
@@ -1661,10 +1817,53 @@ const cellReadThroughWidening = (
 }
 
 /**
+ * What `const at = row + i` put into the cell this operand reads.
+ *
+ * A sum that several accesses share is written once and indexed by name, and
+ * the name proves as much as the sum it stands for: the check the preheader
+ * makes on `row + i` covers it, and an index narrowed to an `i32` on the way
+ * into the cell is unchanged by that inside any array. The write has to be the
+ * cell's only one and has to dominate the access, so that every turn reads what
+ * that same turn wrote. Nor may the loop run program code, which could write a
+ * cell a closure captured (`access` is `null` there).
+ */
+const sharedIndexOf = (
+  operand: IrOperand,
+  context: WindowContext,
+  blocks: ReadonlySet<IrBlockId>,
+  access: IrBlockId | null
+): IrOperand | undefined => {
+  if (access === null) return undefined
+  const cell = cellReadThroughWidening(operand, context)
+  if (cell === undefined || cell === context.counter) return undefined
+  const writes = context.cellWrites.get(cell) ?? []
+  const write = writes[0]
+  if (write === undefined || writes.length !== 1 || !blocks.has(write.block)) return undefined
+  const read = context.operationOf.get(operand.value)
+  const sameBlock = write.block === access
+  if (!sameBlock && !context.dominance.dominates(write.block, access)) return undefined
+  if (sameBlock) {
+    const operations = context.body.blocks.get(access)?.operations ?? []
+    const written = operations.findIndex((operation) => operation.kind === 'binding-write' && operation.declaration === cell)
+    if (read === undefined || read.kind === 'phi' || operations.indexOf(read) < written) return undefined
+  }
+  const narrowed = context.operationOf.get(write.value.value)
+  if (narrowed?.kind !== 'convert') return write.value
+  return wholeNumberCarrier(narrowed.source.representation) && wholeNumberCarrier(narrowed.result.representation)
+    ? narrowed.source
+    : undefined
+}
+
+/**
  * The loop-invariant addend an index carries, `null` for the bare counter, and
  * `undefined` for an index this cannot bound.
  */
-const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet<IrBlockId>): DenseOffset | undefined => {
+const indexBaseOf = (
+  key: IrOperand,
+  context: WindowContext,
+  blocks: ReadonlySet<IrBlockId>,
+  access: IrBlockId | null
+): DenseOffset | undefined => {
   if (context.readsCell.get(key.value) === context.counter) return null
   const parallel = parallelCounterBaseOf(key, context, blocks)
   if (parallel !== undefined) return { terms: [{ operand: parallel, negated: false }] }
@@ -1692,6 +1891,8 @@ const indexBaseOf = (key: IrOperand, context: WindowContext, blocks: ReadonlySet
       terms.push({ operand: invariant, negated })
       return 0
     }
+    const shared = depth > 4 ? undefined : sharedIndexOf(operand, context, blocks, access)
+    if (shared !== undefined) return walk(shared, negated, depth + 1)
     const compute = context.operationOf.get(operand.value)
     if (depth > 4 || compute?.kind !== 'compute' || compute.form !== 'binary') return undefined
     if (compute.operator === '*' && !negated && scale === undefined) {

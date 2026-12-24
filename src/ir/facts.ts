@@ -101,6 +101,8 @@ export interface IrBodyCensus {
   readonly integerDivisions: ReadonlySet<IrValueId>
   /** See `IntegerNarrowing.nonZeroDivisors`. */
   readonly nonZeroDivisors: ReadonlySet<IrValueId>
+  /** See `IntegerNarrowing.narrowDivisions`. */
+  readonly narrowDivisions: ReadonlySet<IrValueId>
   /** See `IntegerNarrowing.declaredWidths`. */
   readonly declaredWidths: ReadonlyMap<IrValueId, DeclaredIntegerWidth>
   readonly exactNumericConversions: ReadonlySet<IrValueId>
@@ -196,6 +198,7 @@ export type IrBodyCensusBeforeHoists = Pick<
   | 'roundingArithmetic'
   | 'integerDivisions'
   | 'nonZeroDivisors'
+  | 'narrowDivisions'
   | 'declaredWidths'
   | 'exactNumericConversions'
   | 'declaredIntegerCells'
@@ -277,6 +280,7 @@ export const irBodyCensusOf = (body: IrBody, policy: IrBodyCensusPolicy): IrBody
     roundingArithmetic: narrowed.roundingArithmetic,
     integerDivisions: narrowed.integerDivisions,
     nonZeroDivisors: narrowed.nonZeroDivisors,
+    narrowDivisions: narrowed.narrowDivisions,
     declaredWidths: narrowed.declaredWidths,
     exactNumericConversions: narrowed.exactNumericConversions,
     declaredIntegerCells: narrowed.declaredBindings,

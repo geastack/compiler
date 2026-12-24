@@ -25,6 +25,7 @@ import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
  * read after it.
  */
 export interface TypedCopyLoop {
+  readonly multiplyHigh?: IrOperand
   readonly scale?: { readonly gain: IrOperand | null; readonly shift: number }
   readonly bound: IrOperand
   readonly to: IrOperand
@@ -37,6 +38,7 @@ type Symbolic =
   | number
   | { readonly kind: 'invariant'; readonly operand: IrOperand }
   | { readonly kind: 'index'; readonly base: IrOperand | null; readonly advance: number }
+  | { readonly kind: 'pair-product' | 'high-half' }
   | { readonly kind: 'product'; readonly gain: IrOperand }
   | { readonly kind: 'shifted'; readonly gain: IrOperand | null; readonly shift: number }
   | { readonly kind: 'element'; readonly array: IrOperand; readonly base: IrOperand | null }
@@ -114,6 +116,7 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
   }
   const visitedOperations = new Set<IrNonTerminatorOperation>()
   let source: Extract<Symbolic, { kind: 'element' }> | null = null
+  let second: Extract<Symbolic, { kind: 'element' }> | null = null
   let found: TypedCopyLoop | null = null
   let current = header.terminator.whenTrue
   let previous = loop.header
@@ -161,7 +164,18 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
           // typed window proof, including alias order and the original fallback.
           const [a, b] = args
           if (source && args.length === 2 && op.form === 'binary') {
-            if (op.operator === '*' && a === source && elementOf(source.array) === 'uint16') {
+            if (op.operator === '*' && a === source && second && b === second) {
+              value = { kind: 'pair-product' }
+            } else if (
+              typeof a === 'object' &&
+              a?.kind === 'pair-product' &&
+              ((op.operator === '>>>' && b === 16) || (op.operator === '/' && b === 65536))
+            ) {
+              // Both operands are Uint16 loads, so their product is exact in
+              // Number and below 2^32. Scaling by 2^-16 is exact and the
+              // Uint16 destination truncates the fraction on store.
+              value = { kind: 'high-half' }
+            } else if (op.operator === '*' && a === source && elementOf(source.array) === 'uint16') {
               // The arithmetic widens an i32 binding to Number each turn.
               // Use the invariant binding, never that loop-local conversion.
               const gain = typeof b === 'object' && b?.kind === 'invariant' ? b.operand : op.operands[1]!
@@ -182,11 +196,16 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
           break
         }
         case 'get': {
-          if (source !== null || elementOf(op.receiver) === null || !invariant(op.receiver)) return null
+          if (found || second || elementOf(op.receiver) === null || !invariant(op.receiver)) return null
           const index = read(op.key)
           if (typeof index !== 'object' || index?.kind !== 'index' || index.advance !== 0) return null
-          source = { kind: 'element', array: op.receiver, base: index.base }
-          value = source
+          value = { kind: 'element', array: op.receiver, base: index.base }
+          if (source) {
+            // Only admit the exact two-input Q16 product. No extra reads,
+            // offsets, or a store which discards either of the two operands.
+            if (source.base || index.base || elementOf(source.array) !== 'uint16' || elementOf(op.receiver) !== 'uint16') return null
+            second = value
+          } else source = value
           break
         }
         case 'set': {
@@ -195,7 +214,11 @@ export const typedCopyOfLoop = (body: IrBody, loop: NaturalLoop, counter: Declar
           const stored = read(op.value)
           if (typeof index !== 'object' || index?.kind !== 'index' || index.advance !== 0) return null
           if (!source || elementOf(source.array) !== elementOf(op.receiver)) return null
-          if (stored === source) found = { bound, to: op.receiver, toOffset: index.base, from: source.array, fromOffset: source.base }
+          if (second) {
+            if (index.base || typeof stored !== 'object' || stored?.kind !== 'high-half') return null
+            found = { bound, to: op.receiver, toOffset: null, from: source.array, fromOffset: null, multiplyHigh: second.array }
+          } else if (stored === source)
+            found = { bound, to: op.receiver, toOffset: index.base, from: source.array, fromOffset: source.base }
           else if (typeof stored === 'object' && stored?.kind === 'shifted') {
             found = { bound, to: op.receiver, toOffset: index.base, from: source.array, fromOffset: source.base, scale: stored }
           } else return null

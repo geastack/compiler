@@ -50,6 +50,7 @@ import { representationKey, walkRepresentation } from '../../representation/mode
 import type { RuntimeDefinition } from '../../plugins/model.js'
 import type { HostSpellings } from './host/host-members.js'
 import { hostCallName } from './host/host-members.js'
+import { nativeHostStoreTakesOperand } from './host/emit-host-properties.js'
 import { accessorRevisionFieldsOf, reactiveRecordBindingsOfBodies, reactiveDependenciesOfBodies } from './reactive-dependencies.js'
 import { buildDirectCallableIndex, buildCaptureIndex } from './captures.js'
 import { createCppDocumentBuilder, emptyCppFacts, render, spliceRendered, type CppArtifact, type RenderedCppSource } from './document.js'
@@ -2177,6 +2178,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     sunkStores,
     formalsBorrowedIn,
     bodyCallsUnsafeKnownCallee,
+    inlineArithmetic,
+    safeArithmeticCalls,
     callableIdentityDemand,
     nativeIntegrityRestricted,
     fixedFieldStateConstant,
@@ -2251,7 +2254,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
       return node === null ? [] : [node]
     })
   )
-  const { facts: preserveFunctionFacts, sources: preserveFunctionSources } = functionReflectionDemandOf(input.bodies)
+  const { facts: preserveFunctionFacts, sources: preserveFunctionSources } = functionReflectionDemandOf(input.bodies, (store, key) =>
+    nativeHostStoreTakesOperand(input.hosts.members, store, key)
+  )
   // The facts every mint site of a function registers (`cppThunkEntryText`),
   // spelled once per body here rather than looked up through the thunk. Empty
   // when the census above found no reader, so `&thunk` alone is stored.
@@ -2910,8 +2915,11 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     (owner) => captures.of(owner).kind === 'none'
   )
   const taskResultOf = (body: IrBody): boolean => !isRegionId(body.sourceOwner) && asyncResults.taskBodies.has(body.sourceOwner)
+  // An always-inline definition must be visible to every caller.
+  const inlinePrefix = (body: IrBody) =>
+    !perFile && inlineArithmetic.has(String(body.sourceOwner)) ? '[[gnu::always_inline]] inline ' : ''
   const signatures = input.bodies.flatMap((body) => {
-    const original = `${signatureOf(body, captures, formalsNarrowedIn(body.sourceOwner), resultNarrowedIn(body.sourceOwner), formalsBorrowedIn(body.sourceOwner), cppBodyName(body.sourceOwner), taskResultOf(body))};`
+    const original = `${inlinePrefix(body)}${signatureOf(body, captures, formalsNarrowedIn(body.sourceOwner), resultNarrowedIn(body.sourceOwner), formalsBorrowedIn(body.sourceOwner), cppBodyName(body.sourceOwner), taskResultOf(body))};`
     const entry = stableBorrowEntries.get(cppBodyName(body.sourceOwner))
     return entry === undefined
       ? [original]
@@ -3072,7 +3080,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         promiseView === null && returnsOwnReceiver(body),
         allocationCells,
         codeFreeFieldRead,
-        borrowSunkStores
+        borrowSunkStores,
+        safeArithmeticCalls
       )
       const commonJsScope = [
         ...coroutineEnvironmentPrologueOf(promiseView ?? body, captures),
@@ -3100,7 +3109,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
       renderedBodies.push({
         body,
         artifacts: [
-          plain(`${opening} {`),
+          plain(`${inlinePrefix(body)}${opening} {`),
           ...commonJsScope.map(plain),
           ...sections,
           plain('}'),

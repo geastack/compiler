@@ -15,6 +15,7 @@ import {
 import { nativeObjectDataGetText, nativeObjectDataSetText } from './emit-native-object-data.js'
 import { nativeDocumentEntryText } from './emit-native-document-entry.js'
 import { nativeCallableOptionalDataReadText } from './emit-native-callable-data.js'
+import { bindingReference } from './emit-binding-reference.js'
 import type { DefineOwnPropertyOperation, GetOperation, IrOperand, SetOperation } from '../../ir/model.js'
 import { staticNullishPropertyReceiverOf } from '../../ir/native-property-coercibility.js'
 import type { DeclarationId, FunctionId, IrValueId } from '../../identity/ids.js'
@@ -545,6 +546,13 @@ const namespaceMemberText = (ctx: EmitContext, operation: GetOperation): string 
   )
 }
 
+/** An integer cell this function keeps in a local variable of its own, by name. */
+const ownIntegerCellText = (ctx: EmitContext, declaration: DeclarationId): string | null => {
+  if (!ctx.integerBindings.has(declaration)) return null
+  const cell = bindingReference(ctx, declaration, 'a dense index read')
+  return cell.owned && !cell.boxed && cell.frame === undefined ? cell.name : null
+}
+
 /**
  * One dense window's element, and the flag that says the pointer may be used.
  *
@@ -587,11 +595,20 @@ const denseCellText = (
       : integral
         ? `${flag} && (${key}) >= 0`
         : `${flag} && (${key}) >= 0 && static_cast<double>(static_cast<long long>(${key})) == (${key})`
+  // A neighbour of a cell looked up this turn: the distance goes on the address
+  // last, where it is part of the load or store.
+  const base = access.displacement === undefined ? null : ownIntegerCellText(ctx, access.displacement.cell)
+  const beside = access.displacement
+  const pointer =
+    base === null || beside === undefined
+      ? cppDensePointerName(access.array)
+      : `gea::cellBeside<${beside.by}>(${cppDensePointerName(access.array)} + static_cast<std::size_t>(${base}))`
+  const index = base === null ? `static_cast<std::size_t>(${key})` : '0'
   return {
-    pointer: cppDensePointerName(access.array),
-    index: `static_cast<std::size_t>(${key})`,
+    pointer,
+    index,
     flag: `GEA_LIKELY(${guarded})`,
-    text: `${cppDensePointerName(access.array)}[static_cast<std::size_t>(${ctx.denseIndices.get(operation.key.value) ?? operandText(ctx, operation.key)})]${operation.receiver.representation.kind === 'typed-array' ? '' : '.value'}`
+    text: `${pointer}[${index}]${operation.receiver.representation.kind === 'typed-array' ? '' : '.value'}`
   }
 }
 
@@ -2555,7 +2572,7 @@ const emitFieldStoreLines = (
       lines.push(
         floatStore
           ? `${typedArrayReceiver}->setElementFloatAtIndex(${index}, static_cast<float>(${operandText(ctx, operation.value)}));`
-          : `${typedArrayReceiver}->setElementAtIndex(${index}, ${operandText(ctx, operation.value)});`
+          : `${typedArrayReceiver}->${isIntegerStorageValue(ctx, operation.value.value) ? 'setElementIntegerAtIndex' : 'setElementAtIndex'}(${index}, ${operandText(ctx, operation.value)});`
       )
       finishTypedArrayStore()
       return
@@ -2582,6 +2599,24 @@ const emitFieldStoreLines = (
           : 'setElementAtIndex'
       : 'setElement'
     const general = `${typedArrayReceiver}->${writer}(${operandText(ctx, operation.key)}, ${written});`
+    const cached = operation.kind === 'set' ? ctx.stableIndexLimits.get(operation) : undefined
+    if (cached && integerKey && (integerValue || floatValue)) {
+      const index = operandText(ctx, operation.key)
+      const type = cppScalarType(operation.receiver.representation.element)
+      lines.push(`{ const auto gea_index = ${index};`)
+      const contained =
+        cached.view?.mask == null
+          ? `gea::TypedArray<${type}>::columnContains(gea_index, ${cached.name}_size)`
+          : (cached.view.flag ?? `${cached.name} != nullptr`)
+      // A masked index fits a machine word. Handing the slow call a wider one
+      // would keep its upper half alive throughout the loop.
+      const slowIndex = cached.view?.mask == null ? 'gea_index' : 'static_cast<std::int32_t>(gea_index)'
+      lines.push(
+        `if (GEA_LIKELY(${contained})) gea::TypedArray<${type}>::${floatValue ? 'writeFloatInBounds' : 'writeIntegerInBounds'}(${cached.name}, static_cast<std::size_t>(gea_index), ${written}); else ${typedArrayReceiver}->writeColumnSlow(${slowIndex}, ${written}); }`
+      )
+      finishTypedArrayStore()
+      return
+    }
     // A `float` into an integer view truncates on the FPU (`writeFloatAsIntegerInBounds`).
     const floatIntoInteger =
       !integerValue &&

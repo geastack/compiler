@@ -25,7 +25,8 @@ import {
 } from '../../ir/construction-only-fields.js'
 import { everyStoreEffects, type WriteEffects } from '../../ir/write-effects.js'
 import { codeFreeGetOf } from '../../ir/plain-field-read.js'
-import { borrowedWindowCellsOf } from '../../ir/borrowed-window-cells.js'
+import { floatElementRead, isFloatHeldOperand } from './emit-carrier-members.js'
+import { borrowedIndexedCellsOf, borrowedWindowCellsOf, stableIntegerColumns } from '../../ir/borrowed-window-cells.js'
 import { borrowedFieldReadsOf } from '../../ir/borrowed-field-reads.js'
 import type { CodeFreeFieldRead } from '../../ir/field-read-reuse.js'
 import {
@@ -90,6 +91,7 @@ import {
   float32WideningsOf,
   emptyCaptureIndex,
   isFloatStorageValue,
+  isIntegerKeyValue,
   isIntegerStorageValue,
   isCppEmitBlockedError,
   operandText,
@@ -105,6 +107,7 @@ import {
   cppDensePointerName,
   declaredIntegerTypeOf
 } from './emit-context.js'
+import { literalCellText } from './literal-cells.js'
 import { hostMemberReadsOf } from './host/emit-host-properties.js'
 import { functionSourceReadsOf } from './function-source-reads.js'
 import { prototypeMethodReadsOf } from './prototype/prototype-method-reads.js'
@@ -219,6 +222,7 @@ import {
   cppCommonJsRecordName,
   cppConstantLiteral,
   cppStringLiteral,
+  cppScalarType,
   cppTypeOf,
   cppUndefinedIn,
   cppUndefinedValue,
@@ -683,6 +687,96 @@ const unaryOperatorFor = (operator: string, carrier: Representation): CppOperato
     return numericUnaryOperators.get(operator) ?? null
   }
   return null
+}
+
+// (x >> s) * y + (((x & ((1 << s) - 1)) * y + (1 << (s - 1))) >> s).
+// Consume only single-use wrapping arithmetic over identical local reads.
+// Other operands could re-enter user code or require Number rounding.
+const splitProductText = (ctx: EmitContext, high: IrOperand, low: IrOperand, width: string): string | null => {
+  const binary = (arg: IrOperand | undefined, operator: string) => {
+    if (!arg || !ctx.deferredTexts.has(arg.value)) return
+    const op = ctx.computeOrigins.get(arg.value)
+    if (op?.operator !== operator || !op.operands.every((v) => ctx.integerValues.has(v.value))) return
+    if ((operator === '+' || operator === '*') && !ctx.declaredWidths.has(arg.value)) return
+    return op.operands
+  }
+  const literal = (arg?: IrOperand) => (arg ? Number(ctx.constantTexts.get(arg.value)) : NaN)
+  const same = (a: IrOperand, b?: IrOperand) => {
+    if (!b) return false
+    if (Number.isSafeInteger(literal(a))) return literal(a) === literal(b)
+    const cell = ctx.bindingReadDeclarations.get(ctx.integerWidenings.get(a.value)?.value ?? a.value)
+    return (
+      cell !== undefined &&
+      cell === ctx.bindingReadDeclarations.get(ctx.integerWidenings.get(b.value)?.value ?? b.value) &&
+      (ctx.bindingWriteCounts.get(cell) ?? 0) <= 1 &&
+      ctx.bindingNames.has(cell) &&
+      operandText(ctx, a) === operandText(ctx, b)
+    )
+  }
+  const tail = binary(low, '>>')
+  // When both residues are bounded, the low product and cross term
+  // are exact even if the integer census omitted a wrapping conversion.
+  const part = (arg: IrOperand | undefined, operator: string) => {
+    if (!arg || !ctx.deferredTexts.has(arg.value)) return
+    const op = ctx.computeOrigins.get(arg.value)
+    if (op?.operator === operator && op.operands.every((v) => ctx.integerValues.has(v.value))) return op.operands
+  }
+  const pair = binary(high, '+')
+  if (pair && tail) {
+    const shift = literal(tail[1])
+    const hi = binary(pair[0], '*')
+    const cross = part(pair[1], '*')
+    const lhs = part(hi?.[0], '>>')
+    const rhs = part(cross?.[1], '>>')
+    const residue = part(cross?.[0], '&')
+    const biased = part(tail[0], '+')
+    const both = part(biased?.[0], '*')
+    const lowX = part(both?.[0], '&')
+    const lowY = part(both?.[1], '&')
+    const x = lhs?.[0],
+      y = hi?.[1]
+    const cell = y && ctx.bindingReadDeclarations.get(ctx.integerWidenings.get(y.value)?.value ?? y.value)
+    if (
+      x &&
+      y &&
+      cell !== undefined &&
+      ctx.declaredIntegerCells.get(cell) === 'int32' &&
+      Number.isInteger(shift) &&
+      shift >= 1 &&
+      shift <= 15 &&
+      literal(lhs?.[1]) === shift &&
+      literal(rhs?.[1]) === shift &&
+      literal(biased?.[1]) === 2 ** (shift - 1) &&
+      [residue, lowX, lowY].every((v) => literal(v?.[1]) === 2 ** shift - 1) &&
+      same(x, residue?.[0]) &&
+      same(x, lowX?.[0]) &&
+      same(y, rhs?.[0]) &&
+      same(y, lowY?.[0]) &&
+      (width === 'int32' || (ctx.declaredWidths.get(high.value) === 'int64' && ctx.declaredWidths.get(pair[0]!.value) === 'int64'))
+    )
+      return `gea::roundedWideProduct<${shift}>(${operandText(ctx, x)}, ${operandText(ctx, y)})`
+  }
+  const top = binary(high, '*')
+  if (!top || !tail || (width !== 'int32' && ctx.declaredWidths.get(high.value) === 'int32')) return null
+  const shift = literal(tail[1])
+  if (!Number.isInteger(shift) || shift < 1 || shift > 30) return null
+  const upper = binary(top[0], '>>')
+  const sum = binary(tail[0], '+')
+  const bottom = binary(sum?.[0], '*')
+  const lower = binary(bottom?.[0], '&')
+  const x = upper?.[0]
+  const y = top[1]
+  if (
+    !x ||
+    !y ||
+    literal(upper?.[1]) !== shift ||
+    literal(sum?.[1]) !== 2 ** (shift - 1) ||
+    literal(lower?.[1]) !== 2 ** shift - 1 ||
+    !same(x, lower?.[0]) ||
+    !same(y, bottom?.[1])
+  )
+    return null
+  return `gea::splitRoundedProduct<${shift}>(${operandText(ctx, x)}, ${operandText(ctx, y)})`
 }
 
 const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperation): void => {
@@ -1395,6 +1489,15 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
       return
     }
   }
+  // `x | 0` over a float32 truncates it on the FPU. Promoted first, a core
+  // without a double FPU takes the double apart in software for the same bits.
+  if (operation.operator === '|' && ctx.constantTexts.get(second.value) === '0') {
+    const widened = ctx.float32Widenings.get(first.value)
+    if (widened !== undefined || isFloatStorageValue(ctx, first.value)) {
+      lines.push(`${name} = gea::toDeclaredInteger<std::int32_t>(${operandText(ctx, widened ?? first)});`)
+      return
+    }
+  }
   const integral = ctx.integerValues.has(first.value) && ctx.integerValues.has(second.value)
   // `/` is the one arithmetic operator whose C++ meaning CHANGES when both
   // operands are integers: `7 / 2` would become 3 rather than 3.5, so two
@@ -1402,9 +1505,9 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   // truncates toward zero just as ECMA-262 6.1.6.1.6 does, so an integer
   // remainder is the same answer without the fmod round trip, under its own
   // name rather than an overload (a mixed call would make a pair ambiguous).
-  // ...unless the quotient lands only in an `int`/`i32` binding, which truncates
-  // it anyway (`IntegerNarrowing.integerDivisions`): there the integer division
-  // IS the answer, without a round trip through a double.
+  // ...unless the quotient lands only where it is truncated anyway
+  // (`IntegerNarrowing.integerDivisions`): there the integer division IS the
+  // answer, without a round trip through a double.
   if (ctx.integerDivisions.has(operation.result.id) && (operation.operator === '/' || operation.operator === '%')) {
     const helper =
       operation.operator === '/'
@@ -1412,7 +1515,8 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
         : ctx.nonZeroDivisors.has(operation.result.id)
           ? 'gea::integerModuloNonZero'
           : 'gea::integerModulo'
-    lines.push(`${name} = ${helper}(${operandText(ctx, first)}, ${operandText(ctx, second)});`)
+    const width = ctx.narrowDivisions.has(operation.result.id) ? '<std::int32_t, std::int32_t>' : ''
+    lines.push(`${name} = ${helper}${width}(${operandText(ctx, first)}, ${operandText(ctx, second)});`)
     return
   }
   // The rest of an `int`/`i32` binding's arithmetic, at its width: `+ - *`
@@ -1423,6 +1527,13 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   const wrapping = declaredWidth === undefined ? undefined : declaredWrappingHelpers.get(operation.operator)
   if (declaredWidth !== undefined && (wrapping !== undefined || (declaredWidth === 'int32' && operation.operator === '%'))) {
     const held = declaredIntegerTypeOf(declaredWidth)
+    if (operation.operator === '+') {
+      const fused = splitProductText(ctx, first, second, declaredWidth)
+      if (fused) {
+        lines.push(`${name} = static_cast<${held}>(${fused});`)
+        return
+      }
+    }
     const call = wrapping === undefined ? 'gea::integerModulo' : `${wrapping}<${held}>`
     lines.push(`${name} = ${call}(${operandText(ctx, first)}, ${operandText(ctx, second)});`)
     return
@@ -1800,9 +1911,27 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
     operation.releasesSource === true
       ? emptyArraySentinelText(operation.source.representation, operation.result.representation, sourceText, true)
       : null
+  // The arithmetic census proves binary32 rounding has already happened.
+  // Outside the signed range the magnitude is an integer with 24 significant
+  // bits. Shift those bits modulo 2^32, then apply the sign in unsigned math.
+  // Exponents >= 55 have no low bits left (also maps NaN and infinity to 0).
+  // Avoid a call even on the rare branch so live FP values need no call saves.
+  const narrowFloat =
+    named !== null &&
+    named.source.kind === 'scalar' &&
+    named.source.domain === 'number' &&
+    named.target.kind === 'scalar' &&
+    named.target.integerWidth === 'int32' &&
+    ctx.float32.arithmetic.has(operation.source.value)
+  const numeric = named === null || consumedEmpty !== null ? null : namedConversionText(ctx, 'emit.ts:conversion', named, sourceText)
   const text =
     consumedEmpty ??
-    (named === null ? null : namedConversionText(ctx, 'emit.ts:conversion', named, sourceText)) ??
+    (narrowFloat && numeric !== null
+      ? `([](float gea_value) -> std::int32_t { if (std::fabs(gea_value) < 2147483648.0f) [[likely]] return static_cast<std::int32_t>(gea_value); ` +
+        `const auto bits = std::bit_cast<std::uint32_t>(gea_value); const auto exponent = (bits >> 23) & 255u; ` +
+        `if (exponent >= 182u) return 0; const std::uint32_t magnitude = ((bits & 0x7fffffu) | 0x800000u) << (exponent - 150u); ` +
+        `return std::bit_cast<std::int32_t>((bits >> 31) ? 0u - magnitude : magnitude); }(${sourceText}))`
+      : numeric) ??
     unallocatedClassViewText(ctx, operation.source.representation, operation.result.representation, sourceText)
   if (text === null) {
     throw createCppEmitBlockedError(
@@ -3185,6 +3314,24 @@ const blockLabelsOf = (order: readonly IrBlockId[]): ReadonlyMap<IrBlockId, stri
  * the same namespace or an absent constant -- see the call site for why an
  * absent arm is the one thing that may accompany it.
  */
+/** The constant `M` of an index computed as `x & M`, written in place or as a file-scope `const`; `null` when nothing bounds the index that way. */
+const constantMaskOf = (ctx: EmitContext, key: IrValueId): number | null => {
+  const origin = ctx.computeOrigins.get(key)
+  const operand = origin?.operator === '&' ? origin.operands[1] : undefined
+  if (operand === undefined) return null
+  // Coercing a number constant to a number or an int32 leaves an index-sized
+  // one what it was, so the constant may sit behind any chain of those.
+  let value = operand.value
+  for (let source = ctx.conversionSources.get(value); source !== undefined; source = ctx.conversionSources.get(value)) {
+    if (source.representation.kind !== 'scalar' || source.representation.domain !== 'number') return null
+    value = source.value
+  }
+  const named = ctx.bindingReadDeclarations.get(value)
+  const text = ctx.constantTexts.get(value) ?? (named === undefined ? undefined : literalCellText(ctx.placements, named))
+  const mask = text === undefined ? NaN : Number(text)
+  return Number.isInteger(mask) && mask >= 0 && mask <= 2147483647 ? mask : null
+}
+
 /** Whether a value is the subscript of an access in an ordinary (counter-bounded, not wrapped) dense window. */
 const isOrdinaryDenseKey = (ctx: EmitContext, value: IrValueId): boolean => {
   for (const [operation, access] of ctx.denseAccesses) {
@@ -3256,7 +3403,8 @@ export const emitBody = (
   allocationCells: ReadonlyMap<DeclarationId, AllocationCell> = new Map<DeclarationId, AllocationCell>(),
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
-  sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores
+  sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
+  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set()
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3826,6 +3974,7 @@ export const emitBody = (
       for (const value of settled.roundingArithmetic) prepass.roundingArithmetic.add(value)
       for (const value of settled.integerDivisions) prepass.integerDivisions.add(value)
       for (const value of settled.nonZeroDivisors) prepass.nonZeroDivisors.add(value)
+      for (const value of settled.narrowDivisions) prepass.narrowDivisions.add(value)
       for (const [value, width] of settled.declaredWidths) prepass.declaredWidths.set(value, width)
       for (const value of settled.exactNumericConversions) prepass.exactNumericConversions.add(value)
       for (const [cell, width] of settled.declaredIntegerCells) prepass.declaredIntegerCells.set(cell, width)
@@ -3875,19 +4024,140 @@ export const emitBody = (
     if (element.kind !== 'scalar' && representationKey(element) === representationKey(operation.result.representation))
       windowReads.add(operation.result.id)
   }
-  if (windowReads.size > 0) {
-    for (const declaration of borrowedWindowCellsOf(
-      body,
-      windowReads,
-      arrayStorageMutationOf(body, codeFreeStore, codeFreeGet),
-      (declaration) => {
-        const placement = placements.get(declaration)
-        if (placement?.storage.kind !== 'local' || placement.storage.owner !== body.sourceOwner) return false
-        if (captures.isBoxed(declaration) || captures.isCaptured(declaration)) return false
-        return !ctx.forwardedBindings.has(declaration) && !ctx.typeQueryBindings.has(declaration)
+  const admitsBorrow = (declaration: DeclarationId) => {
+    const placement = placements.get(declaration)
+    if (placement?.storage.kind !== 'local' || placement.storage.owner !== body.sourceOwner) return false
+    if (captures.isBoxed(declaration) || captures.isCaptured(declaration)) return false
+    return !ctx.forwardedBindings.has(declaration) && !ctx.typeQueryBindings.has(declaration)
+  }
+  for (const declaration of borrowedWindowCellsOf(
+    body,
+    windowReads,
+    arrayStorageMutationOf(body, codeFreeStore, codeFreeGet),
+    admitsBorrow
+  ))
+    prepass.borrowedWindowCells.add(declaration)
+  for (const [cell, value] of borrowedIndexedCellsOf(
+    body,
+    (op) => ctx.deferrable.has(op.result.id) && !ctx.denseAccesses.has(op) && isIntegerKeyValue(ctx, op.key),
+    admitsBorrow,
+    codeFreeGet,
+    codeFreeStore,
+    safeArithmeticCalls,
+    (value, owner, preheader, views) => {
+      const name = `gea_borrow_limit_${prepass.stableIndexLimits.size}`
+      prepass.stableIndexLimits.set(value, { owner, preheader, name })
+      ctx.declarations.push({ name, type: 'std::size_t' })
+      // A nonnegative constant mask bounds the index independently of the
+      // counter. Validate the entire window once, alongside the dense owner.
+      for (const [op, local] of views) {
+        // Irregular writes can reuse attachment and length even when the
+        // actual index must still be checked on every iteration.
+        if (op.kind === 'set') {
+          if (
+            op.receiver.representation.kind !== 'typed-array' ||
+            ctx.denseAccesses.has(op) ||
+            !isIntegerKeyValue(ctx, op.key) ||
+            !isIntegerStorageValue(ctx, op.value.value) ||
+            prepass.stableIndexLimits.has(op)
+          )
+            continue
+          const pointer = `gea_store_data_${prepass.stableIndexLimits.size}`
+          prepass.stableIndexLimits.set(op, { owner: local, preheader, name: pointer, view: { guard: name, mask: null } })
+          ctx.declarations.push({ name: pointer, type: `${cppScalarType(op.receiver.representation.element)}*` })
+          ctx.declarations.push({ name: pointer + '_size', type: 'std::size_t' })
+          continue
+        }
+        if (
+          op.receiver.representation.kind !== 'typed-array' ||
+          ctx.denseAccesses.has(op) ||
+          (!ctx.integerValues.has(op.result.id) && !floatElementRead(ctx, op.receiver, op.result)) ||
+          !isIntegerKeyValue(ctx, op.key)
+        )
+          continue
+        const mask = constantMaskOf(ctx, op.key.value)
+        if (mask === null) continue
+        const pointer = `gea_masked_data_${prepass.stableIndexLimits.size}`
+        prepass.stableIndexLimits.set(op.result.id, {
+          owner: local,
+          preheader,
+          name: pointer,
+          view: { guard: name, mask }
+        })
+        ctx.declarations.push({ name: pointer, type: `const ${cppScalarType(op.receiver.representation.element)}*` })
       }
-    ))
-      prepass.borrowedWindowCells.add(declaration)
+    }
+  )) {
+    prepass.borrowedWindowCells.add(cell)
+    prepass.borrowedIndexedReads.add(value)
+  }
+  for (const { entry, columns } of stableIntegerColumns(body, admitsBorrow, codeFreeGet, codeFreeStore, safeArithmeticCalls)) {
+    // A common proven prefix lets the native optimizer fold repeated tests
+    // of one index. Outside that prefix each view retains its own semantics.
+    const indexBindings = new Map<IrValueId, DeclarationId>()
+    for (const block of body.blocks.values())
+      for (const op of block.operations) if (op.kind === 'binding-read') indexBindings.set(op.result.id, op.declaration)
+    const prefixes = new Map<DeclarationId, string>()
+    // The masked views of a loop stand or fall together. One flag is one
+    // invariant for the native optimizer to split the loop on, which leaves a
+    // fast copy free of slow calls and of everything they would keep alive.
+    const flag = `gea_masked_ok_${prepass.stableIndexLimits.size}`
+    let flagged = false
+    for (const [owner, ops] of columns) {
+      const sites = ops.filter(
+        (op) =>
+          !ctx.denseAccesses.has(op) &&
+          isIntegerKeyValue(ctx, op.key) &&
+          (op.kind === 'get'
+            ? (ctx.integerValues.has(op.result.id) || floatElementRead(ctx, op.receiver, op.result)) &&
+              !prepass.stableIndexLimits.has(op.result.id)
+            : (isIntegerStorageValue(ctx, op.value.value) ||
+                (op.receiver.representation.kind === 'typed-array' &&
+                  op.receiver.representation.element === 'float32' &&
+                  isFloatHeldOperand(ctx, op.value))) &&
+              !prepass.stableIndexLimits.has(op))
+      )
+      const rep = sites[0]?.receiver.representation
+      if (rep?.kind !== 'typed-array' || (rep.element !== 'int32' && rep.element !== 'uint16' && rep.element !== 'float32')) continue
+      // A constant mask bounds its index whatever the operand is, so one length
+      // test on entry answers for every such access and the loops keep only the
+      // view's address.
+      const masked = new Map<number, typeof sites>()
+      const checked: typeof sites = []
+      for (const op of sites) {
+        const mask = constantMaskOf(ctx, op.key.value)
+        if (mask === null) checked.push(op)
+        else masked.set(mask, [...(masked.get(mask) ?? []), op])
+      }
+      for (const [mask, ops] of masked) {
+        const name = `gea_masked_data_${prepass.stableIndexLimits.size}`
+        ctx.declarations.push({ name, type: `${cppScalarType(rep.element)}*` })
+        if (!flagged) ctx.declarations.push({ name: flag, type: 'bool' })
+        flagged = true
+        for (const op of ops)
+          prepass.stableIndexLimits.set(op.kind === 'get' ? op.result.id : op, {
+            owner,
+            preheader: entry,
+            name,
+            view: { guard: 'true', mask, flag }
+          })
+      }
+      // A checked column answers in integers. Floats keep the ordinary access.
+      if (checked.length === 0 || rep.element === 'float32') continue
+      const name = `gea_column_${prepass.stableIndexLimits.size}`
+      ctx.declarations.push({ name, type: `${cppScalarType(rep.element)}*` })
+      const index = indexBindings.get(checked[0]!.key.value)
+      const prefix = index === undefined ? undefined : prefixes.get(index)
+      if (index !== undefined && !prefix) prefixes.set(index, name)
+      ctx.declarations.push({ name: name + '_size', type: 'std::size_t' })
+      for (const op of checked)
+        prepass.stableIndexLimits.set(op.kind === 'get' ? op.result.id : op, {
+          owner,
+          preheader: entry,
+          name,
+          view: { guard: 'true', mask: null, prefix }
+        })
+    }
   }
   // After the windows and the forwarded cells: a field read through a cell
   // the body owns may name the field across the statements that reuse it, and
