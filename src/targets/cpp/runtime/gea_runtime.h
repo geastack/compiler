@@ -41985,7 +41985,7 @@ struct Pattern {
   }
 
   const Utf16Regex &compiledRegex() const {
-    if (compiledCache == nullptr) compiledCache = &cachedStdRegex(matcherSource(), stdFlags());
+    if (compiledCache == nullptr) compiledCache = &engine->compile(matcherSource(), stdFlags());
     return *compiledCache;
   }
 
@@ -42014,25 +42014,25 @@ struct Pattern {
       if (rewrite.needed) {
         // Settled only once both forms compiled: a throw here must not leave
         // the library's loose anchors answering the next call.
-        legacyAtStart = &cachedStdRegex(rewrite.atStart, stdFlags());
-        if (!rewrite.anchoredStart) legacyLater = &cachedStdRegex(rewrite.later, stdFlags());
+        legacyAtStart = &engine->compile(rewrite.atStart, stdFlags());
+        if (!rewrite.anchoredStart) legacyLater = &engine->compile(rewrite.later, stdFlags());
         legacyAtStartGroupOffset = rewrite.startCapture ? 1 : 0;
       }
       legacyAnchorState = rewrite.needed ? 1 : -1;
     }
     if (legacyAnchorState < 0) {
-      return std::regex_search(
+      return engine->search(
           input.cbegin() + static_cast<std::ptrdiff_t>(startUnits), input.cend(), match, compiled, searchFlagsFrom(input, startUnits));
     }
     if (startUnits == 0) {
-      if (std::regex_search(input.cbegin(), input.cend(), match, *legacyAtStart, std::regex_constants::match_continuous)) {
+      if (engine->search(input.cbegin(), input.cend(), match, *legacyAtStart, std::regex_constants::match_continuous)) {
         groupOffset = legacyAtStartGroupOffset;
         return true;
       }
       startUnits = 1;
     }
     if (legacyLater == nullptr || startUnits > input.size()) return false;
-    return std::regex_search(
+    return engine->search(
         input.cbegin() + static_cast<std::ptrdiff_t>(startUnits), input.cend(), match, *legacyLater, std::regex_constants::match_prev_avail);
   }
 #endif
@@ -42134,14 +42134,14 @@ struct Pattern {
       for (auto at = searchBegin; (at = std::find(at, inputUnits.cend(), static_cast<RegexUnit>(lead))) != inputUnits.cend(); ++at) {
         const auto flags =
             searchFlagsFrom(inputUnits, static_cast<std::size_t>(at - inputUnits.cbegin())) | std::regex_constants::match_continuous;
-        if (std::regex_search(at, inputUnits.cend(), match, compiled, flags)) {
+        if (engine->search(at, inputUnits.cend(), match, compiled, flags)) {
           searchBegin = at;
           found = true;
           break;
         }
       }
     } else {
-      found = std::regex_search(searchBegin, inputUnits.cend(), match, compiled, searchFlagsFrom(inputUnits, startUnits));
+      found = engine->search(searchBegin, inputUnits.cend(), match, compiled, searchFlagsFrom(inputUnits, startUnits));
     }
     if (!found) {
       if (stateful) resetLastIndex();
@@ -42194,12 +42194,12 @@ struct Pattern {
       }
     }
     const RegexUnits inputUnits = matcherInput(input);
-#ifdef GEA_REGEX_LEGACY_ANCHORS
     Utf16Match match;
+#ifdef GEA_REGEX_LEGACY_ANCHORS
     std::size_t groupOffset = 0;
     return searchMatcher(inputUnits, 0, match, groupOffset);
 #else
-    return std::regex_search(inputUnits, compiledRegex());
+    return engine->search(inputUnits.cbegin(), inputUnits.cend(), match, compiledRegex(), std::regex_constants::match_default);
 #endif
   }
 };
@@ -43059,7 +43059,9 @@ inline gea::Ref<gea::ArrayObject<std::string>> splitByPattern(
     std::size_t probeGroupOffset = 0;
     if (!pattern.searchMatcher(inputUnits, 0, probe, probeGroupOffset)) out->push(input);
 #else
-    if (!std::regex_search(inputUnits, probe, compiled)) out->push(input);
+    if (!pattern.engine->search(inputUnits.cbegin(), inputUnits.cend(), probe, compiled, std::regex_constants::match_default)) {
+      out->push(input);
+    }
 #endif
     return out;
   }
@@ -43073,8 +43075,8 @@ inline gea::Ref<gea::ArrayObject<std::string>> splitByPattern(
     const std::size_t positionMatcherUnits = static_cast<std::size_t>(match[0].first - inputUnits.cbegin());
 #else
     auto begin = inputUnits.cbegin() + static_cast<std::ptrdiff_t>(cursorMatcherUnits);
-    if (!std::regex_search(begin, inputUnits.cend(), match, compiled, pattern.searchFlagsFrom(inputUnits, cursorMatcherUnits)))
-      break;
+    const auto flags = pattern.searchFlagsFrom(inputUnits, cursorMatcherUnits);
+    if (!pattern.engine->search(begin, inputUnits.cend(), match, compiled, flags)) break;
     const std::size_t positionMatcherUnits = cursorMatcherUnits + static_cast<std::size_t>(match.position(0));
 #endif
     const std::size_t endMatcherUnits = positionMatcherUnits + static_cast<std::size_t>(match.length(0));
