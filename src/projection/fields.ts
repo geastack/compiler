@@ -61,6 +61,7 @@ export type RecordShapeLayouts = Required<
     | 'classUninstantiable'
     | 'classSubtreeOf'
     | 'classMethodFor'
+    | 'classExpandoFor'
     | 'classDirectMethodFor'
   >
 >
@@ -123,6 +124,7 @@ export const recordShapeLayoutsOf = (
       subtrees.set(declaration, subtree)
       return subtree
     },
+    classExpandoFor: (declaration, key) => classes.get(declaration)?.nativeStorage?.expandoWrites?.includes(key) === true,
     classMethodFor: (declaration, key) => {
       const member = classMemberOf(classes, declaration, key)
       return member?.kind === 'method' && member.method.callable !== null

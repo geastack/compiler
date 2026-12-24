@@ -157,9 +157,10 @@ export type RecordFieldRead =
       /**
        * `index`: an open source's own string index, not the identity-keyed
        * table -- the key a closed target names that the open document keeps
-       * among its dynamic members.
+       * among its dynamic members. A class sidecar is a named write to
+       * a key outside the physical class layout, proved by projection.
        */
-      readonly from?: 'index'
+      readonly from?: 'index' | 'class'
     }
   /** The source's own field, converted by the registry's pair answer. */
   | {
@@ -1117,6 +1118,15 @@ export const structuralRecordViewPlan = (
     }
     if (!held) {
       if (field.required && !onlyAdds) return null
+      // An intersection may add a property to a class without adding a
+      // physical slot. A separate structural projection of that instance
+      // must use the expando's checked reader, even when its optional field
+      // has a different layout from the value the writer supplied.
+      if (source.kind === 'class-ref' && !undeclaredByMember && layouts.classExpandoFor?.(source.declaration, field.key)) {
+        if (field.key.startsWith('sym(') || !convertible(SIDECAR_VALUE, field.value)) return null
+        fields.push({ field, read: { kind: 'sidecar', from: 'class' } })
+        continue
+      }
       if (
         !undeclaredByMember &&
         carriesDynamicSidecar(source) &&

@@ -32,6 +32,7 @@ import { ownedRecordMaterializationText } from './emit-owned-record.js'
 import {
   cppRecordIndexAttributesNameFor,
   cppRecordIndexSidecarNameFor,
+  nativeFieldPolicyType,
   tailAwareFieldReadText,
   tailAwareFieldWriteText,
   tailFieldsOf
@@ -46,6 +47,7 @@ import {
   cppRecordStructName,
   cppStringLiteral,
   cppTypeOf,
+  cppUndefinedIn,
   unitFunctionName
 } from './types.js'
 
@@ -817,6 +819,8 @@ const liveRecordFieldsText = (
             `${actual}->gea_writeOwnFieldNative(gea_key, gea::NativeFieldWrite::exact(*gea_value), gea::nativeIsExtensible(${actual}));`
         }
       }
+    } else if (read.kind === 'absent') {
+      got = cppUndefinedIn(field.value)
     } else if (read.kind === 'record-accessor') {
       got = getterAnswer(
         route.read,
@@ -827,9 +831,13 @@ const liveRecordFieldsText = (
           value: route.write,
           statement: `${cppBodyName(read.setter)}(${[...environment(field.key, read.setter, 'setter'), actual, '*gea_value'].join(', ')}); return true;`
         }
-    } else if (read.kind === 'sidecar' && read.from !== 'index') {
-      got = `gea::nativeSidecarGetText(${actual}, gea::detail::expandoFor(gea::refCastToVoid(${actual}), false), ${cppStringLiteral(field.key)})`
-      write = { value: route.write!, statement: `return gea::nativeDynamicSet(${actual}, gea_key, *gea_value);` }
+    } else if (read.kind === 'sidecar' && read.from === 'class') {
+      if (source.kind !== 'class-ref' || route.write === null) return null
+      const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+      got = structuralLeafText(ctx, dynamic, route.read, `gea::nativeDynamicGet(${actual}, gea_key)`)
+      const boxed = structuralLeafText(ctx, route.write, dynamic, '(*gea_value)')
+      if (boxed === null) return null
+      write = { value: route.write, statement: `return gea::nativeDynamicSet(${actual}, gea_key, ${boxed});` }
     } else if (read.kind === 'class-accessor') {
       if (source.kind !== 'class-ref') return null
       const member = classMemberOf(ctx.classes, source.declaration, field.key)
@@ -875,6 +883,22 @@ const liveRecordFieldsText = (
       if (got !== null && method !== field.value) got = `${cppTypeOf(field.value)}(${got})`
     }
     if (got === null) return null
+    // A class extension lives on the original instance. A class method
+    // keeps its prototype lookup until a store shadows it. When a physical
+    // override slot exists it consumes the store's certified adapter, just
+    // like an ordinary slot, instead of an interface-shaped copy.
+    const classExtension = route.write !== null && (read.kind === 'absent' || read.kind === 'method-value' || read.kind === 'bound-method')
+    if (classExtension) {
+      const type = cppTypeOf(route.read)
+      const policy = nativeFieldPolicyType(route.read)
+      got =
+        `gea::nativeObjectDataGet<${type}, ${policy}>(${actual}, gea_key, ` +
+        `[](const ${type}& gea_property) { return gea_property; }, [&]() -> ${type} { return ${got}; })`
+      write = {
+        value: route.read,
+        statement: `return gea::nativeObjectDataSet<${policy}>(${actual}, gea_key, *gea_value);`
+      }
+    }
     const leaf =
       read.kind === 'held' && representationKey(route.read) !== representationKey(field.value)
         ? ctx.structuralConversions.get(structuralConversionKey(route.read, field.value))
@@ -883,6 +907,7 @@ const liveRecordFieldsText = (
     accesses.push({
       key: field.key,
       read: { value: route.read, text: got },
+      ...(classExtension ? { classExtension: true } : {}),
       ...(declared === null ? {} : { declared: { value: field.value, text: declared } }),
       write
     })

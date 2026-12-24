@@ -1149,6 +1149,14 @@ const storeConversionOf = (
 ): ConversionNodeId | null => {
   const node = conversions.nodeFor(operation.value.representation, target)
   if (recipeIsMaterializableWithoutPriorSourceGuard(node, conversions.nodeById)) return node.id
+  // An own class-method override is stored with its receiver erased. The
+  // structural member still has the class receiver in its public frame.
+  // Use the same checked, identity-preserving adapter as its inverse read.
+  const sourceFrame = abiOfCallee(operation.value.representation)
+  if (sourceFrame?.receiver?.kind === 'class-ref' && abiOfCallee(target)?.receiver === null) {
+    const method = conversions.nativeMethodFor(operation.value.representation, target)
+    if (method && recipeIsMaterializableWithoutPriorSourceGuard(method, conversions.nodeById)) return method.id
+  }
   const source = operation.correlatedSourceFields?.find((field) => field.key === key)?.source
   if (source === undefined || !isMaterializable(node.capability)) return null
   return recipeIsMaterializableWithoutPriorSourceGuard(conversions.nodeFor(source, target), conversions.nodeById) ? node.id : null

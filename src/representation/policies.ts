@@ -694,6 +694,8 @@ export interface RecordLayoutPolicy {
   readonly accessorAbiFor?: (callable: FunctionId) => CallableAbi | null
   /** Whether a generated class provides a native Function property read for this key. */
   readonly classMethodFor?: (declaration: DeclarationId, key: string) => boolean
+  /** A static own-property write to a class key outside its native layout. */
+  readonly classExpandoFor?: (declaration: DeclarationId, key: string) => boolean
   /**
    * The convention of the method `classMethodFor` names, or `null` when it
    * publishes none. A view retains the selected Function's identity and
