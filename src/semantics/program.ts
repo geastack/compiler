@@ -1,3 +1,4 @@
+import { prepareFixedPoint } from './fixed-point.js'
 import type { PackageSource } from './package-sources.js'
 import ts from '#typescript'
 import { withStableTypeQueries } from './stable-checker.js'
@@ -1271,6 +1272,17 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
       input,
       resolutionDiagnostics,
       new Map<string, string>([...prepared, ...predicateParameters]),
+      timing,
+      transformOutputs
+    )
+  }
+  const fixed = prepareFixedPoint(configured.program)
+  if (fixed.size) {
+    resolutionDiagnostics.length = 0
+    configured = configuredProgram(
+      input,
+      resolutionDiagnostics,
+      new Map([...prepared, ...predicateParameters, ...fixed]),
       timing,
       transformOutputs
     )
