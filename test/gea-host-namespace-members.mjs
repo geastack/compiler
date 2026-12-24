@@ -7374,6 +7374,71 @@ test('a factory constructor field stores and clears a linked native callback val
   assert.ok(result.source.includes('->currentTarget = (gea::embedded::ui::NodeHandle());'))
 })
 
+test('a message handler set on a native port keeps no function source text', () => {
+  const entry = resolve(fixture, 'message-handler.ts')
+  const core = resolve(root, '../core/packages/core')
+  const run = (extra) =>
+    compile({
+      rootFileNames: [entry, resolve(core, 'index.d.ts')],
+      projectFileName: resolve(root, 'test/runtime/jsx-inline-event-parameter.tsconfig.json'),
+      pluginOptions: new Map([
+        ['gea.native-signature-core-root', core],
+        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ]),
+      plugins: [geaPlugin],
+      sourceOverlay: new Map([
+        [
+          entry,
+          `const channel = new MessageChannel()
+          let received = 0
+          channel.port1.onmessage = (event) => { if (event.data === 'ping') received += 7331 }
+          channel.port2.postMessage('ping')
+          export const count = (): number => received
+          ${extra}`
+        ]
+      ])
+    })
+  const plain = run('')
+  assert.match(plain.source ?? '', /hostworker::setOnMessage\(/, JSON.stringify([plain.refusals, plain.emissionRefusals]))
+  assert.doesNotMatch(plain.source, /entryWithFacts</)
+  assert.doesNotMatch(plain.source, /received \+= 7331/)
+  // A handler that does become an unknown value still keeps its text.
+  const observed = run('const held: unknown = count; console.log(String(held))')
+  assert.match(observed.source ?? '', /received \+= 7331/, JSON.stringify([observed.refusals, observed.emissionRefusals]))
+})
+
+test('a canvas painter receives its strip of rows as a native typed array', () => {
+  const entry = resolve(fixture, 'draw-rows.ts')
+  const core = resolve(root, '../core/packages/core')
+  const result = compile({
+    rootFileNames: [entry, resolve(core, 'index.d.ts')],
+    projectFileName: resolve(root, 'test/runtime/jsx-inline-event-parameter.tsconfig.json'),
+    pluginOptions: new Map([
+      ['gea.native-signature-core-root', core],
+      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+    ]),
+    plugins: [geaPlugin],
+    sourceOverlay: new Map([
+      [
+        entry,
+        `import type { GeaCanvasElement } from '../../../../core/packages/core/index'
+        const paint = (pixels: Uint16Array, y: number, rows: number): void => {
+          for (let i = 0; i < pixels.length; i++) pixels[i] = y * 7331 + rows
+        }
+        const canvas = document.createElement('canvas') as unknown as GeaCanvasElement
+        canvas.getContext('2d').drawRows(paint)`
+      ]
+    ])
+  })
+  const source = result.source ?? ''
+  assert.match(source, /gea_ir::canvasDrawRows\(/, JSON.stringify([result.refusals, result.emissionRefusals]))
+  const painter = source
+    .split('\n')
+    .find((line) => line.startsWith('void gea_body') && line.includes('TypedArray<uint16_t>') && line.endsWith('{'))
+  assert.ok(painter, 'the painter takes a Uint16Array')
+  assert.doesNotMatch(painter, /gea::Value/)
+})
+
 test('ambient viewport paths require a closed read-only surface and direct reads', () => {
   const entry = resolve(fixture, 'array-return-entry.ts')
   const env = resolve(fixture, 'viewport.d.ts')

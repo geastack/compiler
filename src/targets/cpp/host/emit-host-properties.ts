@@ -11,7 +11,7 @@ import {
   type HostMemberRead,
   type PrototypeMethodRead
 } from '../emit-context.js'
-import { fillHostTemplate, hostIntrinsicLengthOf, hostMemberOf, type HostSpellings } from './host-members.js'
+import { fillHostTemplate, hostIntrinsicLengthOf, hostMemberOf, type HostMemberTable, type HostSpellings } from './host-members.js'
 import type { HostMethodAlias } from './host-method-aliases.js'
 import { staticKeyTextOf } from '../emit-properties.js'
 import { nativeHostReflectionMemberOf } from '../../../projection/native-prototype-methods.js'
@@ -344,6 +344,13 @@ export const nativeHostMemberText = (ctx: EmitContext, receiver: IrOperand, key:
     `"${protocol}.${staticKey}" is claimed by no host member table -- neither this backend's own (host-members.ts) nor any ` +
       "plugin's states a spelling for it, so there is no host symbol to name"
   )
+}
+
+/** Whether `emitNativeHostStore` gives this named property's setter the operand as it is, in its own carrier. */
+export const nativeHostStoreTakesOperand = (members: HostMemberTable, store: SetOperation, key: string): boolean => {
+  const protocol = nativeHostProtocol(store.receiver)
+  const host = protocol === null ? undefined : hostMemberOf(members, protocol.protocol, key)
+  return host?.kind === 'property' && host.store !== null && host.storeArgument === undefined && host.sidecar !== true
 }
 
 /**

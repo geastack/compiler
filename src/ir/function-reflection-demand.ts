@@ -1,6 +1,6 @@
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import type { Representation } from '../representation/model.js'
-import { allOperationsOf, type IrBody } from './model.js'
+import { allOperationsOf, type IrBody, type SetOperation } from './model.js'
 import type { IrValueId } from '../identity/ids.js'
 
 export interface FunctionReflectionDemand {
@@ -27,8 +27,17 @@ const reflectiveObjectMembers: ReadonlySet<string> = new Set([
  * Minted Function objects need their observable facts before entering an unknown value boundary.
  * Certified conversions inside calls and native logical receiver entries are boundaries too;
  * neither necessarily introduces a standalone Convert operation.
+ *
+ * `hostTakesOperand` answers for a store to a named host property whose setter
+ * is given the value in its own carrier. Such a store cites a conversion to the
+ * property's declared type, but that value is never made: `worker.onmessage =
+ * handler` hands the host the native callable. Counting it kept the source text
+ * of every function in a program that has one worker, 64 KB in one app.
  */
-export const functionReflectionDemandOf = (bodies: Iterable<IrBody>): FunctionReflectionDemand => {
+export const functionReflectionDemandOf = (
+  bodies: Iterable<IrBody>,
+  hostTakesOperand: (store: SetOperation, key: string) => boolean = () => false
+): FunctionReflectionDemand => {
   let facts = false
   for (const body of bodies) {
     const operations = [...body.blocks.values()].flatMap(allOperationsOf)
@@ -41,6 +50,10 @@ export const functionReflectionDemandOf = (bodies: Iterable<IrBody>): FunctionRe
     for (const operation of operations) {
       if ((operation.kind === 'set' || operation.kind === 'call') && operation.nativeCallableDataWrite !== undefined)
         return { facts: true, sources: true }
+      if (operation.kind === 'set') {
+        const key = keys.get(operation.key.value)
+        if (key !== undefined && hostTakesOperand(operation, key)) continue
+      }
       if (
         operation.conversionRecipes?.some((recipe) => holdsCallable(recipe.source) && recipe.target.kind === 'dynamic') ||
         (operation.kind === 'convert' &&
