@@ -1,3 +1,4 @@
+import { derivedRecordFieldsOf } from '../../projection/fields.js'
 import { nativeConstructorPropertyClassesOf, nativeConstructorPropertyMissing } from '../../ir/native-constructor-reads.js'
 import { nativePrototypeMethodOf } from '../../ir/native-prototype-calls.js'
 import type { Ownership, Representation } from '../../representation/model.js'
@@ -707,6 +708,37 @@ const builtinCallableMethodText = (produced: Representation, key: string, read: 
   )
 }
 
+/** A key absent on the static base can be an actual field on its subclass.
+ * Use the same certified structural conversion as a direct subclass read.
+ * Match the boxed payload before converting and evaluate the getter once. */
+function derivedRecordRead(
+  ctx: EmitContext,
+  receiver: Representation,
+  key: string | undefined,
+  result: Representation,
+  read: string,
+  site: string
+): string {
+  if (key === undefined) return unboxedReadText(result, read, site)
+  const arms = new Map<string, string>()
+  const value = 'gea_derived_value'
+  for (const source of derivedRecordFieldsOf(ctx.classes, receiver, key, result)) {
+    const payload = source.kind === 'optional' ? source.payload : source
+    const node = ctx.conversions.nodeFor(source, result)
+    if (!node || !ctx.conversionIsCertified?.(node.id)) continue
+    const converted = recipeText(ctx, node, unboxedReadText(source, value, site))
+    if (converted === null) continue
+    const type = cppTypeOf(payload)
+    arms.set(type, `if (${value}.payloadType() == gea::detail::payloadTypeTagFor<${type}>()) return ${converted};`)
+  }
+  if (!arms.size) return unboxedReadText(result, read, site)
+  return (
+    `([&]() -> ${cppTypeOf(result)} { const gea::Value ${value} = ${read}; ` +
+    `if (${value}.tag() == gea::Value::Tag::Object) { ${[...arms.values()].join(' ')} } ` +
+    `return ${unboxedReadText(result, value, site)}; })()`
+  )
+}
+
 /**
  * A dynamic property read landing in a carrier the checker already fixed.
  *
@@ -1409,7 +1441,7 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
   // Prototype and own-property alternatives publish one certified carrier.
   // Its native logical-this entry forwards the receiver supplied by each call.
   const result = prototypeMethod === null ? operation.result.representation : prototypeMethod.carrier
-  const decoded = unboxedReadText(result, read, site)
+  const decoded = derivedRecordRead(ctx, operation.receiver.representation, staticKey, result, read, site)
   const own =
     result.kind === 'dynamic' || isPatternSidecarReceiver(operation.receiver)
       ? decoded

@@ -488,6 +488,27 @@ const memberSiteAlong = (
   return null
 }
 
+/** A static base can omit a property whose actual storage is on a subclass.
+ * A structural read needs its conversion even if no direct subclass read
+ * occurs elsewhere. Keep the candidate set identical in census and emission. */
+export function derivedRecordFieldsOf(
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  receiver: Representation,
+  key: string,
+  result: Representation
+): readonly Representation[] {
+  const target = result.kind === 'optional' ? result.payload : result
+  if (receiver.kind !== 'class-ref' || target.kind !== 'native-record-ref' || target.native !== null) return []
+  const sources: Representation[] = []
+  for (const [id, layout] of classes) {
+    const source = layout.fields.find((field) => field.key === key && !field.syntheticSubclassMemberOverlay)?.representation
+    if (!source || !extendsClass(classes, id, receiver.declaration)) continue
+    const payload = source.kind === 'optional' ? source.payload : source
+    if (payload.kind === 'native-record-ref' && payload.native === null && payload.shapeId !== target.shapeId) sources.push(source)
+  }
+  return sources
+}
+
 /** Which instance member a key names on a class, walking its bases; `null` when none declares it. */
 export const classMemberOf = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
