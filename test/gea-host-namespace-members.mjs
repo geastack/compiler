@@ -6440,7 +6440,7 @@ test('a closed string switch does not demand the host of an unreachable case', (
             function configure(tag) {
               switch (tag) {
                 ${head}
-                case 'select': return document.createElement(tag).options.length
+                case 'select': return document.createElement(tag).labels.length
               }
             }
             console.log(configure(${call}))
@@ -6451,7 +6451,7 @@ test('a closed string switch does not demand the host of an unreachable case', (
   const closed = compileSwitch("'button'", "case 'button': return 1")
   assert.ok(closed.certificate, JSON.stringify(closed.refusals))
   assert.ok(closed.source)
-  assert.doesNotMatch(closed.source, /\.options\b/)
+  assert.doesNotMatch(closed.source, /\.labels\b/)
 
   for (const [call, head] of [
     ["'select'", "case 'button': return 1"],
@@ -6459,7 +6459,7 @@ test('a closed string switch does not demand the host of an unreachable case', (
   ]) {
     const live = compileSwitch(call, head)
     assert.equal(live.certificate, null)
-    assert.ok(live.refusals.some((refusal) => refusal.stage === 'certify' && refusal.reason.includes('NodeHandle.options')))
+    assert.ok(live.refusals.some((refusal) => refusal.stage === 'certify' && refusal.reason.includes('NodeHandle.labels')))
 
     const known = compileSwitch(call, head, host)
     assert.ok(known.certificate, JSON.stringify(known.refusals))

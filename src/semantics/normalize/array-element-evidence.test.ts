@@ -94,11 +94,13 @@ test('a prefixed record store preserves the shared array element inferred from i
     '',
     "{ toString() { Object.defineProperty(mapping, 'onClick', { get() { return null } }); return 'onClick' } }"
   )
+  // The key's coercion installs an accessor, which no dictionary lowering can run.
   assert.equal(observableCoercion.source, null)
-  assert.ok(observableCoercion.refusals.some((refusal) => refusal.key.includes('array-object(dynamic')))
+  assert.ok(observableCoercion.refusals.some((refusal) => refusal.key.includes('ObjectConstructor.defineProperty')))
+  // A fresh array argument is rebuilt once at the formal's element, so a callee
+  // that opens that element no longer refuses the literals its callers pass.
   const open = compileRegistration(`deps[0] = JSON.parse('"unknown"');`)
-  assert.equal(open.source, null)
-  assert.ok(open.refusals.some((refusal) => refusal.key.includes('array-object(dynamic')))
+  assert.ok(open.source, JSON.stringify(open.refusals))
 })
 
 test('a dense array family bounded by its own length does not rely on inherited keys', () => {
