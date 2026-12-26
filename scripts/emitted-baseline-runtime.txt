@@ -81,7 +81,7 @@ arrow-contextual-this.runtime.ts.cpp 5328d5acfb03
 arrow-this-passed-and-used-as-receiver-keeps-this.runtime.ts.cpp 587fdf1e969f
 as-const-tuple-array-literal-for-of-destructuring.runtime.ts.cpp b34b1b54a0dc
 asserted-arm-into-interface-slot.ts.cpp f06309224656
-asserted-arrow-drops-optional-parameter-and-narrows-result.runtime.ts.cpp c10ea39b3f12
+asserted-arrow-drops-optional-parameter-and-narrows-result.runtime.ts.cpp b4d6aa137a0c
 asserted-class-over-class-or-array-union-writes-the-class-arm.runtime.ts.cpp 3198e36a9bba
 asserted-record-into-class-union-argument.runtime.js.cpp eb6640730469
 asserted-subclass-over-base-class-member-uses-checked-downcast.runtime.ts.cpp 0a626f5edec1
@@ -172,7 +172,7 @@ break-continue-through-finally.runtime.ts.cpp 484cb12b58f7
 builtin-function-name-length.runtime.js.cpp f77da4e3c887
 call-overheads-benchmark.ts.cpp 20ef59e6bae7
 call-stable-callee.ts.cpp 30be8bbce5fb
-callable-adapter-dynamic-event.runtime.ts.cpp e8a20e0f3935
+callable-adapter-dynamic-event.runtime.ts.cpp ec999b62288e
 callable-adapter-ignored-parameter-stays-native.runtime.ts.cpp 4e626b7075b4
 callable-array-element.ts.cpp 6244b34093e9
 callable-descriptor-sidecar.ts.cpp 9014fb0f0375
@@ -183,10 +183,10 @@ callable-identity-blind-uses.runtime.ts.cpp 481d67900951
 callable-intersection.ts.cpp c13441f39626
 callable-literal-union-slot-result.ts.cpp 9ac821663f7e
 callable-member-guard-covers-the-view-source.runtime.ts.cpp 01774298d1c7
-callable-omitted-trailing-optional-parameter.ts.cpp a737ead23747
+callable-omitted-trailing-optional-parameter.ts.cpp 8e17ce990053
 callable-operand-coerces-to-its-source-text.runtime.js.cpp 6e6dbe91b8b3
 callable-own-mutation-guards.runtime.js.cpp 255272bb86c7
-callable-result-conversion.ts.cpp 1fd137584f3d
+callable-result-conversion.ts.cpp 7592ad1b595a
 callable-union-facts.runtime.ts.cpp 5c349b13b3bc
 callback-call-with-this-arg.ts.cpp 07787d84e268
 calls-through-an-alias-are-callers.runtime.ts.cpp 3721dc9c5a8f
@@ -313,6 +313,7 @@ computed-union-key-object-literal.runtime.ts.cpp 169cbcb2cb47
 concat-of-a-possibly-absent-indexed-array-checks-once.runtime.js.cpp 102c8abdd6f8
 conditional-and-spread-into-field-record-literal.runtime.ts.cpp 9d4e3b5be189
 conditional-any-arm-returned-as-optional.ts.cpp afc234a9c619
+conditional-callable-arm-absorbed-by-the-binding-union.runtime.ts.cpp cb40cbc9f0e4
 conditional-empty-array-arm-takes-the-populated-arm.runtime.ts.cpp 3eeabb1f8aaf
 conditional-guard-preserves-effects.runtime.js.cpp 290214f33fa1
 conditional-guard-preserves-handlers.runtime.js.cpp 15ddf3b45925
@@ -333,7 +334,7 @@ constructor-alias-installed-members.runtime.js.cpp 8943718c1207
 constructor-carried-by-abi-reads-its-properties.runtime.ts.cpp 75ef7dcf4251
 constructor-dispatch-copy-from-a-plain-record-into-inferred-fields.runtime.js.cpp 1f2e38820c69
 constructor-dispatch-into-typed-parameters-with-uniform-table.runtime.js.cpp 952d277d08cc
-constructor-family-arrow-default.runtime.ts.cpp 2e2ad9395f97
+constructor-family-arrow-default.runtime.ts.cpp a0cdf91fdd21
 constructor-family-into-narrower-constructor-type.runtime.ts.cpp ec19ded7a958
 constructor-family-into-open-constructor-type.runtime.ts.cpp 071ccc37920d
 constructor-function-absent-option-or-default-field.runtime.js.cpp 208574b8c49e
@@ -593,7 +594,7 @@ generic-array-field-alias-storage.runtime.ts.cpp b528a5b9284c
 generic-arrow-copies.ts.cpp f3ad5c2b2400
 generic-arrow-field-never-called.ts.cpp 72ca320e51f3
 generic-arrow-to-hof.ts.cpp 40909536c71b
-generic-assigned-to-a-callback-beside-a-direct-call.runtime.ts.cpp ee71fc9ff68e
+generic-assigned-to-a-callback-beside-a-direct-call.runtime.ts.cpp 4a0cf1fab267
 generic-async-iterator-yields-narrowed-composite-filling.runtime.ts.cpp cbaa730b8ee4
 generic-base-any-default-receiver-upcast.runtime.ts.cpp 7ced04c5a1b6
 generic-base-copy-minted-by-a-derived-class-keeps-its-own-this.runtime.ts.cpp 3fa9c7e817c6
@@ -653,7 +654,7 @@ generic-receiver-method-result-per-copy-sync.runtime.ts.cpp 87abbb231eca
 generic-record-copy-return-conversion.ts.cpp 821aa02782a6
 generic-record-return-default-instantiation.ts.cpp 57731dd7696e
 generic-rest-parameters-of-array-listener.runtime.ts.cpp 66e80b423527
-generic-self-reference-as-mark.ts.cpp 19e177ae4844
+generic-self-reference-as-mark.ts.cpp c9c97c0a8b72
 generic-split-copy-into-its-any-copy.runtime.ts.cpp d748715e8356
 generic-state-function-array.ts.cpp d62fcdc3f252
 generic-subclass-constructor-is-not-implicit.ts.cpp 35035526fa1d
@@ -732,7 +733,7 @@ inferred-polymorphic-this.js.cpp b16705c65b11
 inherited-class-family-field-projection.runtime.js.cpp 52c806b06a1b
 inherited-generic-base-method-through-derived-copy.runtime.ts.cpp a9fbbbec1487
 inherited-synthetic-overlay-slot.runtime.js.cpp e19fd163d5ac
-inline-callback-union-invocation.runtime.ts.cpp 5b214ecc3648
+inline-callback-union-invocation.runtime.ts.cpp 01731dcf20c6
 inline-native-method-logical-receiver.runtime.ts.cpp 4bc7dba93270
 instance-constructor-name-names-the-allocating-class.runtime.ts.cpp ace568503a0c
 instance-reparented-onto-field-less-subclass.ts.cpp 181fe1759bb2
@@ -969,7 +970,7 @@ native-array-isarray-normalization.ts.cpp 9427e8619a33
 native-array-prototype-descriptors.ts.cpp 060fc4cf4720
 native-array-reflection-transport.ts.cpp 5ad9b3e57914
 native-bind-surplus-arguments.runtime.js.cpp a691cfb0b6cd
-native-bound-callable-dynamic-input.runtime.ts.cpp 9f86c1185d2b
+native-bound-callable-dynamic-input.runtime.ts.cpp 0abcc4e1e106
 native-buffer-slice-method-values.runtime.ts.cpp 441ca0186288
 native-byte-writer-borrow.ts.cpp 890961066095
 native-callable-allocation-alias.ts.cpp 851e2daa6c33
@@ -1006,7 +1007,7 @@ native-function-factory-data.runtime.ts.cpp bf0d6a762fbb
 native-function-logical-receiver.runtime.ts.cpp 43caa300f661
 native-function-optional-method-data.runtime.ts.cpp 21933e21a9ff
 native-function-own-call-inferred-locals.runtime.ts.cpp 20577378b3f4
-native-function-source.js.cpp 77f055e5557d
+native-function-source.js.cpp 5bff5273e338
 native-handle-computed-access.runtime.js.cpp 1439a3754d70
 native-implicit-arguments-elements.runtime.js.cpp 13e051c86b3e
 native-implicit-arguments-union.runtime.js.cpp 2e0906b2a820
@@ -1040,7 +1041,7 @@ native-record-parameter.ts.cpp d11f60a961e8
 native-record-prototype-replacement.runtime.js.cpp 14fbccae2f45
 native-reflect-class-operations.runtime.ts.cpp b622cf0e91bf
 native-reflect-construct.runtime.js.cpp 55dc20b2ebf2
-native-reflection-callable-adapter.ts.cpp d51fcd21e818
+native-reflection-callable-adapter.ts.cpp 9dea3686cd0d
 native-reflection-callable-record.ts.cpp f5d62b160bdc
 native-reflection-container-fields.ts.cpp bc048cc9bdd6
 native-reflection-demand.ts.cpp eb676b4680c2
@@ -1207,7 +1208,7 @@ optional-strict-equality.ts.cpp 5bebc3006fd7
 optional-string-keyed-map-and-set-use-same-value-zero.runtime.ts.cpp e12c5bc2f15d
 optional-tagged-union-narrowed-read.ts.cpp a4167e52f854
 optional-union-argument-into-nullable-wider-union-parameter.runtime.ts.cpp 0f3bae630187
-optional-union-length-off-live-record-view-arm.runtime.js.cpp ba43d90a7a0b
+optional-union-length-off-live-record-view-arm.runtime.js.cpp e59836886d53
 optional-union-narrowed-to-record-beside-class-arm.runtime.ts.cpp 6b67d58a303e
 optional-void-call-abi.ts.cpp 014f52ee4603
 options-reassigned-to-a-filtered-copy-read-a-key-the-original-types-as-bytes.runtime.ts.cpp d6e195e61d73
@@ -1301,7 +1302,7 @@ proxy-non-normal-method-get-retains-effects.runtime.ts.cpp 9cf008d2fc9b
 proxy-static-field-logical-assignment-carries-the-proxy.runtime.ts.cpp 95d57be28812
 proxy-static-no-traps.runtime.ts.cpp cdb0550460b5
 proxy-static-traps.runtime.ts.cpp eb5b6c84278c
-query-parser-reached-through-a-cast-alias-and-a-public-method.runtime.ts.cpp 7942c74faf92
+query-parser-reached-through-a-cast-alias-and-a-public-method.runtime.ts.cpp a126fd22530d
 reactive-inherited-cell-no-list-tick.ts.cpp 0067b3e0fcf9
 read-concern-like-narrowed-from-an-optional-options-slot.runtime.ts.cpp e67dbb246ca6
 read-only-dictionary-view-into-a-callee-a-typeof-test-observes.runtime.ts.cpp db2b9dcda5a2
@@ -1418,7 +1419,7 @@ sloppy-null-field-writer.ts.cpp 19d9022fb774
 slot-write-closure.runtime.ts.cpp f856d7cba490
 small-string-copies-cross-the-inline-boundary.runtime.ts.cpp ca47ba215bbb
 sort-spec-union-index-read-after-array-guard.runtime.ts.cpp 0942f606011a
-source-void-call-truthiness.runtime.js.cpp 9545f8f326a3
+source-void-call-truthiness.runtime.js.cpp 784d837cb87c
 sparse-record-layout-construct-spread-delete.runtime.ts.cpp 052fd993c864
 sparse-record-layout-family-base-view-and-dynamic.runtime.ts.cpp 72c8ae02505d
 sparse-record-layout-rebuilt-from-dynamic.runtime.ts.cpp a91034cf101f
@@ -1613,7 +1614,7 @@ unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 26caea253a29
 uncertified.txt 7b817c3fa692
-undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp 319fb9416fee
+undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp f1a7d6d04fe9
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 823ac35dae62
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec
 uniform-tuple-const-object-indexed-read-in-a-free-function.runtime.ts.cpp 2a5ad5c521ec
@@ -1688,4 +1689,4 @@ widened-field-in-arithmetic-and-locals.runtime.js.cpp 9b9766125fa4
 wider-options-record-into-nullable-narrower-options.runtime.ts.cpp 3567c2c32d18
 window-element-binding-borrows-its-cell.runtime.ts.cpp 0a586446afff
 worker-module-realms.ts.cpp 7309a7a741ba
-zero-argument-callback-through-union.runtime.ts.cpp 8b4dbee1eab9
+zero-argument-callback-through-union.runtime.ts.cpp 7779ab675908

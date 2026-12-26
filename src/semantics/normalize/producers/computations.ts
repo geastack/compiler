@@ -25,7 +25,7 @@ import {
   type SemanticOperand
 } from '../../model/operands.js'
 import type { BindingOperation, ComputationOperation } from '../../model/operations.js'
-import { citedValueTypeAt, plainAssignmentValueTypeAt } from './cited-value-type.js'
+import { absorbingCellTypeAt, citedValueTypeAt, plainAssignmentValueTypeAt } from './cited-value-type.js'
 import { projectTextOperand } from './text-operand-view.js'
 import { isBitwiseOperator } from '../flow/number-completion.js'
 import { conditionalMergeTypeOf } from '../conditional-merge-type.js'
@@ -181,7 +181,10 @@ const finishComputation = (
       const second = branches[1]
       if (!first || !second) throw new Error('a conditional computation must carry consequent and alternate operands')
       if (conditionalTruth !== null) return (conditionalTruth ? first : second).type
-      return conditionalMergeTypeOf(context.table, first.type, second.type)
+      return (
+        (ts.isConditionalExpression(node) ? absorbingCellTypeAt(context, node) : null) ??
+        conditionalMergeTypeOf(context.table, first.type, second.type)
+      )
     }
     if (
       form === 'binary' &&
