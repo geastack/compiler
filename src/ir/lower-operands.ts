@@ -24,7 +24,7 @@ import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
 import { narrowingReachesTarget } from '../conversion/build.js'
 import { nativeCallableSourceOf } from './native-callable-argument.js'
 import { nativeObjectSampleEntryOf } from './native-object-sample.js'
-import { exactConstructedClassOf } from './construct-entry.js'
+import { exactBindingReadClassOf, exactConstructedClassOf } from './construct-entry.js'
 import { resultOfIrOperation } from './queries.js'
 import { isClosedContiguousTupleRecord } from '../projection/callee.js'
 import type { ClassLayout } from '../projection/classes.js'
@@ -527,8 +527,7 @@ export const coercionNodeFor = (ctx: LoweringContext, operand: IrOperand, operat
     .flatMap((block) => ctx.builder.operationsOf(block))
     .find((candidate) => resultOfIrOperation(candidate)?.id === operand.value)
   const candidate =
-    (definition?.kind === 'binding-read' && definition.exactClass === carrier.declaration) ||
-    exactConstructedClassOf(definition) === carrier.declaration
+    exactBindingReadClassOf(definition) === carrier.declaration || exactConstructedClassOf(definition) === carrier.declaration
   const exact = candidate ? ctx.program.conversions.coercionFor(carrier, operation, true) : plain
   return exact.capability.kind === 'never' ? plain : exact
 }

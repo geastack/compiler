@@ -5,7 +5,7 @@ import { allOperationsOf, type ConstructOperation, type IrBody, type IrOperation
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { nativeArgumentsMatch, type CallFrameMatch } from './call-entry.js'
 import type { DeclarationId, FunctionId, IrValueId, SemanticResultId } from '../identity/ids.js'
-import { operationOfResult } from '../identity/ids.js'
+import { operationOfResult, withoutSpecialization } from '../identity/ids.js'
 import { callableOriginsOf, callableOwnPrototypeOf } from '../semantics/callable-origins.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import { operandOf } from '../semantics/model/operands.js'
@@ -328,13 +328,25 @@ export const exactConstructedClassOf = (operation: IrOperation | null | undefine
 }
 
 /**
+ * The class a binding read published with `exactClass` (the closed
+ * allocation-origin proof) is an exact instance of: its `class-ref` carrier's.
+ * The proof names the root declaration, while a generic class with several
+ * monomorphized copies is carried by one copy (`A@0`), so the two are compared
+ * without the specialization suffix.
+ */
+export const exactBindingReadClassOf = (operation: IrOperation | null | undefined): DeclarationId | null => {
+  if (operation?.kind !== 'binding-read' || operation.exactClass === undefined) return null
+  const carrier = operation.result.representation
+  return carrier.kind === 'class-ref' && operation.exactClass === withoutSpecialization(carrier.declaration) ? carrier.declaration : null
+}
+
+/**
  * Every value in the program proven to be an instance of its `class-ref`
  * carrier's class itself, never of a subclass: a `new C()` result
  * (`exactConstructedClassOf`), and a binding read the semantics layer
- * published with `exactClass` C (`BindingOperation.exactClassRead`, the
- * closed allocation-origin proof). Neither proof sees a live re-parent, so a
- * class a planned live-instance re-parent may re-class
- * (`instanceReparentTargetsOf`'s sources) has no exact values at all.
+ * published with `exactClass` C (`exactBindingReadClassOf`). Neither proof
+ * sees a live re-parent, so a class a planned live-instance re-parent may
+ * re-class (`instanceReparentTargetsOf`'s sources) has no exact values at all.
  */
 export const exactClassValuesOf = (
   bodies: Iterable<IrBody>,
@@ -346,13 +358,7 @@ export const exactClassValuesOf = (
     for (const block of body.blocks.values())
       for (const operation of allOperationsOf(block)) {
         if (operation.kind !== 'binding-read' && operation.kind !== 'construct') continue
-        const carrier = operation.result.representation
-        const exact =
-          operation.kind === 'construct'
-            ? exactConstructedClassOf(operation)
-            : carrier.kind === 'class-ref' && operation.exactClass === carrier.declaration
-              ? carrier.declaration
-              : null
+        const exact = operation.kind === 'construct' ? exactConstructedClassOf(operation) : exactBindingReadClassOf(operation)
         if (exact !== null && !reclassed.has(exact)) values.add(operation.result.id)
       }
   return values

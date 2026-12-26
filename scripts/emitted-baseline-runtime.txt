@@ -219,6 +219,7 @@ class-dynamic-json-reflection.ts.cpp 2c5b1d172fcd
 class-exact-construction-string-and-number-calls-ignore-subclass.runtime.ts.cpp 0fa0cd4db730
 class-exact-construction-to-number-ignores-subclass-value-of.runtime.ts.cpp 8e4f6a7d0220
 class-exact-construction-to-primitive-in-template-and-plus.runtime.ts.cpp d2b4ea83f8cb
+class-exact-generic-copies-to-number-ignores-subclass-value-of.runtime.ts.cpp 076697395317
 class-exact-read-to-primitive-through-parentheses-ignores-subclass.runtime.ts.cpp e387e7a4cb32
 class-exact-read-to-primitive-through-type-wrappers-ignores-subclass.runtime.ts.cpp 0fb6731a0255
 class-exact-value-to-primitive-after-a-branch-ignores-subclass.runtime.ts.cpp 4073e1c35d1d
@@ -433,7 +434,7 @@ document-viewed-as-typed-options.runtime.ts.cpp e185b46bef60
 document-views-array-and-map-frames.runtime.ts.cpp 1d26a828400a
 double-asserted-record-result-into-union-without-its-arm.runtime.ts.cpp 2244b9a1fdda
 downcast-method-read-absent-on-other-arm.ts.cpp 9db8adb41515
-drift.txt d0de07cce4e7
+drift.txt 73f9f64fa28e
 dynamic-array-absent-element.ts.cpp 8e609a6e13c0
 dynamic-array-literal-gather.runtime.js.cpp 1e9a550b8677
 dynamic-array-projection.ts.cpp 046bbb92d26e
@@ -1629,7 +1630,7 @@ unbound-native-method-absence-transport.runtime.ts.cpp cde8a1fbc971
 unbound-native-method-receiver-observations.runtime.ts.cpp dbdccfa1a694
 unbox-nullable-union.ts.cpp 28f62c3d4062
 uncallable-member-slot-call.runtime.js.cpp 26caea253a29
-uncertified.txt fc51dedf78ff
+uncertified.txt c6dc3bac3e07
 undeclared-key-read-off-a-record-a-boxed-frame-views.runtime.js.cpp 319fb9416fee
 uniform-table-to-json-calls-method-on-stored-value.runtime.js.cpp 823ac35dae62
 uniform-tuple-boxed-into-any-is-an-array.runtime.ts.cpp 2102566ee2ec
