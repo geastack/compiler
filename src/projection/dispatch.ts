@@ -573,6 +573,42 @@ const resultArmsFit = (body: Representation, held: Representation): boolean => {
   return [...bodyArms].every((arm) => heldArms.has(arm)) && [...heldArms].every((arm) => bodyArms.has(arm) || arm === undefinedArm)
 }
 
+const inheritedCopyImplementors = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  owner: DeclarationId,
+  key: string,
+  members: readonly VirtualMethodImplementor[],
+  bodyOfCopy: ReadonlyMap<DeclarationId, FunctionId>
+): readonly VirtualMethodImplementor[] => {
+  if (bodyOfCopy.size < 2) return []
+  const shared = members.find((member) => member.declaration === owner)
+  const inheriting: VirtualMethodImplementor[] = []
+  for (const [declaration, layout] of classes) {
+    if (layout.base !== owner || !layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
+    if (members.some((member) => member.declaration === declaration) || layout.methods.some((method) => method.key === key)) continue
+    const inherited = new Set<FunctionId>()
+    for (const copy of layout.baseCopies.values()) {
+      const body = bodyOfCopy.get(copy)
+      if (body !== undefined) inherited.add(body)
+    }
+    if (inherited.size !== 1) continue
+    const [callable] = inherited
+    if (callable !== undefined && callable !== shared?.callable) inheriting.push({ declaration, callable })
+  }
+  return inheriting
+}
+
+const classCopyBodiesOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  declaration: DeclarationId,
+  key: string
+): ReadonlyMap<DeclarationId, FunctionId> => {
+  const bodies = new Map<DeclarationId, FunctionId>()
+  for (const method of classes.get(declaration)?.methods ?? [])
+    if (method.key === key && method.publishedBy !== undefined && method.callable !== null) bodies.set(method.publishedBy, method.callable)
+  return bodies
+}
+
 /**
  * A generic method's family split into one family per copy.
  *
@@ -611,6 +647,13 @@ const virtualCopyFamiliesOf = (
     const members = partitions.get(copy) ?? []
     if (!members.some((member) => member.declaration === implementor.declaration)) members.push(implementor)
     partitions.set(copy, members)
+  }
+  const distinct = [...partitions.values()].flat()
+  if (distinct.length === declarations.size) {
+    const inherited = [...declarations].flatMap((declaration) =>
+      inheritedCopyImplementors(classes, declaration, family.key, distinct, classCopyBodiesOf(classes, declaration, family.key))
+    )
+    return [{ ...family, implementors: [...distinct, ...inherited] }]
   }
   return [...partitions]
     .sort(([left], [right]) => (left < right ? -1 : 1))
@@ -771,22 +814,8 @@ const classCopyFamiliesOf = (
   // Keep the shared virtual slot, but let a subclass inheriting the other
   // root copy enter that copy's body through an ordinary checked adapter.
   for (const [convention, roots] of rootsByConvention) {
-    if (roots.size < 2) continue
     const members = byConvention.get(convention)!
-    const shared = members.find((member) => member.declaration === family.root)
-    for (const [declaration, layout] of classes) {
-      if (layout.base !== family.root || !layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
-      if (members.some((member) => member.declaration === declaration) || layout.methods.some((method) => method.key === family.key))
-        continue
-      const inherited = new Set<FunctionId>()
-      for (const copy of layout.baseCopies.values()) {
-        const body = roots.get(copy)
-        if (body !== undefined) inherited.add(body)
-      }
-      if (inherited.size !== 1) continue
-      const [callable] = inherited
-      if (callable !== undefined && callable !== shared?.callable) members.push({ declaration, callable })
-    }
+    members.push(...inheritedCopyImplementors(classes, family.root, family.key, members, roots))
   }
   return [...byConvention]
     .sort(([left], [right]) => (left < right ? -1 : 1))
