@@ -148,6 +148,8 @@ done
 if wsl <<EOF
 set -euo pipefail
 . ~/.nvm/nvm.sh >/dev/null
+# The performance lane builds its Rust comparison servers with cargo.
+[ -d "\$HOME/.cargo/bin" ] && PATH="\$HOME/.cargo/bin:\$PATH"
 root=$GATE_ROOT
 exec 9>"\$root.lock"
 flock -n 9 || { echo "release-gate: another gate holds \$root.lock" >&2; exit 1; }

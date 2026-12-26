@@ -69,6 +69,16 @@ const commands = []
 const hostOnly = []
 // A prerequisite runs to completion before any lane but the compiler suite starts.
 const prerequisites = []
+// Builds of packages the run links into the compiler's node_modules. The
+// compiler suite loads them from the first second, so they finish before it
+// starts: a linked package with no dist/ yet reads as "not installed", and the
+// compiler's Apple plugin test then fails for a table that was never loaded.
+const linkedBuilds = []
+const linkedPackages = new Set([
+  'apple/packages/geastack-apple',
+  'windows/packages/geastack-windows',
+  'windows/packages/geatsc-plugin-windows-native'
+])
 const add = (lane, name, cwd, argv, env = {}) => commands.push({ lane, name, cwd, argv, env })
 const first = (lane, name, cwd, argv, env = {}) => prerequisites.push({ lane, name, cwd, argv, env })
 // A measurement runs after every other command has finished, alone: a benchmark
@@ -243,7 +253,9 @@ for (const [lane, path, scripts, env] of packageLanes) {
   const declared = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')).scripts ?? {}
   for (const script of scripts) {
     if (!declared[script]) throw new Error(`release suite: ${path} declares no "${script}" script`)
-    add(lane, `${path} ${script}`, directory, ['npm', 'run', script], env)
+    const command = { lane, name: `${path} ${script}`, cwd: directory, argv: ['npm', 'run', script], env: env ?? {} }
+    if (script === 'build' && linkedPackages.has(path)) linkedBuilds.push(command)
+    else add(lane, command.name, directory, command.argv, env)
   }
 }
 
@@ -426,7 +438,7 @@ if (wanted('perf')) {
 const skipOf = (text) => text.match(/^ℹ skipped [1-9]\d*$|^.*\bSKIP\b.*$/m)?.[0]
 const listedSkipOf = (text) => text.match(/^.*# SKIP$/m)?.[0]
 
-const total = () => commands.length + prerequisites.length + alone.length
+const total = () => commands.length + prerequisites.length + linkedBuilds.length + alone.length
 const statusFile = join(output, 'release-status.txt')
 const started = Date.now()
 const elapsed = () => `${Math.round((Date.now() - started) / 1000)}s`
@@ -615,6 +627,7 @@ const others = async () => {
 }
 try {
   linkCandidates()
+  for (const command of linkedBuilds) await run(command)
   await Promise.all([
     (async () => {
       for (const command of heavy) await run(command)
