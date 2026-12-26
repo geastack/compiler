@@ -29,9 +29,8 @@
 # concurrent mirrors serialize and readers never see a half-replaced tree.
 set -euo pipefail
 
-HOST=${WSL_HOST:-build-machine}
+HOST=${WSL_HOST:?set WSL_HOST to the ssh host of the Windows build machine}
 BUILD_CPUS=${BUILD_CPUS:-0-19}
-WSL_RSYNC='wsl -d Ubuntu-24.04 -- flock -x /home/username/geastack-tree.lock rsync'
 here=$(cd "$(dirname "$0")/.." && pwd)
 geastack=$(cd "$here/.." && pwd)
 sync=1
@@ -50,6 +49,10 @@ while [ $# -gt 0 ]; do
 done
 
 wsl() { ssh "$HOST" 'wsl -d Ubuntu-24.04 -- bash -s'; }
+# The build machine's home directory, which every path there hangs off.
+REMOTE_HOME=$(echo 'echo "$HOME"' | wsl)
+[ -n "$REMOTE_HOME" ] || { echo "wsl-mirror: could not reach $HOST" >&2; exit 1; }
+WSL_RSYNC="wsl -d Ubuntu-24.04 -- flock -x $REMOTE_HOME/geastack-tree.lock rsync"
 # macOS ships openrsync as /usr/bin/rsync, which has no --mkpath; take the
 # first rsync on PATH (or Homebrew's) that is the real one.
 RSYNC=
@@ -68,12 +71,12 @@ if [ $sync = 1 ]; then
     --exclude=.git --exclude=.DS_Store --exclude=node_modules \
     --exclude=/dist --exclude=/measurements --exclude=/vendor --exclude=/cloud-run-ts-sweep \
     --exclude=/cr-gen3 --exclude=/projects --exclude=/.scratch --exclude='*.orig' --exclude='*.rej' \
-    "$here/" "$HOST:/home/username/geastack/compiler/"
+    "$here/" "$HOST:$REMOTE_HOME/geastack/compiler/"
   # The @geastack packages (plugins, runtime headers) are what the tests compile
   # against and drift between machines; mirror them too. -L because some are
   # symlinks to sibling checkouts on the Mac.
   mirror -L --exclude=node_modules --exclude=.git "$here/node_modules/@geastack/" \
-    "$HOST:/home/username/geastack/compiler/node_modules/@geastack/"
+    "$HOST:$REMOTE_HOME/geastack/compiler/node_modules/@geastack/"
   # Sibling checkouts the tests include headers from (core) and the benchmarks
   # build (node-compat, parallel, benchmarks), and every package the release
   # suite tests (examples, cli, targets, linux, simulator, windows, debugger, apple).
@@ -83,7 +86,7 @@ if [ $sync = 1 ]; then
     extra=()
     [ $d = benchmarks ] && extra=(--exclude=/package.json --exclude=/package-lock.json --exclude=results/)
     mirror --include=.env.example --filter=':- .gitignore' --exclude=.git --exclude=node_modules --exclude=managed_components --exclude=.DS_Store ${extra[@]+"${extra[@]}"} \
-      "$geastack/$d/" "$HOST:/home/username/geastack/$d/"
+      "$geastack/$d/" "$HOST:$REMOTE_HOME/geastack/$d/"
   done
   echo "compiler mirrored"
 fi
