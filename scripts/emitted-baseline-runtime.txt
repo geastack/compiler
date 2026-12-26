@@ -645,6 +645,7 @@ generic-object-alias-instantiations-are-distinct.runtime.ts.cpp e516869b9663
 generic-object-array-method.runtime.ts.cpp 050b5fbb8502
 generic-options-resolver-reads-a-key-its-literal-record-lacks.runtime.ts.cpp 4c887d97cc7b
 generic-override-copy-through-class-union-arm.runtime.ts.cpp c4f1d4619385
+generic-override-of-a-plain-base-method-keeps-each-copy.runtime.ts.cpp a1164e82a447
 generic-reader-family-at-any-and-concrete-copies.runtime.ts.cpp 44c1510abca0
 generic-receiver-member-result-through-bound-override.runtime.ts.cpp 1f1f9b5e5741
 generic-receiver-method-result-per-copy-async.runtime.ts.cpp da4d9f525783
