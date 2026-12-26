@@ -56002,6 +56002,10 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Ele
  */
 template <typename Pointee>
 inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& pointee) {
+  if (!pointee) {
+    out += "null";
+    return;
+  }
   if (const auto* document = gea::record::documentViewRoute(gea::Ref<void>(pointee))) {
     if (gea::json::writeDocumentJSONOverride(out, document->held, document->document)) return;
     out += '{';
