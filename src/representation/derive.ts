@@ -6,7 +6,7 @@ import {
   carriableIndexesOf,
   dictionaryIndexOf,
   isDataOnlyObjectShape,
-  isStringDictionaryObjectShape,
+  isDictionaryObjectShape,
   physicalIndexesOf,
   recordAccessorsOf,
   recordFieldKeyOf
@@ -535,7 +535,7 @@ export const createRepresentationDeriver = (
     return storedCarrier(deriveUnionShape({ kind: 'union', members: [...members, absent] }))
   }
   const isDataOnlyBody = (id: StructuralTypeId): boolean => isDataOnlyObjectShape(shapeOf(id), shapeOf)
-  const isStringDictionaryBody = (id: StructuralTypeId): boolean => isStringDictionaryObjectShape(shapeOf(id), shapeOf)
+  const isDictionaryBody = (id: StructuralTypeId): boolean => isDictionaryObjectShape(shapeOf(id), shapeOf)
 
   type RecursiveContainerSource =
     | {
@@ -3276,10 +3276,10 @@ export const createRepresentationDeriver = (
         // operations belong to the host whether or not this compiler was told
         // the type's spelling, and inventing a layout for it would be the
         // guess this rule exists to prevent.
-        // The same holds for a plain string dictionary the host hands back
-        // with no carrier of its own (`isStringDictionaryObjectShape`).
+        // The same holds for a plain dictionary the host hands back
+        // with no carrier of its own (`isDictionaryObjectShape`).
         const boundWithoutCarrier =
-          bound !== null && !bound.native && shape.body !== null && (isDataOnlyBody(shape.body) || isStringDictionaryBody(shape.body))
+          bound !== null && !bound.native && shape.body !== null && (isDataOnlyBody(shape.body) || isDictionaryBody(shape.body))
         if (bound && !boundWithoutCarrier) {
           const invocable = shape.body ? shapeOf(shape.body) : null
           const call = invocable?.kind === 'signature' ? hostInvocationAbiOf(invocable.call, 'overload') : null
