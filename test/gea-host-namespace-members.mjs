@@ -15,10 +15,11 @@ import { reusedNumericLoopBindingSourceTransform } from '../dist/semantics/reuse
 
 const root = resolve(import.meta.dirname, '..')
 const fixture = resolve(root, 'test/fixtures/gea-host-namespace-members')
-adoptGeaPackage(resolve(root, '../core/packages/geatsc-plugin-gea/dist/index.js'))
+const coreRoot = process.env.GEA_CORE_ROOT || resolve(root, '../core')
+adoptGeaPackage(resolve(coreRoot, 'packages/geatsc-plugin-gea/dist/index.js'))
 
 test('native emitter preserves tagged numeric, membership and nullable invocation carriers', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (body) =>
     compile({
@@ -26,7 +27,7 @@ test('native emitter preserves tagged numeric, membership and nullable invocatio
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -88,7 +89,7 @@ test('native emitter preserves tagged numeric, membership and nullable invocatio
 })
 
 test('native singleton membership permits only ordered later prototype mutations', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (body) =>
     compile({
@@ -96,7 +97,7 @@ test('native singleton membership permits only ordered later prototype mutations
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([[entry, `// @ts-nocheck\nexport {};\n${body}`]])
@@ -120,7 +121,7 @@ test('native singleton membership permits only ordered later prototype mutations
 })
 
 test('Document tag collections emit typed live indexed reads', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (reads) =>
     compile({
@@ -128,7 +129,7 @@ test('Document tag collections emit typed live indexed reads', () => {
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -227,7 +228,7 @@ test('an element held where flow cannot trace its producer keeps a native presen
 })
 
 test('a conditionally present host method keeps the original receiver and evaluates arguments before a missing call', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (invoke, mutation = '') =>
     compile({
@@ -235,7 +236,7 @@ test('a conditionally present host method keeps the original receiver and evalua
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -458,13 +459,13 @@ test('a shared DOM getter carrier retains its declared result protocol', () => {
 
 test('a writable host scalar uses its native setter through an optional receiver union', () => {
   const entry = resolve(fixture, 'native-optional-scroll.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -493,13 +494,13 @@ test('a writable host scalar uses its native setter through an optional receiver
 
 test('a fixed native scalar getter keeps stored scroll snapshots numeric', () => {
   const entry = resolve(fixture, 'native-scroll-snapshot.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     includeIr: true,
@@ -533,7 +534,7 @@ test('a fixed native scalar getter keeps stored scroll snapshots numeric', () =>
 })
 
 test('a reused host getter receiver retains the scalar result and primitive absence', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-scalar-get.js')
   const run = (before = '', anchor = false) =>
     compile({
@@ -541,7 +542,7 @@ test('a reused host getter receiver retains the scalar result and primitive abse
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -585,13 +586,13 @@ test('a reused host getter receiver retains the scalar result and primitive abse
 
 test('an immutable snapshot of an erased native getter keeps owner identity', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -630,14 +631,14 @@ test('an immutable snapshot of an erased native getter keeps owner identity', ()
 })
 
 test('erased selection getters stay native in an own data snapshot', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -674,7 +675,7 @@ test('erased selection getters stay native in an own data snapshot', () => {
 })
 
 test('native listener payload retains its event carrier through private lexical relays', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (extra = '') =>
     compile({
@@ -682,7 +683,7 @@ test('native listener payload retains its event carrier through private lexical 
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -751,14 +752,14 @@ test('native listener payload retains its event carrier through private lexical 
 })
 
 test('a protected listener call preserves the native listener record and callable', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -804,7 +805,7 @@ test('a protected listener call preserves the native listener record and callabl
 })
 
 test('a computed native sidecar record retains its carrier across a callable return', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const run = (extra = '', reuse = false) =>
     compile({
@@ -812,7 +813,7 @@ test('a computed native sidecar record retains its carrier across a callable ret
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       includeIr: true,
       sourceOverlay: new Map([
@@ -863,7 +864,7 @@ test('a computed native sidecar record retains its carrier across a callable ret
 })
 
 test('a native listener record recirculates through a module slot and a map', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   for (const replaceRecord of ['existing = { nativeEvent: event };', 'return (existing = { nativeEvent: event }, existing);']) {
     const result = compile({
@@ -871,7 +872,7 @@ test('a native listener record recirculates through a module slot and a map', ()
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       statedModuleSet: true,
       includeIr: true,
@@ -922,7 +923,7 @@ test('a native listener record recirculates through a module slot and a map', ()
 })
 
 test('a returned record preserves its original payload and exact member snapshot', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   for (const [seed, config, absent, certificates] of [
     ['{}', "{ onClick: () => 'tap' }", true, true],
@@ -934,7 +935,7 @@ test('a returned record preserves its original payload and exact member snapshot
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -981,7 +982,7 @@ test('a returned record preserves its original payload and exact member snapshot
 })
 
 test('a prefixed sidecar store selects its original record from a wider native payload', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   for (const [extra, expected] of [
     ['', 'record'],
@@ -993,7 +994,7 @@ test('a prefixed sidecar store selects its original record from a wider native p
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -1081,7 +1082,7 @@ test('a prefixed sidecar store selects its original record from a wider native p
 })
 
 test('a grouped caller tag selects the host receiver of a prefixed listener lookup', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-operators.js')
   const analysis = (extraWriter = '', extraLocalWrite = '', install = "button[key] = {tap: () => 'tap', disabled: false};") =>
     compile({
@@ -1089,7 +1090,7 @@ test('a grouped caller tag selects the host receiver of a prefixed listener look
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -1206,8 +1207,8 @@ test('a grouped caller tag selects the host receiver of a prefixed listener look
 })
 
 test('a same-binding owner fallback retains actual native Document and null results', () => {
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const entry = resolve(fixture, 'native-resource-owner.js')
   const analyze = (use) =>
     compile({
@@ -1324,8 +1325,8 @@ test('native namespace getters retain null when a mixed read also yields undefin
 
 test('unavailable browser Range methods preserve native selection and abrupt call effects', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1365,8 +1366,8 @@ test('unavailable browser Range methods preserve native selection and abrupt cal
 
 test('a selected native Node family reuses the established position method on every arm', () => {
   const entry = resolve(fixture, 'factory-parameter.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (shadow) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -1419,8 +1420,8 @@ test('a selected native Node family reuses the established position method on ev
 
 test('a replaced parameter keeps its native carrier through the constructor argument read', () => {
   const entry = resolve(fixture, 'constructor-parameter.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1450,8 +1451,8 @@ test('a replaced parameter keeps its native carrier through the constructor argu
 
 test('a factory-returned receiver keeps native field storage after the flag lifetime ends', () => {
   const entry = resolve(fixture, 'factory-parameter.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1489,10 +1490,10 @@ test('a factory-returned receiver keeps native field storage after the flag life
 
 test('a native Document or Element dispatches query results through its own method', () => {
   const entry = resolve(fixture, 'native-receiver-query.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const pluginOptions = new Map([
     ['gea.native-signature-core-root', core],
-    ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+    ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
   ])
   const run = (selection, extra = '') =>
     compile({
@@ -1535,8 +1536,8 @@ test('a native Document or Element dispatches query results through its own meth
 
 test('a short-circuit style reset keeps the earlier native computed-style argument', () => {
   const entry = resolve(fixture, 'style-parameter.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1570,8 +1571,8 @@ test('a short-circuit style reset keeps the earlier native computed-style argume
 test('a closed CommonJS callable relays a native constructor argument through require and named import', () => {
   const entry = resolve(fixture, 'constructor-relay-entry.ts')
   const library = resolve(fixture, 'constructor-relay.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (extra, named = false) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -1625,7 +1626,7 @@ test('a closed CommonJS callable relays a native constructor argument through re
 test('a closed private predicate keeps the native receiver passed by a CommonJS entry', () => {
   const entry = resolve(fixture, 'check-native-container.ts')
   const library = resolve(fixture, 'check-native-library.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (extra = '') =>
     compile({
       includeIr: true,
@@ -1633,7 +1634,7 @@ test('a closed private predicate keeps the native receiver passed by a CommonJS 
       projectFileName: resolve(root, 'test/runtime/jsx-inline-event-parameter.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -1667,8 +1668,8 @@ test('a closed private predicate keeps the native receiver passed by a CommonJS 
 
 test('a document fallback preserves the native carrier into DOM traversal', () => {
   const entry = resolve(fixture, 'focus-document.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1704,8 +1705,8 @@ test('a document fallback preserves the native carrier into DOM traversal', () =
 
 test('a conditional native owner helper preserves the factory receiver and result carriers', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1739,8 +1740,8 @@ test('a conditional native owner helper preserves the factory receiver and resul
 
 test('a sequenced native placement target keeps its conditional receiver storage', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1776,8 +1777,8 @@ test('a sequenced native placement target keeps its conditional receiver storage
 
 test('a native element factory admits an evaluated optional argument and preserves its conditional result', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (extraArgument) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -1823,8 +1824,8 @@ test('a native element factory admits an evaluated optional argument and preserv
 
 test('a late native owner choice can prove the absence of its requested member', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (install) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -1863,8 +1864,8 @@ test('a late native owner choice can prove the absence of its requested member',
 
 test('a conditionally assigned native local retains its carrier after the assignment', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -1900,8 +1901,8 @@ test('a conditionally assigned native local retains its carrier after the assign
 
 test('a closed native module binding and its saved local share a carrier through recursive restoration', () => {
   const entry = resolve(fixture, 'conditional-native-owner.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (storeForeignOwner) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -1979,8 +1980,8 @@ test('a closed native module binding and its saved local share a carrier through
 
 test('the native Window iframe interface uses the host instance predicate and cannot be constructed', () => {
   const entry = resolve(fixture, 'native-iframe-interface.ts')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (source) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2007,8 +2008,8 @@ test('the native Window iframe interface uses the host instance predicate and ca
 
 test('a later array initializer is bypassed by a proven abrupt host initializer', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (origin) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2046,8 +2047,8 @@ test('a later array initializer is bypassed by a proven abrupt host initializer'
 
 test('a native traversal can rebind an inferred parameter without losing its host carrier', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (next) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2098,8 +2099,8 @@ test('a native traversal can rebind an inferred parameter without losing its hos
 
 test('an untyped host factory call publishes its provider backing without media wrappers', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (store = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2144,8 +2145,8 @@ test('an untyped host factory call publishes its provider backing without media 
 
 test('a deferred native callback keeps the exact bound constructor argument', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (registration, setup = '', after = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2198,14 +2199,14 @@ test('a deferred native callback keeps the exact bound constructor argument', ()
 
 test('known native property membership selects the completed module initialization branch', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -2244,8 +2245,8 @@ test('known native property membership selects the completed module initializati
 
 test('a provider string argument inserts ToString only for the intact unary native call', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (argument, store = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2284,8 +2285,8 @@ test('a provider string argument inserts ToString only for the intact unary nati
 
 test('a closed native recursive traversal admits a broader host result from its back edge', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (additionalCaller) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2323,8 +2324,8 @@ test('a closed native recursive traversal admits a broader host result from its 
 
 test('final caller validation retains the native argument from a completed property assignment', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (storeGuard, memberWrites = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2380,8 +2381,8 @@ test('final caller validation retains the native argument from a completed prope
 
 test('a condition assignment supplies its authenticated native property result to a private argument', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (origin) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2425,14 +2426,14 @@ test('a condition assignment supplies its authenticated native property result t
 
 test('only the authenticated style provider checks a dynamic element at its boundary', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (source) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -2451,8 +2452,8 @@ test('only the authenticated style provider checks a dynamic element at its boun
 
 test('checked native overload receives its evaluated native sum without adapting it to Element', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -2468,7 +2469,7 @@ test('checked native overload receives its evaluated native sum without adapting
         export {};
         let count = 0;
         function pseudo() { count++; return "::before"; }
-        function measure(node: import('../../../../core/packages/core/index.js').Node | null | undefined) {
+        function measure(node: import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node | null | undefined) {
           try { console.log(getComputedStyle(node, pseudo()).display); }
           catch { console.log("caught"); }
         }
@@ -2496,8 +2497,8 @@ test('checked native overload receives its evaluated native sum without adapting
 
 test('checked native overload dispatches a required optional around distinct native arms', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -2511,8 +2512,8 @@ test('checked native overload dispatches a required optional around distinct nat
         entry,
         `// @ts-nocheck
       export {};
-      type Node = import('../../../../core/packages/core/index.js').Node;
-      type Button = import('../../../../core/packages/core/index.js').ButtonElement;
+      type Node = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node;
+      type Button = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).ButtonElement;
       let count = 0;
       function pseudo() { count++; return "::before"; }
       function measure(node: Node | Button | null) {
@@ -2541,8 +2542,8 @@ test('checked native overload dispatches a required optional around distinct nat
 
 test('explicit native node listener add and remove share the typed callback and capture path', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -2574,8 +2575,8 @@ test('explicit native node listener add and remove share the typed callback and 
 
 test('a shared provider method preserves native receiver arms and nullish lookup order', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (store) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -2591,8 +2592,8 @@ test('a shared provider method preserves native receiver arms and nullish lookup
           entry,
           `// @ts-nocheck
       export {};
-      type Node = import('../../../../core/packages/core/index.js').Node;
-      type Button = import('../../../../core/packages/core/index.js').ButtonElement;
+      type Node = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).Node;
+      type Button = import(${JSON.stringify(resolve(coreRoot, 'packages/core/index.js'))}).ButtonElement;
       const root = document.createElement('button');
       root.appendChild(document.createTextNode('label'));
       let count = 0;
@@ -2633,14 +2634,14 @@ test('a shared provider method preserves native receiver arms and nullish lookup
 
 test('ordinary DOM getter roots retain reflected reads through inert observations', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (extra = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -2694,7 +2695,7 @@ test('ordinary DOM getter roots retain reflected reads through inert observation
 
 test('native scroll publication preserves only closed protected property observations', async () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const prove = (body, target = 'owner', registration = '', extra = '', statedModuleSet = true, plugins = [geaPlugin]) => {
     const result = compile({
       plugins,
@@ -2702,7 +2703,7 @@ test('native scroll publication preserves only closed protected property observa
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet,
@@ -2847,7 +2848,7 @@ test('native scroll publication preserves only closed protected property observa
 
 test('native scroll only accepts nonpublishing ambient event snapshot uses', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const prove = (body) => {
     const result = compile({
       plugins: [geaPlugin],
@@ -2855,7 +2856,7 @@ test('native scroll only accepts nonpublishing ambient event snapshot uses', () 
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -2910,8 +2911,8 @@ test('native scroll only accepts nonpublishing ambient event snapshot uses', () 
 
 test('a native reflected string read requires its reflecting tag and intact receiver properties', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (source) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
@@ -3183,13 +3184,13 @@ test('a native reflected string read requires its reflecting tag and intact rece
 
 test('native String results and Array length survive erased JavaScript calls and cells', () => {
   const entry = resolve(fixture, 'native-union-text.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -3239,8 +3240,8 @@ test('native String results and Array length survive erased JavaScript calls and
 
 test('a named union Get dispatches across host, closed absent, and ordinary own data arms before a native call', () => {
   const entry = resolve(fixture, 'pseudo-element.js')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const source = `// @ts-nocheck
     export {};
     let order = '';
@@ -3284,10 +3285,10 @@ test('a named union Get dispatches across host, closed absent, and ordinary own 
 // itself is never a value, and no logical receiver crosses the call.
 test('a private constructor keeps its native and dynamic field arms distinct across the call ABI', () => {
   const entry = resolve(fixture, 'constructor-native-and-dynamic.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const pluginOptions = new Map([
     ['gea.native-signature-core-root', core],
-    ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+    ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
   ])
   const run = (dynamicTag, passSnapshot = false, rebind = false, nativeSource = "document.createElement('p')") => {
     const source = `// @ts-nocheck
@@ -3354,7 +3355,7 @@ test('a private constructor keeps its native and dynamic field arms distinct acr
 
 test('a proven absent native singleton method evaluates arguments and throws into its handler', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const source = `// @ts-nocheck
     export {};
     let order = "";
@@ -3375,7 +3376,7 @@ test('a proven absent native singleton method evaluates arguments and throws int
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([[entry, program]])
@@ -3417,14 +3418,14 @@ test('a proven absent native singleton method evaluates arguments and throws int
 
 test('the native document has no view-transition entry and preserves the catch fallback', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (replaceMethod) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -3465,14 +3466,14 @@ test('the native document has no view-transition entry and preserves the catch f
 
 test('a closure captures the completed native owner selection', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (after, mixedContainers = true) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -3511,14 +3512,14 @@ test('a closure captures the completed native owner selection', () => {
 
 test('a native owner choice excludes only callbacks passed to the absent host method', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (setup, write = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -3584,14 +3585,14 @@ test('a native owner choice excludes only callbacks passed to the absent host me
 
 test('a guarded native Get narrows factory and declared-accessor receiver origins together', () => {
   const entry = resolve(fixture, 'native-guarded-host-accessors.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (beforeDrain = '', guarded = true) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -3661,14 +3662,14 @@ test('a guarded native Get narrows factory and declared-accessor receiver origin
 
 test('a failed native initializer cannot publish later callback sidecar writes', () => {
   const entry = resolve(fixture, 'absent-native-singleton-call.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (withLiveWriter) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -3711,14 +3712,14 @@ test('a failed native initializer cannot publish later callback sidecar writes',
 
 test('a returning rebind stays in parameter storage but cannot feed a later named store', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (exit, payload = 'value', beforeStore = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -3769,13 +3770,13 @@ test('a returning rebind stays in parameter storage but cannot feed a later name
 
 test('a stock sized Array keeps its indexed element carrier at allocation and relay', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -3817,13 +3818,13 @@ test('a stock sized Array keeps its indexed element carrier at allocation and re
 
 test('a closed returned relay keeps its source carrier at the direct target', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -3858,14 +3859,14 @@ test('a closed returned relay keeps its source carrier at the direct target', ()
 
 test('a sealed stock queue writer governs execution of its forEach callback', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const emittedCallback = (candidate, directWriter) => {
     const result = compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -3906,13 +3907,13 @@ test('a sealed stock queue writer governs execution of its forEach callback', ()
 
 test('one prefixed key keeps independent writer inventories on a native singleton and its fresh result', () => {
   const entry = resolve(fixture, 'factory-parameter.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -3949,14 +3950,14 @@ test('one prefixed key keeps independent writer inventories on a native singleto
 
 test('a named native node read proves initial absence only while the property is unwritten', () => {
   const entry = resolve(fixture, 'factory-parameter.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const compileSource = (key, write) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -3985,14 +3986,14 @@ test('a named native node read proves initial absence only while the property is
 
 test('a computed DOM sidecar read retains its typed storage and independent absence arm', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (extra, owner = "document.createElement('button')") =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4038,14 +4039,14 @@ test('a computed DOM sidecar read retains its typed storage and independent abse
 
 test('a later sealed call guard excludes its whole opaque writer from the DOM sidecar', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (firstReturn = '!1', additionalUse = '', guardedWrite = 'opaqueWrite();') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4096,7 +4097,7 @@ test('a later sealed call guard excludes its whole opaque writer from the DOM si
 })
 
 test('a computed DOM sidecar Get keeps closed singleton and nullish arms separate', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (mutation, inferred = false, ordinary = false) => {
     const entry = resolve(fixture, inferred ? 'native-set-callback.js' : 'index.ts')
     return compile({
@@ -4104,7 +4105,7 @@ test('a computed DOM sidecar Get keeps closed singleton and nullish arms separat
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4162,13 +4163,13 @@ test('a computed DOM sidecar Get keeps closed singleton and nullish arms separat
 
 test('a prefixed Delete uses the same native DOM sidecar as Get and Set', () => {
   const entry = resolve(fixture, 'native-set-callback.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -4201,13 +4202,13 @@ test('a prefixed Delete uses the same native DOM sidecar as Get and Set', () => 
 
 test('a saved module value and queue deliver native indexed readers', () => {
   const entry = resolve(fixture, 'native-set-callback.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -4253,14 +4254,14 @@ test('a saved module value and queue deliver native indexed readers', () => {
 
 test('a populated native Set supplies its actual key type to a closed forEach callback', () => {
   const entry = resolve(fixture, 'native-set-callback.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (extra = '', exposure = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4304,14 +4305,14 @@ test('a populated native Set supplies its actual key type to a closed forEach ca
 
 test('a provider-absent typeof branch does not widen a reachable native return', () => {
   const entry = resolve(fixture, 'native-guarded-return.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (mutation = '', otherCaller = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4352,14 +4353,14 @@ test('a provider-absent typeof branch does not widen a reachable native return',
 
 test('a native deferred listener keeps its captured registration name paired with delivery', () => {
   const entry = resolve(fixture, 'native-listener-delivery.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (registered = 'name', exposure = '', rebind = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4427,7 +4428,7 @@ test('a native deferred listener keeps its captured registration name paired wit
 })
 
 test('a closed native traversal retains receiver storage across private argument relays', () => {
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const entry = resolve(fixture, 'native-traversal-relays.js')
   const siblingCount = 8
   const siblingHelpers = Array.from({ length: siblingCount }, (_, index) => `function observe${index}(ignored) {}`).join('\n')
@@ -4439,7 +4440,7 @@ test('a closed native traversal retains receiver storage across private argument
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4478,14 +4479,14 @@ test('a closed native traversal retains receiver storage across private argument
 
 test('a provider-owned event method leaves an unrelated absent event key closed', () => {
   const entry = resolve(fixture, 'native-event-method-effects.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (effect, mutation = '', dispatchPrelude = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -4616,7 +4617,7 @@ test('a provider-owned event method leaves an unrelated absent event key closed'
 
 test('a finite bound DOM listener retains the native click event convention', () => {
   const entry = resolve(fixture, 'native-bound-click.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (
     exposure = '',
     mutation = '',
@@ -4630,7 +4631,7 @@ test('a finite bound DOM listener retains the native click event convention', ()
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4756,14 +4757,14 @@ test('a finite bound DOM listener retains the native click event convention', ()
 
 test('absent native choices do not supply a traversal argument through their truthy arm', () => {
   const entry = resolve(fixture, 'native-guarded-traversal.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (guard, write = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4865,14 +4866,14 @@ test('absent native choices do not supply a traversal argument through their tru
 
 test('a native owner lookup keeps a missing queue out of guarded call inputs', () => {
   const entry = resolve(fixture, 'native-guarded-queue.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store = '', defer = false) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4922,14 +4923,14 @@ test('a native owner lookup keeps a missing queue out of guarded call inputs', (
 
 test('a closed zero-length queue contributes no guarded callback arguments', () => {
   const entry = resolve(fixture, 'native-closed-queue-length.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (initial = '[]', action = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -4999,14 +5000,14 @@ test('a closed zero-length queue contributes no guarded callback arguments', () 
 
 test('a closed class method with no entry does not widen a private formal relay', () => {
   const entry = resolve(fixture, 'native-unentered-method-relay.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (publication = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -5075,14 +5076,14 @@ test('a closed class method with no entry does not widen a private formal relay'
 
 test('a nominal traversal rebind keeps the exact native sidecar payload carrier', () => {
   const entry = resolve(fixture, 'native-sidecar-work-cursor.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (withMutation = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -5148,14 +5149,14 @@ test('a nominal traversal rebind keeps the exact native sidecar payload carrier'
 
 test('a finite native listener capture preserves receiver identity through direct relays', () => {
   const entry = resolve(fixture, 'native-identity-relay.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (extra = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -5214,14 +5215,14 @@ test('a finite native listener capture preserves receiver identity through direc
 
 test('a linked traversal projects its rebinding without changing the native entry carrier', () => {
   const entry = resolve(fixture, 'native-link-traversal.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (rebind = '', propertyWrite = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5272,14 +5273,14 @@ test('a linked traversal projects its rebinding without changing the native entr
 
 test('a same-tag clone carries its selected native container holder through a saved read', () => {
   const entry = resolve(fixture, 'selected-native-container.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store, read, overwrite = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5336,14 +5337,14 @@ test('a same-tag clone carries its selected native container holder through a sa
 
 test('a named DOM sidecar getter retains its exact writer and native identity', () => {
   const entry = resolve(fixture, 'native-exact-named-slot.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (competing = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5379,14 +5380,14 @@ test('a named DOM sidecar getter retains its exact writer and native identity', 
 
 test('a named DOM sidecar with only a proved inactive writer reads undefined', () => {
   const entry = resolve(fixture, 'native-absent-named-sidecar.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (active, replacement = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5432,7 +5433,7 @@ test('a named DOM sidecar with only a proved inactive writer reads undefined', (
 
 test('a direct native method retains its receiver through a nested conditional', () => {
   const entry = resolve(fixture, 'native-conditional-method.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const receiver = "9 === root.nodeType ? root.body : 'HTML' === root.nodeName ? root.ownerDocument.body : root"
   const run = (change = '', choice = receiver) =>
     compile({
@@ -5440,7 +5441,7 @@ test('a direct native method retains its receiver through a nested conditional',
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5483,14 +5484,14 @@ test('a direct native method retains its receiver through a nested conditional',
 
 test('a guarded native field projects a checked native method argument without changing its storage', () => {
   const entry = resolve(fixture, 'native-guarded-method-argument.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (foreign = 'console.log(frame.state.ordinary)') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5535,13 +5536,13 @@ test('a guarded native field projects a checked native method argument without c
 
 test('a private event registration dispatches to each native provider without boxing the receiver', () => {
   const entry = resolve(fixture, 'native-event-registration.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -5574,13 +5575,13 @@ test('a private event registration dispatches to each native provider without bo
 
 test('DOM mutations accept native node unions and text factories coerce their inputs', () => {
   const entry = resolve(fixture, 'native-dom-mutation-arguments.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     sourceOverlay: new Map([
@@ -5615,13 +5616,13 @@ test('DOM mutations accept native node unions and text factories coerce their in
 
 test('a guarded native field snapshot carries its receiver into a direct method call', () => {
   const entry = resolve(fixture, 'native-guarded-field-snapshot.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     sourceOverlay: new Map([
@@ -5656,14 +5657,14 @@ test('a guarded native field snapshot carries its receiver into a direct method 
 
 test('a proved named guard keeps its Get and skips a native method call', () => {
   const entry = resolve(fixture, 'native-method-property-guard.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (props, change = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -5705,14 +5706,14 @@ test('a proved named guard keeps its Get and skips a native method call', () => 
 
 test('a named DOM sidecar keeps its typed collection through a native receiver union', () => {
   const entry = resolve(fixture, 'native-exact-named-union-slot.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (foreign = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -5756,14 +5757,14 @@ test('a named DOM sidecar keeps its typed collection through a native receiver u
 
 test('a named DOM sidecar Set selects its source-proven arm of existing union storage', () => {
   const entry = resolve(fixture, 'native-exact-named-union-slot.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (foreignTag, before = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -5801,13 +5802,13 @@ test('a named DOM sidecar Set selects its source-proven arm of existing union st
 
 test('a bare Set stored in a named native sidecar retains typed and nullish keys', () => {
   const entry = resolve(fixture, 'native-sidecar-bare-set.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     includeIr: true,
@@ -5835,13 +5836,13 @@ test('a bare Set stored in a named native sidecar retains typed and nullish keys
 
 test('a named DOM sidecar authenticates the writer key across function bodies', () => {
   const entry = resolve(fixture, 'native-sidecar-bare-set.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -5876,13 +5877,13 @@ test('a named DOM sidecar authenticates the writer key across function bodies', 
 
 test('a heterogeneous DOM sidecar read retains Fiber identity and both nullish arms', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     includeIr: true,
@@ -5923,13 +5924,13 @@ test('a heterogeneous DOM sidecar read retains Fiber identity and both nullish a
 
 test('a mixed constructor payload keeps the original props and its sidecar listener', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     sourceOverlay: new Map([
@@ -5968,7 +5969,7 @@ test('a mixed constructor payload keeps the original props and its sidecar liste
 
 test('a later callback stays unentered after a native initializer that always throws', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (replaceMethod, catchBeforePublication = false) => {
     const initializer = 'const transition: any = owner.startViewTransition(before());'
     return compile({
@@ -5976,7 +5977,7 @@ test('a later callback stays unentered after a native initializer that always th
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -6013,7 +6014,7 @@ test('a later callback stays unentered after a native initializer that always th
 
 test('a native abrupt initializer excludes later named surface writes', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store, before = '', caught = false, inTry = false) => {
     const initialize = 'const transition: any = owner.startViewTransition(beforeCall());'
     const body = `${caught ? `try { ${initialize} } catch {}` : initialize} ${store}`
@@ -6022,7 +6023,7 @@ test('a native abrupt initializer excludes later named surface writes', () => {
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -6065,14 +6066,14 @@ test('a native abrupt initializer excludes later named surface writes', () => {
 
 test('a guarded native string getter retains an exact missing peer arm', () => {
   const entry = resolve(fixture, 'native-guarded-string-getter.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -6138,14 +6139,14 @@ test('a guarded native string getter retains an exact missing peer arm', () => {
 
 test('a different membership key excludes a named write when its own native absence seals', () => {
   const entry = resolve(fixture, 'native-guarded-sibling-write.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store = '', linked = false) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -6178,14 +6179,14 @@ test('a different membership key excludes a named write when its own native abse
 
 test('a projected native receiver proves a named expando absent and still checks nullish Get', () => {
   const entry = resolve(fixture, 'native-absent-named-expando.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (store = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -6221,8 +6222,8 @@ test('a projected native receiver proves a named expando absent and still checks
 
 test('absent native host lookup preserves argument effects and excludes closed callback entries', () => {
   const entry = resolve(fixture, 'index.ts')
-  const core = resolve(root, '../core/packages/core')
-  const host = resolve(root, '../core/packages/host')
+  const core = resolve(coreRoot, 'packages/core')
+  const host = resolve(coreRoot, 'packages/host')
   const run = (
     store,
     independentCaller = '',
@@ -6338,7 +6339,7 @@ test('calls through installed host namespace paths lower to the host spellings',
 
 test('an installed native window can exclude a browser-only event constructor arm', () => {
   const entry = resolve(fixture, 'absent-window-member.ts')
-  const host = resolve(root, '../core/packages/core/index.d.ts')
+  const host = resolve(coreRoot, 'packages/core/index.d.ts')
   const guard = `
     if ('object' === typeof window && 'function' === typeof window.ErrorEvent) {
       const event = new window.ErrorEvent('error')
@@ -6351,8 +6352,8 @@ test('an installed native window can exclude a browser-only event constructor ar
     compile({
       rootFileNames: [entry, host],
       pluginOptions: new Map([
-        ['gea.native-signature-core-root', resolve(root, '../core/packages/core')],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-core-root', resolve(coreRoot, 'packages/core')],
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       sourceOverlay: new Map([[entry, text]])
@@ -6387,7 +6388,7 @@ test('an installed native window can exclude a browser-only event constructor ar
 
 test('a native Style answers both literal and computed property membership', () => {
   const entry = resolve(fixture, 'style-property-presence.ts')
-  const host = resolve(root, '../core/packages/core/index.d.ts')
+  const host = resolve(coreRoot, 'packages/core/index.d.ts')
   const result = compile({
     rootFileNames: [entry, host],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
@@ -6416,7 +6417,7 @@ test('a native Style answers both literal and computed property membership', () 
 
 test('a closed string switch does not demand the host of an unreachable case', () => {
   const entry = resolve(fixture, 'inaccessible-host-case.js')
-  const host = resolve(root, '../core/packages/core/index.d.ts')
+  const host = resolve(coreRoot, 'packages/core/index.d.ts')
   // A structurally identical declaration in another module cannot
   // authenticate the provider's closed NodeHandle property surface.
   const unverified = resolve(fixture, 'unverified-core.d.ts')
@@ -6424,8 +6425,8 @@ test('a closed string switch does not demand the host of an unreachable case', (
     compile({
       rootFileNames: [entry, declaration],
       pluginOptions: new Map([
-        ['gea.native-signature-core-root', resolve(root, '../core/packages/core')],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-core-root', resolve(coreRoot, 'packages/core')],
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       javaScriptSources: true,
@@ -6490,14 +6491,14 @@ test('calling the stock Array constructor allocates native sparse storage', () =
 
 test('Gea selects the missing setImmediate fallback while preserving real bindings and implicit stores', () => {
   const entry = resolve(fixture, 'native-set-immediate-selection.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (setup, config = 'jsx-component-timer-initialization.tsconfig.json', companion) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts'), ...(companion ? [companion[0]] : [])],
       projectFileName: resolve(root, 'test/runtime', config),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -6542,14 +6543,14 @@ test('Gea selects the missing setImmediate fallback while preserving real bindin
 
 test('an installed native function closes its typeof-selected fallback', () => {
   const entry = resolve(fixture, 'native-queue-microtask-selection.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (setup = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/jsx-component-timer-initialization.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -6639,13 +6640,13 @@ test('a proved native push.apply ignores an unrelated computed write', () => {
 
 test('a private accessor probe retains its literal native owner', () => {
   const entry = resolve(fixture, 'native-private-accessor-probe.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/jsx-component-timer-initialization.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -6676,13 +6677,13 @@ test('a private accessor probe retains its literal native owner', () => {
 
 test('tagged native DOM setters preserve nullable string coercion and receiver failure', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     sourceOverlay: new Map([
@@ -6714,14 +6715,14 @@ test('tagged native DOM setters preserve nullable string coercion and receiver f
 
 test('a prefixed DOM Set uses the exact native owners of a guarded alias', () => {
   const entry = resolve(fixture, 'native-sidecar-work-cursor.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (foreignEntry, namedSetter = false) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -6785,14 +6786,14 @@ test('a prefixed DOM Set uses the exact native owners of a guarded alias', () =>
 
 test('mixed native scalar Gets authenticate absence outside a same-key guard', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (withOrdinaryArm, beforeRead = '', key = 'textContent') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       includeIr: true,
@@ -6854,13 +6855,13 @@ test('mixed native scalar Gets authenticate absence outside a same-key guard', (
 
 test('a nullable module binding keeps strings from a native getter choice', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -6917,14 +6918,14 @@ test('a nullable module binding keeps strings from a native getter choice', () =
 
 test('an inactive named sidecar read selects its native receiver after evaluation', () => {
   const entry = resolve(fixture, 'native-union-text.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (phase) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -6961,13 +6962,13 @@ test('an inactive named sidecar read selects its native receiver after evaluatio
 
 test('mixed native and ordinary field payloads compare their original owners', () => {
   const entry = resolve(fixture, 'native-operators.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     statedModuleSet: true,
@@ -7002,14 +7003,14 @@ test('mixed native and ordinary field payloads compare their original owners', (
 
 test('closed mixed owner field absence preserves Get effects', () => {
   const entry = resolve(fixture, 'native-union-text.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (ordinary) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -7048,14 +7049,14 @@ test('closed mixed owner field absence preserves Get effects', () => {
 
 test('recursive native argument relays preserve exact external and nullish inputs', () => {
   const entry = resolve(fixture, 'native-union-text.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (origin) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -7103,14 +7104,14 @@ test('recursive native argument relays preserve exact external and nullish input
 
 test('a leading comparison Get preserves nullish throws after an excluded record producer', () => {
   const entry = resolve(fixture, 'leading-nullish-record.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (enabled, early = '', trackMap = false) =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -7157,7 +7158,7 @@ try { replay(queue); } catch { console.log('CAUGHT'); }
 test('a CommonJS callable sum supplies its native optional array to a binding pattern', () => {
   const entry = resolve(fixture, 'array-return-entry.ts')
   const library = resolve(fixture, 'array-return-library.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (alternate) =>
     compile({
       includeIr: true,
@@ -7165,7 +7166,7 @@ test('a CommonJS callable sum supplies its native optional array to a binding pa
       projectFileName: resolve(root, 'test/runtime/jsx-inline-event-parameter.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
@@ -7229,14 +7230,14 @@ exports.read = function () { return state.dispatch.run(); };
 
 test('finite computed event reads retain native scalars, arrays and proved absence', () => {
   const entry = resolve(fixture, 'native-event-method-effects.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const run = (before = '') =>
     compile({
       rootFileNames: [entry, resolve(core, 'index.d.ts')],
       projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       javaScriptSources: true,
       sourceOverlay: new Map([
@@ -7274,7 +7275,7 @@ test('finite computed event reads retain native scalars, arrays and proved absen
 
 test('a guarded constructor relay keeps its incoming DOM event native', () => {
   const entry = resolve(fixture, 'native-event-method-effects.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const text = `// @ts-nocheck
     export {};
     const owner = document.createElement('div');
@@ -7302,7 +7303,7 @@ test('a guarded constructor relay keeps its incoming DOM event native', () => {
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     includeIr: true,
@@ -7320,13 +7321,13 @@ test('a guarded constructor relay keeps its incoming DOM event native', () => {
 
 test('a factory constructor field stores and clears a linked native callback value', () => {
   const entry = resolve(fixture, 'native-event-method-effects.js')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const result = compile({
     rootFileNames: [entry, resolve(core, 'index.d.ts')],
     projectFileName: resolve(root, 'test/runtime/module-local-ambient-any-global-guarded.runtime.tsconfig.json'),
     pluginOptions: new Map([
       ['gea.native-signature-core-root', core],
-      ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+      ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
     ]),
     javaScriptSources: true,
     includeIr: true,
@@ -7377,7 +7378,7 @@ test('a factory constructor field stores and clears a linked native callback val
 test('ambient viewport paths require a closed read-only surface and direct reads', () => {
   const entry = resolve(fixture, 'array-return-entry.ts')
   const env = resolve(fixture, 'viewport.d.ts')
-  const core = resolve(root, '../core/packages/core')
+  const core = resolve(coreRoot, 'packages/core')
   const surface = 'declare const window: { readonly innerWidth: number; readonly innerHeight: number };'
   const run = (extra = '', declaration = surface) =>
     compile({
@@ -7385,7 +7386,7 @@ test('ambient viewport paths require a closed read-only surface and direct reads
       projectFileName: resolve(root, 'test/runtime/jsx-inline-event-parameter.tsconfig.json'),
       pluginOptions: new Map([
         ['gea.native-signature-core-root', core],
-        ['gea.native-signature-host-root', resolve(root, '../core/packages/host')]
+        ['gea.native-signature-host-root', resolve(coreRoot, 'packages/host')]
       ]),
       plugins: [geaPlugin],
       statedModuleSet: true,
