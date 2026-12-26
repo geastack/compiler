@@ -1691,6 +1691,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
         result:
           operation.result && !voidResult
             ? {
+                kind: 'assign',
                 name: defineValue(ctx, operation.result),
                 representation:
                   hostFunction.result === 'dynamic' ? resolvedRecordRefs(operation.result.representation) : operation.result.representation

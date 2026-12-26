@@ -7,6 +7,7 @@ const root = resolve(import.meta.dirname, '..')
 const tests = [
   'compiler-value-contracts.mjs',
   'host-method-overloads.mjs',
+  'host-value-union-dispatch.mjs',
   'native-cpu-proofs.mjs',
   'inference-fact-stability.mjs',
   'language-primitives.mjs',
