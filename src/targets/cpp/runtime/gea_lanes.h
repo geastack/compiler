@@ -64,7 +64,8 @@ enum class Op : std::uint8_t {
   first,   // of the two elements a turn has in stream `value`
   second,  // the other one, of the `first` at a
   store,   // a into stream `value`
-  both     // a and b into the two elements of stream `value`
+  both,    // a and b into the two elements of stream `value`
+  scatter  // b and c added to the two elements of the pair a names in a table: tableOf, mostOf
 };
 
 struct Node {
@@ -201,6 +202,44 @@ constexpr bool jumps() {
     if (P.streams[s].every != 1) return true;
   return false;
 }
+// A scatter's table, and the highest pair any lane names in it.
+constexpr int tableOf(const Node &node) { return node.value & 15; }
+constexpr std::ptrdiff_t mostOf(const Node &node) { return node.value >> 4; }
+// One bit for each table that is added to.
+template <auto P>
+consteval std::uint32_t scattered() {
+  std::uint32_t all = 0;
+  for (int n = 0; n < P.nodeCount; ++n)
+    if (P.nodes[n].op == Op::scatter) all |= 1u << tableOf(P.nodes[n]);
+  return all;
+}
+// The sums a loop leaves in tables, in the order of its statements. Four in a
+// row that one lane counts, each in a table of its own, are the corners around
+// a cell: those are added in one go, `four` says from which one on.
+template <auto P>
+struct Sums {
+  int count = 0;
+  int of[P.nodeCount]{};
+  bool four[P.nodeCount]{};
+};
+
+template <auto P>
+consteval Sums<P> sumsOf() {
+  Sums<P> out{};
+  for (int n = 0; n < P.nodeCount; ++n)
+    if (P.nodes[n].op == Op::scatter) out.of[out.count++] = n;
+  for (int j = 0; j + 3 < out.count; ++j) {
+    bool corners = true;
+    for (int i = 1; i < 4; ++i) {
+      corners = corners && P.nodes[out.of[j + i]].a == P.nodes[out.of[j]].a;
+      for (int k = 0; k < i; ++k) corners = corners && tableOf(P.nodes[out.of[j + i]]) != tableOf(P.nodes[out.of[j + k]]);
+    }
+    if (!corners) continue;
+    out.four[j] = true;
+    j += 3;
+  }
+  return out;
+}
 constexpr bool isLoad(Op op) { return op == Op::load || op == Op::first; }
 constexpr bool isStore(Op op) { return op == Op::store || op == Op::both; }
 
@@ -261,6 +300,10 @@ template <auto P, int N>
   } else if constexpr (node.op == Op::both) {
     static_cast<std::int16_t *>(streams[node.value])[i * 2] = static_cast<std::int16_t>(v[node.a]);
     static_cast<std::int16_t *>(streams[node.value])[i * 2 + 1] = static_cast<std::int16_t>(v[node.b]);
+  } else if constexpr (node.op == Op::scatter) {
+    auto *const pair = static_cast<std::int16_t *>(const_cast<void *>(tables[tableOf(node)].data)) + v[node.a] * 2;
+    if constexpr (node.b >= 0) pair[0] = static_cast<std::int16_t>(saturate(pair[0] + v[node.b]));
+    if constexpr (node.c >= 0) pair[1] = static_cast<std::int16_t>(saturate(pair[1] + v[node.c]));
   }
 }
 
@@ -463,6 +506,50 @@ template <auto P, int S = 0, int T = 0>
   }
 }
 
+// A table that is added to shares no memory with a stream or a table that is
+// looked up: eight turns load and look up before any of them adds.
+template <auto P, int T = 0, int S = 0>
+[[gnu::always_inline]] inline bool alone(void *const *streams, const Table *tables, std::ptrdiff_t count) {
+  if constexpr (T == P.tableCount) return true;
+  else if constexpr (!(scattered<P>() >> T & 1u) || S == P.streamCount + P.tableCount) return alone<P, T + 1, 0>(streams, tables, count);
+  // Two that are added to may be one array: those sums come in the order of the turns.
+  else if constexpr (S >= P.streamCount && (scattered<P>() >> (S >= P.streamCount ? S - P.streamCount : 0) & 1u)) return alone<P, T, S + 1>(streams, tables, count);
+  else {
+    const auto from = reinterpret_cast<std::uintptr_t>(tables[T].data);
+    const auto to = from + static_cast<std::uintptr_t>(tables[T].size) * bytesOf(P.tables[T]);
+    std::uintptr_t at = 0;
+    std::uintptr_t end = 0;
+    if constexpr (S < P.streamCount) {
+      at = reinterpret_cast<std::uintptr_t>(streams[S]);
+      end = at + static_cast<std::uintptr_t>(spanOf(P.streams[S], count));
+    } else {
+      at = reinterpret_cast<std::uintptr_t>(tables[S - P.streamCount].data);
+      end = at + static_cast<std::uintptr_t>(tables[S - P.streamCount].size) * bytesOf(P.tables[S - P.streamCount]);
+    }
+    if (at < to && from < end) return false;
+    return alone<P, T, S + 1>(streams, tables, count);
+  }
+}
+
+// Corners that are added in one go are four different words.
+template <auto P, int J = 0, int I = 1, int K = 0>
+[[gnu::always_inline]] inline bool spread(const Table *tables) {
+  if constexpr (J >= sumsOf<P>().count) return true;
+  else if constexpr (!sumsOf<P>().four[J] || I == 4) return spread<P, J + 1, 1, 0>(tables);
+  else if constexpr (K == I) return spread<P, J, I + 1, 0>(tables);
+  else
+    return tables[tableOf(P.nodes[sumsOf<P>().of[J + I]])].data != tables[tableOf(P.nodes[sumsOf<P>().of[J + K]])].data &&
+           spread<P, J, I, K + 1>(tables);
+}
+
+// The vector unit adds to a table a word at a time, so its pairs are words.
+template <auto P, int T = 0>
+[[gnu::always_inline]] inline bool square(const Table *tables) {
+  if constexpr (T == P.tableCount) return spread<P>(tables);
+  else if constexpr (!(scattered<P>() >> T & 1u)) return square<P, T + 1>(tables);
+  else return (reinterpret_cast<std::uintptr_t>(tables[T].data) & 3u) == 0 && square<P, T + 1>(tables);
+}
+
 // The streams that are on the vector unit's boundary whenever S is, one bit for
 // each load and the highest bit for a store; none where an earlier one answers.
 template <auto P>
@@ -516,6 +603,9 @@ template <auto P>
   GEA_LANES_UNROLL
   for (int n = 0; n < P.nodeCount; ++n)
     if (P.nodes[n].op == Op::gather && P.nodes[n].c >= tables[P.nodes[n].value].size) return false;
+  GEA_LANES_UNROLL
+  for (int n = 0; n < P.nodeCount; ++n)
+    if (P.nodes[n].op == Op::scatter && mostOf(P.nodes[n]) * 2 + 1 >= tables[tableOf(P.nodes[n])].size) return false;
   return true;
 }
 
@@ -558,13 +648,15 @@ enum class Is : std::uint8_t {
   unzip8,
   zip16,
   unzip16,
+  zip32,
   bcast,  // d = the halfword at ar p, on by imm
   ldq,    // d = the 16 bytes at frame offset imm
   stq,
   pick,   // gathers lane `imm` of the scratch run from the table at ar p, and the
           // next lane as well where ar b is free to hold it
-  word,   // lane `imm` & 3 of d, two elements wide = the word that lane `imm`
+  word,   // lane `imm` >> 3 of d, two elements wide = the word that lane `imm` & 7
           // of a counts from ar p
+  put,    // and that lane of a to the word that lane `imm` & 7 of b counts
   none
 };
 
@@ -714,7 +806,8 @@ struct Builder {
   constexpr bool uses(const Node &node, int n) const {
     if (isLoad(node.op) || node.op == Op::second || node.op == Op::constant || node.op == Op::splat) return false;
     if (node.op != Op::sum)
-      return node.a == n || (node.op != Op::store && node.op != Op::gather && node.b == n) || (node.op == Op::select && node.c == n);
+      return node.a == n || (node.op != Op::store && node.op != Op::gather && node.b == n) ||
+             ((node.op == Op::select || node.op == Op::scatter) && node.c == n);
     for (int k = node.a; k < node.a + node.b; ++k)
       if (P.terms[k].a == n || P.terms[k].b == n) return true;
     return false;
@@ -788,8 +881,10 @@ struct Builder {
     for (int n = 0; n < N; ++n) last[n] = -1;
     for (int n = 0; n < N; ++n) {
       const Node &node = P.nodes[n];
+      // Sums left in tables are all emitted where the last of them stands.
+      const int user = node.op == Op::scatter ? lastScatter() : n;
       const auto touch = [&](int a) {
-        if (a >= 0) last[a] = n;
+        if (a >= 0 && last[a] < user) last[a] = user;
       };
       if (node.op == Op::sum) {
         for (int k = node.a; k < node.a + node.b; ++k) {
@@ -802,7 +897,7 @@ struct Builder {
       if (isLoad(node.op) || node.op == Op::second || isWeight(n)) continue;
       touch(node.a);
       if (node.op != Op::store && node.op != Op::gather) touch(node.b);
-      if (node.op == Op::select) touch(node.c);
+      if (node.op == Op::select || node.op == Op::scatter) touch(node.c);
     }
   }
 
@@ -819,7 +914,7 @@ struct Builder {
   // Whether the entries of a table are read by lanes that count whole words. The
   // largest number must still fit a lane when one is added.
   static constexpr bool wordy(int table) {
-    if (bytesOf(P.tables[table]) != 2) return false;
+    if (bytesOf(P.tables[table]) != 2 || (scattered<P>() >> table & 1u)) return false;
     for (int n = 0; n < N; ++n)
       if (P.nodes[n].op == Op::gather && P.nodes[n].value == table && P.nodes[n].c >= 32767) return false;
     return true;
@@ -870,13 +965,142 @@ struct Builder {
                 .d = lane < 4 ? low : high,
                 .a = at,
                 .p = static_cast<std::int8_t>(tablesAt + node.value),
-                .imm = static_cast<std::int16_t>(lane)});
+                .imm = static_cast<std::int16_t>(lane + 8 * (lane & 3))});
     body.add({.is = Is::unzip16, .d = low, .a = high});
     body.add({.is = Is::xorq, .d = high, .a = high, .b = low});
     body.add({.is = Is::andq, .d = high, .a = high, .b = odd});
     body.add({.is = Is::xorq, .d = high, .a = high, .b = low});
     used[at] = used[odd] = used[low] = false;
     reg[n] = high;
+  }
+
+  static constexpr int lastScatter() {
+    for (int n = N - 1; n >= 0; --n)
+      if (P.nodes[n].op == Op::scatter) return n;
+    return -1;
+  }
+
+  // Adds what each turn has for its pairs to the words its lanes count. A sum
+  // stops at the ends of 16 bits, so the order counts where two name the same
+  // word: one turn after another, and within a turn one statement after
+  // another. Half a pair adds nothing to the other half.
+  constexpr void leave(int end) {
+    const Sums<P> sums = sumsOf<P>();
+    const int count = sums.count;
+    const int *const of = sums.of;
+    int lanes = 0;
+    for (int j = 0; j < count; ++j) {
+      bool known = false;
+      for (int i = 0; i < j; ++i) known = known || P.nodes[of[i]].a == P.nodes[of[j]].a;
+      if (!known) ++lanes;
+    }
+    // The words of the first four turns and of the last four, the lanes and the
+    // word at hand: what is too many of the last four waits in memory.
+    int aside = 2 * count + lanes + 1 - 8;
+    if (aside < 0) aside = 0;
+    if (aside > count || count + lanes + 1 > 8) {
+      body.ok = false;
+      return;
+    }
+    // Every register is wanted here, the one with the weights of the sums too:
+    // it comes back from memory afterwards.
+    if (weightsIn >= 0) used[weightsIn] = false;
+    std::int8_t words[2][N]{};
+    int kept[N]{};
+    // Whether a value is wanted again, so that its register is not the one to
+    // turn into words.
+    const auto again = [&](int value, int j, bool upper) {
+      for (int i = 0; i < count; ++i) {
+        const Node &other = P.nodes[of[i]];
+        if (other.a == value || (i > j && (other.b == value || other.c == value))) return true;
+      }
+      return upper && P.nodes[of[j]].b == value;
+    };
+    for (int j = 0; j < count; ++j) {
+      const Node &node = P.nodes[of[j]];
+      held = 0;
+      if (node.b >= 0) get(node.b);
+      if (node.c >= 0) get(node.c);
+      const auto half = [&](int value, bool upper) {
+        if (value >= 0) return own(value, again(value, j, upper) ? -1 : end);
+        const auto q = static_cast<std::int8_t>(take());
+        body.add({.is = Is::zeroq, .d = q});
+        return q;
+      };
+      // Out of registers: the loop is tried again with fewer of them kept.
+      if (!body.ok) return;
+      words[1][j] = half(node.c, true);
+      words[0][j] = half(node.b, false);
+      if (!body.ok) return;
+      body.add({.is = Is::zip16, .d = words[0][j], .a = words[1][j]});
+      kept[j] = -1;
+      if (j >= aside) continue;
+      int free = 0;
+      while (free < kAside && slots[free]) ++free;
+      if (free == kAside) {
+        body.ok = false;
+        return;
+      }
+      slots[free] = true;
+      if (free >= body.asides) body.asides = free + 1;
+      kept[j] = free;
+      body.add({.is = Is::stq, .a = words[1][j], .imm = asideAt(free)});
+      used[words[1][j]] = false;
+    }
+    held = 0;
+    const auto word = static_cast<std::int8_t>(take());
+    if (!body.ok) return;
+    for (int part = 0; part < 2; ++part) {
+      std::int8_t *const now = words[part];
+      if (part == 1)
+        for (int j = 0; j < count; ++j) {
+          used[words[0][j]] = false;
+          if (kept[j] < 0) continue;
+          now[j] = static_cast<std::int8_t>(take());
+          body.add({.is = Is::ldq, .d = now[j], .imm = asideAt(kept[j])});
+          slots[kept[j]] = false;
+        }
+      // The four corners of each turn instead of four turns of each corner.
+      for (int j = 0; j < count; ++j)
+        if (sums.four[j]) {
+          body.add({.is = Is::zip32, .d = now[j], .a = now[j + 2]});
+          body.add({.is = Is::zip32, .d = now[j + 1], .a = now[j + 3]});
+          body.add({.is = Is::zip32, .d = now[j], .a = now[j + 1]});
+          body.add({.is = Is::zip32, .d = now[j + 2], .a = now[j + 3]});
+        }
+      held = 1u << word;
+      std::int8_t at[N]{};
+      for (int j = 0; j < count; ++j) at[j] = static_cast<std::int8_t>(get(P.nodes[of[j]].a));
+      if (!body.ok) return;
+      const auto reach = [&](Is is, int j, int lane, int to) {
+        const auto p = static_cast<std::int8_t>(tablesAt + tableOf(P.nodes[of[j]]));
+        const auto which = static_cast<std::int16_t>(lane + 8 * to);
+        if (is == Is::word) body.add({.is = is, .d = word, .a = at[j], .p = p, .imm = which});
+        else body.add({.is = is, .a = word, .b = at[j], .p = p, .imm = which});
+      };
+      for (int lane = part * 4; lane < part * 4 + 4; ++lane)
+        for (int j = 0; j < count; ++j) {
+          const int corners = sums.four[j] ? 4 : 1;
+          for (int i = 0; i < corners; ++i) reach(Is::word, j + i, lane, corners == 4 ? i : lane & 3);
+          body.add({.is = Is::vadds, .d = word, .a = word, .b = now[corners == 4 ? j + (lane & 3) : j]});
+          for (int i = 0; i < corners; ++i) reach(Is::put, j + i, lane, corners == 4 ? i : lane & 3);
+          j += corners - 1;
+        }
+    }
+    for (int j = 0; j < count; ++j) used[words[1][j]] = false;
+    used[word] = false;
+    for (int j = 0; j < count; ++j) drop(P.nodes[of[j]].a, end);
+    if (weightsIn < 0) return;
+    for (int n = 0; n < N; ++n)
+      if (reg[n] == weightsIn) {
+        // A value still in hand moves out of the way.
+        held = 1u << weightsIn;
+        const int to = take();
+        body.add({.is = Is::orq, .d = static_cast<std::int8_t>(to), .a = static_cast<std::int8_t>(weightsIn), .b = static_cast<std::int8_t>(weightsIn)});
+        reg[n] = to;
+      }
+    used[weightsIn] = true;
+    body.add({.is = Is::ldq, .d = static_cast<std::int8_t>(weightsIn), .imm = 0});
   }
 
   // Both halves of a run of pairs are loaded where the first of them is wanted.
@@ -997,7 +1221,7 @@ struct Builder {
     // Two table reads side by side wait for no load. RISC-V has registers left for
     // four, none of which could be a pointer.
     bool picks = false;
-    for (int t = 0; t < P.tableCount; ++t) picks = picks || !wordy(t);
+    for (int t = 0; t < P.tableCount; ++t) picks = picks || !(wordy(t) || (scattered<P>() >> t & 1u));
     if (!kRiscv && picks && body.pointers < kPointers) body.spare = body.pointers++;
     if (body.weights > 0) {
       weightsIn = take();
@@ -1018,6 +1242,10 @@ struct Builder {
       now = n;
       held = 0;
       if (isLoad(node.op) || node.op == Op::second || isWeight(n)) continue;
+      if (node.op == Op::scatter) {
+        if (n == lastScatter()) leave(n);
+        continue;
+      }
       if (last[n] < 0 && !isStore(node.op)) continue;
       if (isStore(node.op)) {
         // What was loaded before this store must not see it.
@@ -1456,8 +1684,9 @@ constexpr void print(Text &out, const Ins &ins) {
     case Is::unzip8:
     case Is::zip16:
     case Is::unzip16:
-      out.put(ins.is == Is::zip8 || ins.is == Is::zip16 ? "ee.vzip." : "ee.vunzip.");
-      out.put(ins.is == Is::zip8 || ins.is == Is::unzip8 ? "8 " : "16 ");
+    case Is::zip32:
+      out.put(ins.is == Is::zip8 || ins.is == Is::zip16 || ins.is == Is::zip32 ? "ee.vzip." : "ee.vunzip.");
+      out.put(ins.is == Is::zip8 || ins.is == Is::unzip8 ? "8 " : ins.is == Is::zip32 ? "32 " : "16 ");
       out.q(ins.d);
       comma();
       out.q(ins.a);
@@ -1502,16 +1731,17 @@ constexpr void print(Text &out, const Ins &ins) {
       break;
     }
     case Is::word:
-      out.put("ee.ldxq.32 ");
-      out.q(ins.d);
+    case Is::put:
+      out.put(ins.is == Is::word ? "ee.ldxq.32 " : "ee.stxq.32 ");
+      out.q(ins.is == Is::word ? ins.d : ins.a);
       comma();
-      out.q(ins.a);
+      out.q(ins.is == Is::word ? ins.a : ins.b);
       comma();
       out.ar(ins.p);
       comma();
-      out.num(ins.imm & 3);
+      out.num(ins.imm >> 3);
       comma();
-      out.num(ins.imm);
+      out.num(ins.imm & 7);
       break;
     case Is::none: break;
   }
@@ -1536,6 +1766,7 @@ constexpr const char *riscvNameOf(Is is) {
     case Is::unzip8: return "esp.vunzip.8";
     case Is::zip16: return "esp.vzip.16";
     case Is::unzip16: return "esp.vunzip.16";
+    case Is::zip32: return "esp.vzip.32";
     case Is::vld: return "esp.vld.128.ip";
     case Is::vst: return "esp.vst.128.ip";
     // An address off the boundary is for these alone.
@@ -1661,6 +1892,7 @@ constexpr void printRiscv(Text &out, const Ins &ins) {
     case Is::unzip8:
     case Is::zip16:
     case Is::unzip16:
+    case Is::zip32:
       out.put(riscvNameOf(ins.is));
       out.put(" ");
       out.q(ins.d);
@@ -1703,17 +1935,18 @@ constexpr void printRiscv(Text &out, const Ins &ins) {
       break;
     }
     case Is::word:
+    case Is::put:
       out.reach(ins.p);
-      out.put("esp.ldxq.32 ");
-      out.q(ins.d);
+      out.put(ins.is == Is::word ? "esp.ldxq.32 " : "esp.stxq.32 ");
+      out.q(ins.is == Is::word ? ins.d : ins.a);
       comma();
-      out.q(ins.a);
+      out.q(ins.is == Is::word ? ins.a : ins.b);
       comma();
       out.near(ins.p);
       comma();
-      out.num(ins.imm & 3);
+      out.num(ins.imm >> 3);
       comma();
-      out.num(ins.imm);
+      out.num(ins.imm & 7);
       break;
     case Is::none: break;
   }
@@ -1916,7 +2149,9 @@ template <auto P>
   if constexpr (jumps<P>())
     if ((begin & 7) != 0) return false;
   void *streams[P.streamCount];
-  if (!detail::placed<P>(windows.data(), begin, count, streams) || !detail::fits<P>(invariants.data(), tables.data())) return false;
+  if (!detail::placed<P>(windows.data(), begin, count, streams) || !detail::fits<P>(invariants.data(), tables.data()) ||
+      !detail::alone<P>(streams, tables.data(), count))
+    return false;
   std::array<std::int32_t, static_cast<std::size_t>(P.scalarCount)> scalars{};
   for (std::size_t k = 0; k < scalars.size(); ++k) scalars[k] = static_cast<std::int32_t>(invariants[k]);
 #if GEA_LANES_PIE
@@ -1928,7 +2163,8 @@ template <auto P>
   }();
   constexpr int first = detail::firstStore<P>();
   constexpr std::uint32_t expected = detail::expectedOff<P>();
-  if (count >= 8 && detail::independent<P>(streams, count) && detail::untouched<P>(streams, tables.data(), count)) {
+  if (count >= 8 && detail::independent<P>(streams, count) && detail::untouched<P>(streams, tables.data(), count) &&
+      detail::square<P>(tables.data())) {
     constexpr int size = stepOf(P.streams[first]);
     constexpr unsigned boundary = 8u * static_cast<unsigned>(bytesOf(P.streams[first].element));
     const auto head = static_cast<std::ptrdiff_t>((0u - reinterpret_cast<std::uintptr_t>(streams[first])) & (boundary - 1u)) / size;
@@ -1979,7 +2215,8 @@ template <auto P>
     if ((count & 7) == 0 && (!jumps<P>() || (begin & 7) == 0) && detail::within<P>(begin, count) &&
         detail::placed<P>(windows.data(), begin, count, streams) && detail::unevenness<P>(streams) == 0 &&
         detail::fits<P>(invariants.data(), tables.data()) && detail::independent<P>(streams, count) &&
-        detail::untouched<P>(streams, tables.data(), count)) {
+        detail::untouched<P>(streams, tables.data(), count) && detail::alone<P>(streams, tables.data(), count) &&
+        detail::square<P>(tables.data())) {
       pie::start<P, detail::expectedOff<P>()>(streams, invariants.data(), tables.data(), 0, static_cast<int>(count >> 3));
       return true;
     }

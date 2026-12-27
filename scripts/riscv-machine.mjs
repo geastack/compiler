@@ -383,7 +383,16 @@ export class RiscvMachine {
         new Int32Array(q[d].buffer)[to] = this.view.getInt32(address, true)
       }
     }
-    const pairs = /^v(un)?zip\.(8|16)$/.exec(op)
+    if (op === 'stxq.32') {
+      const [d, index, a] = [of(parts[0]), of(parts[1]), near(parts[2])]
+      const [from, lane] = parts.slice(3).map(Number)
+      return () => {
+        const address = x[a] + (q[index][lane] & 0xffff) * 4
+        if (address % 4 !== 0) throw new Error(`a word at 0x${address.toString(16)}`)
+        this.view.setInt32(address, new Int32Array(q[d].buffer)[from], true)
+      }
+    }
+    const pairs = /^v(un)?zip\.(8|16|32)$/.exec(op)
     if (pairs) {
       const [a, b] = parts.map(of)
       const size = Number(pairs[2]) / 8

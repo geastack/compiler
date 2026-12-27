@@ -39,6 +39,14 @@ import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
  * A table may be read from an invariant place on, as in `texels[row + lane]`:
  * only the lane goes into the loop, so the place can be any number.
  *
+ * A table of pairs may be added to where a lane says, as in
+ *
+ *     sums[cell * 2] = Math.max(-32768, Math.min(32767, sums[cell * 2] + weight))
+ *     sums[cell * 2 + 1] = Math.max(-32768, Math.min(32767, sums[cell * 2 + 1] + share))
+ *
+ * Two turns may name the same cell, so these are added one turn after another.
+ * Nothing else in the loop may read that table.
+ *
  * What is refused stays the loop it was.
  */
 export interface LaneLoop {
@@ -82,6 +90,7 @@ export type LaneOp =
   | 'second'
   | 'store'
   | 'both'
+  | 'scatter'
 
 /** One step of a turn, in the shape `gea::lanes::Node` gives it. */
 export interface LaneNode {
@@ -161,7 +170,10 @@ const isNumeric = (operand: { readonly representation: IrOperand['representation
 }
 
 const isStore = (op: LaneOp): boolean => op === 'store' || op === 'both'
-const isMemory = (op: LaneOp): boolean => op === 'load' || op === 'first' || isStore(op)
+const isWrite = (op: LaneOp): boolean => isStore(op) || op === 'scatter'
+const isMemory = (op: LaneOp): boolean => op === 'load' || op === 'first' || isWrite(op)
+/** A scatter's `value` is its table and, from the fifth bit on, the highest pair a lane can name. */
+const tableOf = (node: LaneNode): number => node.value & 15
 
 /** Raised inside this module where a loop turns out to be none of these, and caught at its one entry. */
 class Refused extends Error {}
@@ -614,7 +626,7 @@ const laneLoop = (
     if (key.kind === 'linear' && key.counter === 2) {
       const odd = Math.abs(key.constant % 2)
       const pair: Linear = { ...key, constant: key.constant - odd }
-      const stored = lanes.nodes.reduce((last, node, at) => (isStore(node.op) ? at : last), -1)
+      const stored = lanes.nodes.reduce((last, node, at) => (isWrite(node.op) ? at : last), -1)
       let first = lanes.nodes.findIndex(
         (node, at) =>
           node.op === 'first' &&
@@ -630,7 +642,7 @@ const laneLoop = (
     }
     if (key.kind === 'linear' && key.counter === 1) {
       // Loaded twice with nothing written in between, it is one load.
-      const stored = lanes.nodes.reduce((last, node, at) => (isStore(node.op) ? at : last), -1)
+      const stored = lanes.nodes.reduce((last, node, at) => (isWrite(node.op) ? at : last), -1)
       const again = lanes.nodes.findIndex(
         (node, at) =>
           node.op === 'load' &&
@@ -647,6 +659,76 @@ const laneLoop = (
     const from = stream(array, key, false)
     const node = lanes.node('load', -1, -1, -1, from)
     return lanes.streams[from]!.element === 'uint8' ? { kind: 'lane', node, lo: 0, hi: 255 } : { kind: 'lane', node, lo: LOW, hi: HIGH }
+  }
+
+  /** The half of a pair that is added to, waiting for the other one. */
+  let lone: { readonly table: number; readonly index: number; readonly most: number; readonly odd: boolean; readonly node: number } | null =
+    null
+  const settle = (): void => {
+    if (lone === null) return
+    lanes.node('scatter', lone.index, lone.odd ? -1 : lone.node, lone.odd ? lone.node : -1, lone.table + 16 * lone.most)
+    lone = null
+  }
+  /**
+   * `table[2 * lane + k] = clamp(table[2 * lane + k] + more)`: the unit adds 16
+   * bits and stops at their ends, which is what the clamp says. It reaches the
+   * table a word at a time, hence pairs.
+   */
+  const leave = (array: IrOperand, key: Lane | Wide, value: Value): void => {
+    const unknown = 'an index that is not the counter plus a base'
+    if (laneElementOf(array) !== 'int16' || !invariant(array)) return refuse(unknown)
+    const { base, rest } = parts.get(key) ?? { base: number(0), rest: key }
+    const read = lanes.tables.findIndex((other) => sameArray(other.array, array) && sameOffset(other.base, base))
+    if (read < 0 || value.kind !== 'wide') return refuse(unknown)
+    if (value.shift !== 0) return refuse('a sum left in a table that fits no lane')
+    // The element as the statement read it: the same lane, so the same node.
+    const whole = lanes.lane(rest).node
+    const olds = value.terms.filter((term) => {
+      const node = lanes.nodes[term.a]!
+      return term.b < 0 && node.op === 'gather' && node.value === read && node.a === whole
+    })
+    const [old] = olds
+    if (old === undefined || olds.length > 1 || old.weight !== 1) return refuse(unknown)
+    const lo = value.lo - LOW
+    const hi = value.hi - HIGH
+    if (!(value.low === LOW || (value.low === null && lo >= 0)) || !(value.high === HIGH || (value.high === null && hi <= 0)))
+      return refuse('a sum left in a table without its clamp')
+    const more = lanes.lane({ ...value, terms: value.terms.filter((term) => term !== old), lo, hi, low: null, high: null })
+    // An odd number in the place is the upper half of a pair.
+    const lift = Math.abs(base.constant % 2)
+    const even = lanes.wide(rest)
+    const twice = { ...even, constant: even.constant + lift, lo: even.lo + lift, hi: even.hi + lift }
+    const odd = Math.abs(twice.constant % 2)
+    const halved = twice.terms.map((term) => {
+      if (term.b < 0 && term.weight % 2 === 0) return { ...term, weight: term.weight / 2 }
+      // A name for twice a lane is a product by now.
+      const node = lanes.nodes[term.a]!
+      const by = node.op === 'product' && node.value === 0 ? lanes.nodes[node.b] : undefined
+      if (term.b >= 0 || by?.op !== 'constant' || (term.weight * by.value) % 2 !== 0) return refuse('a sum left where no pair starts')
+      return { a: node.a, b: -1, weight: (term.weight * by.value) / 2 }
+    })
+    // A number of pairs further on is another place in the array, and the same
+    // lane: the corners around a cell then need one register between them.
+    const ahead = twice.constant - odd
+    const index = lanes.lane({
+      ...twice,
+      terms: halved,
+      constant: 0,
+      lo: Math.ceil((twice.lo - odd - ahead) / 2),
+      hi: Math.floor((twice.hi - odd - ahead) / 2)
+    })
+    if (index.lo < 0) return refuse('an index into a table that may be negative')
+    const from = plus(lanes, base, number(ahead - lift), 1) as Linear
+    let table = lanes.tables.findIndex((other) => sameArray(other.array, array) && sameOffset(other.base, from))
+    if (table < 0) table = lanes.tables.push({ array, element: 'int16', base: { terms: from.terms, constant: from.constant } }) - 1
+    const other = lone
+    if (other !== null && other.table === table && other.index === index.node && other.odd !== (odd === 1)) {
+      lone = null
+      lanes.node('scatter', index.node, odd === 1 ? other.node : more.node, odd === 1 ? more.node : other.node, table + 16 * index.hi)
+      return
+    }
+    settle()
+    lone = { table, index: index.node, most: index.hi, odd: odd === 1, node: more.node }
   }
 
   const compute = (operator: string, args: readonly Value[]): Value => {
@@ -818,8 +900,13 @@ const laneLoop = (
       }
       case 'set': {
         if (sided) return refuse('a store on one side of a branch')
-        const value = lanes.lane(read(op.value))
         const key = read(op.key)
+        if (key.kind === 'lane' || key.kind === 'wide') {
+          leave(op.receiver, key, read(op.value))
+          return null
+        }
+        settle()
+        const value = lanes.lane(read(op.value))
         if (key.kind === 'linear' && key.counter === 2) {
           const half = { array: op.receiver, key, node: value.node }
           if (unpaired === null) {
@@ -852,16 +939,43 @@ const laneLoop = (
   for (const id of loop.blocks)
     if (id !== loop.header) for (const op of body.blocks.get(id)?.operations ?? []) if (!seen.has(op)) return refuse('code no turn reaches')
   if (unpaired !== null) return refuse('a store of half a pair')
-  if (!lanes.nodes.some((node) => isStore(node.op))) return refuse('nothing stored')
+  settle()
+  if (!lanes.nodes.some((node) => isWrite(node.op))) return refuse('nothing stored')
   // More than the target has registers for, and no loop anyone would write.
   const { nodes, terms, scalars } = needed(lanes)
+  // Eight turns read before any of them adds, which a turn at a time would not.
+  for (const node of nodes) {
+    if (node.op !== 'scatter') continue
+    const { array } = lanes.tables[tableOf(node)]!
+    if (nodes.some((other) => other.op === 'gather' && sameArray(lanes.tables[other.value]!.array, array)))
+      return refuse('a table that is read and added to')
+    if (lanes.streams.some((stream) => sameArray(stream.array, array))) return refuse('a run through a table that is added to')
+  }
+  // The elements such a loop read to add to them left tables nothing reads.
+  const tables = nodes.some((node) => node.op === 'scatter') ? tablesOf(nodes, lanes.tables) : { nodes, tables: lanes.tables }
   // Stores that fill the room between each other's groups go along together.
   const runs = new Set(
     lanes.streams.map((stream, at) => (stream.every > 1 && stream.written ? `${stream.base} ${stream.element} ${stream.every}` : at))
   )
-  if (runs.size + lanes.tables.length > 10 || nodes.length > 128) return refuse('too many runs')
+  if (runs.size + tables.tables.length > 10 || nodes.length > 128) return refuse('too many runs')
   const bases = new Set(lanes.streams.map((stream) => stream.base)).size
-  return { bound, nodes, terms, streams: lanes.streams, scalars, tables: lanes.tables, bases }
+  return { bound, nodes: tables.nodes, terms, streams: lanes.streams, scalars, tables: tables.tables, bases }
+}
+
+/** The tables some node still names, and the nodes naming them by their new places. */
+const tablesOf = (nodes: readonly LaneNode[], all: readonly LaneTable[]): { nodes: LaneNode[]; tables: LaneTable[] } => {
+  const named = (node: LaneNode): number => (node.op === 'gather' ? node.value : node.op === 'scatter' ? tableOf(node) : -1)
+  const kept = [...new Set(nodes.map(named).filter((table) => table >= 0))].sort((a, b) => a - b)
+  return {
+    nodes: nodes.map((node) =>
+      node.op === 'gather'
+        ? { ...node, value: kept.indexOf(node.value) }
+        : node.op === 'scatter'
+          ? { ...node, value: node.value - tableOf(node) + kept.indexOf(tableOf(node)) }
+          : node
+    ),
+    tables: kept.map((table) => all[table]!)
+  }
 }
 
 /**
