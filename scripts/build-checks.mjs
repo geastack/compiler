@@ -20,7 +20,8 @@ const checks = [
 // Keep the normal parallel release behavior, while allowing a shared desktop
 // to bound memory/CPU without dropping checks or extending test timeouts.
 const requestedJobs = process.env.GEATSC_BUILD_CHECK_JOBS
-if (requestedJobs !== undefined && !/^[1-9]$/.test(requestedJobs)) throw new Error('GEATSC_BUILD_CHECK_JOBS must be an integer from 1 to 9')
+if (requestedJobs !== undefined && !/^[1-9][0-9]*$/.test(requestedJobs))
+  throw new Error('GEATSC_BUILD_CHECK_JOBS must be a positive integer')
 const jobs = requestedJobs === undefined ? checks.length : Number(requestedJobs)
 const failed = []
 let nextCheck = 0
