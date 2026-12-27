@@ -1488,6 +1488,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
             unobservedClasses: frontend.unobservedClasses,
             conversions: conversionCensus,
             deriver: representations.deriver,
+            representations: representations.plan.selected.values(),
             trackedRecordAllocations: new Set(
               [...frontend.graph.operations.values()].flatMap((operation) => {
                 if (operation.family === 'property' && operation.nativeOwnSlot?.sealedOrdinaryRead)
@@ -1550,6 +1551,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         bodies: null,
         classes: shakeResult.classes,
         unreferencedCells: shakeResult.unreferencedCells,
+        jsonAsksToJson: shakeResult.jsonAsksToJson,
         droppedBodies: shakeResult.droppedBodies,
         droppedOperations: shakeResult.droppedOperations,
         retiredRecordAllocations: shakeResult.retiredRecordAllocations,
@@ -2152,6 +2154,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           bodies: [...certifiedBodies!.values()],
           programConversionRecipes,
           omitGlobals: shaken.unreferencedCells,
+          jsonAsksToJson: shaken.jsonAsksToJson,
           placements: splitPlacements,
           // The SHAKEN layouts. Emission renders a class's methods and
           // accessors from its layout, so a member whose body the shake
