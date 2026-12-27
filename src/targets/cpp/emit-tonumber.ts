@@ -3,6 +3,7 @@ import { representationKey, type Representation } from '../../representation/mod
 import type { DeclarationId } from '../../identity/ids.js'
 import { classMethodOverrideOf } from '../../projection/fields.js'
 import { classDynamicMethodShadowOf } from '../../projection/dispatch.js'
+import { classFamilyDeclaresWellKnown } from '../../projection/coercions.js'
 import { createCppEmitBlockedError, defineValue, operandText, type EmitContext } from './emit-context.js'
 import { cppBodyName, cppTypeOf } from './types.js'
 
@@ -126,25 +127,11 @@ const directPrimitiveMethodOf = (
   return { call: (receiver) => `${cppBodyName(direct.callable)}(${receiver}${absent})`, result: direct.result }
 }
 
-/** Whether any class on the chain declares a member keyed by the well-known symbol; `null` when a layout is missing. */
-const chainDeclaresWellKnown = (ctx: EmitContext, declaration: DeclarationId, symbol: string): boolean | null => {
-  const seen = new Set<DeclarationId>()
-  for (let current: DeclarationId | null = declaration; current !== null && !seen.has(current);) {
-    seen.add(current)
-    const layout = ctx.classes.get(current)
-    if (layout === undefined) return null
-    const members = [...layout.methods, ...layout.fields, ...layout.accessors]
-    if (members.some((member) => ctx.layouts.wellKnownSymbolOfKey?.(member.key) === symbol)) return true
-    current = layout.base
-  }
-  return false
-}
-
 /**
  * ToPrimitive(hint "number") of a program class instance `receiver`, finished
  * by `finish` -- ToNumber and `BigInt(value)` (ECMA-262 21.2.1.1) both start
  * here. Decided at compile time: the class's own direct `valueOf`, answering a
- * primitive, with no `@@toPrimitive` on its chain (the admission rules
+ * primitive, with no `@@toPrimitive` on its chain or a subclass (the admission rules
  * `classToNumberText` states).
  *
  * A runtime-keyed write may put an own `valueOf` in the instance's expando
@@ -156,21 +143,24 @@ const chainDeclaresWellKnown = (ctx: EmitContext, declaration: DeclarationId, sy
  * What the shadow holds and answers is a `gea::Value` because the expando
  * table stores exactly that: a function the program wrote under a computed
  * key has no static type to recover. The prototype path stays native.
+ * An `exact` receiver is proven an instance of its own class
+ * (`ir/construct-entry.ts`'s `exactClassValuesOf`), so no subclass member counts.
  */
 export const classToPrimitiveTextOf = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'class-ref' }>,
   receiver: string,
-  finish: PrimitiveFinish
+  finish: PrimitiveFinish,
+  exact = false
 ): string | null => {
   const valueOf = directPrimitiveMethodOf(ctx, carrier.declaration, 'valueOf')
-  if (valueOf === null || chainDeclaresWellKnown(ctx, carrier.declaration, 'toPrimitive') !== false) return null
+  if (valueOf === null || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toPrimitive', exact) !== false) return null
   if (!classDynamicMethodShadowOf(ctx.classes, carrier.declaration, 'valueOf'))
     return finish.convert(valueOf.call(receiver), valueOf.result)
   const self = 'gea_to_primitive_receiver'
   const prototypeAnswer = finish.convert(valueOf.call(self), valueOf.result)
   const dynamicAnswer = finish.convert('gea_primitive', { kind: 'dynamic', reason: 'untyped-callable' })
-  const prototypeToString = classPrototypeToStringOf(ctx, carrier, self, finish)
+  const prototypeToString = classPrototypeToStringOf(ctx, carrier, self, finish, exact)
   if (prototypeAnswer === null || dynamicAnswer === null || prototypeToString === null) return null
   // An own entry that is not callable, or whose answer is an object, falls
   // through to the next method name rather than failing.
@@ -203,9 +193,11 @@ const classPrototypeToStringOf = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'class-ref' }>,
   self: string,
-  finish: PrimitiveFinish
+  finish: PrimitiveFinish,
+  exact: boolean
 ): string | null => {
-  if (carrier.nativeBase !== undefined || chainDeclaresWellKnown(ctx, carrier.declaration, 'toStringTag') !== false) return null
+  if (carrier.nativeBase !== undefined || classFamilyDeclaresWellKnown(ctx.classes, carrier.declaration, 'toStringTag', exact) !== false)
+    return null
   if (!(ctx.layouts.classMethodFor?.(carrier.declaration, 'toString') ?? false)) {
     const answer = finish.convert('std::string("[object Object]")', { kind: 'string' })
     return answer === null ? null : `return ${answer};`
@@ -227,24 +219,30 @@ const classPrototypeToStringOf = (
  * - the class declares its own `valueOf` whose body a direct call may run --
  *   `classDirectMethodFor` declines a key any subclass overrides, and an own
  *   property written over the method (`classMethodOverrideOf`) declines too;
- * - nothing on its chain declares `[Symbol.toPrimitive]`, which would run
- *   instead of `valueOf`;
+ * - nothing on its chain or in a subclass declares `[Symbol.toPrimitive]`,
+ *   which would run instead of `valueOf`;
  * - `valueOf` answers a primitive carrier: an object answer falls through to
  *   `toString`, which is not rendered here.
  * A class with no own `valueOf` inherits `Object.prototype.valueOf`, whose
  * answer is the object itself, so ToPrimitive would continue to `toString`:
  * also declined, so every such carrier keeps its named refusal. A
  * refcounted class reference can be the collapsed `null` of `T | null`, whose
- * ToNumber is 0.
+ * ToNumber is 0. `exact` is `classToPrimitiveTextOf`'s.
  */
 export const classToNumberText =
-  (ctx: EmitContext): ObjectToNumber =>
+  (ctx: EmitContext, exact = false): ObjectToNumber =>
   (text, carrier) => {
     if (carrier.kind !== 'class-ref') return null
-    const converted = classToPrimitiveTextOf(ctx, carrier, nullableClassReceiver, {
-      convert: (primitive, primitiveCarrier) => toNumberText(primitive, primitiveCarrier),
-      type: 'double'
-    })
+    const converted = classToPrimitiveTextOf(
+      ctx,
+      carrier,
+      nullableClassReceiver,
+      {
+        convert: (primitive, primitiveCarrier) => toNumberText(primitive, primitiveCarrier),
+        type: 'double'
+      },
+      exact
+    )
     if (converted === null) return null
     const present = carrier.ownership === 'shared-refcount' ? `static_cast<bool>(${nullableClassReceiver}) ? ` : ''
     const absentNumber = carrier.ownership === 'shared-refcount' ? ` : gea::host::detail::toNumberNull()` : ''

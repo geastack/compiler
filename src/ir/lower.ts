@@ -55,6 +55,7 @@ import {
   type LoweringContext,
   convertOrDrift,
   enter,
+  coercionNodeFor,
   narrowedBindingRead,
   enterRequiredOperand,
   type LoweringProgram,
@@ -257,7 +258,7 @@ const lowerComputation = (ctx: LoweringContext, flow: FlowController, block: IrB
       return
     }
     if (operation.operator === 'ToNumeric' && representation.kind === 'scalar' && representation.domain === 'number') {
-      const node = ctx.program.conversions.coercionFor(resolved.representation, 'ToNumber')
+      const node = coercionNodeFor(ctx, resolved, 'ToNumber')
       if (node.capability.kind === 'identity') {
         registerResult(ctx, operation, resolved.value)
         return

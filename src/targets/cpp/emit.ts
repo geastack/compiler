@@ -1073,7 +1073,10 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (operation.form === 'template') {
     const rendered = templateText(ctx, operation)
     if ('refused' in rendered)
-      throw createCppEmitBlockedError('runtime-helper:computation:template', toStringRefusal(rendered.refused, ctx.classes, ctx.deriver))
+      throw createCppEmitBlockedError(
+        'runtime-helper:computation:template',
+        toStringRefusal(rendered.refused, ctx.classes, ctx.deriver, rendered.hint)
+      )
     const name = defineValue(ctx, operation.result)
     // A deferrable value is reclaimed from its `name = text;` statement, so only storage that stays is built in place.
     const assigned = `${name} = ${rendered.text};`
@@ -1193,7 +1196,10 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (operation.operator === '+' && operation.result.representation.kind === 'string') {
     const rendered = templateText(ctx, operation)
     if ('refused' in rendered)
-      throw createCppEmitBlockedError('runtime-helper:computation:template', toStringRefusal(rendered.refused, ctx.classes, ctx.deriver))
+      throw createCppEmitBlockedError(
+        'runtime-helper:computation:template',
+        toStringRefusal(rendered.refused, ctx.classes, ctx.deriver, rendered.hint)
+      )
     const name = defineValue(ctx, operation.result)
     // A deferrable value is reclaimed from its `name = text;` statement, so only storage that stays is built in place.
     const assigned = `${name} = ${rendered.text};`
@@ -3404,7 +3410,8 @@ export const emitBody = (
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
-  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set()
+  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
+  exactClassValues: ReadonlySet<IrValueId> = new Set<IrValueId>()
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3574,6 +3581,7 @@ export const emitBody = (
     conversionUses: origins.conversionUses,
     callCallees: origins.callCallees,
     objectPrototypeTests: origins.objectPrototypeTests,
+    exactClassValues,
     calleeOnlyValues: origins.calleeOnlyValues,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(
