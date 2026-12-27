@@ -1,9 +1,11 @@
-import type { IrBody } from '../../ir/model.js'
+import type { IrBody, IrOperation } from '../../ir/model.js'
 import { allOperationsOf } from '../../ir/model.js'
+import { operandsOfIrOperation } from '../../ir/queries.js'
+import { elementsPrimitive, primitive, readOnlyMethodVerdict } from '../../ir/mutated-class-fields.js'
 import type { DeclarationId, IrValueId } from '../../identity/ids.js'
 import { representationKey } from '../../representation/model.js'
 import type { EmitContext, ReactiveRevisionOrigin } from './emit-context.js'
-import { reactiveClassFieldClaim } from './class-properties/emit-class-properties.js'
+import { reactiveAccessorClaim, reactiveClassFieldClaim } from './class-properties/emit-class-properties.js'
 import { reactiveRecordFieldClaim, reactiveRecordRevisionClaim } from './emit-properties.js'
 
 export interface ReactiveOrigins {
@@ -51,6 +53,13 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
   const origins = new Map<IrValueId, ReactiveRevisionOrigin>()
   const bindingOrigins = new Map<DeclarationId, ReactiveRevisionOrigin>()
   const fieldReads = new Map<IrValueId, ReactiveRevisionOrigin>()
+  const byResult = new Map<IrValueId, IrOperation>()
+  for (const block of body.blocks.values()) {
+    for (const operation of allOperationsOf(block)) {
+      const result = 'result' in operation ? operation.result : null
+      if (result) byResult.set(result.id, operation)
+    }
+  }
   for (const blockId of body.blockOrder) {
     const block = body.blocks.get(blockId)
     if (block === undefined) continue
@@ -71,6 +80,8 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
         if (recordField !== null) fieldReads.set(operation.result.id, recordField)
         const recordRevision = reactiveRecordRevisionClaim(ctx, operation)
         if (recordRevision !== null) origins.set(operation.result.id, recordRevision)
+        const accessor = reactiveAccessorClaim(ctx, operation)
+        if (accessor !== null) origins.set(operation.result.id, accessor)
         continue
       }
       // Presence narrowing unwraps the same object, rather than allocating a
@@ -90,6 +101,43 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
         if (origin !== undefined) origins.set(operation.result.id, origin)
         continue
       }
+      // A value that still holds the same element objects keeps the origin:
+      // a copy (`slice()`), an element accessor (`at()`, a Map's `get`), an
+      // iterator over the elements and what it yields, and a merge of such
+      // values. A write into one of those objects changes what the field holds
+      // -- the same relay `ir/mutated-class-fields.ts` makes to decide that the
+      // field is a cell at all, so a field kept a cell for such a write is also
+      // ticked by it.
+      if (operation.kind === 'call' && operation.result !== null && !primitive(operation.result.representation)) {
+        const callee = byResult.get(operation.callee.value)
+        if (callee?.kind === 'get') {
+          const origin = origins.get(callee.receiver.value)
+          const name = ctx.staticKeyTexts.get(callee.key.value)
+          if (origin !== undefined && name !== undefined && !elementsPrimitive(callee.receiver.representation)) {
+            const verdict = readOnlyMethodVerdict(callee.receiver.representation, name)
+            if (verdict === 'fresh' || verdict === 'element') origins.set(operation.result.id, origin)
+          }
+        }
+        continue
+      }
+      if ((operation.kind === 'get-iterator' || operation.kind === 'iterator-next') && operation.result !== null) {
+        for (const operand of operandsOfIrOperation(operation)) {
+          const origin = origins.get(operand.value)
+          if (origin !== undefined && !primitive(operation.result.representation)) {
+            origins.set(operation.result.id, origin)
+            break
+          }
+        }
+        continue
+      }
+      if (operation.kind === 'phi' && !primitive(operation.result.representation)) {
+        const merged = mergedPhiOrigin(
+          operation.incoming.map((edge) => origins.get(edge.value.value)),
+          byResult
+        )
+        if (merged !== undefined) origins.set(operation.result.id, merged)
+        continue
+      }
       if (operation.kind === 'binding-write') {
         const written = origins.get(operation.value.value)
         if (written !== undefined) bindingOrigins.set(operation.declaration, written)
@@ -97,4 +145,49 @@ export const reactiveOriginsOf = (ctx: EmitContext, body: IrBody): ReactiveOrigi
     }
   }
   return { origins, bindingOrigins, fieldReads }
+}
+
+/**
+ * The origin of a value that is one of several fields' objects
+ * (`gen === 1 ? store.w1 : store.w2`): a store through it ticks every one of
+ * them, as a store through a getter that answers several fields does
+ * (`ReactiveRevisionOrigin.also`). Which one it held is decided at run time,
+ * and a tick of a revision no slot is stale on costs one re-read, where a
+ * missing one leaves the slot showing the old value.
+ *
+ * Each tick is spelled through its own origin's receiver, at the store, after
+ * the branches have joined, so a receiver has to mean the same object there as
+ * in its own branch: the method's own `this`, or a read of one same binding.
+ * Merges of anything else keep their first origin only, as before.
+ */
+const mergedPhiOrigin = (
+  incoming: readonly (ReactiveRevisionOrigin | undefined)[],
+  byResult: ReadonlyMap<IrValueId, IrOperation>
+): ReactiveRevisionOrigin | undefined => {
+  const known = incoming.filter((origin): origin is ReactiveRevisionOrigin => origin !== undefined)
+  const first = known[0]
+  if (first === undefined) return undefined
+  const receiverSource = (origin: ReactiveRevisionOrigin): string | null => {
+    const producer = byResult.get(origin.receiver.value)
+    if (producer?.kind === 'receiver') return 'receiver'
+    if (producer?.kind === 'binding-read') return `binding:${producer.declaration}`
+    return null
+  }
+  const source = receiverSource(first)
+  if (source === null) return first
+  const flat = known.flatMap((origin) => [origin, ...(origin.also ?? [])])
+  if (flat.some((origin) => receiverSource(origin) !== source)) return first
+  const distinct = flat.filter(
+    (origin, index) => flat.findIndex((other) => other.struct === origin.struct && other.key === origin.key) === index
+  )
+  if (distinct.length === 1) return first
+  const [head, ...rest] = distinct
+  if (head === undefined) return first
+  return {
+    struct: head.struct,
+    key: head.key,
+    receiver: head.receiver,
+    also: rest.map((origin) => ({ struct: origin.struct, key: origin.key, receiver: origin.receiver })),
+    ...(known.some((origin) => origin.throughAccessor === true) ? { throughAccessor: true as const } : {})
+  }
 }

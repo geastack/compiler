@@ -2,7 +2,7 @@ import type { NativeSelectionRecipe, NativeSelectionStep } from '../../conversio
 import type { Representation } from '../../representation/model.js'
 import { representationKey } from '../../representation/model.js'
 import { renderNativeSumPlan } from './emit-sum-widening.js'
-import { cppClassName, cppTypeOf, cppUndefinedValue, unitFunctionName } from './types.js'
+import { cppClassName, cppTypeOf, cppUndefinedIn, cppUndefinedValue, unitFunctionName } from './types.js'
 
 /** The census already chose every arm and transfer; this renderer only spells them. */
 export const nativeSelectionBody = (
@@ -21,6 +21,8 @@ export const nativeSelectionBody = (
         return `return ${value};`
       case 'null':
         return `return ${alias}{};`
+      case 'undefined':
+        return `return ${cppUndefinedIn(target)};`
       case 'reference-null':
         return step.undefined === undefined
           ? `if (!(${value}) && !(${value}).isUndefined()) { ${render(step.absent, 'nullptr')} }`

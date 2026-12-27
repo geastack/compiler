@@ -158,7 +158,14 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
       const objectArm = native ? null : soleNativeObjectArm(carrier, isNativeObject)
       if (!native && objectArm !== null) {
         const made = {
-          value: ctx.builder.allocateRecord(block, lineage, [], objectArm, operation.ordinaryObjectPrototype),
+          value: ctx.builder.allocateRecord(
+            block,
+            lineage,
+            [],
+            objectArm,
+            operation.ordinaryObjectPrototype,
+            operation.accessorImplementations
+          ),
           representation: objectArm
         }
         const widened = convertTo(ctx, block, lineage, made, representation, 'object-literal-arm')
@@ -184,7 +191,14 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
         return
       }
       const allocate = native
-        ? ctx.builder.allocateRecord(block, lineage, [], representation, operation.ordinaryObjectPrototype)
+        ? ctx.builder.allocateRecord(
+            block,
+            lineage,
+            [],
+            representation,
+            operation.ordinaryObjectPrototype,
+            operation.accessorImplementations
+          )
         : ctx.builder.allocateOrdinaryObject(block, lineage, representation, operation.ordinaryObjectPrototype)
       registerResult(ctx, operation, allocate)
       return
@@ -278,7 +292,9 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
                     ? ({ kind: 'string' } as const)
                     : source.representation.kind === 'iterator'
                       ? source.representation.element
-                      : null
+                      : source.representation.kind === 'typed-array'
+                        ? ({ kind: 'scalar', domain: 'number' } as const)
+                        : null
           // A tagged union whose every arm is itself range-copyable into this
           // literal's element -- `producers/shared.ts`'s
           // `hasNativeIterationCursor` admits an all-array or array-and-Set
@@ -296,7 +312,7 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
           if (spreadElement === null) {
             throw new IrLoweringBlockedError(
               `an array literal spreads a "${representationKey(source.representation)}" source; the native range copy only covers an ` +
-                '"array-object", a "Set", a "Map", a "string" and a cursor'
+                '"array-object", a typed array, a "Set", a "Map", a "string" and a cursor'
             )
           }
           // An Array or Set whose element the census converts into this
@@ -308,7 +324,9 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
           if (
             tuple.kind === 'array-object' &&
             representationKey(spreadElement) !== representationKey(tuple.element) &&
-            (source.representation.kind === 'array-object' || collection?.family === 'set') &&
+            (source.representation.kind === 'array-object' ||
+              source.representation.kind === 'typed-array' ||
+              collection?.family === 'set') &&
             ctx.program.conversions.nodeFor(spreadElement, tuple.element).capability.kind !== 'never'
           ) {
             return { kind: 'spread', value: source, from: 0, element: tuple.element }

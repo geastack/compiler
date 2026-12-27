@@ -17,6 +17,7 @@ import { normalCompletion, pureEffects, throwingCompletion } from '../../model/o
 import type { CensusCandidate } from '../census.js'
 import { isParameterProperty } from '../census.js'
 import { parameterBindingResultOf } from './bindings.js'
+import { implicitArgumentsSlotOf } from '../implicit-arguments.js'
 import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import type { IdentityTable } from '../identities.js'
 import type { ProducerContext } from '../producer-context.js'
@@ -311,6 +312,21 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
    * refused at ABI projection ("no function-object allocation published a
    * callable carrier") the moment its constructor read `this`.
    */
+  /**
+   * The trailing `arguments` frame a constructor body reading its own
+   * `arguments` is entered with, exactly as its signature publishes it:
+   * the body's reads cite that slot, so a body convention without it would
+   * declare fewer formals than the body binds.
+   */
+  const argumentsFrameSlotOf = (written: ts.ConstructorDeclaration): readonly SignatureParameter[] => {
+    const signature = context.checker.getSignatureFromDeclaration(written)
+    const slot = signature ? implicitArgumentsSlotOf(signature, context.checker) : null
+    if (!signature || !slot) return []
+    const frame = context.table.get(context.types.resolvedSignatureTypeOf(signature, 'call')).shape
+    const parameter = frame.kind === 'signature' ? frame.call[0]?.parameters[slot.ordinal] : undefined
+    return parameter ? [parameter] : []
+  }
+
   const writtenConstructorAllocationOf = (candidate: CensusCandidate, node: ts.ClassLikeDeclaration): AllocationOperation | null => {
     // The written constructor's own body convention: the instance as receiver,
     // the declared parameters, and no result. `[[Construct]]` returns the
@@ -330,36 +346,39 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
         kind: 'signature',
         call: [
           {
-            parameters: written.parameters.map((parameter): SignatureParameter => {
-              const flags = {
-                optional: parameter.questionToken !== undefined || isOverloadOmissibleParameter(parameter),
-                rest: parameter.dotDotDotToken !== undefined,
-                hasInitializer: parameter.initializer !== undefined
-              }
-              const type = context.types.typeAt(parameter)
-              // Widen the census-aware type itself. A defaulted parameter's
-              // physical slot always admits `undefined`, including when the
-              // census replaced the checker's initializer-derived `{}` with
-              // the record its call sites actually pass. Leaving that replaced
-              // type unwidened makes the constructor ABI require the record
-              // while `contributeDefaultedParameter` correctly reads an
-              // optional raw argument, so the body and its callable allocation
-              // publish different frames and ABI projection must refuse them.
-              return {
-                type,
-                slot: parameterSlotTypeOf(
-                  (members) => context.table.intern({ kind: 'union', members }),
-                  context.types.typeOf(context.checker.getUndefinedType()),
-                  flags,
-                  type
-                ),
-                // Field by field, not spread: a spread builds a record of its
-                // own type, which the native build cannot hand out as a parameter.
-                optional: flags.optional,
-                rest: flags.rest,
-                hasInitializer: flags.hasInitializer
-              }
-            }),
+            parameters: [
+              ...written.parameters.map((parameter): SignatureParameter => {
+                const flags = {
+                  optional: parameter.questionToken !== undefined || isOverloadOmissibleParameter(parameter),
+                  rest: parameter.dotDotDotToken !== undefined,
+                  hasInitializer: parameter.initializer !== undefined
+                }
+                const type = context.types.typeAt(parameter)
+                // Widen the census-aware type itself. A defaulted parameter's
+                // physical slot always admits `undefined`, including when the
+                // census replaced the checker's initializer-derived `{}` with
+                // the record its call sites actually pass. Leaving that replaced
+                // type unwidened makes the constructor ABI require the record
+                // while `contributeDefaultedParameter` correctly reads an
+                // optional raw argument, so the body and its callable allocation
+                // publish different frames and ABI projection must refuse them.
+                return {
+                  type,
+                  slot: parameterSlotTypeOf(
+                    (members) => context.table.intern({ kind: 'union', members }),
+                    context.types.typeOf(context.checker.getUndefinedType()),
+                    flags,
+                    type
+                  ),
+                  // Field by field, not spread: a spread builds a record of its
+                  // own type, which the native build cannot hand out as a parameter.
+                  optional: flags.optional,
+                  rest: flags.rest,
+                  hasInitializer: flags.hasInitializer
+                }
+              }),
+              ...argumentsFrameSlotOf(written)
+            ],
             minimumArity: written.parameters.filter((parameter) => !parameter.questionToken && !parameter.initializer).length,
             thisParameter: context.types.instanceTypeAt(node),
             implicitReceiver: true,

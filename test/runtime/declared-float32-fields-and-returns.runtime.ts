@@ -4,6 +4,7 @@
 //! expect: sum=0.6000000238418579
 //! expect: mixed=3.6300002098083497
 //! expect: literal=3.630000352859497
+//! emitted-has: std::sqrt(static_cast<float>
 //! emitted-has: float px
 //! emitted-has: gea::float32Product
 // `f32` is a carrier, not only a local's storage: a class field, an interface

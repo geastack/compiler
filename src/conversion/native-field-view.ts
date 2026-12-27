@@ -47,6 +47,17 @@ export const nativeFieldViewPlanOf = (
   readConversionOf?: (source: Representation, target: Representation) => ConversionNode | null
 ): NativeFieldViewPlan | null => {
   if (plan.source.ownership !== 'shared-refcount' || plan.target.ownership !== 'shared-refcount') return null
+  // An interface may extend a class with optional fields. Those fields
+  // start absent on the instance, but cannot turn the inherited data into
+  // snapshots: a method read through the view still receives the class.
+  // Limit this route to method-bearing views. Independent data projections
+  // can give the same optional key different record layouts, so they must
+  // retain the structural conversion instead of sharing an exact typed slot.
+  const classExtension =
+    plan.source.kind === 'class-ref' &&
+    plan.fields.some(({ read }) => read.kind === 'bound-method' || read.kind === 'method-value') &&
+    plan.fields.some(({ read }) => read.kind === 'held') &&
+    plan.fields.some(({ read }) => read.kind === 'absent' || (read.kind === 'sidecar' && read.from === 'class'))
   if (
     plan.indexes.length !== 0 ||
     plan.expando ||
@@ -54,7 +65,10 @@ export const nativeFieldViewPlanOf = (
     (plan.expandoSpilled?.length ?? 0) > 0 ||
     plan.fields.some(
       ({ field, read }) =>
-        field.key.startsWith('sym(') || read.kind === 'absent' || read.kind === 'subclass-field' || read.kind === 'sidecar'
+        field.key.startsWith('sym(') ||
+        (read.kind === 'absent' && (!classExtension || field.required)) ||
+        read.kind === 'subclass-field' ||
+        (read.kind === 'sidecar' && (read.from !== 'class' || plan.source.kind !== 'class-ref'))
     )
   )
     return null
@@ -81,8 +95,11 @@ export const nativeFieldViewPlanOf = (
         return route(read.value, read.write)
       case 'bound-method':
       case 'method-value':
-        return { key: field.key, read: field.value, write: null }
+        return { key: field.key, read: field.value, write: classExtension ? field.value : null }
       case 'sidecar':
+        // A named class expando has a checked conversion in each direction.
+        // Keep it live even when the class is projected before the write.
+        if (read.from === 'class') return { key: field.key, read: field.value, write: field.value }
         throw new Error('a dynamic index read cannot publish native extension storage')
       case 'subclass-field':
         throw new Error('a subclass-held field cannot publish native extension storage')

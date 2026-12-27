@@ -49,7 +49,7 @@ import {
 } from './member-call-forwarding.js'
 import { sourceClassCallableMemberPlanOf, sourceClassDataMemberPlanOf, sourceClassKeyReadPlanOf } from './source-class-data.js'
 import { stridedArrayOf, stridedArrayReadOf, type StridedArray } from './strided-array.js'
-import { sourceClassFamilyOf } from './owned-class-receivers.js'
+import { opaqueConstructionMaySelectFamily, sourceClassFamilyOf } from './owned-class-receivers.js'
 import { intrinsicDataDefinitionTargetOf, type IntrinsicDataDefinitionPlan } from './intrinsic-data-definition.js'
 import { isSourceDescriptorDefinitionCandidate, sourceDescriptorOwnProtocolOf } from './source-descriptor-protocol.js'
 import {
@@ -1073,7 +1073,7 @@ export interface SourceOwnAssignment {
     /** A source no closed allocation family describes. Its own keys are its
      * static type's declared data members plus whatever its carrier holds at
      * run time, enumerated then; `roots` is empty. */
-    readonly described?: { readonly keys: readonly string[] }
+    readonly described?: { readonly keys: readonly string[]; readonly completeLiteralKeys?: true }
   }[]
 }
 
@@ -17134,9 +17134,8 @@ const createSession = (
    * class member's instances are `constructionsOf` its family, and that list
    * is complete only while none of these names a family class: `new Owner()`
    * after `Owner.prototype.take = replacement` is an Owner the domain refused,
-   * not a non-Owner. Only the stated instance type can say which class such a
-   * site names; a site typed `any` names none, and the class value's own
-   * closure (the family inventory) already says it flows into no table.
+   * not a non-Owner. A generic result may name no class directly, even
+   * when the actual constructor inputs identify the entire family.
    */
   let opaqueConstructions: readonly ts.NewExpression[] | null = null
   const opaqueConstructionsOf = (): readonly ts.NewExpression[] => {
@@ -26381,6 +26380,23 @@ const createSession = (
         return true
       }
       /**
+       * The read-side twin of `storeRunsSetters`: a plain read of `key` on a
+       * construction whose family declares it as an accessor runs that
+       * accessor's GETTER with this construction as its receiver, so the
+       * receiver continues at every `this` in each getter body -- what a
+       * member call does with its own frame. Without it the walk stopped at
+       * the read: `get cur() { return this.w1 }` left `this.w1` out of the
+       * construction's key uses, the record in `w1` never reached
+       * `getterReturns`, and `h.cur.sweep = true` was no write to it -- so a
+       * later `h.w1.sweep ? ...` was decided from the initializer alone.
+       */
+      const readRunsGetters = (root: ts.NewExpression, key: string): boolean => {
+        const plan = familyReadOf(root, key)
+        if (plan === null) return false
+        for (const getter of plan.getters) for (const reference of flow.receiverReferencesToDeclaration(getter)) joinUse(root, reference)
+        return true
+      }
+      /**
        * Every value a setter's parameter receives: the right-hand side of each
        * store that runs the setter -- a store to its key on a construction of
        * its class's family. A setter has no call sites, so `callersOf` names
@@ -26407,14 +26423,13 @@ const createSession = (
         let known = familyInstances?.get(holder)
         if (known === undefined) {
           const family = sourceClassFamilyOf(checker, flow, new Set([holder]))
-          if (family === null) known = null
+          if (family === null || [...family.values()].some((type) => !classConstructorKeepsInstanceOf(checker, flow, type))) known = null
           else {
             const instances = new Set<ts.NewExpression>()
             for (const owner of family.keys()) for (const instance of constructionsOf(owner)) instances.add(instance)
             const opaque: ts.NewExpression[] = []
             for (const call of opaqueConstructionsOf()) {
-              const declarations = checker.getTypeAtLocation(call).getSymbol()?.declarations ?? []
-              if (declarations.some((declaration) => family.has(declaration as SourceClass))) opaque.push(call)
+              if (opaqueConstructionMaySelectFamily(checker, flow, call, family)) opaque.push(call)
             }
             known = { instances: [...instances], opaque }
           }
@@ -26426,6 +26441,21 @@ const createSession = (
         }
         for (const call of known.opaque) fail('opaque-construction', call)
         return known.instances
+      }
+      /**
+       * A `new` the construction domain cannot place still RUNS the
+       * constructor of the class it names and of each of its bases -- with a
+       * receiver and arguments nobody inventoried, not with none. Its frame
+       * entries are the placed constructions only, so without this a
+       * constructor reached solely through such a `new` read as never entered:
+       * its `this` and parameters held nothing, everything it built and stored
+       * looked unpublished, and a member called only on those objects had no
+       * callers -- so a condition over its locals folded and a reachable block
+       * was deleted.
+       */
+      const failOpaqueConstructorEntry = (owner: ts.Node): void => {
+        const holder = owner.parent
+        if (holder && (ts.isClassDeclaration(holder) || ts.isClassExpression(holder))) familyInstancesOf(holder, 'constructor-family-open')
       }
       /**
        * A value a getter returns is used wherever the getter is READ: every
@@ -26453,7 +26483,12 @@ const createSession = (
         const instances = familyInstancesOf(holder, 'getter-family-open')
         if (instances === null) return
         for (const instance of instances)
-          for (const fact of read(closure(instance))) {
+          for (const held of read(closure(instance))) {
+            // The receiver walk publishes a read as its marker
+            // (`readMarker`), never the access itself: testing the fact's
+            // own kind found no read, and a getter's result reached none of
+            // the places it is used.
+            const fact = readsByMarker.get(held) ?? held
             if (!ts.isPropertyAccessExpression(fact) && !ts.isElementAccessExpression(fact)) continue
             if (writesByAccess.has(fact) || !keysOf(fact).includes(key)) continue
             joinUse(root, fact)
@@ -34179,7 +34214,7 @@ const createSession = (
                 )
               )
                 return true
-              if (!stored && !mutated && familyReadOf(held, key) !== null) return true
+              if (!stored && !mutated && readRunsGetters(held, key)) return true
               if (!stored && !mutated && (lacksSourceConstructorKey(held, key, parent) || nativeConstructionLacksKey(held, key, parent)))
                 return true
               if (stored && dataStoreOf(held, key)) return true
@@ -35499,6 +35534,7 @@ const createSession = (
           } else if (!joinStockSetForEachParameter(parameter, reference)) {
             if (isBody(owner) && directLexicalEntrySitesOf(owner) === null) need(closure(owner))
             const constructions = constructionSitesTargeting(owner)
+            if (ts.isConstructorDeclaration(owner)) failOpaqueConstructorEntry(owner)
             for (const site of constructions) joinCarried(frameQuery('frame-argument', site.call, owner, parameter))
             const guard = reference && parameterSwitchGuardOf(reference, owner)
             const truthGuards = reference ? entryTruthGuardsOf(reference, owner) : []
@@ -42452,6 +42488,7 @@ const createSession = (
             ts.isGetAccessorDeclaration(owner) ||
             ts.isSetAccessorDeclaration(owner)
           ) {
+            failOpaqueConstructorEntry(owner)
             for (const construction of constructionsOf(owner)) joinCarried(value(construction))
           } else if (isBody(owner)) {
             if (directLexicalEntrySitesOf(owner) === null) need(closure(owner))
@@ -51161,6 +51198,13 @@ const createSession = (
       // literal held in an `any` position was handed to dynamic code as a
       // Document, and a typed read of it is a live view over those entries.
       const declared = new Set(keys)
+      // An immediate data literal has no alias before this copy. Check
+      // its complete spelling against the represented keys: an assertion
+      // can hide a present member. The surrounding call's result may escape
+      // through a getter without exposing the literal being copied.
+      const literal = unwrapErasedExpression(expression)
+      const spelled = isSourceRecordAllocation(literal) ? plainLiteralDataKeys(literal) : null
+      const completeLiteralKeys = spelled !== null && spelled.length === declared.size && spelled.every((key) => declared.has(key))
       // A source typed with a string index of `any` entries types none of its
       // undeclared keys: whatever a held literal adds is one of those entries,
       // copied as its Value like every other run-time key.
@@ -51169,6 +51213,7 @@ const createSession = (
         .some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0 && (info.type.flags & ts.TypeFlags.Any) !== 0)
       for (const root of admitted(value(expression)) ?? []) {
         if (!ts.isObjectLiteralExpression(root)) continue
+        if (root === literal && completeLiteralKeys) continue
         const contextual = checker.getContextualType(root)
         if (contextual !== undefined && (contextual.flags & ts.TypeFlags.Any) !== 0) continue
         const owned = admitted(nodeQuery('own-keys', root))
@@ -51181,7 +51226,13 @@ const createSession = (
       const nullable = (type.isUnion() ? type.types : [type]).some(
         (one) => (one.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
       )
-      sources.push({ ordinal: index + 1, expression, nullable, roots: [], described: { keys } })
+      sources.push({
+        ordinal: index + 1,
+        expression,
+        nullable,
+        roots: [],
+        described: { keys, ...(completeLiteralKeys ? { completeLiteralKeys: true as const } : {}) }
+      })
     }
     // A key a fresh literal target spells is its own data property when the
     // copy runs (no source can reach the literal first), so [[Set]] never

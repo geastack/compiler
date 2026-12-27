@@ -66,8 +66,12 @@ export const spreadCopyConversionPlanOf = (
     if (!held.some((one) => representationKey(one) === representationKey(value))) held.push(value)
     expandoKeys.set(key, held)
   }
+  // A run-time key reaches only a field the copy can actually store.
+  // The source is still read for an overwritten key, but installing a
+  // conversion for it would invent a live view of the replacement value.
+  const routed = target?.fields.filter((field) => !field.key.startsWith('sym(') && !overwritten.has(field.key)) ?? []
   const route = (value: Representation): void => {
-    for (const field of target?.fields ?? []) if (!field.key.startsWith('sym(')) add(value, field.value)
+    for (const field of routed) add(value, field.value)
     if (sidecar !== null) store(value, null)
   }
   const visit = (source: Representation): void => {
@@ -107,10 +111,7 @@ export const spreadCopyConversionPlanOf = (
     }
     for (const index of view?.indexes ?? []) route(index.value)
     if ('ownership' in source && source.ownership === 'shared-refcount' && (keys === null || fields.every((field) => keys.has(field.key))))
-      walk(source, [
-        ...target.fields.filter((field) => !field.key.startsWith('sym(')).map((field) => field.value),
-        ...(sidecar === null ? [] : [sidecar])
-      ])
+      walk(source, [...routed.map((field) => field.value), ...(sidecar === null ? [] : [sidecar])])
   }
   visit(operation.source.representation)
   return {

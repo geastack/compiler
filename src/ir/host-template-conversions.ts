@@ -10,6 +10,7 @@ import { canonicalIndexLiteral } from '../representation/array-index.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { storedCarrier } from '../representation/primitives.js'
+import { typedArrayTagNames } from '../representation/native-data-properties.js'
 import { isNativeError } from '../representation/prototype-domains.js'
 import { hostReceiverProtocolOf } from '../representation/host-templates.js'
 import { isCanonicalNumberPropertyKeyText, representationKey, type RecordField, type Representation } from '../representation/model.js'
@@ -238,6 +239,38 @@ const arrayFromElementOf = (
   return undefinedValue
 }
 
+const typedArrayConstructors = new Set(Object.values(typedArrayTagNames).map((tag) => tag + 'Constructor'))
+
+/** A mapped typed array can read absent elements only on the fresh, index-free literal proved above. */
+export const typedArrayFromLengthOnly = (
+  operation: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody | undefined,
+  aliases?: ReadonlyMap<DeclarationId, HostMethodAlias>
+): boolean => {
+  if (operation.result?.representation.kind !== 'typed-array' || operation.arguments.length !== 2 || operation.argumentsAreSpread)
+    return false
+  const kind = operation.arguments[0]?.representation.kind
+  if (kind !== 'record' && kind !== 'record-with-index' && kind !== 'native-record-ref') return false
+  const host = hostTemplateMemberOf(operation, definitionOf, aliases)
+  return (
+    host?.member === 'from' &&
+    typedArrayConstructors.has(host.protocol) &&
+    arrayFromElementOf(operation, definitionOf, body) === undefinedValue
+  )
+}
+
+/**
+ * The native slice of an Array arm returns a fresh plain array of its own
+ * element type. An extension sidecar on the receiver stays there. Each arm
+ * must enter the published result as a whole, including when a type
+ * assertion selected a single array type for a union receiver.
+ */
+export const unionSliceResultOf = (carrier: Representation): Representation =>
+  carrier.kind === 'array-object'
+    ? { kind: 'array-object', element: carrier.element, ownership: 'shared-refcount', extension: null }
+    : carrier
+
 /** Internal template stores and callback arguments, independent of the ambient callable ABI. */
 export const hostTemplateConversionInputsOf = (
   operation: CallOperation,
@@ -258,6 +291,12 @@ export const hostTemplateConversionInputsOf = (
   for (const claim of nativePrototypeCallClaimsOf(operation, definitionOf, classes, deriver) ?? []) {
     const carrier = claim.carrier
     const member = claim.member
+    if (member === 'slice' && result && result.kind !== 'void') {
+      const read = definitionOf(operation.callee.value)
+      const receiver = read?.kind === 'get' ? read.receiver.representation : null
+      const source = receiver?.kind === 'optional' ? receiver.payload : receiver
+      if (source?.kind === 'tagged-union') add('prototype-result', unionSliceResultOf(carrier), result)
+    }
     if (carrier.kind === 'array-object') {
       const element = carrier.element
       if (member === 'push' || member === 'unshift') {
@@ -373,7 +412,7 @@ export const hostTemplateConversionInputsOf = (
       const source = read?.kind === 'get' ? read.receiver.representation : null
       if (source?.kind === 'tagged-union') add('prototype-result', carrier, result)
     }
-    if (carrier.kind === 'typed-array' && result) {
+    if (carrier.kind === 'typed-array' && member !== 'slice' && result) {
       const read = definitionOf(operation.callee.value)
       const source = read?.kind === 'get' ? read.receiver.representation : null
       if (source?.kind === 'tagged-union')
@@ -381,9 +420,16 @@ export const hostTemplateConversionInputsOf = (
     }
   }
   const host = hostTemplateMemberOf(operation, definitionOf, aliases)
-  if (host?.protocol === 'ArrayConstructor' && host.member === 'from') {
+  if (
+    host?.member === 'from' &&
+    (host.protocol === 'ArrayConstructor' || typedArrayFromLengthOnly(operation, definitionOf, body, aliases))
+  ) {
     const callback = operation.arguments[1]?.representation
-    const element = callback ? arrayFromElementOf(operation, definitionOf, body) : null
+    const element = !callback
+      ? null
+      : host.protocol === 'ArrayConstructor'
+        ? arrayFromElementOf(operation, definitionOf, body)
+        : undefinedValue
     if (element && callback?.kind === 'function-value-dispatch' && callback.abi.receiver === null && callback.abi.parameters[0])
       add('prototype-callback', element, callback.abi.parameters[0].value)
   }
@@ -548,7 +594,13 @@ export const hostObjectWalkPlanOf = (
   if (source !== undefined && host.member === 'assign') {
     const target = source.kind === 'optional' ? source.payload : source
     const shared = 'ownership' in target && target.ownership === 'shared-refcount'
-    const fields = knownFieldsOf(deriver, target)
+    // The Object walk emits one store per physical field. A class can
+    // own slots not present in the structural view used at the call site.
+    // Seal the same field list as object-protocol's knownShapeFieldsOf.
+    const fields =
+      target.kind === 'class-ref'
+        ? (classes.get(target.declaration)?.nativeStorage?.fields ?? knownFieldsOf(deriver, target))
+        : knownFieldsOf(deriver, target)
     const boxed = target.kind === 'dynamic' || isNativeError(target)
     const targets =
       target.kind === 'dictionary'

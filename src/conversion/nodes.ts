@@ -21,8 +21,9 @@ import { nativeObjectSamplePlanOf } from './native-object-sample.js'
 import { nativeDescriptorSnapshotPlanOf } from './native-descriptor-snapshot.js'
 import { nativeLogicalReceiverRecipeOf } from './native-logical-receiver.js'
 import { abiOfCallee } from '../projection/callee.js'
-import { dynamicWrapperDependenciesOf, dynamicWrapperPlanOf } from './dynamic-wrapper.js'
+import { dynamicWrapperDependenciesOf, dynamicWrapperPlanOf, nullableOwnedRecordArm } from './dynamic-wrapper.js'
 import { nativeSumPayloadCapabilityMatches } from './native-sum.js'
+import { nativeCallableIdentityTransportMatches, nativeCallablePrefixAdapterMatches } from './native-callable-adapter.js'
 
 const containsSharedStructuralRecord = (value: Representation): boolean => {
   if (value.kind === 'optional') return containsSharedStructuralRecord(value.payload)
@@ -549,7 +550,7 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       }
       if (
         source.kind === 'dynamic' &&
-        (containsSharedStructuralRecord(target) || containsArray(target)) &&
+        (containsSharedStructuralRecord(target) || containsArray(target) || nullableOwnedRecordArm(target) !== null) &&
         (target.kind === 'optional' || target.kind === 'promise' || target.kind === 'tagged-union') &&
         !nativeSumPayloadCapabilityMatches(source, target, capability) &&
         !('materializer' in capability && capability.materializer.documentRecordView) &&
@@ -638,6 +639,13 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
         }
       }
       if (capability.kind === 'static' || capability.kind === 'atom') {
+        // An inline asserted call reads its narrowed frame directly from the
+        // binding or property. Two callable signatures can hold the very same
+        // Function, so that frame cannot prove the arm selected at the store.
+        // Use the identical checked dispatch as a separately asserted value.
+        if (capability.materializer.armSelection === 'guarded-load' && needsCallableArmDispatch(source, target)) {
+          capability = { kind: 'static', materializer: liveArmDispatchPlan(source, target, 'asserted') }
+        }
         // A conditional can have one exact record arm and another record
         // that satisfies the same interface. Dispatch the complete source
         // when its native view is admitted; selecting the exact arm would
@@ -645,9 +653,16 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
         // same question: `this._c = c` into a `{...} | null` field selected
         // the record arm of a `record | Vector3` parameter unchecked and
         // stored the Vector3's bytes as the record.
+        // A subset of the source tags may still accept the other class
+        // instances through a structural record arm. Prefer a complete
+        // recast when the planner can account for every source arm.
         if (
           source.kind === 'tagged-union' &&
-          (nativeRecord.kind === 'record' || (nativeRecord.kind === 'native-record-ref' && nativeRecord.native === null)) &&
+          (nativeRecord.kind === 'record' ||
+            (nativeRecord.kind === 'native-record-ref' && nativeRecord.native === null) ||
+            (target.kind === 'tagged-union' &&
+              target.arms.some((arm) => containsSharedStructuralRecord(arm.value)) &&
+              source.arms.some((arm) => arm.value.kind === 'class-ref' && exactArmIndexOf(target, arm.value) === null))) &&
           (capability.materializer.armSelection !== undefined || capability.materializer.nativeSelection !== undefined)
         ) {
           const complete = input.registry.structuralRecipe?.(
@@ -660,7 +675,8 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
             dictionaryReadFor,
             checkedFrameNarrowingFor
           )
-          if (complete?.recordView?.view.kind === 'dispatch') capability = { kind: 'static', materializer: complete }
+          if (complete?.recordView?.view.kind === 'dispatch' || complete?.recordView?.view.kind === 'recast-union')
+            capability = { kind: 'static', materializer: complete }
         }
         // A dynamic object read as a typed table of records: the boxed round
         // trip admits only a table this program boxed, and the copying unbox
@@ -1159,13 +1175,27 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
     target: Representation,
     mode: 'asserted' | 'copy' | 'frame-argument'
   ): ConversionNode | null => {
-    const copyAllowed = mode === 'copy'
     if (source.kind !== 'tagged-union' && !(source.kind === 'optional' && source.payload.kind === 'tagged-union')) return null
     if (target.kind === 'tagged-union' || target.kind === 'dynamic') return null
     const suffix = mode === 'copy' ? 'asserted-union:copy' : mode === 'frame-argument' ? 'frame-argument-union' : 'asserted-union'
     const id = `${representationKey(source)}->${representationKey(target)}#${suffix}`
     const remembered = assertedUnions.get(id)
     if (remembered !== undefined) return remembered
+    const node: ConversionNode = {
+      id,
+      source,
+      target,
+      capability: { kind: 'static', materializer: liveArmDispatchPlan(source, target, mode) }
+    }
+    assertedUnions.set(id, node)
+    return node
+  }
+  const liveArmDispatchPlan = (
+    source: Representation,
+    target: Representation,
+    mode: 'asserted' | 'copy' | 'frame-argument'
+  ): MaterializerContract => {
+    const copyAllowed = mode === 'copy'
     // The dispatch (`emit-narrowing.ts`'s `assertedUnionText`) is a switch on
     // the live tag whose every home is the arm's own conversion into the
     // target or a TypeError. It reads no field protocol of its own, so it is
@@ -1180,36 +1210,50 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       return transfersNativeStorage(capability)
     }
     const union = source.kind === 'optional' ? source.payload : source
+    // A () => R can occupy several otherwise incompatible function arms.
+    // The chosen arm describes the slot, not the original body. Keep a
+    // checked route through the actual zero-argument source only when both
+    // that store and its new call frame have native identity-preserving
+    // recipes. The runtime adapter record must authenticate the store.
+    const callbacks: AssertedCallback[] = []
+    if (mode !== 'frame-argument' && union.kind === 'tagged-union' && fixedCallback(target)) {
+      for (const [index, { value: held }] of union.arms.entries()) {
+        const zero = droppedCallbackSourceOf(held)
+        if (!zero || nodeFor(held, target).capability.kind !== 'never') continue
+        const store = nodeFor(zero, held)
+        const read = nodeFor(zero, target)
+        if (
+          nativeCallablePrefixAdapterMatches(zero, held, store) &&
+          (read.capability.kind === 'identity' || nativeCallableIdentityTransportMatches(zero, target, read)) &&
+          transfersNativeStorage(read.capability) &&
+          recipeIsMaterializableWithoutPriorSourceGuard(read, nodeById)
+        )
+          callbacks.push({ index, store, read })
+      }
+    }
     const native =
       union.kind === 'tagged-union' &&
       union.arms.every((arm) => homeIsNative(arm.value)) &&
       (source.kind !== 'optional' || homeIsNative(absenceCarrier(source.absence)))
-    const node: ConversionNode = {
-      id,
-      source,
-      target,
-      capability: {
-        kind: 'static',
-        materializer: {
-          id:
-            mode === 'copy'
-              ? ASSERTED_UNION_COPY_MATERIALIZER
-              : mode === 'frame-argument'
-                ? FRAME_ARGUMENT_UNION_MATERIALIZER
-                : ASSERTED_UNION_MATERIALIZER,
-          domain:
-            mode === 'copy'
-              ? 'static:asserted-union-copy'
-              : mode === 'frame-argument'
-                ? 'static:frame-argument-union'
-                : 'static:asserted-union',
-          allocates: copyAllowed,
-          ...(native ? { nativeFieldProtocol: 'unused' as const } : {})
-        }
-      }
+    return {
+      id:
+        mode === 'copy'
+          ? ASSERTED_UNION_COPY_MATERIALIZER
+          : mode === 'frame-argument'
+            ? FRAME_ARGUMENT_UNION_MATERIALIZER
+            : ASSERTED_UNION_MATERIALIZER,
+      domain:
+        mode === 'copy'
+          ? 'static:asserted-union-copy'
+          : mode === 'frame-argument'
+            ? 'static:frame-argument-union'
+            : 'static:asserted-union',
+      allocates: copyAllowed || callbacks.length > 0,
+      ...(callbacks.length > 0
+        ? { assertedCallbacks: callbacks, dependencies: callbacks.flatMap(({ store, read }) => [store, read]) }
+        : {}),
+      ...(native ? { nativeFieldProtocol: 'unused' as const } : {})
     }
-    assertedUnions.set(id, node)
-    return node
   }
 
   const assertedViews = new Map<ConversionNodeId, ConversionNode>()
@@ -1534,6 +1578,39 @@ const isArmViewPair = (source: Representation, target: Representation): boolean 
 
 /** The materializer id every asserted-union node carries; the printer dispatches its recipe on it. */
 export const ASSERTED_UNION_MATERIALIZER = 'gea::host::assertedUnion'
+
+/** Unverifiable callable arms share the same JS tag and lack an exact Function identity proof. */
+export const needsCallableArmDispatch = (source: Representation, target: Representation): boolean => {
+  if (target.kind !== 'function-value-dispatch') return false
+  const union = source.kind === 'optional' ? source.payload : source
+  if (union.kind !== 'tagged-union') return false
+  let seen = false
+  for (const arm of union.arms) {
+    if (arm.runtimeDiscriminator.kind !== 'unverifiable-callable') continue
+    if (seen) return true
+    seen = true
+  }
+  return false
+}
+
+const fixedCallback = (value: Representation): value is Extract<Representation, { kind: 'function-value-dispatch' }> =>
+  value.kind === 'function-value-dispatch' &&
+  value.abi.receiver === null &&
+  value.abi.restFrom === null &&
+  value.abi.argumentsFrame === undefined &&
+  value.abi.overloadJoined === undefined
+
+/** The exact fixed, receiver-free source the all-arguments-dropped constructor can store. */
+export const droppedCallbackSourceOf = (value: Representation): Extract<Representation, { kind: 'function-value-dispatch' }> | null =>
+  fixedCallback(value) && value.abi.parameters.length > 0
+    ? { kind: 'function-value-dispatch', abi: { ...value.abi, parameters: [] } }
+    : null
+
+export interface AssertedCallback {
+  readonly index: number
+  readonly store: ConversionNode
+  readonly read: ConversionNode
+}
 
 /** The asserted-union node that may rebuild an `Array<any>` arm as a copy. */
 export const ASSERTED_UNION_COPY_MATERIALIZER = 'gea::host::assertedUnionCopy'

@@ -36,8 +36,7 @@ type SwitchClauseData = { readonly switchStatement: ts.SwitchStatement }
 
 type Flow = {
   readonly flags: number
-  readonly antecedent?: Flow
-  readonly antecedents?: readonly Flow[]
+  readonly antecedent?: Flow | readonly Flow[]
   readonly node?: ts.Node | SwitchClauseData
 }
 
@@ -52,7 +51,7 @@ type Contribution =
   | { readonly kind: 'condition'; readonly condition: ts.Expression; readonly assumeTrue: boolean; readonly inner: ts.Node | null }
   | { readonly kind: 'assignment'; readonly target: ts.Node }
 
-const flowOf = (node: ts.Node): Flow | undefined => (node as unknown as { readonly flowNode?: Flow }).flowNode
+const flowOf = (node: ts.Node): Flow | undefined => (node as ts.Node & { readonly flowNode?: Flow }).flowNode
 
 const switchStatementOf = (flow: Flow): ts.SwitchStatement | undefined => {
   const data = flow.node
@@ -258,7 +257,7 @@ export const createCallInvalidatedNarrowing = (program: ts.Program, checker: ts.
       return bodies
     }
     // An overload signature: the implementation is the declaration with a body.
-    const symbol = (declaration as unknown as { readonly symbol?: ts.Symbol }).symbol
+    const symbol = (declaration as ts.Declaration & { readonly symbol?: ts.Symbol }).symbol
     const implementation = symbol?.declarations?.find(isOwnBody)
     if (implementation) return [implementation]
     return null
@@ -651,8 +650,13 @@ export const createCallInvalidatedNarrowing = (program: ts.Program, checker: ts.
       }
       if ((flow.flags & FlowFlags.Unreachable) !== 0) continue
       const effect = carried || reaching(bySegment.get(flow), entry ? node : null)
-      const next = (antecedent: Flow | undefined): void => {
-        if (antecedent) pending.push([antecedent, effect, false])
+      const next = (antecedent: Flow['antecedent']): void => {
+        if (!antecedent) return
+        // TypeScript stores every predecessor under the singular field.
+        // A branch or loop label holds an array there. Carry the effect
+        // separately down each edge, including the loop backedge.
+        if ('flags' in antecedent) pending.push([antecedent, effect, false])
+        else for (const predecessor of antecedent) pending.push([predecessor, effect, false])
       }
       if ((flow.flags & FlowFlags.Start) !== 0) {
         contributions.push({ kind: 'declared' })
@@ -697,10 +701,6 @@ export const createCallInvalidatedNarrowing = (program: ts.Program, checker: ts.
           contributions.push({ kind: 'declared' })
           continue
         }
-      }
-      if ((flow.flags & FlowFlags.Label) !== 0) {
-        for (const antecedent of flow.antecedents ?? []) next(antecedent)
-        continue
       }
       next(flow.antecedent)
     }

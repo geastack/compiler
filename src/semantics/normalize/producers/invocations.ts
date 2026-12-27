@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { typedArrayInstanceInterfaceNames } from '../../host-protocols.js'
 import { containsArrayOperandArm, projectTextOperand } from './text-operand-view.js'
 import { staticRequireOutcomeOf } from '../commonjs-require.js'
 import { isTransformedOwnKeyCaptureCall } from '../../source-transform-capture.js'
@@ -28,6 +29,7 @@ import {
   functionReturnsUnsharedArray,
   readOnlyArrayArgumentAt,
   unsharedArrayResultBodyOf,
+  unsharedArrayArgument,
   type ArgumentFormalOf
 } from '../unshared-array-result.js'
 import {
@@ -49,6 +51,7 @@ import {
   inheritedImplementationFrameOfMember,
   objectDescriptorReturnTypeAt,
   receiverCopyTypesAt,
+  instanceCopyOfMethodReceiver,
   copyBoundFrameTypesAt,
   substitutedReceiverMemberType,
   erasedAnyCopyFrameAt,
@@ -93,6 +96,7 @@ import {
 import type { SignatureParameter } from '../../model/structural-types.js'
 import { impliedPatternArrayElementAt, isOverloadOmissibleParameter, parameterSlotTypeOf } from '../parameter-slot.js'
 import {
+  annotationStatesNothing,
   arrayFromCopyTypeAt,
   censusedTypeAt,
   isGlobalObjectConstructor,
@@ -721,6 +725,39 @@ const argumentFormalOf =
     return declaration && isFunctionLikeSourceDeclaration(declaration) ? { callee: declaration, index } : null
   }
 
+/** A built-in TypedArray.set reads its first argument as an indexed view.
+ * The same checked selection as a direct numeric read leaves the holder's
+ * storage wide, and a real alias write still prevents this selection. */
+const typedArraySetInputOf = (
+  context: ProducerContext,
+  node: ts.CallExpression,
+  input: ts.Expression,
+  entry: SemanticOperand
+): StructuralTypeId | null => {
+  if (
+    entry.ordinal !== 0 ||
+    entry.asserted ||
+    entry.jsdocAsserted ||
+    !ts.isPropertyAccessExpression(input) ||
+    ts.isOptionalChain(node) ||
+    !ts.isPropertyAccessExpression(node.expression) ||
+    node.expression.name.text !== 'set'
+  )
+    return null
+  const view = context.types.mutableConstructedReceiverAt?.(input, entry.type, true)
+  if (!view) return null
+  const declarations = context.checker.getSymbolAtLocation(node.expression.name)?.declarations
+  return declarations?.length &&
+    declarations.every(
+      (declaration) =>
+        declaration.getSourceFile().hasNoDefaultLib &&
+        ts.isInterfaceDeclaration(declaration.parent) &&
+        typedArrayInstanceInterfaceNames.includes(declaration.parent.name.text)
+    )
+    ? view
+    : null
+}
+
 /** See `SemanticOperand.readOnlyArrayArgument`: an argument the call may take as an element-wise copy. */
 const readOnlyArrayArgumentsOf = (
   context: ProducerContext,
@@ -728,16 +765,25 @@ const readOnlyArrayArgumentsOf = (
   args: readonly ts.Expression[],
   operands: readonly SemanticOperand[]
 ): readonly SemanticOperand[] => {
-  if (!ts.isCallExpression(node) || args.some(ts.isSpreadElement)) return operands
+  if (ts.isTaggedTemplateExpression(node) || args.some(ts.isSpreadElement)) return operands
   const formalOf = argumentFormalOf(context)
   return operands.map((entry) => {
     const argument = entry.role === 'argument' ? args[entry.ordinal] : undefined
     if (!argument) return entry
-    const readonly = readOnlyArrayArgumentAt(context.checker, argument, formalOf)
+    const unshared = unsharedArrayArgument(context.checker, argument)
+    if (!ts.isCallExpression(node)) return unshared ? { ...entry, unsharedFreshArray: true as const } : entry
+    const view = typedArraySetInputOf(context, node, argument, entry)
+    if (view) return { ...entry, type: view, constructedTypedArrayInput: true as const }
+    const readonly = !unshared && readOnlyArrayArgumentAt(context.checker, argument, formalOf)
     const shape = context.table.reusable(entry.type) && !context.table.isOpen(entry.type) ? context.table.get(entry.type).shape : null
     const guarded = shape?.kind === 'union' && context.hasArrayGuardAt?.(argument) === true
-    if (!readonly && !guarded) return entry
-    return { ...entry, ...(readonly && { readOnlyArrayArgument: true as const }), ...(guarded && { guardedArrayArgument: true as const }) }
+    if (!unshared && !readonly && !guarded) return entry
+    return {
+      ...entry,
+      ...(unshared && { unsharedFreshArray: true as const }),
+      ...(readonly && { readOnlyArrayArgument: true as const }),
+      ...(guarded && { guardedArrayArgument: true as const })
+    }
   })
 }
 
@@ -2423,8 +2469,25 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       selectedSignature === null && ts.isCallExpression(node) ? structuralCallSignatures(context.table, calleeType) : null
     const carriedReturnType = carriedSignatures && structuralCallCompletionResult(context.table, carriedSignatures)
     const censusedCandidate = selectedSignature !== null ? selectedSignature.returnType : carriedReturnType
+    // A stated return that states nothing (`object`, `object | null`, `{}`) is
+    // one the return census replaces on the signature side
+    // (`annotationStatesNothing`): `function handle(r: object | null): object
+    // { if (!r) throw ...; return r }` over a `WebGLTexture | null` argument
+    // returns the texture. The call's own checker type is that same vacuous
+    // annotation, so it takes the signature's census answer exactly as an `any`
+    // does; otherwise the two were published disagreeing ("invocation result
+    // ... disagrees with selected return type").
+    const checkerStatesNothing =
+      publishesNothing(checkerResultType) ||
+      (selectedSignature !== null && annotationStatesNothing(context.checker, node, context.checker.getTypeAtLocation(node)))
+    // Two spellings of "nothing stated" are still one answer: `must(Object,
+    // value)` infers its result as the global `Object` interface, which the
+    // call's node reads as `unknown` and the selected signature returns as
+    // `any`. The signature is the frame the call is made through, so its
+    // vacuous answer is the one published.
+    const vacuousAgreement = selectedSignature !== null && publishesNothing(checkerResultType)
     const censusedReturnType =
-      censusedCandidate !== null && !shortCircuit && publishesNothing(checkerResultType) && !publishesNothing(censusedCandidate)
+      censusedCandidate !== null && !shortCircuit && checkerStatesNothing && (!publishesNothing(censusedCandidate) || vacuousAgreement)
         ? censusedCandidate
         : null
     const undefinedResult =
@@ -2580,7 +2643,17 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     const checkedNativeArguments = ts.isCallExpression(node) ? checkedNativeHostArgumentsOf(context, node, operands) : null
     const nativeStringArgument = ts.isCallExpression(node) ? nativeStringArgumentOf(context, node, operands) : undefined
     const finiteAppliedBindReceiver = ts.isCallExpression(node) ? context.types.finiteAppliedBindReceiverAt(node) : null
+    // The receiver's physical class can erase the type arguments used by
+    // inherited calls. Retain the checked method owner's exact specialization.
+    const method = resolvedSignature?.declaration
+    const receiverCopy =
+      ts.isCallExpression(node) && method && ts.isMethodDeclaration(method)
+        ? instanceCopyOfMethodReceiver(context, node.expression, method, true)
+        : null
     const operation: InvocationOperation = {
+      ...(receiverCopy && method && ts.isClassLike(method.parent)
+        ? { methodOwnerCopy: context.identities.declarationIdOf(method.parent, receiverCopy) }
+        : {}),
       ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
       ...(nativeStringArgument === undefined ? {} : { nativeStringArgument }),
       ...(reflectedKey?.source.kind === 'result' && descriptorKeys?.length

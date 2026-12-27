@@ -29,7 +29,15 @@ import {
   spreadIndexedRecordReceiverOf,
   spreadSourceCarrierKeyOf
 } from '../../ir/certify/carrier-keys.js'
-import { createCppEmitBlockedError, defineValue, internTemplateObject, operandText, type EmitContext } from './emit-context.js'
+import {
+  createCppEmitBlockedError,
+  defineValue,
+  internTemplateObject,
+  operandText,
+  cppThunkName,
+  type EmitContext
+} from './emit-context.js'
+import { isPerObjectAccessor, perObjectAccessorAllocationLines, perObjectReceiverStruct } from './record-accessor-slots.js'
 import { memberAccessOperator } from './emit-carrier-members.js'
 import {
   cppArrayExtensionStructName,
@@ -317,7 +325,7 @@ export const emitAllocateRecord = (ctx: EmitContext, lines: string[], operation:
       )
   }
   emitFieldInits(ctx, lines, name, representation, representation.ownership, operation.fields)
-  emitAccessorEnvironments(ctx, lines, name, representation, representation.ownership)
+  emitAccessorEnvironments(ctx, lines, name, representation, representation.ownership, structName, operation.accessorImplementations)
 }
 
 /**
@@ -338,7 +346,9 @@ const emitAccessorEnvironments = (
   lines: string[],
   receiverName: string,
   representation: Representation,
-  ownership: Ownership
+  ownership: Ownership,
+  structName: string,
+  chosen: AllocateRecordOperation['accessorImplementations']
 ): void => {
   const accessors =
     representation.kind === 'record'
@@ -348,6 +358,26 @@ const emitAccessorEnvironments = (
         : []
   const member = memberAccessOperator(ownership)
   for (const accessor of accessors) {
+    if (isPerObjectAccessor(accessor)) {
+      lines.push(
+        ...perObjectAccessorAllocationLines(perObjectReceiverStruct(representation, structName), accessor, receiverName, chosen, {
+          abiOf: (body) => ctx.abiOfCallable(body),
+          thunkName: (body) => cppThunkName(body),
+          packedEnvironment: (body) => {
+            const admission = ctx.captures.of(body)
+            if (admission.kind === 'none') return null
+            if (admission.kind === 'refused') {
+              throw createCppEmitBlockedError(
+                `capture:accessor:${accessor.key}`,
+                `an implementer of "${accessor.key}" captures a cell this allocation cannot transport: ${admission.reason}`
+              )
+            }
+            return packedEnvironmentText(ctx, lines, body, admission)
+          }
+        })
+      )
+      continue
+    }
     for (const half of ['getter', 'setter'] as const) {
       const body = half === 'getter' ? accessor.getter : accessor.setter
       if (body === null) continue
@@ -1150,10 +1180,10 @@ const emitSpreadIntoFields = (
       : expando
         ? expandoWrite(target, key, value, text)
         : null
-  // Keys the static copy decided NOT to store, because a later member of the
-  // literal overwrites them: the creation-order walk, which routes run-time
-  // keys by name, drops the same stores.
-  const overwrittenInWalk = new Set<string>()
+  // A dictionary, index or creation-order walk can supply a declared key
+  // even without a static source field of that name. Omit the same dead
+  // stores the spread conversion plan omitted, while preserving creation.
+  const overwrittenInWalk = new Set(receiver.fields.filter((field) => overwritten.has(field.key)).map((field) => field.key))
   // A key the copy skips because a later member overwrites it is still
   // created BY the copy, at the copy's place, when the source holds it: the
   // presence bit is raised here so the later member's store is an overwrite,
@@ -1171,7 +1201,7 @@ const emitSpreadIntoFields = (
   }
   // A run-time key is one of the receiver's declared names or an index entry.
   const dynamicWrite = (target: string, key: string, value: Representation, text: string, skipping = true): string => {
-    const fields = receiver.fields.filter((field) => !field.key.startsWith('sym('))
+    const fields = receiver.fields.filter((field) => !field.key.startsWith('sym(') && !overwritten.has(field.key))
     const skipped = !skipping
       ? []
       : [...overwrittenInWalk].map((name) => `if (${key} == ${cppStringLiteral(name)}) { ${createdBySkip(target, name)} }`)
@@ -1185,10 +1215,9 @@ const emitSpreadIntoFields = (
   // The routing above is a branch per declared field -- over a hundred into
   // a wide options record -- and depends on nothing at the site but the
   // receiver, the key and the value. Into a shared receiver it is defined once
-  // per receiver carrier and value carrier, and each walk calls it
-  // (`unitFunctionName`); the struct it stores into is the site's. The keys a
-  // later member overwrites are the site's own, so they are skipped before
-  // the call rather than inside it, where they would mint a copy per literal.
+  // per receiver carrier, value carrier and set of live target fields, and
+  // each walk calls it (`unitFunctionName`). Overwritten keys are skipped
+  // before the call, so the helper only needs branches for live stores.
   const keyedWriteText = (key: string, value: Representation, text: string): string => {
     if (receiver.ownership !== 'shared-refcount') return dynamicWrite(receiverText, key, value, text)
     const body = dynamicWrite('gea_spread_target', 'gea_spread_key', value, 'gea_spread_value', false)
@@ -1263,11 +1292,14 @@ const emitSpreadIntoFields = (
     const member = `${text}${memberAccessOperator(ownershipOfSpreadSource(from))}`
     if (from.kind === 'dictionary') {
       openCopied()
-      lines.push(`for (const std::string& __gea_spread_key_${serial} : ${member}enumerableKeys()) {`)
-      lines.push(
-        keyedWriteText(`__gea_spread_key_${serial}`, from.value, `${member}read(__gea_spread_key_${serial})`) +
-          noteCopied(`__gea_spread_key_${serial}`)
-      )
+      const key = `__gea_spread_key_${serial}`
+      const read = `${member}read(${key})`
+      lines.push(`for (const std::string& ${key} : ${member}enumerableKeys()) {`)
+      // An aliased dictionary may invoke an own getter. Read it even when
+      // the literal replaces its value and only the key's place survives.
+      const value = overwrittenInWalk.size === 0 ? read : `__gea_spread_value_${serial}`
+      if (value !== read) lines.push(`const auto ${value} = ${read};`)
+      lines.push(keyedWriteText(key, from.value, value) + noteCopied(key))
       lines.push('}')
       closeCopied()
       return

@@ -3,6 +3,40 @@
 #include <cstring>
 
 int main() {
+  // Indexed stores must remain visible through overlapping views even at -O2.
+  auto checkViews = [](auto& floats, auto& words) {
+    for (int i = 0; i < 4; ++i) {
+      floats.setElementFloatAtIndex(i, -0.0f);
+      assert(words.elementIntegerAtIndex(i) == 0x80000000u);
+      words.setElementIntegerAtIndex(i, 0x3fc00000);
+      assert(floats.elementFloatAtIndex(i) == 1.5f);
+    }
+    words.setElementIntegerAtIndex(4, 0);
+    assert(floats.elementFloatAtIndex(3) == 1.5f);
+  };
+  {
+    auto backing = gea::makeRef<gea::ArrayBuffer>(20, std::uint8_t{0});
+    auto floats = gea::TypedArray<float>::fromBuffer(backing, 4, 4);
+    auto words = gea::TypedArray<std::uint32_t>::fromBuffer(backing, 4, 4);
+    checkViews(floats, words);
+    words.setElementIntegerAtIndex(-1, 0);
+    floats.setElementFloatAtIndex(1LL << 32, 0);
+    assert(floats.elementAtIndex(0) == 1.5);
+    auto moved = backing->detachBytes();
+    assert(words.size() == 0 && !floats.hasElementAtIndex(0));
+    words.setElementIntegerAtIndex(0, 0);
+    floats.setElementFloatAtIndex(1, 0);
+    float unchanged[2];
+    std::memcpy(unchanged, moved.data() + 4, sizeof(unchanged));
+    assert(unchanged[0] == 1.5f && unchanged[1] == 1.5f);
+  }
+  {
+    auto backing = gea::makeRef<gea::SharedArrayBuffer>(20);
+    auto floats = gea::TypedArray<float>::fromSharedBuffer(backing, 4, 4);
+    auto words = gea::TypedArray<std::uint32_t>::fromSharedBuffer(backing, 4, 4);
+    checkViews(floats, words);
+  }
+
   for (double number : {0., -0., 7., 4294967294., 4294967295., -1., 1.5}) {
     const auto numeric = gea::PropertyKey::number(number);
     const auto named = gea::PropertyKey::string(gea::host::detail::toString(number));

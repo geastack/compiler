@@ -2,6 +2,7 @@ import type { DeclarationId, FunctionId } from '../identity/ids.js'
 import type { ClassLayout } from '../projection/classes.js'
 import {
   classMemberOf,
+  derivedRecordFieldsOf,
   declaredRecordFieldOf,
   propertyReadResultRepresentationOf,
   recordAccessorsOfShape,
@@ -155,6 +156,7 @@ export const propertyReadConversionInputsOf = (
     if (leaf.kind === 'class-ref') {
       if (classMemberOf(classes, leaf.declaration, keyText) !== null) continue
       if (operation.absentClassArms?.includes(leaf.declaration)) continue
+      if (!unionReceiver) for (const source of derivedRecordFieldsOf(classes, leaf, keyText, result)) add(source)
     }
     if (
       (leaf.kind === 'record' || leaf.kind === 'native-record-ref') &&

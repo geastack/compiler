@@ -138,7 +138,7 @@ export const emitBindingRead = (ctx: EmitContext, lines: string[], operation: Bi
   // Its storage is borrowed for the same reason.
   const windowCell = ctx.borrowedWindowCellNames.get(operation.declaration)
   if (windowCell !== undefined) {
-    ctx.deferredTexts.set(operation.result.id, `std::as_const(*${windowCell})`)
+    ctx.deferredTexts.set(operation.result.id, `std::as_const(${windowCell})`)
     return
   }
   // A char-code buffer is read by naming the string, never by copying it: a push appends to the cell itself.
@@ -527,10 +527,15 @@ export const emitBindingWrite = (ctx: EmitContext, lines: string[], operation: B
     const deferred = ctx.deferredTexts.get(operation.value.value)
     if (held !== undefined && held !== null && deferred !== undefined && !ctx.declaredBindings.has(operation.declaration)) {
       const cell = bindingReference(ctx, operation.declaration, 'a borrowed window cell')
-      declareCell(ctx, cell.name, `const ${cppTypeOf(held)}*`)
+      // An indexed borrow has only plain scalar field accesses. Snapshot the
+      // handle word so intervening stores cannot force a reload of its cell.
+      // General window borrows still need the complete lvalue.
+      const snapshot =
+        ctx.borrowedIndexedReads.has(operation.value.value) && held.kind === 'class-ref' && held.ownership === 'shared-refcount'
+      declareCell(ctx, cell.name, snapshot ? `${cppTypeOf(held)}::Borrowed` : `const ${cppTypeOf(held)}*`)
       ctx.declaredBindings.add(operation.declaration)
-      ctx.borrowedWindowCellNames.set(operation.declaration, cell.name)
-      lines.push(`${cell.name} = &${deferred};`)
+      ctx.borrowedWindowCellNames.set(operation.declaration, snapshot ? cell.name : `*${cell.name}`)
+      lines.push(snapshot ? `${cell.name} = (${deferred}).borrow();` : `${cell.name} = &${deferred};`)
       return
     }
   }

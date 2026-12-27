@@ -34,6 +34,8 @@ import { dyingArgumentFactsOf, type SunkStore } from './transfer.js'
 const prototypeMutators: ReadonlySet<string> = new Set(['__defineSetter__', '__defineGetter__', 'setPrototypeOf', '__proto__'])
 
 export interface ProgramFacts {
+  readonly inlineArithmetic: ReadonlySet<string>
+  readonly safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation>
   /** Module-level function cells a call may spell by name, keyed by the receiver-shape/key slot `callableMemberSlot` names. */
   readonly callableMemberCandidates: ReadonlyMap<string, FunctionId>
   /** Guard candidates for calls through callable parameters, captures and fields, per body (`callableFlowCandidatesOf`). */
@@ -508,6 +510,79 @@ export const programFactsOf = (
     policy.plainFieldRead
   )
 
+  // Restrict forced inlining to small, straight-line numeric functions reached
+  // from loops. Bound the expanded cost as well as the local cost, so a tree
+  // of nested helpers cannot cause exponential code growth. No cycles qualify.
+  const arithmeticCosts = new Map<string, number>()
+  const safeArithmeticCalls = new Set<IrNonTerminatorOperation>()
+  const inlineArithmetic = new Set<string>()
+  const candidates = bodies.filter((body) => body.blocks.size === 1 && body.blocks.get(body.entry)!.operations.length <= 48)
+  const numericTarget = (op: IrNonTerminatorOperation, owner: string) => {
+    if (
+      op.kind !== 'call' ||
+      op.closedCallee?.kind !== 'exact' ||
+      op.target?.kind !== 'direct' ||
+      op.target.functionId !== op.closedCallee.functionId ||
+      op.target.functionId !== borrowEffects.targets.get(op.callee.value) ||
+      !borrowEffects.operations.get(owner)?.has(op) ||
+      op.result?.representation.kind !== 'scalar' ||
+      !op.arguments.every((arg) => arg.representation.kind === 'scalar')
+    )
+      return undefined
+    return String(op.target.functionId)
+  }
+  for (let depth = 0; depth < 4; depth++) {
+    const next = new Map<string, number>()
+    for (const body of candidates) {
+      const owner = String(body.sourceOwner)
+      if (arithmeticCosts.has(owner)) continue
+      const block = body.blocks.get(body.entry)!
+      if (block.terminator.kind !== 'return' || block.terminator.value?.representation.kind !== 'scalar') continue
+      let cost = block.operations.length
+      if (
+        block.operations.every((op) => {
+          if (op.kind === 'call') {
+            const target = numericTarget(op, owner)
+            if (target === undefined || !arithmeticCosts.has(target)) return false
+            cost += arithmeticCosts.get(target)!
+            return true
+          }
+          if (op.kind === 'binding-write') return op.value.representation.kind === 'scalar' && policy.isPrivateLocal(body, op.declaration)
+          if (op.kind === 'binding-read' && borrowEffects.targets.has(op.result.id)) return true
+          return (
+            (op.kind === 'parameter' ||
+              op.kind === 'binding-read' ||
+              op.kind === 'compute' ||
+              op.kind === 'constant' ||
+              op.kind === 'convert') &&
+            op.result.representation.kind === 'scalar'
+          )
+        }) &&
+        cost <= 64
+      )
+        next.set(owner, cost)
+    }
+    if (!next.size) break
+    for (const [owner, cost] of next) arithmeticCosts.set(owner, cost)
+  }
+  const children = new Map<string, Set<string>>()
+  for (const body of bodies) {
+    const owner = String(body.sourceOwner)
+    let loops: ReturnType<typeof cyclicBlocksOf> | undefined
+    for (const [id, block] of body.blocks)
+      for (const op of block.operations) {
+        const target = numericTarget(op, owner)
+        if (target === undefined || !arithmeticCosts.has(target)) continue
+        safeArithmeticCalls.add(op)
+        if (arithmeticCosts.has(owner)) {
+          const nested = children.get(owner) ?? new Set<string>()
+          nested.add(target)
+          children.set(owner, nested)
+        } else if ((loops ??= cyclicBlocksOf(body)).has(id)) inlineArithmetic.add(target)
+      }
+  }
+  for (const owner of inlineArithmetic) for (const child of children.get(owner) ?? []) inlineArithmetic.add(child)
+
   // A fixed point over the whole unit: a call forwarding one of ITS OWN
   // already-borrowed formals to a callee position that callee also borrows
   // adds no new alias the callee doesn't already tolerate, so the caller may
@@ -593,6 +668,8 @@ export const programFactsOf = (
     sunkStores,
     formalsBorrowedIn,
     bodyCallsUnsafeKnownCallee,
+    inlineArithmetic,
+    safeArithmeticCalls,
     callableIdentityDemand,
     nativeIntegrityRestricted,
     fixedFieldStateConstant,

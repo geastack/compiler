@@ -1,6 +1,6 @@
 import ts from '#typescript'
 import { isBuiltin } from 'node:module'
-import { dirname, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { createPackageSourceHost, type PackageSource } from './package-sources.js'
 
 export const isDeclarationPath = (file: string): boolean => /\.d\.(?:ts|mts|cts)$/.test(file)
@@ -123,12 +123,56 @@ export const createModuleResolver = (
       return result
     }
   }
+  // A package that names itself is that package (Node's self-reference), whatever
+  // a `paths` entry maps the name to for the files outside it: core's own
+  // `declare module 'embedded:io/i2c' { export ... from '@geastack/core' }` otherwise
+  // pulls the mapped stand-in into a program that already roots the real package.
+  // An entry that maps the name to a file of the package itself is the package
+  // choosing its own entry, and stands.
+  const { paths: _mapped, ...unmapped } = options
+  const ownTypesCache = ts.createModuleResolutionCache(currentDirectory, canonical, unmapped)
+  const ownRuntimeCache = ts.createModuleResolutionCache(currentDirectory, canonical, unmapped)
+  const packages = new Map<string, { readonly name: string; readonly directory: string } | null>()
+  const packageAt = (directory: string): { readonly name: string; readonly directory: string } | null => {
+    const known = packages.get(directory)
+    if (known !== undefined) return known
+    let found: { readonly name: string; readonly directory: string } | null = null
+    const manifest = host.readFile(resolve(directory, 'package.json'))
+    if (manifest !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(manifest)
+        const stated = parsed !== null && typeof parsed === 'object' ? (parsed as { name?: unknown }).name : undefined
+        found = typeof stated === 'string' ? { name: stated, directory } : null
+      } catch {
+        found = null
+      }
+    } else if (dirname(directory) !== directory) found = packageAt(dirname(directory))
+    packages.set(directory, found)
+    return found
+  }
+  const ownPackageOf = (specifier: string, containingFile: string): string | undefined => {
+    if (options.paths === undefined || !Object.hasOwn(options.paths, specifier)) return undefined
+    const owner = packageAt(dirname(resolve(containingFile)))
+    return owner?.name === specifier ? owner.directory : undefined
+  }
+  const inside = (file: string, directory: string): boolean => {
+    // A linked package has two spellings; both sides are compared by the real one.
+    const real = (path: string): string => host.realpath?.(path) ?? path
+    const path = relative(real(directory), real(resolve(file)))
+    return path !== '' && !path.startsWith('..') && !isAbsolute(path)
+  }
   const nativeModule = (specifier: string): boolean =>
     declarationModules.has(specifier) ||
     [...declarationModules].some((pattern) => pattern.endsWith('/*') && specifier.startsWith(pattern.slice(0, -1)))
   return {
     resolve: (specifier, containingFile, mode, statedTarget) => {
-      const typed = ts.resolveModuleName(specifier, containingFile, options, host, typesCache, undefined, mode).resolvedModule
+      const mapped = ts.resolveModuleName(specifier, containingFile, options, host, typesCache, undefined, mode).resolvedModule
+      const ownPackage = ownPackageOf(specifier, containingFile)
+      const own =
+        ownPackage !== undefined && mapped !== undefined && !inside(mapped.resolvedFileName, ownPackage)
+          ? ts.resolveModuleName(specifier, containingFile, unmapped, host, ownTypesCache, undefined, mode).resolvedModule
+          : undefined
+      const typed = own ?? mapped
       const native = nativeModule(specifier)
       let declaration = typed && isDeclarationPath(typed.resolvedFileName) ? typed : undefined
       // A plugin that declares a module native owns its declarations, and the
@@ -178,9 +222,9 @@ export const createModuleResolver = (
       const resolved = ts.resolveModuleName(
         specifier,
         sources.containingFile(specifier, containingFile),
-        options,
+        own ? unmapped : options,
         runtimeHost,
-        runtimeCache,
+        own ? ownRuntimeCache : runtimeCache,
         undefined,
         mode
       ).resolvedModule

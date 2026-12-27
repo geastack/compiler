@@ -199,6 +199,25 @@ export const impliedPatternParameterOf = (checker: ts.TypeChecker, node: ts.Node
   // absence has to be answered here rather than crashing the producer.
   if (!parameter || !parameter.name || ts.isIdentifier(parameter.name) || parameter.type || parameter.dotDotDotToken) return null
   if (ts.getJSDocParameterTags(parameter).length > 0 || ts.getJSDocType(parameter) !== undefined) return null
+  // In TypeScript, concrete defaults on every field give an options bag a
+  // checked type. Keep its optional members: callers of f({ rows = [] as
+  // Row[] } = {}) can all supply rows while f() still reads an absent field.
+  // Joining just the supplied records makes rows required; joining {} as an
+  // ordinary argument discards their fields. An untyped or partial pattern
+  // still needs the call-site census below.
+  if (
+    (parameter.flags & ts.NodeFlags.JavaScriptFile) === 0 &&
+    ts.isObjectBindingPattern(parameter.name) &&
+    parameter.initializer &&
+    exactEmptyObjectLiteralType(checker, parameter.initializer) &&
+    parameter.name.elements.length > 0 &&
+    parameter.name.elements.every((element) => {
+      if (!element.initializer) return false
+      const field = checker.getTypeAtLocation(element)
+      return !isUnusableEvidence(field) && !containsUnstatedPosition(checker, element, field)
+    })
+  )
+    return null
   // A function literal can receive a real parameter type from its surrounding
   // call or assignment even though the parameter has no annotation of its
   // own. `pairs.map(([value, count]) => ...)` is the common case: Array#map's

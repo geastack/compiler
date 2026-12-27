@@ -115,8 +115,8 @@ export interface CallableOwnDataOriginInput {
   /** Exact class-layout method installations use a native descriptor, rather
    * than publishing the Function to an unknown object or setter. */
   readonly closedInstallations?: ReadonlySet<OperationId>
-  /** Exact evaluated native entries account for argument transfer. Any
-   * publication by their actual bodies remains a separate native obligation. */
+  /** Exact native entries and selections account for transferred operands.
+   * Any later publication remains a separate native obligation. */
   readonly closedOperandTransfers?: ReadonlySet<OperationId>
   /** An authenticated execution prefix limits effects, never allocation or
    * alias identity. Omitted means the complete program inventory. */
@@ -470,6 +470,9 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
         operation.results.every((result) => consumersOf(result.id).length === 0)
       )
         continue
+      // ToBoolean on a branch condition never invokes or publishes the
+      // Function. The expression producing the condition has its own row.
+      if (operation.family === 'control' && operation.form === 'branch' && target.role === 'condition') continue
       if (operation.family === 'control' && operation.form === 'return' && native?.closedReturns.has(operation.id)) continue
       if (
         native?.closedInstallations?.has(operation.id) &&
@@ -486,8 +489,28 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       }
       if (callableStoredValues.has(target)) continue
       if (operation.family === 'invocation' && target === operandOf(operation, 'callee')) continue
-      if (operation.family === 'invocation' && native?.closedOperandTransfers?.has(operation.id)) continue
-      if (operation.family === 'invocation' && target === operandOf(operation, 'receiver')) {
+      if (
+        (operation.family === 'invocation' ||
+          (operation.family === 'control' && operation.form === 'await' && target.role === 'operand') ||
+          (operation.family === 'computation' &&
+            operation.form === 'conditional' &&
+            (target.role === 'consequent' || target.role === 'alternate'))) &&
+        native?.closedOperandTransfers?.has(operation.id)
+      )
+        continue
+      // Optional member calls evaluate the guarded receiver at runtime
+      // and retain its logical receiver as provenance. The guard checks
+      // absence only. Keep the same receiver observation as an unguarded
+      // member call, and only for the identical canonical receiver below.
+      const invocationReceiver = operation.family === 'invocation' ? operandOf(operation, 'receiver') : undefined
+      if (
+        operation.family === 'invocation' &&
+        (target === invocationReceiver ||
+          (target.role === 'short-circuit-guard' &&
+            invocationReceiver?.evaluation.kind === 'provenance' &&
+            invocationReceiver.source.kind === 'result' &&
+            invocationReceiver.source.result === target.source.result))
+      ) {
         const callee = operandOf(operation, 'callee')
         const producerId = callee?.source.kind === 'result' ? graph.results.get(callee.source.result) : undefined
         const member = producerId === undefined ? undefined : graph.operations.get(producerId)

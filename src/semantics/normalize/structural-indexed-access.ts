@@ -67,6 +67,15 @@ const keysOf = (checker: ts.TypeChecker, objectType: ts.Type, indexType: ts.Type
   return keys
 }
 
+/** A mapped dictionary may still be generic in its key set while already
+ * declaring an exact value type for every key of the requested domain. */
+export const declaredIndexValueOf = (checker: ts.TypeChecker, objectType: ts.Type, indexType: ts.Type): ts.Type | null => {
+  const domain = indexType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)
+  if (!domain) return null
+  const index = checker.getIndexInfosOfType(objectType).find((info) => (info.keyType.flags & domain) !== 0)
+  return index?.type ?? null
+}
+
 /**
  * The member types `objectType[indexType]` resolves to, or `null` when the
  * access cannot be resolved from what the object type declares.
@@ -86,19 +95,13 @@ export const indexedAccessMemberTypes = (checker: ts.TypeChecker, objectType: ts
   // `String`. A helper `first = <T extends string | any[]>(x: T): T[number]`
   // copied at `T = string` is the shape; without this its read fell to the
   // open constraint's `string | any`.
-  if ((indexType.flags & ts.TypeFlags.Number) !== 0) {
-    if ((objectType.flags & ts.TypeFlags.StringLike) !== 0) return [checker.getStringType()]
-    const numberIndex = checker.getIndexInfosOfType(objectType).find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0)
-    if (numberIndex) return [numberIndex.type]
-  }
+  if ((indexType.flags & ts.TypeFlags.Number) !== 0 && (objectType.flags & ts.TypeFlags.StringLike) !== 0) return [checker.getStringType()]
   // An index-only dictionary has no named keys to enumerate. Its declared
   // string index is the answer to a broad string read, just as the number
   // index above answers a broad number read. Match that domain explicitly;
   // a numeric or patterned index does not authorize arbitrary string keys.
-  if ((indexType.flags & ts.TypeFlags.String) !== 0) {
-    const stringIndex = checker.getIndexInfosOfType(objectType).find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)
-    if (stringIndex) return [stringIndex.type]
-  }
+  const indexed = declaredIndexValueOf(checker, objectType, indexType)
+  if (indexed) return [indexed]
   const keys = keysOf(checker, objectType, indexType)
   if (keys === null) return null
   const members: ts.Type[] = []

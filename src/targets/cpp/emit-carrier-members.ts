@@ -39,6 +39,7 @@ import {
 } from './records.js'
 import {
   cppArrayExtensionStructName,
+  cppScalarType,
   cppRecordFieldName,
   cppRecordFieldPresenceName,
   positionalArityText,
@@ -48,6 +49,7 @@ import {
   cppUndefinedValue
 } from './types.js'
 import { toStringText } from './emit-tostring.js'
+import { nativeDataPropertyOf } from '../../representation/native-data-properties.js'
 import {
   typedArrayBufferMemberText,
   typedArrayBufferMembers,
@@ -396,6 +398,19 @@ export const arrayAccessText = (ctx: EmitContext, receiver: IrOperand, key: IrOp
   // merely redundant.
   const reader = isIntegerKeyValue(ctx, key) ? 'elementAtIndex' : 'elementAt'
   const keyText = operandText(ctx, key)
+  if (result && ctx.borrowedIndexedReads.has(result.id)) {
+    const limit = ctx.stableIndexLimits.get(result.id)
+    const slot = limit ? `${limit.name}_fallback` : `gea_index_read_${ctx.declarations.length}`
+    ctx.declarations.push({ name: slot, type: `std::optional<${cppTypeOf(result.representation)}>` })
+    ctx.denseCellReads.add(result.id)
+    if (limit) {
+      // The same whole-loop proof that keeps the length stable also
+      // excludes reallocation of the dense cells during the traversal.
+      ctx.declarations.push({ name: limit.name + '_base', type: `const gea::ArrayObject<${cppTypeOf(result.representation)}>::Cell*` })
+      return `${receiverText}->borrowElementWithLimit(${keyText}, ${limit.name}, ${limit.name}_base, ${slot})`
+    }
+    return `${receiverText}->borrowElementAtIndex(${keyText}, ${slot})`
+  }
   return (
     absentCapableElementText(ctx, receiverText, reader, keyText, receiver.representation.element, result) ??
     reconciledElementText(
@@ -456,7 +471,7 @@ export const integerTypedArrayElements: ReadonlySet<TypedArrayElementDomain> = n
 ])
 
 /** A float32 element read whose result the float32 census holds in a `float`: read as the `float` it is. */
-const floatElementRead = (ctx: EmitContext, receiver: IrOperand, result: IrResult | null): boolean =>
+export const floatElementRead = (ctx: EmitContext, receiver: IrOperand, result: IrResult | null): boolean =>
   receiver.representation.kind === 'typed-array' &&
   receiver.representation.element === 'float32' &&
   result !== null &&
@@ -466,6 +481,10 @@ const floatElementRead = (ctx: EmitContext, receiver: IrOperand, result: IrResul
 export const isFloatHeldOperand = (ctx: EmitContext, operand: IrOperand): boolean =>
   isFloatStorageValue(ctx, operand.value) || (operand.representation.kind === 'scalar' && operand.representation.floatWidth === 'float32')
 
+/** An integer element the integer census holds in a `long long`: read without a conversion to `double` and back. */
+const integerElementRead = (ctx: EmitContext, element: TypedArrayElementDomain, result: IrResult | null): boolean =>
+  result !== null && integerTypedArrayElements.has(element) && ctx.integerValues.has(result.id)
+
 export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrResult | null): string | null => {
   if (receiver.representation.kind !== 'typed-array') return null
   const receiverText = operandText(ctx, receiver)
@@ -474,11 +493,13 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   if (staticKey !== undefined) {
     const index = canonicalIndexLiteral(staticKey)
     if (index !== null && floatElementRead(ctx, receiver, result)) return `${receiverText}->elementFloatAtIndex(${index})`
-    if (index !== null)
-      return (
-        absentCapableNumericElementText(receiverText, index, result, 'hasElementAtIndex', 'elementAtIndex') ??
-        `${receiverText}->elementAtIndex(${index})`
-      )
+    if (index !== null) {
+      const absentCapable = absentCapableNumericElementText(receiverText, index, result, 'hasElementAtIndex', 'elementAtIndex')
+      if (absentCapable !== null) return absentCapable
+      return integerElementRead(ctx, receiver.representation.element, result)
+        ? `${receiverText}->elementIntegerAtIndex(${index})`
+        : `${receiverText}->elementAtIndex(${index})`
+    }
     // The block-shaped half of the same carrier -- `buffer`/`byteLength`/
     // `byteOffset` and the four range methods -- lives in `emit-buffers.ts`
     // with `ArrayBuffer` and `DataView`, because what each of them is about is
@@ -498,10 +519,8 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
       // the direct receiver handed its text over unaligned, which is the two
       // -authorities shape rather than a missing recipe.
       if (result === null) return bufferMember
-      const source: Representation =
-        staticKey === 'buffer'
-          ? { kind: receiver.representation.buffer, ownership: 'shared-refcount' }
-          : { kind: 'scalar', domain: 'number' }
+      const source = nativeDataPropertyOf(receiver.representation, staticKey)?.result
+      if (!source) return null
       const aligned = alignedValueText(ctx, 'emit-carrier-members.ts:411', source, result.representation, bufferMember)
       if (aligned === null) {
         throw createCppEmitBlockedError(
@@ -536,7 +555,14 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   // A key the integer census narrowed indexes as the integer it is, the same
   // choice the Array reader makes above.
   const integerKey = isIntegerKeyValue(ctx, key)
-  if (integerKey && floatElementRead(ctx, receiver, result)) return `${receiverText}->elementFloatAtIndex(${operandText(ctx, key)})`
+  if (integerKey && floatElementRead(ctx, receiver, result)) {
+    const data = result && ctx.stableIndexLimits.get(result.id)
+    const index = operandText(ctx, key)
+    const checked = `${receiverText}->elementFloatAtIndex(${index})`
+    if (data?.view)
+      return `(GEA_LIKELY(${data.view.flag ?? `${data.name} != nullptr`}) ? gea::TypedArray<float>::readInBounds(${data.name}, static_cast<std::size_t>(${index})) : ${receiverText}->readMaskedFallback(${index}))`
+    return checked
+  }
   const reader = integerKey ? 'elementAtIndex' : 'elementAt'
   const keyText = operandText(ctx, key)
   const absentCapable = absentCapableNumericElementText(
@@ -549,8 +575,14 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   if (absentCapable !== null) return absentCapable
   // An integer element read into a `long long` the integer census chose is
   // that integer: no conversion to `double` and back.
-  if (integerKey && result !== null && integerTypedArrayElements.has(receiver.representation.element) && ctx.integerValues.has(result.id))
+  if (integerKey && result !== null && integerElementRead(ctx, receiver.representation.element, result)) {
+    const data = ctx.stableIndexLimits.get(result.id)
+    if (data?.view?.mask === null)
+      return `gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readColumn(${receiverText}, ${data.name}, ${data.name}_size, ${keyText})`
+    if (data?.view)
+      return `(GEA_LIKELY(${data.view.flag ?? `${data.name} != nullptr`}) ? gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readIntegerInBounds(${data.name}, static_cast<std::size_t>(${keyText})) : ${receiverText}->readMaskedFallback(${keyText}))`
     return `${receiverText}->elementIntegerAtIndex(${keyText})`
+  }
   return `${receiverText}->${reader}(${keyText})`
 }
 

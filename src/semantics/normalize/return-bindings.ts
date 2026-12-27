@@ -1682,6 +1682,24 @@ export const censusReturnBindings = (
     const ledger = deferredIntrinsicProtocolLedgerOf(flow)
     const infer = () => {
       const computed = computeReturnType(declaration)
+      // A written annotation that states nothing (`: object`) is replaced only
+      // by something the body says better. `any`/`unknown` say less: a
+      // `function key(reference: unknown): object` guard returns its narrowed
+      // parameter, which this census reads back as the declared `unknown`, and
+      // publishing that made every call disagree with its own signature (the
+      // call keeps the checker's `object`).
+      if (
+        computed &&
+        declaration.type &&
+        (computed.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+        annotationStatesNothing(checker, declaration.type, checker.getTypeFromTypeNode(declaration.type))
+      ) {
+        refusalOf.set(
+          declaration,
+          censusRefusal('return', 'vacuous-statement-census-unknown', 'vacuous-statement-census-unknown', ownerOf(declaration))
+        )
+        return null
+      }
       // The assigned object outranks its annotation for the reason
       // `returnsOnlyAssignedObjects` gives, through the same stated channel a
       // narrowed statement publishes on: the checker's answer at every call

@@ -227,6 +227,21 @@ export const sourceNativeIndexedElementLookupOf = (host: HostOwnedDeclaration, o
   return { indexedElement: result.indexedElement, parameter: result.elementLookups[name]! }
 }
 
+/**
+ * `querySelectorAll<E extends Element = Element>(...)`: a type parameter the
+ * method itself declares, defaulting to its own constraint, is that constraint
+ * wherever a call states no argument, and an argument can only name a subtype
+ * the same host result carries. Any other type parameter stays unresolved.
+ */
+const defaultedMethodTypeParameterOf = (checker: ts.TypeChecker, method: ts.MethodSignature, type: ts.Type): ts.Type => {
+  if ((type.flags & ts.TypeFlags.TypeParameter) === 0) return type
+  const parameter = type.symbol?.declarations?.[0]
+  if (!parameter || !ts.isTypeParameterDeclaration(parameter) || parameter.parent !== method || !parameter.constraint || !parameter.default)
+    return type
+  const constraint = checker.getTypeFromTypeNode(parameter.constraint)
+  return constraint === checker.getTypeFromTypeNode(parameter.default) ? constraint : type
+}
+
 export const declarationMatchesNativeResultMethod = (
   checker: ts.TypeChecker,
   declaration: ts.Declaration,
@@ -240,7 +255,9 @@ export const declarationMatchesNativeResultMethod = (
   const result = checker.getTypeFromTypeNode(declaration.type)
   if ('indexedElement' in method.result) {
     const indexed = checker.getIndexTypeOfType(result, ts.IndexKind.Number)
-    const elements = indexed?.isUnion() ? indexed.types.filter((arm) => (arm.flags & ts.TypeFlags.Undefined) === 0) : [indexed]
+    const elements = (indexed?.isUnion() ? indexed.types.filter((arm) => (arm.flags & ts.TypeFlags.Undefined) === 0) : [indexed]).map(
+      (element) => element && defaultedMethodTypeParameterOf(checker, declaration, element)
+    )
     const shapes = nativeGlobalResultTypes(checker, receiver, host, method.result.indexedElement)
     return elements.length === 1 && elements[0] !== undefined && shapes.length !== 0 && shapes.every((shape) => shape === elements[0])
   }

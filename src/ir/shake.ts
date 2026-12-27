@@ -3,11 +3,20 @@ import { isRegionId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import type { ClassField, ClassLayout } from '../projection/classes.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
-import { isOpenDocument, representationKey, walkRepresentation, type CallableAbi, type Representation } from '../representation/model.js'
+import {
+  bodiesOfRecordAccessor,
+  isOpenDocument,
+  representationKey,
+  walkRepresentation,
+  type CallableAbi,
+  type Representation
+} from '../representation/model.js'
 import { restForwards } from '../conversion/record-view.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
+import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import { classAllocationDomainOf } from './class-allocation-domain.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
+import { nativeFieldViewCitationsOf } from './native-field-view-facts.js'
 import {
   allOperationsOf,
   type AllocateRecordOperation,
@@ -75,8 +84,9 @@ import { hostTemplateMemberOf } from './host-template-conversions.js'
  *   the entry calls the module bodies in order and a construction calls the
  *   initializers, neither through an operation this pass can see;
  * - every method, accessor and static member any class layout names whose key
- *   something still spells, because a member is reached by dispatch through a
- *   receiver rather than by an allocation citing it;
+ *   a kept operation or its structural method adapter still spells, because a
+ *   member is reached by dispatch through a receiver rather than by an
+ *   allocation citing it;
  * - the constructor and instance field initializers of every class something
  *   can still CONSTRUCT -- see `ConstructionDemand`, which is also what decides
  *   whether the class gets a `[[Construct]]` rendered at all;
@@ -466,6 +476,19 @@ const sliceBody = (
   const citedFunctions = new Set<FunctionId>()
   const carriers: Representation[] = []
   const spelledKeys = new Set<string>()
+  // Array.prototype.toString delegates to join. Its element conversions are
+  // implicit even when the array itself is a branch of a union.
+  const retainArrayCoercion = (value: Representation): void => {
+    if (value.kind === 'optional') retainArrayCoercion(value.payload)
+    if (value.kind === 'tagged-union') for (const arm of value.arms) retainArrayCoercion(arm.value)
+    if (value.kind !== 'array-object') return
+    const element = value.element
+    if (element.kind !== 'class-ref' && element.kind !== 'record' && element.kind !== 'record-with-index') return
+    for (const scope of receiverClassScopes(element, structuralViewScopes)) {
+      spelledKeys.add(memberKey(scope, 'toString'))
+      spelledKeys.add(memberKey(scope, 'valueOf'))
+    }
+  }
   const fieldHazardScopes = new Set<string>()
   const computedMemberHazards: ComputedMemberHazard[] = []
   const constructors = new Set<FunctionId>()
@@ -625,6 +648,7 @@ const sliceBody = (
     if (operation.kind === 'convert' || operation.kind === 'compute') {
       const operands = operation.kind === 'convert' ? [operation.source] : operation.operands
       for (const operand of operands) {
+        retainArrayCoercion(operand.representation)
         for (const scope of receiverClassScopes(operand.representation, structuralViewScopes)) {
           spelledKeys.add(memberKey(scope, 'toString'))
           spelledKeys.add(memberKey(scope, 'valueOf'))
@@ -650,6 +674,7 @@ const sliceBody = (
         protocol === 'BooleanConstructor'
       ) {
         for (const argument of operation.arguments) {
+          retainArrayCoercion(argument.representation)
           for (const scope of receiverClassScopes(argument.representation, structuralViewScopes)) {
             spelledKeys.add(memberKey(scope, 'toString'))
             spelledKeys.add(memberKey(scope, 'valueOf'))
@@ -1270,10 +1295,7 @@ const accessorBodiesOf = (representation: Representation, deriver: Representatio
   const resolved =
     representation.kind === 'native-record-ref' ? deriver.layoutOf(representation.shapeId as StructuralTypeId) : representation
   if (resolved.kind !== 'record') return []
-  return resolved.accessors.flatMap((accessor) => [
-    ...(accessor.getter ? [accessor.getter] : []),
-    ...(accessor.setter ? [accessor.setter] : [])
-  ])
+  return resolved.accessors.flatMap(bodiesOfRecordAccessor)
 }
 
 /** Rebuild one body from the operations its slice kept. Blocks and terminators are untouched; only the sequences shrink. */
@@ -1465,6 +1487,29 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   // holds it.
   const slicedAtCells = new Map<FunctionId | RegionId, number>()
   const memberKey = memberKeyInterner()
+  // A class-to-record view reads each bound method when it builds the
+  // adapter, even an optional method the consumer never calls. Its name is
+  // spelled by the conversion recipe alone. Follow only kept citations and
+  // use the same receiver scope as a direct read, including derived overrides.
+  const citedConversions = new Set<string>()
+  const admitViewMethods = (operations: ReadonlySet<IrOperation>): void => {
+    const conversions = input.conversions
+    if (!conversions) return
+    for (const operation of operations) {
+      for (const id of nativeFieldViewCitationsOf(operation)) {
+        if (citedConversions.has(id)) continue
+        const node = conversions.nodeById(id)
+        if (!node) continue
+        for (const child of recipeClosureOf([node], conversions.nodeById).values()) {
+          if (citedConversions.has(child.id)) continue
+          citedConversions.add(child.id)
+          if (!('materializer' in child.capability)) continue
+          const view = child.capability.materializer.recordView
+          if (view) for (const method of view.methods) liveKeys.add(memberKey(method.declaration, method.key))
+        }
+      }
+    }
+  }
   for (let owner = queue.pop(); owner !== undefined; owner = queue.pop()) {
     if (slicedAtCells.get(owner) === liveCells.size) continue
     slicedAtCells.set(owner, liveCells.size)
@@ -1478,11 +1523,10 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
         liveCells.add(cell)
         freshCells.push(cell)
       }
-      for (const key of slice.spelledKeys) {
-        if (liveKeys.has(key)) continue
-        liveKeys.add(key)
-        freshKeys = true
-      }
+      const priorKeys = liveKeys.size
+      for (const key of slice.spelledKeys) liveKeys.add(key)
+      admitViewMethods(slice.kept)
+      if (liveKeys.size !== priorKeys) freshKeys = true
       for (const scope of [
         ...slice.fieldHazardScopes,
         ...jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)

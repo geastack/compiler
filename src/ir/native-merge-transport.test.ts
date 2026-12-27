@@ -96,10 +96,14 @@ test('a merge into a bare class handle keeps the handle and stores null as the e
   assert.equal(nativeMergePayloadTransportMatches(operation, conversions), true)
   const child: Representation = { ...point, declaration: 'child' as never, shapeId: 'child-shape', ancestors: ['point' as never] }
   assert.ok(nativeMergeTransportOf(sum({ kind: 'null' }, child), point, [0, 1], false, conversions), 'a nominal upcast is total')
-  assert.equal(nativeMergeTransportOf(nullable, point, [0, 1, 2], false, conversions), undefined, 'undefined has no home in the handle')
+  // A shared handle stores its own undefined beside its null, so every arm has a home.
+  assert.ok(nativeMergeTransportOf(nullable, point, [0, 1, 2], false, conversions), "undefined is the handle's own undefined")
   assert.equal(nativeMergeTransportOf(sum({ kind: 'null' }, point), child, [0, 1], false, conversions), undefined, 'no downcast')
   const optional: Representation = { kind: 'optional', absence: 'null', payload: sum(point, child) }
   assert.ok(nativeMergeTransportOf(optional, point, [0, 1], true, conversions)?.absence, 'the null absence is the empty handle')
   const undefinedOptional: Representation = { kind: 'optional', absence: 'undefined', payload: sum(point, child) }
-  assert.equal(nativeMergeTransportOf(undefinedOptional, point, [0, 1], true, conversions), undefined)
+  assert.ok(
+    nativeMergeTransportOf(undefinedOptional, point, [0, 1], true, conversions)?.absence,
+    "the undefined absence is the handle's own undefined"
+  )
 })

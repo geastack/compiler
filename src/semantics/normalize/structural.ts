@@ -13,6 +13,7 @@ import {
 } from './structural-rules.js'
 import type { ValueFlowIndex } from './flow/model.js'
 import { recurrentRecordFactoryResultsOf, sourceValueSessionOf } from './flow/source-value-session.js'
+import { concreteMethodReadOf } from './class-instance-record-statement.js'
 import { stockArrayEffectMemberOf, stockArrayPushApplySyntax } from './stock-array-operation.js'
 import { callableCompletionSummaryOf } from './flow/callable-completions.js'
 import { returnedRecordBindingOf } from './flow/source-record-data.js'
@@ -102,6 +103,7 @@ import {
   isGlobalObjectInterface,
   isGlobalObjectMember,
   isHostMethodPresenceTest,
+  isOpenTypeForm,
   isStandardInterfaceType,
   isLibArrayBufferViewType,
   isUnusableEvidence,
@@ -120,7 +122,7 @@ import { createLayoutTypeResolver } from './structural-layout-type.js'
 import { emptyParameterBindingCensus, parameterCensusForCopy, type ParameterBindingCensus } from './parameter-bindings.js'
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { bagShapeOfType, bagShapeTypeAt, emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
-import { indexedAccessMemberTypes } from './structural-indexed-access.js'
+import { declaredIndexValueOf, indexedAccessMemberTypes } from './structural-indexed-access.js'
 import { joinedCallableOf } from './structural-joins.js'
 import {
   censusFreshDictionaryStorage,
@@ -145,7 +147,7 @@ import { createDeclaredBodyResolver } from './structural-declared-body.js'
 import type { InstantiationCensus } from './instantiation.js'
 import { emptyInstantiationCensus } from './instantiation.js'
 import { emptySpecializationCensus, type SpecializationCensus } from './specialization.js'
-import { createTypeParameterSubstitution } from './structural-generics.js'
+import { createTypeParameterSubstitution, substitutedReceiverMemberOf } from './structural-generics.js'
 import { layoutRelevantParameterIndices } from './structural-layout-relevance.js'
 import { rootSpecialization, type SpecializationPath } from './identities.js'
 import { emptyInterfaceFamilyCensus, type InterfaceFamily, type InterfaceFamilyCensus } from '../interface-families.js'
@@ -162,6 +164,7 @@ import {
 import {
   restParameterArrayElementAt,
   restParameterUnionOfTuplesElementAt,
+  restParameterCopyImageAt,
   censusRestElementAt,
   impliedPatternArrayElementAt,
   isOverloadOmissibleParameter
@@ -265,6 +268,7 @@ export interface StructuralMapper {
   readonly mutableMethodReadTypeAt: (node: ts.Node) => StructuralTypeId | null
   readonly mutableFieldStorageTypeOf: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly mutableFieldReadTypeAt: (node: ts.Node) => StructuralTypeId | null
+  readonly mutableConstructedReceiverAt?: (node: ts.Expression, storage: StructuralTypeId, indexed: boolean) => StructuralTypeId | null
   readonly propertySnapshotTypeAt: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
   readonly ordinaryNamedDataReadAt?: (node: ts.PropertyAccessExpression) => OrdinaryNamedDataRead | null
   readonly ordinaryNamedDataWriteAt?: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
@@ -669,6 +673,57 @@ class StructuralViewInputs {
   ) {}
 }
 
+const inferredConstBinding = (binding: ts.Node): binding is ts.VariableDeclaration =>
+  ts.isVariableDeclaration(binding) &&
+  ts.isIdentifier(binding.name) &&
+  !binding.type &&
+  (ts.getCombinedNodeFlags(binding) & ts.NodeFlags.Const) !== 0 &&
+  !ts.getJSDocType(binding)
+
+const specializedDataReceiverAt = (view: StructuralView, access: ts.PropertyAccessExpression): ts.Type | null => {
+  if (
+    !view.bindingPath.length ||
+    ts.isPropertyAccessChain(access) ||
+    !ts.isIdentifier(access.expression) ||
+    !(
+      (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) ||
+      (inferredConstBinding(access.parent) && access.parent.initializer === access)
+    )
+  )
+    return null
+  const concrete = substitutedReceiverMemberOf(view.checker, view.substituteTypeParameter, access)
+  if (!concrete || concrete.receiver.isUnionOrIntersection() || (concrete.member.flags & ts.SymbolFlags.Optional) !== 0) return null
+  const declaration = concrete.member.valueDeclaration
+  if (
+    !declaration ||
+    !(
+      ts.isPropertyDeclaration(declaration) ||
+      ts.isPropertyAssignment(declaration) ||
+      ts.isShorthandPropertyAssignment(declaration) ||
+      ts.isPropertySignature(declaration)
+    )
+  )
+    return null
+  const value = concrete.type
+  const origin = value.getSymbol()
+  if (
+    !origin ||
+    value.isUnionOrIntersection() ||
+    (!(origin.flags & ts.SymbolFlags.Class) && !origin.declarations?.every((d) => d.getSourceFile().hasNoDefaultLib))
+  )
+    return null
+  const stated = view.checker.getTypeAtLocation(access)
+  if (
+    stated === value ||
+    !(stated.flags & ts.TypeFlags.Object) ||
+    ((stated.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0 ||
+    stated.getCallSignatures().length ||
+    !view.checker.isTypeAssignableTo(value, stated)
+  )
+    return null
+  return value
+}
+
 const structuralRules: readonly StructuralRule<StructuralView>[] = [
   {
     name: 'module-data-cell-storage',
@@ -702,6 +757,41 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     forms: [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.ElementAccessExpression],
     resolve(node) {
       return this.mutableFieldReadTypeAt(node)
+    }
+  },
+  {
+    // A concrete Map or class member used through a structural constraint
+    // still has its own native operations. A copied method and the Get of
+    // its receiver must consult the same instantiated member.
+    name: 'specialized-data-receiver',
+    forms: [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      if (!this.bindingPath.length) return null
+      const local = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? this.flow?.targetOf(node)?.declaration : null
+      if (local && !inferredConstBinding(local)) return null
+      const access = local ? local.initializer : node
+      if (!access || !ts.isPropertyAccessExpression(access)) return null
+      const value = specializedDataReceiverAt(this, access)
+      if (!value) return null
+      const image = this.typeOf(value)
+      if (local) {
+        const held = this.typeAt(access)
+        if (held !== image) {
+          // A required constructor field can have an undefined arm in its
+          // backing storage, before the constructor writes it. Keep the
+          // full storage on Get and let the local's normal selection check
+          // the required payload. A different payload still rules this out.
+          const storage = this.table.isOpen(held) ? null : this.table.get(held).shape
+          if (
+            storage?.kind !== 'union' ||
+            storage.members.length !== 2 ||
+            !storage.members.includes(image) ||
+            !storage.members.includes(this.typeOf(this.checker.getUndefinedType()))
+          )
+            return null
+        }
+      }
+      return image
     }
   },
   {
@@ -1226,7 +1316,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       if (!isArgumentsObjectIdentifier(node, this.checker)) return null
       const owner = enclosingArgumentsFunction(node)
       const signature = owner ? this.checker.getSignatureFromDeclaration(owner) : undefined
-      const slot = signature ? implicitArgumentsSlotOf(signature) : null
+      const slot = signature ? implicitArgumentsSlotOf(signature, this.checker) : null
       if (!signature || !slot) return null
       // The ABI and arguments allocation already use this signature's sealed
       // phantom slot. Publish that same carrier at the expression, so indexed
@@ -1355,6 +1445,13 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       const censusMemberSignature = this.censusMemberSignatureAt(node)
       if (censusMemberSignature) return censusMemberSignature
       return null
+    }
+  },
+  {
+    name: 'contextual-host-value',
+    forms: [ts.SyntaxKind.Identifier],
+    resolve(node) {
+      return this.contextualHostValueTypeAt(node)
     }
   },
   {
@@ -1638,6 +1735,25 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       })
       if (!holdsOpen || (this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) !== 0) return null
       return this.spreadLiteralShapeOf(node)
+    }
+  },
+  {
+    // A structural return annotation can omit keys the concrete method
+    // actually returned. CopyDataProperties visits those keys as well.
+    name: 'object-literal-spreading-a-bound-result',
+    forms: [ts.SyntaxKind.ObjectLiteralExpression, ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      const literal = ts.isObjectLiteralExpression(node) ? node : this.openSpreadCellInitializerOf(node)
+      if (!literal) return null
+      for (const property of literal.properties) {
+        if (!ts.isSpreadAssignment(property)) continue
+        const source = property.expression
+        const local = ts.isIdentifier(source) ? this.flow?.targetOf(source)?.declaration : null
+        const call = local && inferredConstBinding(local) ? local.initializer : source
+        if (!call || !this.boundRecordInvocationResultAt(call)) continue
+        return this.spreadLiteralShapeOf(literal)
+      }
+      return null
     }
   },
   {
@@ -2000,10 +2116,11 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
       // tuples collapsed to one element, then the unannotated-tuple widening.
       const restElement =
         censusRestElementAt(this.checker, this.identities, this.parameters, node) ??
-        restParameterUnionOfTuplesElementAt(this.checker, this.identities, node) ??
-        restParameterArrayElementAt(this.checker, this.identities, node)
+        restParameterUnionOfTuplesElementAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type)) ??
+        restParameterArrayElementAt(this.checker, this.identities, node, this.layoutTypeAt)
       if (restElement) return this.table.intern({ kind: 'array', element: this.typeOf(restElement), readonly: false, extension: [] })
-      return null
+      const copyImage = restParameterCopyImageAt(this.checker, this.identities, node, (type) => this.instantiatedMembers.through(type))
+      return copyImage ? this.typeOf(copyImage) : null
     }
   },
   {
@@ -2245,6 +2362,7 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
  * and in `structuralRules` above.
  */
 class StructuralView extends StructuralViewInputs {
+  private readonly recordArrayWatch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
   private readonly typeParameterSubstitution = createTypeParameterSubstitution(
     this.identities,
     this.instantiations,
@@ -2632,7 +2750,8 @@ class StructuralView extends StructuralViewInputs {
       const parameter = this.flow?.targetOf(receiver)?.declaration
       return parameter && ts.isParameter(parameter) ? this.layoutTypeAt(receiver) : null
     },
-    (receiver) => this.layoutTypeAt(receiver)
+    (receiver) => this.layoutTypeAt(receiver),
+    (access) => specializedDataReceiverAt(this, access)
   )
   private readonly mutableFieldStorageTypeOf = (symbol: ts.Symbol, stated: StructuralTypeId): StructuralTypeId | null => {
     const declaration = symbol.valueDeclaration
@@ -2746,7 +2865,7 @@ class StructuralView extends StructuralViewInputs {
         this.prototypeObjectParameterTypeAt(parameter) ??
         this.bivariantSlotParameterAt(parameter) ??
         this.suppressedWriteParameterAt(parameter)
-      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const watch = this.recordArrayWatch
       if (watch && ts.isIdentifier(parameter.name) && parameter.name.text === watch) {
         const element = this.collections.arrayParameterElementAt(parameter)
         this.traceRecordArrayAt(
@@ -3650,7 +3769,26 @@ class StructuralView extends StructuralViewInputs {
     // A class reached only as a field type has no constructor event to publish
     // its base's storage. Intern that checker-authenticated ancestry here so
     // the final carrier closure can resolve it without flattening inheritance.
-    if (type.isClassOrInterface()) for (const base of this.checker.getBaseTypes(type)) this.typeOf(base)
+    // A concrete reference to a generic class is not itself a declaration.
+    // getBaseTypes answers on its target, in terms of that target's type
+    // parameters. Only a closed answer is also a base of the concrete copy.
+    if (type.isClassOrInterface()) {
+      for (const base of this.checker.getBaseTypes(type)) this.typeOf(base)
+    } else {
+      const target = (type as ts.TypeReference).target
+      const parameters = target?.typeParameters
+      const owner = declared.declarationNode
+      if (parameters?.length && ts.isClassLike(owner)) {
+        const heritage = owner.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)
+        // A type literal such as Base<{ field: T }> carries no type arguments
+        // of its own. Check the parameter bindings in the written heritage too.
+        const mentionsParameter = (node: ts.Node): boolean =>
+          (ts.isIdentifier(node) && parameters.some((parameter) => parameter.symbol === this.checker.getSymbolAtLocation(node))) ||
+          ts.forEachChild(node, mentionsParameter) === true
+        if (heritage && !mentionsParameter(heritage))
+          for (const base of this.checker.getBaseTypes(target)) if (!isOpenTypeForm(base)) this.typeOf(base)
+      }
+    }
     const nativeCollection = this.nativeCollectionBaseOf(type)
     const nativeError = kind === 'class-instance' ? this.nativeErrorBaseOf(type) : null
     const nativePromise = kind === 'class-instance' ? this.nativeCollectionBaseOf(type, nativePromiseNames) : null
@@ -4545,6 +4683,13 @@ class StructuralView extends StructuralViewInputs {
           type,
           element.optional || element.rest ? this.table.intern({ kind: 'union', members: [element.type, absent] }) : element.type
         )
+      }
+      // Partial<Record<keyof T & string, V>> exposes a deferred
+      // Record<...>[string] even when the mapped record already has a
+      // concrete string index. It needs no substitution to identify V.
+      if (objectType === access.objectType && indexType === access.indexType && (objectType.flags & ts.TypeFlags.Object) !== 0) {
+        const indexed = declaredIndexValueOf(this.checker, objectType, indexType)
+        if (indexed && indexed !== type) return this.remember(type, this.typeOf(indexed))
       }
       const substituted =
         objectType === access.objectType && indexType === access.indexType
@@ -5987,7 +6132,7 @@ class StructuralView extends StructuralViewInputs {
 
   /**
    * The implementation signature behind a call-signature set that is one
-   * overloaded SOURCE function or method -- two or more signatures, every one
+   * overloaded SOURCE function or method -- every signature
    * declared by a body-less overload or the body of the same symbol, in a
    * source file -- or `null` for any other callable type. An ambient overload
    * set (`document.createElement`) has no body to be the value and keeps the
@@ -5997,7 +6142,20 @@ class StructuralView extends StructuralViewInputs {
     callSignatures: readonly ts.Signature[],
     constructSignatures: readonly ts.Signature[]
   ): ts.Signature | null {
-    if (callSignatures.length < 2 || constructSignatures.length > 0) return null
+    const first = callSignatures[0]
+    if (!first || constructSignatures.length > 0) return null
+    if (callSignatures.length === 1) {
+      // One public generic overload still has a separate physical function.
+      // Its own T (and e.g. Hint<T>) has no filling at a first-class read.
+      // Only replace the open declaration signature, never an instantiated
+      // call or a generic implementation whose copy still needs its T.
+      const declaration = first.getDeclaration()
+      if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body || declaration.getSourceFile().isDeclarationFile)
+        return null
+      if (!first.getTypeParameters()?.length || this.checker.getSignatureFromDeclaration(declaration) !== first) return null
+      const implementation = implementationSignatureOf(this.checker, declaration)
+      return implementation?.getTypeParameters()?.length ? null : implementation
+    }
     let symbol: ts.Symbol | undefined
     for (const signature of callSignatures) {
       const declaration = signature.getDeclaration()
@@ -6008,8 +6166,7 @@ class StructuralView extends StructuralViewInputs {
       if (!owner || (symbol !== undefined && owner !== symbol)) return null
       symbol = owner
     }
-    const first = callSignatures[0]?.getDeclaration()
-    return first ? implementationSignatureOf(this.checker, first) : null
+    return implementationSignatureOf(this.checker, first.getDeclaration())
   }
 
   private stockArrayPushMemberTypeAt(node: ts.PropertyAccessExpression): ts.Type | null {
@@ -6101,7 +6258,7 @@ class StructuralView extends StructuralViewInputs {
     }
     if (physicalElement === null && (!element || (element.flags & ts.TypeFlags.Never) !== 0)) {
       trace('no-inferred-element')
-      const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+      const watch = this.recordArrayWatch
       if (ts.isIdentifier(node.expression) && node.expression.text === watch) {
         const receiver = this.layoutTypeAt(node.expression)
         trace(
@@ -6222,6 +6379,50 @@ class StructuralView extends StructuralViewInputs {
    * lowering packs the item, where the joined overload set declared no rest
    * slot and the item reached `Array.prototype.splice`'s renderer bare.
    */
+  contextualHostValueTypeAt(node: ts.Node): StructuralTypeId | null {
+    if (!ts.isIdentifier(node)) return null
+    const parent = node.parent
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === node) return null
+    const declaration = this.checker.getSymbolAtLocation(node)?.valueDeclaration
+    if (!declaration || !isAmbientDeclaration(declaration)) return null
+    const value = this.checker.getTypeAtLocation(node)
+    const [generic, ...otherGenerics] = value.getCallSignatures()
+    const holes = generic?.getTypeParameters() ?? []
+    const genericDeclaration = generic?.getDeclaration()
+    if (!generic || otherGenerics.length > 0 || holes.length === 0 || !genericDeclaration) return null
+    const [contextual, ...otherContextuals] = this.checker.getContextualType(node)?.getCallSignatures() ?? []
+    if (!contextual || otherContextuals.length > 0 || (contextual.getTypeParameters()?.length ?? 0) > 0) return null
+    const isHole = (type: ts.TypeNode): boolean => {
+      const written = this.checker.getTypeAtLocation(type)
+      return holes.some((hole) => hole === written)
+    }
+    const mentionsHole = (type: ts.Node): boolean => (ts.isTypeNode(type) && isHole(type)) || ts.forEachChild(type, mentionsHole) === true
+    if (genericDeclaration.type && mentionsHole(genericDeclaration.type)) return null
+    const filled = new Map<number, ts.Type>()
+    for (const [position, parameter] of genericDeclaration.parameters.entries()) {
+      if (!parameter.type || !mentionsHole(parameter.type)) continue
+      const symbol = contextual.parameters[position]
+      const supplied = symbol?.valueDeclaration
+      if (!isHole(parameter.type) || !symbol || !supplied || !ts.isParameter(supplied) || supplied.questionToken || supplied.dotDotDotToken)
+        return null
+      filled.set(position, this.checker.getTypeOfSymbolAtLocation(symbol, node))
+    }
+    const declared = this.table.get(this.typeOf(value)).shape
+    if (declared.kind !== 'declared' || declared.body === null) return null
+    const body = this.table.get(declared.body).shape
+    const [call, ...otherCalls] = body.kind === 'signature' ? body.call : []
+    if (body.kind !== 'signature' || !call || otherCalls.length > 0) return null
+    const parameters = call.parameters.map((parameter, position) => {
+      const type = filled.get(position)
+      if (type === undefined) return parameter
+      const siteType = this.typeOf(type)
+      return { ...parameter, type: siteType, slot: siteType, optional: false, hasInitializer: false }
+    })
+    const minimumArity = Math.max(call.minimumArity, ...[...filled.keys()].map((position) => position + 1))
+    const site = this.table.intern({ ...body, call: [{ ...call, parameters, minimumArity }] })
+    return this.table.intern({ ...declared, body: site })
+  }
+
   censusMemberSignatureAt(node: ts.Node): StructuralTypeId | null {
     if (!ts.isPropertyAccessExpression(node)) return null
     if ((this.absentSubstitutedTypeAt(node).flags & ts.TypeFlags.Any) === 0) return null
@@ -6853,7 +7054,7 @@ class StructuralView extends StructuralViewInputs {
   private recordArrayDebugSites: Set<string> | undefined
 
   private traceRecordArrayAt(node: ts.Node, stage: string): void {
-    const watch = process.env.GEA_DEBUG_ARRAY_STORAGE_BINDING
+    const watch = this.recordArrayWatch
     if (!watch) return
     const bindingName = ts.isIdentifier(node)
       ? node
@@ -8190,6 +8391,7 @@ class StructuralView extends StructuralViewInputs {
   readonly freshCopyCallResultAt = (call: ts.Node): StructuralTypeId | null =>
     this.directInferredCallResultAt(call, (declaration) => this.freshCopyCallableResultAt(declaration))
   readonly closedRecordCallResultAt = (call: ts.Node): StructuralTypeId | null =>
+    this.boundRecordInvocationResultAt(call) ??
     this.directInferredCallResultAt(
       call,
       (declaration) => this.moduleDataCellReturnAt(declaration) ?? this.privateRecordFactoryResultAt(declaration)
@@ -8230,11 +8432,47 @@ class StructuralView extends StructuralViewInputs {
     return this.table.intern({ ...shape, call: shape.call.map((call) => ({ ...call, thisParameter: null })) })
   }
 
+  private boundClassMethodAt(node: ts.CallExpression): ts.Type | null {
+    if (!ts.isPropertyAccessExpression(node.expression)) return null
+    const receiver = unwrapErasedExpression(node.expression.expression)
+    if (
+      ts.isPropertyAccessExpression(receiver) &&
+      !ts.isCallChain(node) &&
+      node.arguments.length === 1 &&
+      !ts.isSpreadElement(node.arguments[0]!)
+    ) {
+      // Binding just `this` keeps a concrete method's default/optional
+      // arguments even when its structural contract marks them required.
+      const actual = this.layoutTypeAt(receiver)
+      if (
+        actual !== this.checker.getTypeAtLocation(receiver) &&
+        actual === concreteMethodReadOf(this.checker, this.layoutTypeAt(receiver.expression), receiver.name.text, receiver)
+      )
+        return actual
+    }
+    return null
+  }
+
+  boundRecordInvocationResultAt(call: ts.Node): StructuralTypeId | null {
+    if (!ts.isCallExpression(call) || ts.isCallChain(call) || !ts.isIdentifier(call.expression)) return null
+    const local = this.flow?.targetOf(call.expression)?.declaration
+    if (!local || !inferredConstBinding(local) || !local.initializer || !ts.isCallExpression(local.initializer)) return null
+    const bind = local.initializer
+    if (!this.builtinBindSignatureAt(bind.expression)) return null
+    const actual = this.boundClassMethodAt(bind)?.getCallSignatures()[0]?.getReturnType()
+    if (!actual || !(actual.flags & ts.TypeFlags.Object)) return null
+    const stated = this.checker.getTypeAtLocation(call)
+    if (!(stated.flags & ts.TypeFlags.Object) || stated === actual || !this.checker.isTypeAssignableTo(actual, stated)) return null
+    return actual.getProperties().some((member) => !this.checker.getPropertyOfType(stated, member.name)) ? this.typeOf(actual) : null
+  }
+
   boundCallResultAt(node: ts.Node): StructuralTypeId | null {
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !this.builtinBindSignatureAt(node.expression))
       return null
     const applied = this.finiteAppliedBindFrameAt(node)
     if (applied) return applied.result
+    const actual = this.boundClassMethodAt(node)
+    if (actual) return this.withoutReceiver(this.typeOf(actual))
     const stated = this.withoutReceiver(this.typeOf(this.checker.getTypeAtLocation(node)))
     const flow = this.flow
     const member = node.expression
@@ -10175,6 +10413,7 @@ class StructuralView extends StructuralViewInputs {
       mutableMethodReadTypeAt: this.mutableMethods.readTypeAt,
       mutableFieldStorageTypeOf: this.mutableFieldStorageTypeOf,
       mutableFieldReadTypeAt: this.mutableFieldReadTypeAt,
+      mutableConstructedReceiverAt: this.mutableFields.constructedReceiverAt,
       propertySnapshotTypeAt: this.propertySnapshotTypeAt,
       ordinaryNamedDataReadAt: this.mutableFields.ordinaryNamedDataReadAt,
       ordinaryNamedDataWriteAt: this.mutableFields.ordinaryNamedDataWriteAt,

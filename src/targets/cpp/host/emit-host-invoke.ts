@@ -27,11 +27,15 @@ import {
   cppRecordFieldPresenceName,
   cppRecordStructName,
   cppResultTypeOf,
-  cppTypeOf
+  cppTypeOf,
+  cppUndefinedIn,
+  defaultsToUndefined
 } from '../types.js'
+import { refuseDrainWithoutResumeUndefined } from '../emit-iterator.js'
 import { awaitedRepresentation, coroutineAwaitStatements } from '../prototype/emit-prototype-promise.js'
 import { elementAdaptedCallbackText } from '../prototype/emit-prototype-array.js'
 import { nativePromiseBaseOf } from '../class-ref-transport.js'
+import { promiseExecutorText } from '../native-promise-base.js'
 import { jsonCallText } from '../emit-json.js'
 import { dateConstructorCallText } from '../prototype/emit-prototype-date.js'
 import { isStringObjectCarrier } from '../prototype/emit-prototype-regexp.js'
@@ -43,6 +47,13 @@ import { memberAccessOperator } from '../emit-carrier-members.js'
 import { recordFieldsOfShape } from '../records.js'
 import { typedArrayElementSpelling, typedArrayTargetSpelling } from '../emit-buffers.js'
 import { alignedValueText } from '../emit-narrowing.js'
+import { operationConversionText } from '../emit-certified-conversion.js'
+import { classMemberOf } from '../../../projection/fields.js'
+import {
+  promiseAllResolutionOf,
+  requiresPromiseAllResolution,
+  type PromiseAllResolution
+} from '../../../representation/promise-resolution.js'
 import { abiOfCallee } from '../../../projection/callee.js'
 import { errorCauseValueText } from '../native-error-base.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
@@ -495,6 +506,8 @@ const promiseAllText = (ctx: EmitContext, operation: CallOperation): string => {
   if (elements.kind === 'record') {
     const tupleText = promiseAllNeverFulfillingTupleText(ctx, operation, argument, elements)
     if (tupleText !== null) return tupleText
+    const fulfilled = promiseAllFixedTupleText(ctx, operation, argument, elements)
+    if (fulfilled !== null) return fulfilled
   }
   if (elements.kind !== 'array-object') {
     throw createCppEmitBlockedError(
@@ -503,11 +516,214 @@ const promiseAllText = (ctx: EmitContext, operation: CallOperation): string => {
         'iterable, and only an Array has a stated iteration here'
     )
   }
+  const output = operation.result?.representation
+  if (output?.kind === 'promise' && output.value.kind === 'array-object' && requiresPromiseAllResolution(elements.element))
+    return promiseAllMixedArrayText(ctx, operation, argument, elements.element, output, output.value.element)
   const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllText', elements.element)
   const all = `gea::host::PromiseConstructor::all(${operandText(ctx, argument)}, ${resolver})`
   const result = operation.result?.representation
   if (result?.kind === 'promise' && result.value.kind === 'record') return promiseAllIntoTupleText(ctx, all, elements.element, result.value)
   return all
+}
+
+/** Register the actual live input immediately. Converting its value in the
+ * fulfillment reaction keeps Promise.all's one job per element, including
+ * mixed synchronous values and promises whose payloads need different arms. */
+const promiseAllObserveText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  plan: PromiseAllResolution,
+  value: string,
+  target: Representation,
+  publish: (converted: string) => string,
+  captures: string
+): string => {
+  const observe = (part: PromiseAllResolution, text: string): string =>
+    promiseAllObserveText(ctx, operation, part, text, target, publish, captures)
+  if (plan.kind === 'optional') {
+    const absence = plan.absent
+    if (absence.kind !== 'element' || (absence.input.kind !== 'null' && absence.input.kind !== 'undefined'))
+      throw createCppEmitBlockedError('host-member-call:PromiseConstructor.all', 'an optional input has no ordered absence branch')
+    const absent = cppConstantLiteral(absence.input.kind, absence.input.kind, absence.input)
+    return `if (${value}.has_value()) { ${observe(plan.present, `(*${value})`)} } else { ${observe(absence, absent)} }`
+  }
+  if (plan.kind === 'union') {
+    const last = plan.arms.length - 1
+    return plan.arms
+      .map((arm, i) => {
+        const match = i === last ? '' : `if (${armIs(value, i)}) `
+        return `${match}{ ${observe(arm, armAt(value, i))} }`
+      })
+      .join(' else ')
+  }
+  const input = plan.input
+  const native = nativePromiseBaseOf(input)
+  const promise = input.kind === 'promise' ? input : native
+  if (
+    input.kind === 'dynamic' ||
+    (input.kind === 'class-ref' &&
+      native === null &&
+      (input.nativeBase?.kind === 'promise' || classMemberOf(ctx.classes, input.declaration, 'then') !== null)) ||
+    (input.kind === 'record' &&
+      (input.fields.some((field) => field.key === 'then') || input.accessors.some((field) => field.key === 'then')))
+  )
+    throw createCppEmitBlockedError('host-member-call:PromiseConstructor.all', 'the live input requires an unproved thenable lookup')
+  const source = native
+    ? `static_cast<const ${cppTypeOf(native)}&>(*${value})`
+    : promise
+      ? value
+      : `gea::Promise<${cppTypeOf(input)}>(${value})`
+  const reject = '[gea_result](std::exception_ptr gea_reason) mutable { gea_result.reject(gea_reason); }'
+  if (promise && neverFulfills(promise)) return `${source}.observe([]() {}, ${reject});`
+  const empty = plan.settled.kind === 'void'
+  const parameter = empty ? '' : `const ${cppTypeOf(plan.settled)}& gea_value`
+  const result =
+    empty && target.kind === 'void'
+      ? ''
+      : operationConversionText(
+          ctx,
+          operation,
+          'host-promise-completion',
+          empty ? { kind: 'undefined' } : plan.settled,
+          target,
+          empty ? 'gea::Undefined{}' : 'gea_value'
+        )
+  if (result === null)
+    throw createCppEmitBlockedError(
+      'host-member-call:PromiseConstructor.all',
+      'the fulfillment has no certified conversion to its result position'
+    )
+  return `${source}.observe([${captures}](${parameter}) mutable { ${publish(result)} }, ${reject});`
+}
+
+const promiseAllMixedArrayText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  argument: IrOperand,
+  input: Representation,
+  result: Extract<Representation, { kind: 'promise' }>,
+  target: Representation
+): string => {
+  const type = cppTypeOf(result)
+  const body = promiseAllObserveText(
+    ctx,
+    operation,
+    promiseAllResolutionOf(input),
+    'gea_element',
+    target,
+    (converted) =>
+      `gea_values->setElement(static_cast<double>(gea_index), ${converted}); if (--*gea_remaining == 0) gea_result.resolve(gea_values);`,
+    'gea_result, gea_values, gea_remaining, gea_index'
+  )
+  return (
+    `[&]() -> ${type} { const auto& gea_source = ${operandText(ctx, argument)}; ${type} gea_result; ` +
+    `auto gea_values = gea::makeRef<gea::ArrayObject<${cppTypeOf(target)}>>(); ` +
+    'const std::size_t gea_count = gea_source ? gea_source->size() : 0; gea_values->reserve(gea_count); ' +
+    'if (gea_count == 0) { gea_result.resolve(gea_values); return gea_result; } ' +
+    'const auto gea_remaining = std::make_shared<std::size_t>(gea_count); ' +
+    'for (std::size_t gea_index = 0; gea_index < gea_count; ++gea_index) { ' +
+    `const auto gea_element = gea_source->readElement(gea_index); ${body} } return gea_result; }()`
+  )
+}
+
+/**
+ * A heterogeneous input tuple has a different native Promise type at each
+ * index. Register every reaction before returning, write to that index on
+ * fulfillment and resolve in the last reaction job. Every rejection targets
+ * the same result immediately, even when an earlier element is still pending.
+ * The settled values can share one array element carrier even when their
+ * inputs need distinct tuple fields. Each such completion uses its own
+ * certified conversion and retains its source index.
+ */
+const promiseAllFixedTupleText = (
+  ctx: EmitContext,
+  operation: CallOperation,
+  argument: IrOperand,
+  input: Extract<Representation, { kind: 'record' }>
+): string | null => {
+  const result = operation.result?.representation
+  if (result?.kind !== 'promise' || (result.value.kind !== 'record' && result.value.kind !== 'array-object')) return null
+  const output = result.value
+  if (
+    !ctx.deriver.isTupleShape(input.shapeId as StructuralTypeId) ||
+    input.accessors.length !== 0 ||
+    (output.kind === 'record' &&
+      (!ctx.deriver.isTupleShape(output.shapeId as StructuralTypeId) ||
+        input.fields.length !== output.fields.length ||
+        output.accessors.length !== 0))
+  )
+    return null
+  const read = memberAccessOperator(input.ownership)
+  const shared = output.kind === 'array-object' || output.ownership === 'shared-refcount'
+  const storage = shared ? 'gea::makeRef' : 'std::make_shared'
+  const values = output.kind === 'array-object' ? `gea::ArrayObject<${cppTypeOf(output.element)}>` : cppRecordStructName(output.shapeId)
+  const publish = shared ? 'gea_values' : 'std::move(*gea_values)'
+  const steps: string[] = []
+  for (const [index, field] of input.fields.entries()) {
+    if (field.key !== String(index) || !field.required) return null
+    if (output.kind === 'array-object') {
+      steps.push(
+        promiseAllObserveText(
+          ctx,
+          operation,
+          promiseAllResolutionOf(field.value),
+          `gea_source${read}${cppRecordFieldName(field.key)}`,
+          output.element,
+          (converted) => `gea_values->setElement(${index}.0, ${converted}); if (--*gea_remaining == 0) gea_result.resolve(gea_values);`,
+          'gea_result, gea_values, gea_remaining'
+        )
+      )
+      continue
+    }
+    const target = output.fields[index]
+    if (!target?.required || target.key !== field.key) return null
+    if (requiresPromiseAllResolution(field.value)) {
+      const member = cppRecordFieldName(field.key)
+      const publishValue = (converted: string): string =>
+        `gea_values->${member} = ${converted}; if (--*gea_remaining == 0) gea_result.resolve(${publish});`
+      steps.push(
+        promiseAllObserveText(
+          ctx,
+          operation,
+          promiseAllResolutionOf(field.value),
+          `gea_source${read}${member}`,
+          target.value,
+          publishValue,
+          'gea_result, gea_values, gea_remaining'
+        )
+      )
+      continue
+    }
+    const promise = field.value.kind === 'promise' ? field.value : nativePromiseBaseOf(field.value)
+    if (promise === null || neverFulfills(promise)) return null
+    const payload = promise.value
+    const empty = payload.kind === 'void'
+    if (
+      empty
+        ? target.value.kind !== 'undefined' && target.value.kind !== 'void'
+        : representationKey(payload) !== representationKey(target.value)
+    )
+      return null
+    const parameter = empty ? '' : `const ${cppTypeOf(payload)}& gea_value`
+    const member = cppRecordFieldName(field.key)
+    const store = empty ? '' : `gea_values->${member} = gea_value; `
+    const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllFixedTupleText', field.value)
+    steps.push(
+      `(${resolver})(gea_source${read}${member}).observe([gea_result, gea_values, gea_remaining](${parameter}) mutable { ` +
+        `${store}if (--*gea_remaining == 0) gea_result.resolve(${publish}); }, ` +
+        '[gea_result](std::exception_ptr gea_reason) mutable { gea_result.reject(gea_reason); });'
+    )
+  }
+  const resultType = cppTypeOf(result)
+  const reactions =
+    steps.length === 0
+      ? `gea_result.resolve(${publish});`
+      : `const auto gea_remaining = std::make_shared<std::size_t>(${steps.length}); ${steps.join(' ')}`
+  return (
+    `[&]() -> ${resultType} { const auto& gea_source = ${operandText(ctx, argument)}; ` +
+    `${resultType} gea_result; auto gea_values = ${storage}<${values}>(); ` +
+    `${reactions} return gea_result; }()`
+  )
 }
 
 /**
@@ -668,6 +884,7 @@ const promiseAllOverIteratorText = (
         `"${result === undefined ? 'nothing' : representationKey(result)}"`
     )
   }
+  refuseDrainWithoutResumeUndefined(elements, '"Promise.all"')
   const resolver = promiseAllResolverText(ctx, 'host/emit-host-invoke.ts:promiseAllOverIteratorText', elements.element)
   const resultType = cppTypeOf(result)
   return (
@@ -1218,7 +1435,8 @@ const renderPromiseCreate = ({ ctx, args, role, result }: HostInvocationRequest)
     )
   }
   const helper = result.value.kind === 'void' ? 'constructVoid' : `construct<${cppTypeOf(result.value)}>`
-  return `gea::host::PromiseConstructor::${helper}(${operandText(ctx, args[0])})`
+  const executor = promiseExecutorText(result, { representation: args[0].representation, text: operandText(ctx, args[0]) })
+  return `gea::host::PromiseConstructor::${helper}(${executor})`
 }
 
 /**
@@ -1339,13 +1557,14 @@ const isArrayText = (ctx: EmitContext, operation: CallOperation): string => {
 }
 
 /** The statically named `length` field of an ArrayLike record. */
-const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand): string => {
+const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand, typed = false): string => {
   const carrier = source.representation
+  const invalid = (message: string) =>
+    typed
+      ? createCppEmitBlockedError('host-member-call:TypedArrayConstructor.from', 'TypedArray.from ' + message)
+      : createCppEmitBlockedError('host-member-call:ArrayConstructor.from', 'Array.from ' + message)
   if (carrier.kind !== 'record' && carrier.kind !== 'record-with-index' && carrier.kind !== 'native-record-ref') {
-    throw createCppEmitBlockedError(
-      'host-member-call:ArrayConstructor.from',
-      `Array.from expected a static ArrayLike record and received "${representationKey(carrier)}"`
-    )
+    throw invalid(`expected a static ArrayLike record and received "${representationKey(carrier)}"`)
   }
   const fields =
     carrier.kind === 'native-record-ref' && carrier.native === null
@@ -1355,12 +1574,31 @@ const arrayLikeLengthText = (ctx: EmitContext, source: IrOperand): string => {
         : carrier.fields
   const length = fields?.find((field) => field.key === 'length')
   if (!length || length.value.kind !== 'scalar' || length.value.domain !== 'number') {
-    throw createCppEmitBlockedError(
-      'host-member-call:ArrayConstructor.from',
-      `Array.from received an ArrayLike carrier "${representationKey(carrier)}" whose statically known length is not a number`
-    )
+    throw invalid(`received an ArrayLike carrier "${representationKey(carrier)}" whose statically known length is not a number`)
   }
   return `${operandText(ctx, source)}${memberAccessOperator(carrier.ownership)}${cppRecordFieldName('length')}`
+}
+
+/**
+ * The completion a mapped `Array.from` closes a generator source with when
+ * its mapper throws (IfAbruptCloseIterator, 23.1.2.1 step 5.k.vi): the
+ * channel's `undefined`, as a `for`-`of` close hands it. The runtime's default
+ * is a default-constructed completion, which is that `undefined` for a channel
+ * `defaultsToUndefined` names, so only a channel that spells it otherwise (a
+ * `Ref`'s `undefined()`, a union's `undefined` arm) passes it; a channel with
+ * no `undefined` is refused.
+ */
+const fromIteratorCloseArgument = (carrier: Extract<Representation, { kind: 'iterator' }>, callback: IrOperand | undefined): string => {
+  if (!callback || carrier.source !== 'generator' || defaultsToUndefined(carrier.completion)) return ''
+  const absent = cppUndefinedIn(carrier.completion)
+  if (absent === null) {
+    throw createCppEmitBlockedError(
+      `conversion:undefined->${representationKey(carrier.completion)}`,
+      `"Array.from" closes this generator with return() and no value when its mapper throws, but its completion channel ` +
+        `"${representationKey(carrier.completion)}" cannot carry undefined`
+    )
+  }
+  return `, ${absent}`
 }
 
 /** `Array.from(source[, mapfn])`, over the four source carriers the runtime can iterate without a dynamic `@@iterator` lookup. */
@@ -1396,7 +1634,10 @@ const arrayFromText = (ctx: EmitContext, operation: CallOperation): string => {
   // too; only the arms below, which build into the result's carrier, need one.
   if (!result || result.kind === 'array-object') {
     if (carrier.kind === 'array-object') return `gea::runtime::array::fromArray(${args})`
-    if (carrier.kind === 'iterator') return `gea::runtime::array::fromIterator(${args})`
+    if (carrier.kind === 'iterator') {
+      refuseDrainWithoutResumeUndefined(carrier, '"Array.from"')
+      return `gea::runtime::array::fromIterator(${args}${fromIteratorCloseArgument(carrier, callback)})`
+    }
     if (carrier.kind === 'typed-array') {
       // The helper builds `ArrayObject<double>` whatever the operation says it
       // returns. A result carrier that disagrees is an upstream typing hole
@@ -1570,6 +1811,23 @@ const typedArrayFromText = (ctx: EmitContext, operation: CallOperation): string 
   if (carrier.kind === 'array-object') return `gea::runtime::array::typedArrayFromArray<${target}>(${args})`
   if (carrier.kind === 'typed-array') return `gea::runtime::array::typedArrayFromTypedArray<${target}>(${args})`
   if (carrier.kind === 'string' && callback) return `gea::runtime::array::typedArrayFromString<${target}>(${args})`
+  if (operation.typedArrayFromLengthOnly && callback) {
+    const handed = operation.conversionRecipes?.find((recipe) => recipe.role === 'prototype-callback')?.source
+    const mapper = handed
+      ? elementAdaptedCallbackText(ctx, 'from', '23.2.2.1', handed, callback, null, undefined, /* handsArray= */ false)
+      : operandText(ctx, callback)
+    return `gea::runtime::array::typedArrayFromArray<${target}>(gea::runtime::array::fromLength(${arrayLikeLengthText(ctx, source, true)}, ${mapper}))`
+  }
+  if (!callback && carrier.kind === 'iterator' && carrier.element.kind === 'scalar' && carrier.element.domain === 'number') {
+    return `gea::runtime::array::typedArrayFromArray<${target}>(gea::runtime::array::fromIterator(${args}))`
+  }
+  if (!callback && carrier.kind === 'tagged-union') {
+    const leaves = unionPropertyLeaves(carrier, 'gea_from_view')
+    if (leaves.length > 0 && leaves.every((leaf) => leaf.representation.kind === 'typed-array')) {
+      const branches = leaves.map((leaf) => `gea::runtime::array::typedArrayFromTypedArray<${target}>(${leaf.text})`)
+      return `([&]() { const auto& gea_from_view = ${args}; return ${dispatchedLeafExpression(leaves, branches)}; }())`
+    }
+  }
   throw createCppEmitBlockedError(
     'host-member-call:TypedArrayConstructor.from',
     `"TypedArray.from" of a "${representationKey(carrier)}" source${callback ? '' : ' without a mapper'} is not implemented`
@@ -2046,6 +2304,10 @@ const renderHostCall = (ctx: EmitContext, operation: CallOperation, strings?: Re
     // value: no double to round, and no software double conversion on a core
     // whose FPU is single-precision only.
     const only = operation.arguments[0]
+    // The float census proves both the input precision and the rounding
+    // of every use. The normal host sqrt keeps its double contract.
+    if (read.protocol === 'Math' && read.member === 'sqrt' && only && operation.result && ctx.float32.values.has(operation.result.id))
+      return `std::sqrt(static_cast<float>(${operandText(ctx, only)}))`
     if (
       read.protocol === 'Math' &&
       read.member === 'fround' &&

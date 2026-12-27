@@ -318,3 +318,22 @@ export const naturalLoopsOf = (graph: ControlFlowGraph, dominance: DominatorTree
   loops.sort((left, right) => left.blocks.size - right.blocks.size)
   return loops
 }
+
+/**
+ * Every loop in this body, one per header, innermost first.
+ *
+ * A `continue` in a `while` jumps straight back to the test, so its header has
+ * two back edges and `naturalLoopsOf` returns a loop for each. Each of those
+ * misses the blocks only the other path runs in the same turn, and sees the
+ * other latch as a second way in. The union of every back edge's loop is the
+ * loop a source reader means.
+ */
+export const loopsByHeaderOf = (graph: ControlFlowGraph, dominance: DominatorTree): readonly NaturalLoop[] => {
+  const loopBlocks = new Map<IrBlockId, Set<IrBlockId>>()
+  for (const loop of naturalLoopsOf(graph, dominance)) {
+    const blocks = loopBlocks.get(loop.header) ?? new Set<IrBlockId>()
+    for (const block of loop.blocks) blocks.add(block)
+    loopBlocks.set(loop.header, blocks)
+  }
+  return [...loopBlocks].map(([header, blocks]) => ({ header, blocks })).sort((left, right) => left.blocks.size - right.blocks.size)
+}

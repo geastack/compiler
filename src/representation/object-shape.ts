@@ -135,7 +135,20 @@ export const recordAccessorsOf = (
             getter: member.accessor.getter ? functionId(member.accessor.getter) : null,
             setter: member.accessor.setter ? functionId(member.accessor.setter) : null,
             value: deriveStored(member.type),
-            precedingFields: shape.members.slice(0, index).filter(isField).length
+            precedingFields: shape.members.slice(0, index).filter(isField).length,
+            ...(member.accessor.implementers
+              ? {
+                  implementers: member.accessor.implementers.map((implementer) =>
+                    implementer.kind === 'data'
+                      ? implementer
+                      : {
+                          kind: 'accessor' as const,
+                          getter: implementer.getter ? functionId(implementer.getter) : null,
+                          setter: implementer.setter ? functionId(implementer.setter) : null
+                        }
+                  )
+                }
+              : {})
           }
         ]
       : []

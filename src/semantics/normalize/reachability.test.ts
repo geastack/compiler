@@ -91,6 +91,40 @@ test('a type-only derived receiver retains a valid native inherited field layout
   assert.equal(native.status, 0, native.stderr)
 })
 
+const fieldOnlyGeneric = (baseArgument: string) => {
+  const input = programInput(
+    `import type { Carrier } from './erased-derived-class'; class Holder { keep: Carrier | null = null; } console.log(new Holder().keep === null);`
+  )
+  input.sourceOverlay.set(base, `export abstract class Base<U> { amount?: U }`)
+  input.sourceOverlay.set(
+    derived,
+    `import { Base } from './erased-derived-base'; export class Derived<T> extends Base<${baseArgument}> { own?: T } export interface Carrier { derived?: Derived<number> }`
+  )
+  return compile(input)
+}
+
+test('a type-only generic reached through a field retains its closed base without a constructor', () => {
+  const result = fieldOnlyGeneric('string')
+  assert.ok(result.certificate && result.source, JSON.stringify(result.refusals.filter((item) => item.stage !== 'census')))
+  assert.ok(result.physicalClasses?.complete)
+  const leaf = [...result.physicalClasses.layouts.values()].find(
+    (layout) => result.locationOfDeclaration(layout.declaration)?.file === derived
+  )
+  assert.ok(leaf?.base)
+  assert.equal(result.locationOfDeclaration(leaf.base)?.file, base)
+  assert.equal(result.physicalClasses.layouts.get(leaf.base)?.instance.kind, 'class-ref')
+  assert.equal(result.projection.classes.has(leaf.base), false)
+  assert.equal(result.projection.classes.has(leaf.declaration), false)
+})
+
+test('a generic declaration still mentioning its parameter cannot serve as physical base evidence', () => {
+  for (const argument of ['T', '{ field: T }']) {
+    const result = fieldOnlyGeneric(argument)
+    assert.equal(result.source, null)
+    assert.ok(result.physicalClasses?.missingBases.some((id) => result.locationOfDeclaration(id)?.file === base))
+  }
+})
+
 test('dynamic constructor reads consider runtime classes while keeping unused subtype layouts', () => {
   const input = programInput(
     `import { Base } from './erased-derived-base'; import type Derived from './erased-derived-class'; export function read(value: Derived | null) { return value === null ? -1 : value.amount; } const original = new Base(); console.log(original.clone().amount, read(null));`

@@ -20,6 +20,8 @@ import {
   isPrimitiveValueShape
 } from './intersection.js'
 import { callbackOverloadJoinedAbi, widestSubsumingAbi } from './host-abi.js'
+import { typedArrayTagNames } from './native-data-properties.js'
+import { typedArrayUnionOnly } from './host-templates.js'
 import { primitiveCarrier, storedCarrier, unresolved } from './primitives.js'
 import { createUnionDeriver } from './union.js'
 import { deriveKeyedCollection } from './collections.js'
@@ -345,8 +347,7 @@ export const createRepresentationDeriver = (
   // edge that closes the equation. It is deliberately scoped to that replay:
   // publishing this reference as the container's ordinary answer would lose
   // its definition and leave the wrapper undeclared.
-  const recursiveReplayReferences = new Map<StructuralTypeId, Representation>()
-  const replaying = new Set<StructuralTypeId>()
+  const recursiveReplayReferences = new Map<StructuralTypeId, { reference: Representation; roots: Set<StructuralTypeId> }>()
   // Frames below a container back edge have been derived against its temporary
   // reference, not its closed definition. They may be returned to the active
   // container, but they cannot become canonical memo answers: map-first
@@ -363,6 +364,51 @@ export const createRepresentationDeriver = (
   // cycle reached this far has no carrier-specific way to close and must not
   // be memoized as though its individual structural id were sound.
   let guardFired = 0
+  // Bumped by every change to the state a derivation reads and keeps -- a memo
+  // entry replaced or removed, the recursive equations and definitions, the
+  // date natives -- except a memo entry added for an id that had none, which
+  // `memoInsertedAt` records per id instead. The provisional frames are left
+  // out on purpose: each is added for an active frame and removed when that
+  // frame pops, so the set is empty at every top-level entry and exit and
+  // carries nothing from one answer to the next.
+  //
+  // A top-level answer (no frame active, nothing replaying) is a function of
+  // that state alone, so one computed while it did not change answers again
+  // until it does -- including the answers no memo keeps because a guard
+  // fired, which the emitter asks for once per conversion. A memo entry added
+  // later changes such an answer only if its computation looked that id up and
+  // missed: an id it found keeps the entry it found, and an id it never looked
+  // up is never read. So an answer records the ids it missed and stays current
+  // until one of them gains an entry. The conversion graph asks tens of
+  // millions of these while the memo is still growing, and invalidating every
+  // answer on each of those insertions re-derived the same unmemoized
+  // intersections hundreds of thousands of times.
+  let stateGeneration = 0
+  let memoInsertions = 0
+  const memoInsertedAt = new Map<StructuralTypeId, number>()
+  interface TopLevelAnswer {
+    readonly generation: number
+    insertions: number
+    readonly missed: readonly StructuralTypeId[]
+    readonly answer: Representation
+  }
+  const topLevelAnswers = new Map<StructuralTypeId, TopLevelAnswer>()
+  let missedIds: Set<StructuralTypeId> | null = null
+  const setMemo = (id: StructuralTypeId, representation: Representation): void => {
+    if (memo.has(id)) stateGeneration += 1
+    else {
+      memoInsertions += 1
+      memoInsertedAt.set(id, memoInsertions)
+    }
+    memo.set(id, representation)
+  }
+  const stillCurrent = (known: TopLevelAnswer): boolean => {
+    if (known.generation !== stateGeneration) return false
+    if (known.insertions === memoInsertions) return true
+    for (const id of known.missed) if ((memoInsertedAt.get(id) ?? 0) > known.insertions) return false
+    known.insertions = memoInsertions
+    return true
+  }
 
   const shapeOf = (id: StructuralTypeId): StructuralShape | null => types.get(id)?.shape ?? null
   const typedArrayBufferKindOf = (shape: Extract<StructuralShape, { kind: 'declared' }>): 'array-buffer' | 'shared-array-buffer' => {
@@ -568,25 +614,26 @@ export const createRepresentationDeriver = (
     return null
   }
 
-  /** Builds the explicit reference half of one recursive container equation. */
-  const recursiveReferenceOf = (id: StructuralTypeId): Representation | null => {
-    const markProvisionalDependents = (): void => {
-      const activeContainer = activePath.lastIndexOf(id)
-      if (activeContainer >= 0) {
-        for (let position = activeContainer + 1; position < activePath.length; position += 1) {
-          const dependent = activePath[position]
-          if (dependent !== undefined) provisionalDependents.add(dependent)
-        }
+  const markProvisionalDependents = (id: StructuralTypeId): void => {
+    const activeContainer = activePath.lastIndexOf(id)
+    if (activeContainer >= 0) {
+      for (let position = activeContainer + 1; position < activePath.length; position += 1) {
+        const dependent = activePath[position]
+        if (dependent !== undefined) provisionalDependents.add(dependent)
       }
     }
+  }
+
+  /** Builds the explicit reference half of one recursive container equation. */
+  const recursiveReferenceOf = (id: StructuralTypeId): Representation | null => {
     const cached = recursiveReferences.get(id)
     if (cached) {
-      markProvisionalDependents()
+      markProvisionalDependents(id)
       return cached
     }
     const source = recursiveContainerSourceOf(id)
     if (!source) return null
-    markProvisionalDependents()
+    markProvisionalDependents(id)
     // Stated as the carrier arm so the literal is allocated as that arm, not
     // as a look-alike record a native build would have to recast.
     const reference: Extract<Representation, { kind: 'native-record-ref' }> = {
@@ -601,6 +648,7 @@ export const createRepresentationDeriver = (
     }
     recursiveReferences.set(id, reference)
     recursiveBodyIds.set(id, source.bodyId)
+    stateGeneration += 1
     return reference
   }
 
@@ -624,7 +672,7 @@ export const createRepresentationDeriver = (
   /** Records `definition` as the body of `id`'s fixpoint when that body is another structural type. */
   const definedRecursiveContainer = (id: StructuralTypeId, definition: Representation): Representation => {
     const body = recursiveBodyIds.get(id)
-    if (body !== undefined && body !== id) memo.set(body, definition)
+    if (body !== undefined && body !== id) setMemo(body, definition)
     return definition
   }
 
@@ -705,7 +753,12 @@ export const createRepresentationDeriver = (
    * function value stored by that container.
    */
   const replayThroughRecursiveContainer = (id: StructuralTypeId, container: StructuralTypeId): Representation => {
-    if (replaying.has(id)) {
+    // One root can recur independently through multiple containers. A JSON
+    // value read before its object or array type needs both indirections.
+    // A named alias and its union body also replay through the SAME container.
+    // Only repeating the same root/container pair leaves the equation unchanged.
+    const activeReplay = recursiveReplayReferences.get(container)
+    if (activeReplay?.roots.has(id)) {
       guardFired += 1
       return unresolved(`structural type ${id} recurs again before native container ${container} can close its carrier`)
     }
@@ -714,22 +767,49 @@ export const createRepresentationDeriver = (
       guardFired += 1
       return unresolved(`structural type ${id} recurs through ${container}, which has no native container carrier`)
     }
-    replaying.add(id)
-    recursiveReplayReferences.set(container, reference)
+    const replay = activeReplay ?? { reference, roots: new Set<StructuralTypeId>() }
+    replay.roots.add(id)
+    recursiveReplayReferences.set(container, replay)
     try {
       const shape = shapeOf(id)
       return shape ? deriveShape(id, shape) : unresolved(`structural type ${id} is not present in the sealed table`)
     } finally {
-      recursiveReplayReferences.delete(container)
-      replaying.delete(id)
+      replay.roots.delete(id)
+      if (replay.roots.size === 0) recursiveReplayReferences.delete(container)
     }
   }
 
   const derive = (id: StructuralTypeId): Representation => {
+    if (activePath.length !== 0 || recursiveReplayReferences.size !== 0) return deriveInContext(id)
+    const known = topLevelAnswers.get(id)
+    if (known !== undefined && stillCurrent(known)) return known.answer
+    const generation = stateGeneration
+    const insertions = memoInsertions
+    const missed = new Set<StructuralTypeId>()
+    const outer = missedIds
+    missedIds = missed
+    let answer: Representation
+    try {
+      answer = deriveInContext(id)
+    } finally {
+      missedIds = outer
+    }
+    if (stateGeneration === generation && memoInsertions === insertions)
+      topLevelAnswers.set(id, { generation, insertions, missed: [...missed], answer })
+    return answer
+  }
+
+  const deriveInContext = (id: StructuralTypeId): Representation => {
     const replayReference = recursiveReplayReferences.get(id)
-    if (replayReference) return replayReference
+    if (replayReference) {
+      // A sibling container derived inside the replay may itself refer to
+      // this temporary name. Its standalone answer must include the definition.
+      markProvisionalDependents(id)
+      return replayReference.reference
+    }
     const cached = memo.get(id)
     if (cached) return cached
+    missedIds?.add(id)
     if (active.has(id)) {
       const recursive = recursiveReferenceOf(id)
       if (recursive) return recursive
@@ -767,7 +847,10 @@ export const createRepresentationDeriver = (
       // this guard exists to refuse.
       const cyclic = shapeOf(id)
       if (cyclic?.kind === 'object' || cyclic?.kind === 'intersection') {
-        selfReferencedRecords.add(id)
+        if (!selfReferencedRecords.has(id)) {
+          selfReferencedRecords.add(id)
+          stateGeneration += 1
+        }
         return { kind: 'native-record-ref', shapeId: id, ownership: ownership.forShape(cyclic, id), native: null }
       }
       // A DECLARED name that cycles is the easiest case of all, and it only
@@ -812,7 +895,7 @@ export const createRepresentationDeriver = (
         // can re-enter from hundreds of fields.
         const before = guardFired
         const derived = deriveUnionShape(cyclic)
-        if (guardFired === before) memo.set(id, derived)
+        if (guardFired === before) setMemo(id, derived)
         return derived
       }
       guardFired += 1
@@ -846,9 +929,10 @@ export const createRepresentationDeriver = (
       // the provisional body answer. Do not let that partial answer survive a
       // fail-closed guard.
       memo.delete(id)
+      stateGeneration += 1
     }
     const closed = guardFired === before ? nameSelfReferencedRecord(id, closeRecursiveContainer(id, derived)) : derived
-    if (guardFired === before && !provisional) memo.set(id, closed)
+    if (guardFired === before && !provisional) setMemo(id, closed)
     return closed
   }
 
@@ -884,6 +968,7 @@ export const createRepresentationDeriver = (
     if (!selfReferencedRecords.has(id)) return closed
     if ((closed.kind !== 'record' && closed.kind !== 'record-with-index') || closed.ownership !== 'shared-refcount') return closed
     definitions.set(id, closed)
+    stateGeneration += 1
     return { kind: 'native-record-ref', shapeId: id, ownership: closed.ownership, native: null }
   }
 
@@ -937,6 +1022,18 @@ export const createRepresentationDeriver = (
       // Keep the call frame concrete even when observable arrays of this type use fallback dispatch.
       if (parameter.rest && value.kind === 'dynamic' && value.reason === 'opt-in-fallback' && slot?.kind === 'array') {
         value = { kind: 'array-object', element: deriveStored(slot.element), ownership: 'shared-refcount', extension: null }
+      }
+      // `(...params: never[])` is TypeScript's "takes anything": no argument is
+      // assignable to `never`, so every argument reaching it was cast there, and
+      // the frame has to carry what was cast -- `never`'s own carrier holds
+      // nothing. Its elements are the program's `unknown`.
+      if (parameter.rest && slot?.kind === 'array' && isNeverType(slot.element)) {
+        value = {
+          kind: 'array-object',
+          element: { kind: 'dynamic', reason: 'declared-any-never-narrowed' },
+          ownership: 'shared-refcount',
+          extension: null
+        }
       }
       const parameterOwnership = ownership.forParameter(value)
       parameters.push({ value, ownership: parameterOwnership, passing: passingOf(value, parameterOwnership) })
@@ -1014,9 +1111,15 @@ export const createRepresentationDeriver = (
    * Refused, deliberately, where the join would be a guess rather than a
    * widening: a declared receiver or a rest parameter (either makes the frames
    * genuinely different rather than merely differently-typed), results that
-   * disagree, and any position some overload does not declare -- differing
-   * ARITY is an optionality question `widestSubsumingAbi` already answers, and
-   * two answers to it here is the duplication this refactor exists to remove.
+   * disagree, and a position some overload omits while another requires it.
+   * A position every declaring overload marks optional joins: the omitting
+   * overloads' callers bind `undefined` there, which the optional slots hold.
+   * That is the shape the typed array constructors' `new (length)`, `new
+   * (buffer, byteOffset?, length?)` and `new (array)` take, where position 0
+   * disagrees too, so `widestSubsumingAbi`'s subsumption cannot answer it.
+   *
+   * Construct signatures join the same way: a constructor value satisfies
+   * every form, so its `[[Construct]]` receives the union at each position.
    */
   const unionJoinedAbi = (signatures: readonly SignatureShape[]): CallableAbi | null => {
     if (signatures.length < 2) return null
@@ -1027,14 +1130,20 @@ export const createRepresentationDeriver = (
     if (!firstResult) return null
     const resultKey = representationKey(firstResult)
     if (results.some((result) => representationKey(result) !== resultKey)) return null
-    const arity = signatures[0]?.parameters.length ?? 0
-    if (signatures.some((signature) => signature.parameters.length !== arity)) return null
+    // A position only some overloads declare is one the others' callers
+    // omit, which binds `undefined`. That fits the joined slot only where
+    // every overload declaring the position declares it optional, so its slot
+    // already holds `undefined`; a required position some overload lacks is
+    // a frame the shorter overload's callers could not fill.
+    const arity = Math.max(...signatures.map((signature) => signature.parameters.length))
     const parameters: AbiParameter[] = []
     for (let position = 0; position < arity; position += 1) {
       const slots: StructuralTypeId[] = []
+      const omitted = signatures.some((signature) => signature.parameters[position] === undefined)
       for (const signature of signatures) {
         const own = signature.parameters[position]
-        if (own === undefined) return null
+        if (own === undefined) continue
+        if (omitted && !own.optional) return null
         if (!slots.includes(own.slot)) slots.push(own.slot)
       }
       const sole = slots[0]
@@ -1735,6 +1844,31 @@ export const createRepresentationDeriver = (
     return most
   }
 
+  // The one carrier the `declared` (interface) members of a nominal-class
+  // intersection agree on, when it is a class (or a union of classes) that
+  // descends from that class; otherwise null.
+  const descendingInterfaceCarrierOf = (
+    members: readonly StructuralTypeId[],
+    nominal: StructuralTypeId,
+    base: Extract<Representation, { kind: 'class-ref' }>
+  ): Representation | null => {
+    const descends = (carrier: Representation): boolean =>
+      carrier.kind === 'class-ref' && (carrier.declaration === base.declaration || carrier.ancestors.includes(base.declaration))
+    let chosen: Representation | null = null
+    for (const member of members) {
+      if (member === nominal || shapeOf(member)?.kind !== 'declared') continue
+      const carrier = derive(member)
+      const narrows =
+        carrier.kind === 'class-ref'
+          ? descends(carrier)
+          : carrier.kind === 'tagged-union' && carrier.arms.length > 0 && carrier.arms.every((arm) => descends(arm.value))
+      if (!narrows) continue
+      if (chosen !== null && representationKey(chosen) !== representationKey(carrier)) return null
+      chosen = carrier
+    }
+    return chosen
+  }
+
   const deriveIntersection = (id: StructuralTypeId, shape: Extract<StructuralShape, { kind: 'intersection' }>): Representation => {
     // A HOST'S OWN NAME outranks the structure it erases to.
     //
@@ -1970,7 +2104,17 @@ export const createRepresentationDeriver = (
           member === onlyNominal || nominal.includes(member) || isPrimitiveValueMember(member) || intersectionMemberShape(member) !== null
       )
     ) {
-      return derive(onlyNominal)
+      const classCarrier = derive(onlyNominal)
+      // An INTERFACE that extends the class, implemented only by classes that
+      // descend from it, narrows the value further: `Base & Variable`
+      // (`interface Variable extends Base { assign(...) }`, TSL's `this &
+      // ShaderVariable` receivers) holds exactly the implementers of
+      // `Variable`, whose carrier already names them. Taking the class instead
+      // left `assign` undeclared on the carrier, so it was read through the
+      // dynamic-property sidecar and called through nothing ("a dynamic call
+      // omitted argument 0").
+      const narrower = classCarrier.kind === 'class-ref' ? descendingInterfaceCarrierOf(substantive, onlyNominal, classCarrier) : null
+      return narrower ?? classCarrier
     }
     // A NATIVE REGULAR-EXPRESSION member carries the intersection for the
     // reason a nominal class does: `gea::runtime::regex::Pattern` is the one
@@ -2649,6 +2793,46 @@ export const createRepresentationDeriver = (
     return declared?.kind === 'array' && isNeverType(declared.element)
   }
 
+  // A number[] or a typed array satisfies the ArrayLike<number> overload
+  // without being a record with a numeric sidecar. Passing its own native
+  // reference keeps the original object live until construction (including
+  // mutations during evaluation of later arguments). The constructor alone
+  // makes a copy. No array-to-record conversion is valid in general.
+  const typedArraySourceAbi = (abi: CallableAbi, signatures: readonly SignatureShape[]): CallableAbi => {
+    if (abi.result.kind !== 'typed-array' && !typedArrayUnionOnly(abi.result)) return abi
+    const first = abi.parameters[0]
+    if (!first || abi.restFrom !== null) return abi
+    const arrayLike = signatures.find((signature) => {
+      const slot = signature.parameters[0]?.slot
+      if (!slot) return false
+      const shape = intersectionMemberShape(slot)
+      if (!shape || shape.members.length !== 1 || shape.index.length !== 1) return false
+      const length = shape.members[0]
+      const index = shape.index[0]
+      if (!length || length.optional || length.accessor || recordFieldKeyOf(length.key) !== 'length' || index?.key !== 'number')
+        return false
+      const numeric = (id: StructuralTypeId): boolean => {
+        const type = shapeOf(id)
+        return type?.kind === 'primitive' && type.primitive === 'number'
+      }
+      return numeric(length.type) && numeric(index.value)
+    })?.parameters[0]?.slot
+    if (!arrayLike) return abi
+    const arms: TaggedUnionArm[] = first.value.kind === 'tagged-union' ? [...first.value.arms] : []
+    const include = (value: Representation): void => {
+      if (arms.some((arm) => representationKey(arm.value) === representationKey(value))) return
+      arms.push({ tag: String(arms.length), value, semanticType: arrayLike, runtimeDiscriminator: { kind: 'carrier' } })
+    }
+    if (!arms.length) include(first.value)
+    include({ kind: 'array-object', element: { kind: 'scalar', domain: 'number' }, ownership: 'shared-refcount', extension: null })
+    for (const element of Object.keys(typedArrayTagNames) as (keyof typeof typedArrayTagNames)[]) {
+      include({ kind: 'typed-array', element, buffer: 'array-buffer', ownership: 'shared-refcount' })
+    }
+    const value: Representation = { kind: 'tagged-union', arms }
+    const mode = ownership.forParameter(value)
+    return { ...abi, parameters: [{ value, ownership: mode, passing: passingOf(value, mode) }, ...abi.parameters.slice(1)] }
+  }
+
   const deriveSignature = (shape: Extract<StructuralShape, { kind: 'signature' }>, physical = false): Representation => {
     if (shape.construct.length > 0) {
       // A construct signature with no class anchor -- `new () => Component` --
@@ -2657,7 +2841,7 @@ export const createRepresentationDeriver = (
       // as an unproven callable is called through its own. A value that is both
       // callable and constructable keeps both conventions, because `Number(x)`
       // and `new Number(x)` do genuinely different things.
-      const shared = sharedAbiOf(shape.construct, 'construct')
+      const shared = sharedAbiOf(shape.construct, 'construct', true)
       if (typeof shared === 'string') return unresolved(shared)
       // `[[Construct]]` MANUFACTURES its receiver -- ECMA-262 10.2.2 creates
       // the object from the constructor's `prototype` and only then enters the
@@ -2677,7 +2861,7 @@ export const createRepresentationDeriver = (
       // that view (`{ ...sealed }` in `ir/lower.ts`) boxed the view as its
       // original, which the exact `CallableAbi` read then refused.
       const constructAbi: CallableAbi = shared.receiver === null ? shared : { ...shared, receiver: null }
-      if (shape.call.length === 0) return { kind: 'constructor-value-dispatch', abi: constructAbi }
+      if (shape.call.length === 0) return { kind: 'constructor-value-dispatch', abi: typedArraySourceAbi(constructAbi, shape.construct) }
       const callAbi = sharedAbiOf(shape.call, 'overload', true)
       return typeof callAbi === 'string'
         ? unresolved(callAbi)
@@ -2918,7 +3102,10 @@ export const createRepresentationDeriver = (
         // record does.
         const dateNative = date.forDeclaration(shape.declaration)
         if (dateNative !== null && shape.body) {
-          dateNatives.add(dateNative)
+          if (!dateNatives.has(dateNative)) {
+            dateNatives.add(dateNative)
+            stateGeneration += 1
+          }
           return { kind: 'native-record-ref', shapeId: shape.body, ownership: ownership.forShape(shape, id), native: dateNative }
         }
         // `RegExp`, `RegExpExecArray` and `RegExpMatchArray`, checked here for

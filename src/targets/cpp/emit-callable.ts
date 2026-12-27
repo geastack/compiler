@@ -823,12 +823,13 @@ const emitUnionMethodCall = (ctx: EmitContext, lines: string[], operation: CallO
       entry === undefined || copies === null
         ? `${cppBodyName(arm.callable)}(${called.join(', ')})`
         : `${entry.name}(${copiedBorrowArguments(called, receiver === null ? 0 : 1, entry, copies).join(', ')})`
+    const frame = entry !== undefined && copies !== null ? entry.abi : abi
     const shadowCall = `gea_shadow_callable.callWithReceiver(${['gea::NativeCallReceiver::object(' + self + ')', ...padded.slice(1)].join(', ')})`
     const invocation = !shadowed
       ? direct
       : `[&](const auto& ${self}) { using gea_shadow_result = std::remove_cvref_t<decltype(${direct})>; ` +
         `if (gea::detail::nativeExpandoPresent(${self})) [[unlikely]] { if (const auto gea_shadow = gea::detail::nativeExpandoOwnValue(${self}, ${cppStringLiteral(memberKey!)})) { ` +
-        `auto gea_shadow_callable = gea::detail::DynamicCarrier<${cppTypeOf({ kind: 'function-value-dispatch', abi: { ...abi, receiver: null } })}>::in(*gea_shadow, 0); ` +
+        `auto gea_shadow_callable = gea::detail::DynamicCarrier<${cppTypeOf({ kind: 'function-value-dispatch', abi: { ...frame, receiver: null } })}>::in(*gea_shadow, 0); ` +
         `if constexpr (std::is_void_v<gea_shadow_result>) { ${shadowCall}; return; } else return static_cast<gea_shadow_result>(${shadowCall}); } } ` +
         `return ${direct}; }(${receiver})`
     let body: string
@@ -1902,10 +1903,12 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     // them to the slot's own, which a family widens past the resolved
     // method's (`removeListener(event: string)` under a base taking
     // `string | symbol`), and the shadow is handed those same arguments.
-    convention: CallableAbi | null = abiOfCallee(operation.callee.representation)
+    // Direct calls also use the body's actual result. An optional chain
+    // adds undefined to the expression, outside this guarded invocation.
+    convention: CallableAbi = physicalFrame
   ): string => {
     const held = convention
-    if (shadowGuard === undefined || held === null || held.receiver === null)
+    if (shadowGuard === undefined || held.receiver === null)
       throw createCppEmitBlockedError(
         'call-abi:expando-shadow',
         'a call a dynamic write may shadow has no receiver-taking method convention'
@@ -2891,8 +2894,66 @@ export const cppKeyedCollectionConstructorProtocols: readonly string[] = [
   'MapConstructor',
   'SetConstructor',
   'WeakMapConstructor',
-  'WeakSetConstructor'
+  'WeakSetConstructor',
+  'WeakRefConstructor',
+  'FinalizationRegistryConstructor'
 ]
+
+/**
+ * `new WeakRef(target)` and `new FinalizationRegistry(cleanup)` (ECMA-262 26.1.1.1, 26.2.1.1): each
+ * takes exactly one argument, which is required -- a WeakRef needs an object to observe, and a
+ * registry a callable to run -- and both throw a TypeError in JavaScript without it. The checker
+ * already refuses the missing argument, so a call reaching here without one is refused by name.
+ */
+const emitWeakTargetHolderConstruct = (
+  ctx: EmitContext,
+  lines: string[],
+  operation: ConstructOperation,
+  result: Extract<Representation, { kind: 'keyed-collection' }>,
+  target: string,
+  name: string
+): void => {
+  const site = result.family === 'weak-ref' ? 'WeakRef' : 'FinalizationRegistry'
+  const argument = operation.arguments[0]
+  if (!argument || operation.arguments.length !== 1) {
+    throw createCppEmitBlockedError(
+      `call-abi:construct:${site}`,
+      `constructs a ${site} from ${operation.arguments.length} arguments; ECMA-262 gives it exactly one`
+    )
+  }
+  const text = operandText(ctx, argument)
+  if (result.family === 'weak-ref') {
+    const stored = operationConversionText(ctx, operation, 'collection-seed', argument.representation, result.key, text)
+    if (stored === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(argument.representation)}->${representationKey(result.key)}`,
+        `a WeakRef target carried as "${representationKey(argument.representation)}" has no conversion into the WeakRef's own "${representationKey(result.key)}"`
+      )
+    }
+    return void lines.push(`${name} = gea::makeRef<${target}>(${stored});`)
+  }
+  const abi = callableObjectAbi(argument.representation)
+  if (!abi || abi.restFrom !== null || abi.receiver !== null || abi.parameters.length > 1) {
+    throw createCppEmitBlockedError(
+      'host-invocation:FinalizationRegistry.cleanup',
+      'a FinalizationRegistry cleanup must be a callback with a fixed native call frame of at most one parameter and no this'
+    )
+  }
+  const held = cppTypeOf(result.key)
+  const parameter = abi.parameters[0]
+  let call = 'gea_cleanup.call()'
+  if (parameter) {
+    const converted = operationConversionText(ctx, operation, 'prototype-callback', result.key, parameter.value, 'gea_held')
+    if (converted === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(result.key)}->${representationKey(parameter.value)}`,
+        'a FinalizationRegistry held value has no conversion into its cleanup callback parameter'
+      )
+    }
+    call = `gea_cleanup.call(${converted})`
+  }
+  lines.push(`${name} = gea::makeRef<${target}>([gea_cleanup = ${text}](const ${held}& gea_held) mutable { ${call}; });`)
+}
 
 const emitKeyedCollectionConstruct = (
   ctx: EmitContext,
@@ -2911,6 +2972,9 @@ const emitKeyedCollectionConstruct = (
   const target = cppTypeOf({ ...result, ownership: 'owned' })
   const name = defineValue(ctx, operation.result)
   const argument = operation.arguments[0]
+  if (result.family === 'weak-ref' || result.family === 'finalization-registry') {
+    return emitWeakTargetHolderConstruct(ctx, lines, operation, result, target, name)
+  }
   if (!argument) {
     lines.push(`${name} = gea::makeRef<${target}>();`)
     return
@@ -2962,7 +3026,12 @@ const emitKeyedCollectionConstruct = (
   if (result.family === 'set' && carrier.kind === 'string' && result.key.kind === 'string') {
     return void lines.push(`${name} = gea::setFromString(${operandText(ctx, argument)});`)
   }
-  if (result.family === 'map' && result.value !== null) {
+  // WeakMap uses the same AddEntriesFromIterable reads and pair order as
+  // Map. Its own set method installs a weak key, including on replacement.
+  if (
+    (result.family === 'map' || (result.family === 'weak-map' && carrier.kind === 'array-object' && carrier.element.kind === 'record')) &&
+    result.value !== null
+  ) {
     const seeded = mapSeedText(ctx, result, result.value, carrier, 'gea_seed_source', operation.nativeEntryFieldReads)
     if (seeded !== null) {
       return void lines.push(
@@ -3141,6 +3210,17 @@ const setSeedText = (
 ): string | null => {
   const setType = cppTypeOf({ ...result, ownership: 'owned' })
   const site = 'emit-callable.ts:setSeedText'
+  if (source.kind === 'typed-array' && source.ownership === 'shared-refcount') {
+    // The numeric view iterator reads relative to its own byte offset.
+    // A detached view throws before the first step, even at length zero.
+    const item = `static_cast<double>((*${text})[gea_index])`
+    const converted = alignedValueText(ctx, site, { kind: 'scalar', domain: 'number' }, result.key, item)
+    if (converted === null) return null
+    return (
+      `auto gea_seeded = gea::makeRef<${setType}>(); if (${text}) { ${text}->buffer()->requireAttached(); ` +
+      `for (std::size_t gea_index = 0; gea_index < ${text}->size(); ++gea_index) gea_seeded->add(${converted}); } return gea_seeded;`
+    )
+  }
   if (source.kind === 'array-object' && source.ownership === 'shared-refcount') {
     const element = `(gea_slot.present ? gea_slot.value : ${cppTypeOf(source.element)}{})`
     const converted = alignedValueText(ctx, site, source.element, result.key, element)

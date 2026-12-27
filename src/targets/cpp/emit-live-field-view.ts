@@ -14,6 +14,7 @@ export interface LiveFieldViewAccess {
    */
   readonly declared?: { readonly value: Representation; readonly text: string }
   readonly descriptorForward?: true
+  readonly classExtension?: true
   readonly write: { readonly value: Representation; readonly statement: string } | null
 }
 
@@ -46,8 +47,12 @@ export const liveFieldViewText = (plan: NativeFieldViewPlan, text: string, acces
     if (access.write === null) return `if (gea_name == ${cppStringViewLiteral(access.key)}) return false;`
     const type = cppTypeOf(access.write.value)
     const policy = nativeFieldPolicyType(access.write.value)
+    const original = access.classExtension
+      ? 'if (gea_live_source->gea_matchesOwnField(gea_key)) return gea::nativeOwnFieldsWritable(gea_live_source) && ' +
+        'gea_live_source->gea_writeOwnFieldNative(gea_key, gea_write, gea::nativeIsExtensible(gea_live_source)); '
+      : ''
     return (
-      `if (gea_name == ${cppStringViewLiteral(access.key)}) { ` +
+      `if (gea_name == ${cppStringViewLiteral(access.key)}) { ${original}` +
       `std::optional<${type}> gea_value; if (!gea_write.read<${policy}>(gea_value)) return false; ${access.write.statement} }`
     )
   })

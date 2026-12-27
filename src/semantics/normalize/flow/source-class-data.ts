@@ -230,7 +230,21 @@ const constructorInstalledMemberDeclarationsUncachedOf = (
         )
       : undefined
   if (!ownerFrame) return new Map<string, ts.BinaryExpression[]>()
-  const found = new Map<string, ts.BinaryExpression[]>()
+  return constructorInstalledWritesByFrameOf(flow).get(ownerFrame) ?? new Map<string, ts.BinaryExpression[]>()
+}
+
+// One pass over `flow.allWrites` groups every receiver-owned assignment by its
+// frame; each owner then reads its own group instead of rescanning every write.
+const constructorInstalledWritesByFrame = new WeakMap<
+  ValueFlowIndex,
+  ReadonlyMap<ts.Node, ReadonlyMap<string, readonly ts.BinaryExpression[]>>
+>()
+const constructorInstalledWritesByFrameOf = (
+  flow: ValueFlowIndex
+): ReadonlyMap<ts.Node, ReadonlyMap<string, readonly ts.BinaryExpression[]>> => {
+  const held = constructorInstalledWritesByFrame.get(flow)
+  if (held) return held
+  const byFrame = new Map<ts.Node, Map<string, ts.BinaryExpression[]>>()
   for (const write of flow.allWrites) {
     if (write.slot !== 'whole') continue
     const access = write.naming
@@ -246,15 +260,19 @@ const constructorInstalledMemberDeclarationsUncachedOf = (
         : null
     if (writtenKey === null) continue
     const receiver = thisReceiverOf(flow, access.expression)
-    if (!receiver || flow.receiverOwnerOf(receiver) !== ownerFrame) continue
+    const frame = receiver ? flow.receiverOwnerOf(receiver) : null
+    if (!frame) continue
     const declaration = access.parent
     if (ts.isBinaryExpression(declaration) && declaration.left === access && declaration.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      let found = byFrame.get(frame)
+      if (!found) byFrame.set(frame, (found = new Map<string, ts.BinaryExpression[]>()))
       let declarations = found.get(writtenKey)
       if (!declarations) found.set(writtenKey, (declarations = []))
       if (!declarations.includes(declaration)) declarations.push(declaration)
     }
   }
-  return found
+  constructorInstalledWritesByFrame.set(flow, byFrame)
+  return byFrame
 }
 
 const constructorInstalledMemberWritesOf = (flow: ValueFlowIndex, owner: SourceClass, key: string): readonly ts.BinaryExpression[] =>

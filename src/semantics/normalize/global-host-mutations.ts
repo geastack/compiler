@@ -507,6 +507,17 @@ export const censusGlobalHostMutations = (
     if (argumentCall) tainted.taintArgumentSurfaceWildcard(argumentCall)
     else tainted.taintSurface(everyKey, node)
   }
+  // An unknown-key write onto a receiver that may be some intrinsic object but, by `mayAliasGlobal`,
+  // not the global object: every intrinsic proof stays as refused as before, while the global
+  // object's own slots (the host bindings) are untouched by it.
+  const markIntrinsicWildcard = (node: ts.Node, reason: string): void => {
+    if (process.env['GEA_DEBUG_GLOBAL_MUTATION']) debugSite(node, `${reason} (intrinsic only)`)
+    if (process.env['GEA_PROGRAM_BODY_DEBUG']) {
+      const tagged = `${reason} (intrinsic only)`
+      wildcardReasonCounts.set(tagged, (wildcardReasonCounts.get(tagged) ?? 0) + 1)
+    }
+    tainted.taintIntrinsicSurfaceWildcard(node)
+  }
   const hostAccessorNames = hostAccessorNamesOf(declarationFiles, files)
   const reachableStatements = new Map<ts.SourceFile, ReadonlySet<ts.Statement>>()
   const reachableStatementsOf = (file: ts.SourceFile): ReadonlySet<ts.Statement> => {
@@ -1059,6 +1070,42 @@ export const censusGlobalHostMutations = (
     const path = authenticatedIntrinsicOverwriteOf(node)
     if (path) intrinsicOverwrites.add(path)
   }
+  // The reflective READERS: each answers a fact about, or a member of, its
+  // first argument and writes nothing to it. A target handed to one is read
+  // exactly as `target[key]` reads it, which `benignGlobalPosition` already
+  // admits, so the global object passed there has not escaped into data.
+  const readerPaths: ReadonlySet<string> = new Set([
+    'Reflect.get',
+    'Reflect.has',
+    'Reflect.getOwnPropertyDescriptor',
+    'Object.getOwnPropertyDescriptor',
+    'Object.hasOwn'
+  ])
+  const readerOverwrites = new Set<string>()
+  for (const node of nodes) {
+    if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || !isDirectAssignmentTarget(node)) continue
+    const key = staticKeyOf(node)
+    if (key === null) continue
+    for (const constructor of constructorFactsOf(node.expression)) {
+      const path = `${constructor.name}.${key}`
+      if (readerPaths.has(path)) readerOverwrites.add(path)
+    }
+  }
+  /** Whether `expression` is an authenticated, never-overwritten intrinsic reflective reader. */
+  const isIntrinsicReader = (expression: ts.Expression): boolean => {
+    const current = unwrapErasedExpression(expression)
+    if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false
+    const key = staticKeyOf(current)
+    const owner = unwrapErasedExpression(current.expression)
+    if (key === null || !ts.isIdentifier(owner) || (owner.text !== 'Object' && owner.text !== 'Reflect')) return false
+    const path = `${owner.text}.${key}`
+    if (!readerPaths.has(path) || readerOverwrites.has(path)) return false
+    if (!isStandardLibrarySymbol(checker.getSymbolAtLocation(owner))) return false
+    const memberSymbol = ts.isPropertyAccessExpression(current)
+      ? checker.getSymbolAtLocation(current.name)
+      : checker.getPropertyOfType(checker.getTypeAtLocation(owner), key)
+    return isStandardLibrarySymbol(memberSymbol)
+  }
   const intrinsicMutatorOf = (expression: ts.Expression): MutatorPath | null => {
     const path = authenticatedIntrinsicMutatorOf(expression)
     if (!path) return null
@@ -1135,6 +1182,34 @@ export const censusGlobalHostMutations = (
     const constraint = checker.getBaseConstraintOfType(type)
     return constraint && constraint !== type && (constraint.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 ? constraint : null
   }
+  // The authenticated native receivers are fixed for one census: their
+  // resolved symbols, declarations and declared types are computed once, not
+  // per question. `size` guards a caller that grows the set after the fact.
+  // A type's mayBeAuthenticatedNativeSurface answer is a pure relation of the
+  // checker: asked per expression, it was the same pair of relations for every
+  // expression of one type.
+  const mayBeAuthenticatedNativeSurfaceAnswers = new Map<ts.Type, boolean>()
+  let nativeReceiverFacts: {
+    readonly size: number
+    readonly symbols: ReadonlySet<ts.Symbol>
+    readonly declarations: ReadonlySet<ts.Declaration>
+    readonly declaredTypes: readonly ts.Type[]
+  } | null = null
+  const nativeReceiverFactsOf = (): NonNullable<typeof nativeReceiverFacts> => {
+    if (nativeReceiverFacts?.size === nativeReceiverSymbols.size) return nativeReceiverFacts
+    const symbols = new Set<ts.Symbol>()
+    const declarations = new Set<ts.Declaration>()
+    const declaredTypes: ts.Type[] = []
+    for (const candidate of nativeReceiverSymbols) {
+      for (const declaration of candidate.declarations ?? []) declarations.add(declaration)
+      const symbol = actualSymbol(candidate)
+      if (!symbol) continue
+      symbols.add(symbol)
+      declaredTypes.push(checker.getDeclaredTypeOfSymbol(symbol))
+    }
+    mayBeAuthenticatedNativeSurfaceAnswers.clear()
+    return (nativeReceiverFacts = { size: nativeReceiverSymbols.size, symbols, declarations, declaredTypes })
+  }
   const nativeResult = (type: ts.Type, location: ts.Node): boolean => {
     // `null`/`undefined` in the union is not the global object -- it is not
     // ANY object, native or otherwise -- so it must not force the whole union
@@ -1156,17 +1231,11 @@ export const censusGlobalHostMutations = (
     if (constraint) return nativeResult(constraint, location)
     const symbol = actualSymbol(type.aliasSymbol ?? type.getSymbol())
     const declaration = symbol ? identities.symbolDeclarationId(symbol, location) : null
-    if (
-      (declaration !== null && nativeReceiverDeclarations.has(declaration)) ||
-      (!!symbol && [...nativeReceiverSymbols].some((candidate) => actualSymbol(candidate) === symbol))
-    )
+    if ((declaration !== null && nativeReceiverDeclarations.has(declaration)) || (!!symbol && nativeReceiverFactsOf().symbols.has(symbol)))
       return true
     if (!symbol) return false
-    const declarations = new Set(symbol.declarations ?? [])
-    for (const authenticated of nativeReceiverSymbols) {
-      if ((authenticated.declarations ?? []).some((candidate) => declarations.has(candidate))) return true
-    }
-    return false
+    const authenticated = nativeReceiverFactsOf().declarations
+    return (symbol.declarations ?? []).some((candidate) => authenticated.has(candidate))
   }
   const objectResult = (type: ts.Type): boolean => {
     if (type.isUnion()) return type.types.every((member) => primitiveResult(member) || objectResult(member))
@@ -1205,12 +1274,14 @@ export const censusGlobalHostMutations = (
   }
   const mayBeAuthenticatedNativeSurface = (type: ts.Type): boolean => {
     if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0) return false
-    return [...nativeReceiverSymbols].some((candidate) => {
-      const symbol = actualSymbol(candidate)
-      if (!symbol) return false
-      const declared = checker.getDeclaredTypeOfSymbol(symbol)
-      return checker.isTypeAssignableTo(type, declared) || checker.isTypeAssignableTo(declared, type)
-    })
+    const { declaredTypes } = nativeReceiverFactsOf()
+    const known = mayBeAuthenticatedNativeSurfaceAnswers.get(type)
+    if (known !== undefined) return known
+    const answer = declaredTypes.some(
+      (declared) => checker.isTypeAssignableTo(type, declared) || checker.isTypeAssignableTo(declared, type)
+    )
+    mayBeAuthenticatedNativeSurfaceAnswers.set(type, answer)
+    return answer
   }
   const memberSymbolOf = (expression: ts.PropertyAccessExpression | ts.ElementAccessExpression): ts.Symbol | null => {
     if (ts.isPropertyAccessExpression(expression)) return actualSymbol(checker.getSymbolAtLocation(expression.name))
@@ -1923,7 +1994,22 @@ export const censusGlobalHostMutations = (
       seen.delete(binding)
     }
   }
-  const isIntrinsicSurface = (expression: ts.Expression, seen: ReadonlySet<ts.Node> = new Set(), byType = true): boolean => {
+  // Whether any value a binding can hold, through whole-binding writes and
+  // `.prototype` reads, is an intrinsic surface. Every test is a property of
+  // the node it is asked of, so the answer is reachability: one visited set
+  // for the whole walk, not a copy per path (which enumerated every simple
+  // path of the alias graph). A walk that found nothing proves nothing
+  // reachable from any binding it entered, so those bindings are skipped by
+  // later walks of the same kind.
+  const surfacelessBindings = [new Set<ts.Node>(), new Set<ts.Node>()]
+  const isIntrinsicSurface = (expression: ts.Expression, byType = true): boolean => {
+    const seen = new Set<ts.Node>()
+    if (surfaceFrom(expression, seen, byType)) return true
+    const surfaceless = surfacelessBindings[byType ? 1 : 0]!
+    for (const binding of seen) surfaceless.add(binding)
+    return false
+  }
+  const surfaceFrom = (expression: ts.Expression, seen: Set<ts.Node>, byType: boolean): boolean => {
     const current = unwrapErasedExpression(expression)
     if (hasFreshLiteralIdentity(current)) return false
     // A value that is always the program's own fresh allocation (a literal,
@@ -1941,16 +2027,15 @@ export const censusGlobalHostMutations = (
       const symbol = actualSymbol(checker.getSymbolAtLocation(current))
       if (symbol && hasStandardLibraryDeclaration(symbol)) return true
       const declaration = bindingOf(current)
-      if (!declaration || seen.has(declaration)) return false
-      const next = new Set(seen)
-      next.add(declaration)
+      if (!declaration || seen.has(declaration) || surfacelessBindings[byType ? 1 : 0]!.has(declaration)) return false
+      seen.add(declaration)
       return flow
         .writesToDeclaration(declaration)
         .filter((write) => flowSiteIsReachable(write.site) && write.slot === 'whole' && write.value !== null)
-        .some((write) => isIntrinsicSurface(write.value!, next, byType))
+        .some((write) => surfaceFrom(write.value!, seen, byType))
     }
     if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false
-    if (staticKeyOf(current) === 'prototype') return isIntrinsicSurface(current.expression, seen, byType)
+    if (staticKeyOf(current) === 'prototype') return surfaceFrom(current.expression, seen, byType)
     const symbol = memberSymbolOf(current)
     return isProvenGlobalObject(current.expression) && !!symbol && hasStandardLibraryDeclaration(symbol)
   }
@@ -2054,6 +2139,10 @@ export const censusGlobalHostMutations = (
   const deferredDescriptorTargets = new Set<ts.Expression>()
   type ReflectiveWrite = { readonly keys: readonly MutationKey[]; readonly surface: boolean; readonly opaque: boolean }
   const deferredReflectiveWrites = new Map<ts.Expression, ReflectiveWrite>()
+  const openBulkDestinations = new Map<
+    ts.Expression,
+    { destination: ts.PropertyAccessExpression | ts.ParameterDeclaration; call: ts.CallExpression }
+  >()
   const deferReflectiveWrite = (target: ts.Expression, keys: readonly MutationKey[], kind: 'surface' | 'opaque'): void => {
     if (keys.length === 0) return
     const previous = deferredReflectiveWrites.get(target)
@@ -2074,7 +2163,7 @@ export const censusGlobalHostMutations = (
   }
   const invalidateForSurfaceWrite = (receiver: ts.Expression, site: ts.Node): void => {
     if (allIntrinsicTrustInvalidated) return
-    if (isIntrinsicSurface(receiver, new Set(), false)) invalidateAllIntrinsicTrust(site)
+    if (isIntrinsicSurface(receiver, false)) invalidateAllIntrinsicTrust(site)
     else deferredSurfaceWrites.set(receiver, site)
   }
   /** A proven stock program symbol names no string-resolved member. Its
@@ -5582,6 +5671,27 @@ export const censusGlobalHostMutations = (
       if (descriptors.spreads.length > 0) addTerm(target, opaqueTerm)
     }
   }
+  // What a null-key selection through one source-containment term holds, per
+  // mode: one synthetic component that every contained value's deep selection
+  // flows into, as `deepOf` holds one per source. A selection crossing the
+  // term is then a flow out of it -- the same union of terms the walk over the
+  // term's values put on each target, built once rather than per selector.
+  const containmentComponents = new Map<AliasTerm, (Component | undefined)[]>()
+  const containmentOf = (term: AliasTerm & { readonly kind: 'source-containment' }, mode: SelectorMode): Component => {
+    let modes = containmentComponents.get(term)
+    if (!modes) containmentComponents.set(term, (modes = [undefined, undefined, undefined]))
+    const existing = modes[selectorModeSlot[mode]]
+    if (existing) return existing
+    const contained: Component = { out: noMembers, terms: null, propagatedTerms: 0 }
+    components.push(contained)
+    modes[selectorModeSlot[mode]] = contained
+    for (const value of mode === 'copied-reachable' ? term.ownValues : term.values) {
+      const source = value.component
+      if (!source) throw new Error('global-host mutation source containment was not condensed')
+      addSelector(source, null, contained, childModeOf(mode))
+    }
+    return contained
+  }
   const expandSelector = (selector: Selector, term: AliasTerm): void => {
     const target = selector.target
     if (term.kind === 'GLOBAL_TRUE') {
@@ -5603,13 +5713,7 @@ export const censusGlobalHostMutations = (
       return
     }
     if (term.kind === 'source-containment') {
-      if (selector.key === null) {
-        for (const value of selector.mode === 'copied-reachable' ? term.ownValues : term.values) {
-          const source = value.component
-          if (!source) throw new Error('global-host mutation source containment was not condensed')
-          addSelector(source, null, target, childModeOf(selector.mode))
-        }
-      }
+      if (selector.key === null) addFlow(containmentOf(term, selector.mode), target)
       return
     }
     if (term.kind === 'INHERITED_INTRINSIC_PROTOTYPE') {
@@ -5958,7 +6062,50 @@ export const censusGlobalHostMutations = (
     if (ts.isCallExpression(parent) && parent.arguments[0] === node && directMutator(parent.expression) !== null) {
       return benignGlobalPosition(parent, seen)
     }
+    // The TARGET of a reflective reader -- `Reflect.get(globalThis, 'process')`,
+    // how a library probes for a host global without naming it -- is read the
+    // way `globalThis[key]` reads it (the member position above): the call
+    // answers a member or a fact, never the object itself.
+    if (ts.isCallExpression(parent) && parent.arguments[0] === node && isIntrinsicReader(parent.expression)) return true
+    // An ARGUMENT bound to a source function's own plain parameter, which the
+    // body only reads members of (`select(globalThis)` probing
+    // `host.process?.argv`), goes no further than that parameter's uses: the
+    // object escapes there exactly when one of them is not itself benign.
+    if (ts.isCallExpression(parent) && parent.expression !== node) return parameterKeepsGlobalOutOfData(parent, node, seen)
     return false
+  }
+  const parameterKeepsGlobalOutOfData = (call: ts.CallExpression, argument: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+    const index = call.arguments.indexOf(argument)
+    if (index < 0 || call.arguments.slice(0, index + 1).some(ts.isSpreadElement)) return false
+    const callee = unwrapErasedExpression(call.expression)
+    if (!ts.isIdentifier(callee)) return false
+    const symbol = checker.getSymbolAtLocation(callee)
+    const declaration = symbol?.valueDeclaration
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body) return false
+    // An overloaded function has no single body this call is known to enter.
+    if ((symbol.declarations ?? []).length !== 1) return false
+    const parameter = declaration.parameters[index]
+    if (!parameter || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return false
+    const parameterSymbol = checker.getSymbolAtLocation(parameter.name)
+    if (!parameterSymbol) return false
+    if (seen.has(parameterSymbol)) return true
+    seen.add(parameterSymbol)
+    const name = parameter.name.text
+    let clean = true
+    const visit = (node: ts.Node): void => {
+      if (!clean) return
+      if (ts.isIdentifier(node) && node.text === name && node !== parameter.name && checker.getSymbolAtLocation(node) === parameterSymbol) {
+        // A write rebinds the parameter: what it held afterwards is not the
+        // argument, but the read before it was -- refuse rather than order them.
+        if (isDirectAssignmentTarget(node) || !benignGlobalPosition(node, seen)) {
+          clean = false
+          return
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(declaration.body)
+    return clean
   }
   const bindingKeepsGlobalOutOfData = (declaration: ts.VariableDeclaration, seen: Set<ts.Symbol>): boolean => {
     // A binding PATTERN extracts members into fresh bindings; the object
@@ -6428,9 +6575,10 @@ export const censusGlobalHostMutations = (
    * the key names an accessor some host or library object owns (whose
    * effect no body states), or `globalThis` itself.
    */
-  const taintSurfaceKey = (key: MutationKey, site: ts.Node, reason: string, unknownReason: string): void => {
+  const taintSurfaceKey = (key: MutationKey, site: ts.Node, reason: string, unknownReason: string, receiverMayBeGlobal = true): void => {
     if (key.kind === 'every') {
-      markWildcard(site, unknownReason)
+      if (receiverMayBeGlobal) markWildcard(site, unknownReason)
+      else markIntrinsicWildcard(site, unknownReason)
       return
     }
     if (key.kind === 'name' && (key.name === 'globalThis' || hostAccessorNames.has(key.name))) {
@@ -6507,7 +6655,7 @@ export const censusGlobalHostMutations = (
         continue
       }
       if (facts.global) taintGlobalKey(key, site, unknownReason)
-      if (surfaceIsUnproven) taintSurfaceKey(key, site, reason, unknownReason)
+      if (surfaceIsUnproven) taintSurfaceKey(key, site, reason, unknownReason, mayAliasGlobal(actualReceiver))
     }
   }
   const taintAccess = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression): void =>
@@ -6518,6 +6666,13 @@ export const censusGlobalHostMutations = (
     else taintReceiverKeys(target, keys, target, 'opaque mutator receiver', 'dynamic mutator key')
   }
   const recordReflectiveWrite = (target: ts.Expression, write: ReflectiveWrite): void => {
+    const bulk = openBulkDestinations.get(target)
+    if (bulk) {
+      if (mayAliasGlobal(target) || (ts.isParameter(bulk.destination) && write.surface))
+        markWildcard(bulk.call, 'unknown bulk-mutator keys')
+      else markIntrinsicWildcard(bulk.call, 'unknown bulk-mutator keys')
+      return
+    }
     if (write.surface)
       for (const key of write.keys) {
         noteWritten(key)
@@ -7843,8 +7998,23 @@ export const censusGlobalHostMutations = (
         // one is not a surface: its keys are the alias graph's business.)
         if (mayMutateReflectedSurface(target)) {
           const keys = mutatorTargetKeys(node, mutator)
-          if (keys.some((key) => key.kind === 'every')) markWildcard(node, 'unknown bulk-mutator keys')
-          else taintMutationKeys(target, keys)
+          if (keys.some((key) => key.kind === 'every')) {
+            const member = unwrapErasedExpression(target)
+            const binding = ts.isIdentifier(member) ? bindingOf(member) : null
+            const destination =
+              ts.isPropertyAccessExpression(member) && !ts.isPropertyAccessChain(member) && ts.isIdentifier(member.expression)
+                ? member
+                : binding && ts.isParameter(binding) && ts.isIdentifier(binding.name) && !binding.initializer && !binding.dotDotDotToken
+                  ? binding
+                  : null
+            if (destination && !aliasFacts(target).global && !isIntrinsicSurface(target, false)) {
+              // The source's key set is open, but the destination may be
+              // a closed own data slot. Defer only this surface question.
+              openBulkDestinations.set(target, { destination, call: node })
+              deferReflectiveWrite(target, keys, 'opaque')
+            } else if (mayAliasGlobal(target)) markWildcard(node, 'unknown bulk-mutator keys')
+            else markIntrinsicWildcard(node, 'unknown bulk-mutator keys')
+          } else taintMutationKeys(target, keys)
         }
       }
       // Handing the global object to an unknown callable is itself a possible
@@ -11576,6 +11746,42 @@ export const censusGlobalHostMutations = (
           : `${displayPath(reportSite.fileName)}:${reportSite.getLineAndCharacterOfPosition(receiver.getStart(reportSite)).line + 1}`
       const reflective = deferredReflectiveWrites.get(receiver)
       deferredReflectiveWrites.delete(receiver)
+      const bulk = openBulkDestinations.get(receiver)
+      if (reflective && bulk) {
+        // Only this member's complete writer set can exempt an open-key
+        // copy. A program-wide list of initializers sharing the same name
+        // would also clear unrelated, externally supplied receivers.
+        const proof = invocationLedger.capture(() => {
+          if (trustSeed.rejectedCallableProofs.has(receiver) || dynamicCodeCalleeExists()) return false
+          // A forwarding parameter has no allocation of its own. Its
+          // complete, unchanged entry set must consist solely of members
+          // that pass the same check as an inline target.
+          const inputs = ts.isParameter(bulk.destination)
+            ? sourceValueSessionOf(checker, flow).closedParameterEntrySourcesOf(bulk.destination)
+            : [bulk.destination]
+          if (!inputs?.length) return false
+          return inputs.every((input) => {
+            const member = unwrapErasedExpression(input)
+            if (!ts.isPropertyAccessExpression(member) || ts.isPropertyAccessChain(member) || !ts.isIdentifier(member.expression))
+              return false
+            const sources =
+              closedValueOriginAuthorityOf(checker, flow, member).fieldValuesOf(member) ??
+              sourceValueSessionOf(checker, flow).guardedConstructorWriterSourcesOf(member, 'all-origins')
+            if (!sources?.length) return false
+            let allocated = false
+            for (const source of sources) {
+              const origin = unwrapErasedExpression(source)
+              if (isVacuousOrigin(flow, origin)) continue
+              if (!ts.isObjectLiteralExpression(origin) && !ts.isArrayLiteralExpression(origin)) return false
+              allocated = true
+            }
+            return allocated
+          })
+        })
+        if (proof.value) retainRequirements(receiver, proof.requirements)
+        else recordReflectiveWrite(receiver, reflective)
+        continue
+      }
       if ((reflective || deferredDescriptorTargets.has(receiver)) && !trustSeed.rejectedCallableProofs.has(receiver)) {
         const guard = stockReflectFallbackGuardOf(checker, receiver)
         const symbol = guard && checker.getSymbolAtLocation(guard.expression)

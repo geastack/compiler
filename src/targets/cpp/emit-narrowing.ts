@@ -6,6 +6,12 @@ import { NATIVE_REFERENCE_ABSENCE, nativeReferenceAbsenceOf } from '../../conver
 import { isNativeError } from './error-types.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { physicalCarrierKey, samePhysicalCarrier } from '../../representation/physical-carrier.js'
+import {
+  typedArrayConstructedBy,
+  typedArrayConstructFormals,
+  typedArrayConstructionText,
+  typedArrayConstructorStateText
+} from './typed-array-constructor-value.js'
 import type { NativeSelectionHelper } from './native-selection-helpers.js'
 import { cppRecordIndexSidecarName, tailAwareFieldReadText, tailAwareFieldWriteText, tailFieldsOf } from './records.js'
 import {
@@ -18,7 +24,6 @@ import {
 import type {
   AbiParameter,
   CallableAbi,
-  Ownership,
   RecordField,
   RecordIndexSidecar,
   Representation,
@@ -48,6 +53,9 @@ import {
   ASSERTED_UNION_COPY_MATERIALIZER,
   FRAME_ARGUMENT_UNION_MATERIALIZER,
   ASSERTED_VIEW_MATERIALIZER,
+  type AssertedCallback,
+  droppedCallbackSourceOf,
+  needsCallableArmDispatch,
   type AssertedViewPlan,
   EXACT_ARM_MATERIALIZER,
   FAMILY_MEMBER_VIEW_MATERIALIZER,
@@ -104,6 +112,7 @@ import {
   cppRecordFieldKeyIsSymbol,
   cppRecordFieldPresenceName,
   cppRecordStructName,
+  cppRecursiveContainerName,
   cppResultTypeOf,
   cppStringLiteral,
   cppTypeOf,
@@ -369,7 +378,11 @@ const taggedUnionArmText = (
   const unhomedRecordArm =
     target.kind === 'class-ref' &&
     union.arms.some((arm, index) => arm.value.kind === 'native-record-ref' && !candidates.some((candidate) => candidate.index === index))
-  if (last && unhomedRecordArm) {
+  // The checked census recipe handles callback adapters. A nested narrowing
+  // without such a recipe must still test the final possible arm before it
+  // reads the payload. A Function tag cannot tell two call frames apart.
+  const unhomedCallableArm = candidates.length < union.arms.length && needsCallableArmDispatch(union, target)
+  if (last && (unhomedRecordArm || unhomedCallableArm)) {
     let result = `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${text}.index())`
     for (const entry of [...candidates].reverse()) result = `${text}.is<${entry.index}>() ? ${entry.text} : (${result})`
     return `(${result})`
@@ -1436,17 +1449,15 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
     if (settled === null) return null
     return `gea::detail::promiseFromDynamic<${cppTypeOf(held.value)}>(${text}, [](const gea::Value& gea_settled) { return ${cppTypeOf(held.value)}(${settled}); })`
   }
-  // A held `Promise<T>` is the one case ECMAScript itself widens this way: an
-  // `async` function's body returns `T` at a `return` terminator whose ABI
-  // result is `Promise<T>` -- the checker accepts this because `T` is
-  // assignable to `Promise<T>`, and no ordinary binding or field can ever
-  // hold `T` where a `Promise<T>` is declared, so this path is reached only
-  // from the return terminator (`emit.ts`). Recursing (rather than a direct
-  // `gea::Promise<...>(text)` wrap) lets a payload that itself needs
-  // widening -- e.g. a tagged-union arm -- widen first; either way the
-  // result relies on `gea::Promise<T>`'s own non-explicit converting
-  // constructor, the same mechanism `Optional<T>` already uses above.
-  if (held.kind === 'promise') return widenedStoreText(held.value, written, text)
+  // An immediate completion can need a wider payload in an async return
+  // or in one branch of a union whose other arms already carry promises.
+  // An optional store above can leave the final wrapping to assignment.
+  // Here the implicit conversion belongs to Promise<T>, so construct the
+  // optional first. C++ cannot implicitly construct both in one branch.
+  if (held.kind === 'promise') {
+    const payload = widenedStoreText(held.value, written, text)
+    return payload !== null && held.value.kind === 'optional' ? `${cppTypeOf(held.value)}(${payload})` : payload
+  }
   // A `dynamic` cell is the one case this reconciliation widens *into* rather
   // than narrows *out of* -- see citations.md finding 1 for why nothing else
   // in the compiler boxes a concrete value on write. `held.reason` is not
@@ -1519,7 +1530,8 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
     if (written.kind === 'tagged-union') {
       const arms: string[] = []
       for (const [index, arm] of written.arms.entries()) {
-        const armText = `${text}.get<${index}>()`
+        // A projected field inside a generic record adapter is a dependent expression.
+        const armText = `${text}.template get<${index}>()`
         // An arm that is itself a box is stored as-is, and cannot go through
         // the recursion below: this function's identity gate answers `null`
         // for a same-carrier pair -- "no widening needed", which the loop
@@ -1534,7 +1546,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
           // arms of a C++ conditional expression ambiguous unless the live
           // FunctionValue is explicitly viewed as its Value base.
           const dynamicArmText = arm.runtimeDiscriminator.kind === 'callable-tag' ? `static_cast<gea::Value>(${armText})` : armText
-          arms.push(`${text}.is<${index}>() ? ${dynamicArmText} : `)
+          arms.push(`${text}.template is<${index}>() ? ${dynamicArmText} : `)
           continue
         }
         const armTag = dynamicTagFor(arm.value)
@@ -1547,7 +1559,7 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
         // neither reaches still refuses, one level deeper, for the real reason.
         const boxed = armTag === null ? widenedStoreText(held, arm.value, armText) : boxedText(arm.value, armTag, armText)
         if (boxed === null) return null
-        arms.push(`${text}.is<${index}>() ? ${boxed} : `)
+        arms.push(`${text}.template is<${index}>() ? ${boxed} : `)
       }
       return `(${arms.join('')}gea::Value())`
     }
@@ -1632,6 +1644,27 @@ const renderedWidenedStoreText = (held: Representation, written: Representation,
       const inner = widenedStoreText(arm.value, written, text)
       if (inner !== null) return `${cppTypeOf(held)}::ofArm<${armIndex}>(${inner})`
       continue
+    }
+    // Keep an ignored argument frame separable from a result widening. For
+    // example, a () => Derived stored as (context: Context) => Base can still
+    // be used through a sibling (items: Item[]) => Base arm. Widen its result
+    // at zero arity, then let the ordinary dropArguments constructor store
+    // that exact callable for a later checked read.
+    const zero = droppedCallbackSourceOf(arm.value)
+    if (zero !== null && held.arms.some((other) => other !== arm && other.value.kind === 'function-value-dispatch')) {
+      const from = callableObjectAbi(written)
+      if (
+        from &&
+        from.parameters.length === 0 &&
+        from.restFrom === null &&
+        from.receiver === null &&
+        from.argumentsFrame === undefined &&
+        !from.overloadJoined &&
+        representationKey(from.result) !== representationKey(zero.abi.result)
+      ) {
+        const widened = widensResultIntoArm(written, zero) ? `${cppTypeOf(zero)}{${text}}` : resultAdaptedCallableText(written, zero, text)
+        if (widened !== null) return `${cppTypeOf(held)}::ofArm<${armIndex}>(${widened})`
+      }
     }
     // A CALLABLE reaches an arm the same way it reaches a plain slot: through
     // one of `gea::CallableObject`'s own implicit converting constructors,
@@ -2557,7 +2590,8 @@ const recastedRecordToDictionaryText = (
   const dictArrow = target.ownership === 'shared-refcount' ? '->' : '.'
   const container =
     target.key === 'number' ? 'gea::NumericDictionary' : target.key === 'symbol' ? 'gea::SymbolDictionary' : 'gea::Dictionary'
-  const storage = `${container}<${cppTypeOf(target.value)}>`
+  // A recursive dictionary (`JsonObject`) is its own wrapper struct, the type its `Ref` names.
+  const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `${container}<${cppTypeOf(target.value)}>`
   const inserts = source.fields.map((field) => {
     if (target.key === 'symbol') return null
     const key = cppStringLiteral(field.key)
@@ -2644,7 +2678,7 @@ export const recastedIndexedRecordToDictionaryText = (
  * dictionary's carrier.
  */
 const creationOrderedDictionaryCopyText = (
-  source: { readonly ownership: Ownership },
+  source: Extract<Representation, { kind: 'record' | 'record-with-index' }>,
   target: Extract<Representation, { kind: 'dictionary' }>
 ): string => {
   if (source.ownership !== 'shared-refcount' || target.key !== 'string') return ''
@@ -2652,12 +2686,31 @@ const creationOrderedDictionaryCopyText = (
     convertedValueText({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }, target.value, 'gea_value')
   )
   if (converted === null) return ''
-  const storage = `gea::Dictionary<${cppTypeOf(target.value)}>`
+  const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `gea::Dictionary<${cppTypeOf(target.value)}>`
   const shared = target.ownership === 'shared-refcount'
   const construct = shared ? `auto gea_ordered = gea::makeRef<${storage}>();` : `${storage} gea_ordered{};`
+  // Preserve an already projected record reference when the source holds
+  // exactly the dictionary's carrier. Other fields, accessors and dynamic
+  // entries continue through the checked conversion above.
+  const slot = `gea_ordered${shared ? '->' : '.'}operator[]`
+  let direct = ''
+  if ((target.value.kind === 'record' || target.value.kind === 'native-record-ref') && target.value.ownership === 'shared-refcount') {
+    const index = source.kind === 'record-with-index' ? source.indexes[0] : undefined
+    const sidecar = `gea_from->${cppRecordIndexSidecarName}`
+    const indexed =
+      index && index.key === 'string' && representationKey(index.value) === representationKey(target.value)
+        ? `if (${sidecar}.has(gea_key.text())) { ${slot}(gea_key.text()) = ${sidecar}.read(gea_key.text()); return true; } `
+        : ''
+    direct =
+      `, false, [&](const gea::PropertyKey& gea_key) { ` +
+      `std::optional<${cppTypeOf(target.value)}> gea_exact; gea::NativeFieldRead gea_read(gea_exact); ` +
+      `if (gea::readStoredOwnField(gea_from, gea_key, gea_read) && gea_exact) { ${slot}(gea_key.text()) = *gea_exact; return true; } ` +
+      indexed +
+      'return false; }'
+  }
   return (
     `{ ${construct} if (gea::copyOwnPropertiesInCreationOrder(gea_from, [&](const std::string& gea_key, const gea::Value& gea_value) { ` +
-    `gea_ordered${shared ? '->' : '.'}operator[](gea_key) = ${converted}; })) return gea_ordered; } `
+    `${slot}(gea_key) = ${converted}; }${direct})) return gea_ordered; } `
   )
 }
 
@@ -3515,6 +3568,43 @@ const dynamicArrayRebuildText = (arm: Representation, target: Representation, te
 }
 
 /**
+ * Only the fixed zero-argument converting constructor stores this exact
+ * source in its environment. Its record, unlike a folded thunk address or
+ * Function.length, authenticates that fact. Read the packed Function itself
+ * so the next certified adapter retains the original identity and metadata.
+ */
+const assertedCallbackText = (
+  ctx: ConversionSite,
+  plan: AssertedCallback,
+  held: Representation,
+  target: Representation,
+  slot: string
+): string | null => {
+  const { store, read, index } = plan
+  const source = droppedCallbackSourceOf(held)
+  if (
+    !source ||
+    representationKey(store.source) !== representationKey(source) ||
+    representationKey(store.target) !== representationKey(held) ||
+    representationKey(read.source) !== representationKey(source) ||
+    representationKey(read.target) !== representationKey(target) ||
+    ctx.conversions.nodeById(store.id) !== store ||
+    ctx.conversions.nodeById(read.id) !== read ||
+    (ctx.conversionIsCertified && !ctx.conversionIsCertified(store.id))
+  )
+    return null
+  const adapted = recipeText(ctx, read, 'gea_original')
+  if (adapted === null) return null
+  const result = cppTypeOf(target)
+  return (
+    `[](const ${cppTypeOf(held)}& gea_held) -> ${result} { using Held = ${cppTypeOf(held)}; ` +
+    `if (gea_held.record != Held::recorded<&Held::dropArguments>().record || !gea_held.environment) ` +
+    `return gea::host::unhomedUnionArm<${result}>(${index}); ` +
+    `const auto& gea_original = *static_cast<const ${cppTypeOf(source)}*>(gea_held.environment); return ${adapted}; }(${slot})`
+  )
+}
+
+/**
  * `nodes.ts`'s `assertedUnionFor`, rendered: the live arm is dispatched on, never
  * assumed. An arm with a conversion into the target converts; an `Array<any>`
  * arm is rebuilt element-wise (`dynamicArrayRebuildText`) only where
@@ -3527,7 +3617,8 @@ export const assertedUnionText = (
   target: Representation,
   text: string,
   copyAllowed: boolean,
-  frameArgument = false
+  frameArgument = false,
+  callbacks?: { readonly site: ConversionSite; readonly plans: readonly AssertedCallback[] }
 ): string | null => {
   // An absent-capable union: the absence converts as its own constant, the
   // present payload dispatches per arm below.
@@ -3535,7 +3626,7 @@ export const assertedUnionText = (
     const payload = source.payload
     return tryCandidateText(() =>
       evaluatedOnceText(text, (operand) => {
-        const present = assertedUnionText(payload, target, `(*${operand})`, copyAllowed, frameArgument)
+        const present = assertedUnionText(payload, target, `(*${operand})`, copyAllowed, frameArgument, callbacks)
         const absent = convertedValueText(
           absenceRepresentationOf(source.absence),
           target,
@@ -3565,6 +3656,15 @@ export const assertedUnionText = (
           (copyAllowed ? dynamicArrayRebuildText(arm.value, target, slot) : null)
         )
       })
+      if (callbacks) {
+        for (const plan of callbacks.plans) {
+          const arm = source.arms[plan.index]
+          if (!arm) return null
+          const home = assertedCallbackText(callbacks.site, plan, arm.value, target, `${operand}.get<${plan.index}>()`)
+          if (home === null) return null
+          homes[plan.index] = home
+        }
+      }
       if (homes.every((home) => home === null)) return null
       let result = `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${operand}.index())`
       for (let index = homes.length - 1; index >= 0; index -= 1) {
@@ -3672,6 +3772,17 @@ export const resultAdaptedCallableText = (
  * convert each slot argument into the class's formal and the class's instance
  * into the slot's result. Any piece that has no installed conversion refuses
  * the whole adapter, and the store with it.
+ *
+ * A slot whose whole frame is one rest list -- `new (...params: never[]): N`,
+ * TypeScript's "a constructor of N, whatever it takes" -- hands the class its
+ * arguments as an array, and the class takes them one by one: each formal
+ * reads its position, past the end the `undefined` an omitted argument is,
+ * exactly as `emit-callable-view.ts`'s rest unpacking does for a function.
+ * A formal that cannot hold `undefined` gets the checked read, which throws
+ * rather than inventing a value. A class whose constructor reads its own
+ * `arguments` takes, after its formals, the frame of every argument passed
+ * (`argumentsFrame: 'actual'`): that is the slot's list itself, whose length
+ * is the count the construction passed.
  */
 const constructorDispatchAdapterText = (source: Representation, target: Representation, text: string): string | null => {
   if (source.kind !== 'constructor-family' || target.kind !== 'constructor-value-dispatch') return null
@@ -3680,11 +3791,39 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   const from = source.abi
   const to = target.abi
   if (from.receiver !== null || to.receiver !== null) return null
-  if (from.restFrom !== null || to.restFrom !== null) return null
-  if (from.parameters.slice(to.parameters.length).some((parameter) => cppUndefinedIn(parameter.value) === null)) return null
+  const frame = from.restFrom === null ? null : from.parameters[from.restFrom]
+  if (from.restFrom !== null && (from.argumentsFrame !== 'actual' || to.restFrom === null || from.restFrom !== from.parameters.length - 1))
+    return null
   const formals = to.parameters.map((parameter, index) => `${cppAbiParameterType(parameter)} gea_argument_${index}`)
   const actuals: string[] = []
-  for (const [index, slot] of from.parameters.entries()) {
+  if (to.restFrom !== null) {
+    const rest = to.parameters[0]?.value
+    if (to.restFrom !== 0 || to.parameters.length !== 1 || rest?.kind !== 'array-object' || rest.ownership !== 'shared-refcount')
+      return null
+    if (rest.recursive !== undefined) return null
+    for (const [index, slot] of from.parameters.slice(0, from.restFrom ?? from.parameters.length).entries()) {
+      const stored = `gea_argument_0->readElementAt(${index})`
+      const present = samePhysicalCarrier(rest.element, slot.value)
+        ? stored
+        : tryCandidateText(() => convertedValueText(rest.element, slot.value, stored))
+      if (present === null) return null
+      const absent = cppUndefinedIn(slot.value)
+      actuals.push(
+        absent === null
+          ? present
+          : `((gea_argument_0.get() != nullptr && gea_argument_0->hasElementValue(${index})) ? ${present} : ${absent})`
+      )
+    }
+    if (frame !== null && frame !== undefined) {
+      const list = `(gea_argument_0.get() != nullptr ? gea_argument_0 : gea::arrayOf<${cppTypeOf(rest.element)}>({}))`
+      const passed = samePhysicalCarrier(rest, frame.value) ? list : tryCandidateText(() => convertedValueText(rest, frame.value, list))
+      if (passed === null) return null
+      actuals.push(passed)
+    }
+  }
+  if (to.restFrom === null && from.parameters.slice(to.parameters.length).some((parameter) => cppUndefinedIn(parameter.value) === null))
+    return null
+  for (const [index, slot] of to.restFrom === null ? from.parameters.entries() : []) {
     const parameter = to.parameters[index]
     if (parameter === undefined) {
       actuals.push(cppUndefinedIn(slot.value)!)
@@ -3702,6 +3841,11 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
   if (from.result.kind === 'void' || to.result.kind === 'void') return null
   const invocationOf = (member: DeclarationId): string =>
     `${cppConstructThunkName(member)}(gea_environment${actuals.map((actual) => `, ${actual}`).join('')})`
+  // A derived member may declare fewer parameters than the family's joined
+  // convention (TypeScript admits storing it into its base's slot); its own
+  // thunk takes the leading arguments (`gea::detail::ConstructPrefix`).
+  const prefixInvocationOf = (member: DeclarationId): string =>
+    `gea::detail::ConstructPrefix<&${cppConstructThunkName(member)}>::construct(gea_environment${actuals.map((actual) => `, ${actual}`).join('')})`
   const resultType = cppResultTypeOf(to.result)
   let body: string
   const [sole] = members
@@ -3723,7 +3867,7 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
     if (to.result.kind !== 'class-ref') return null
     const arms = members.map(
       (member) =>
-        `if (gea_class == &gea::nativeClassMethodDeclaration<${cppClassName(member)}>) return ${resultType}(${invocationOf(member)}); `
+        `if (gea_class == &gea::nativeClassMethodDeclaration<${cppClassName(member)}>) return ${resultType}(${prefixInvocationOf(member)}); `
     )
     body =
       `const void* gea_class = static_cast<gea::NativeClassMethodState*>(gea_environment)->declaration; ${arms.join('')}` +
@@ -3734,6 +3878,47 @@ const constructorDispatchAdapterText = (source: Representation, target: Represen
     `gea_to.construct_ = +[](void* gea_environment${formals.map((formal) => `, ${formal}`).join('')}) -> ${resultType} { ` +
     `${body} }; ` +
     `gea_to.environment = gea_from.environment; gea_to.environmentOwner = gea_from.environmentOwner; return gea_to; }(${text})`
+  )
+}
+
+/**
+ * A standard typed-array constructor stored into a construct-signature slot
+ * (`typeClass: new (length: number) => TypedArray = Float32Array`): the
+ * slot's entry is a captureless function that runs the constructor's own
+ * overload resolution on the argument it is handed
+ * (`typed-array-constructor-value.ts`) and converts the instance into the
+ * slot's result. Its environment retains the intrinsic's per-realm identity.
+ * An argument whose overload cannot be decided, or a result
+ * with no installed conversion, refuses the whole store.
+ */
+export const typedArrayConstructorAdapterText = (source: Representation, target: Representation, text: string): string | null => {
+  // `wide ? Uint32Array : Uint16Array` read where no slot types it: a native
+  // sum of handles, each its own constructor. The arm the sum holds picks the
+  // entry; every arm must adapt or the store is refused.
+  if (source.kind === 'tagged-union') {
+    if (source.arms.length === 0) return null
+    const arms: string[] = []
+    for (const [index, arm] of source.arms.entries()) {
+      const adapted = typedArrayConstructorAdapterText(arm.value, target, `gea_typed_constructor.get<${index}>()`)
+      if (adapted === null) return null
+      arms.push(index === source.arms.length - 1 ? `return ${adapted};` : `if (gea_typed_constructor.is<${index}>()) return ${adapted};`)
+    }
+    return `([&]() -> ${cppTypeOf(target)} { const auto& gea_typed_constructor = ${text}; ${arms.join(' ')} }())`
+  }
+  const built = typedArrayConstructedBy(source)
+  if (built === null || target.kind !== 'constructor-value-dispatch') return null
+  const abi = target.abi
+  const construction = typedArrayConstructionText(built, abi)
+  if (construction === null) return null
+  const result = samePhysicalCarrier(built, abi.result)
+    ? construction
+    : tryCandidateText(() => convertedValueText(built, abi.result, construction))
+  if (result === null) return null
+  return (
+    `${cppTypeOf(target)}{+[](void*${typedArrayConstructFormals(abi)
+      .map((formal) => `, ${formal}`)
+      .join('')}) -> ` +
+    `${cppResultTypeOf(abi.result)} { return ${result}; }, gea::nativeClassMethodEnvironment(gea::nativeClassMethodStateFromEnvironment(${typedArrayConstructorStateText(built.element)}))}`
   )
 }
 
@@ -4462,16 +4647,19 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     // runtime's `Ref<T>` rule reads a box back by identity alone -- so a
     // parsed or decoded document element aborted. The element takes this function's own
     // record conversion instead, the one every other `any -> record` read takes.
+    // A recursive Array (`JsonValue[]` inside `JsonValue`) is its own wrapper
+    // struct; see the dictionary arm below.
+    const storage = target.recursive === undefined ? '' : `, ${cppRecursiveContainerName(target.recursive.type)}`
     if (adoptsDynamicRecord(target.element)) {
       const element = 'gea_dynamic_element'
       const load = unboxedLoadText(target.element, element)
       if (load === null) return null
       return (
-        `gea::detail::unboxDynamicArrayWith<${cppTypeOf(target.element)}>(${text}, ${cppStringLiteral(assertionSite(target))}, ` +
+        `gea::detail::unboxDynamicArrayWith<${cppTypeOf(target.element)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))}, ` +
         `[](const gea::Value& ${element}) -> ${cppTypeOf(target.element)} { return ${load}; })`
       )
     }
-    return `gea::detail::unboxDynamicArray<${cppTypeOf(target.element)}>(${text}, ${cppStringLiteral(assertionSite(target))})`
+    return `gea::detail::unboxDynamicArray<${cppTypeOf(target.element)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   // `conversions.ts`'s `dynamicPromiseAdoptionMaterializer`, spelled: the
   // boxed promise adopted, each fulfilment value through the payload's own
@@ -4509,7 +4697,11 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     return `gea::detail::unboxDynamicSet(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   if (target.kind === 'dictionary' && target.key === 'string' && target.ownership === 'shared-refcount') {
-    return `gea::detail::unboxDynamicDictionary<${cppTypeOf(target.value)}>(${text}, ${cppStringLiteral(assertionSite(target))})`
+    // A recursive dictionary (`JsonObject`) is its own wrapper struct, so the
+    // helper builds and identity-tests that struct rather than a bare
+    // `Dictionary<V>`; a non-recursive dictionary keeps the one-argument form.
+    const storage = target.recursive === undefined ? '' : `, ${cppRecursiveContainerName(target.recursive.type)}`
+    return `gea::detail::unboxDynamicDictionary<${cppTypeOf(target.value)}${storage}>(${text}, ${cppStringLiteral(assertionSite(target))})`
   }
   // A generic shared structural load requires the selected live field plan.
   // A context-free identity cast cannot stand in for that plan. Nominal and
@@ -4973,6 +5165,10 @@ export const conversionChain: readonly ConversionStep[] = [
         `gea_to.environment = gea_from.environment; gea_to.environmentOwner = gea_from.environmentOwner; return gea_to; }(${text})`
       )
     }
+  },
+  {
+    id: 'typed-array-constructor-adapter',
+    apply: (source, target, text) => claimed(typedArrayConstructorAdapterText(source, target, text))
   },
   {
     id: 'constructor-dispatch-adapter',
@@ -6097,10 +6293,21 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
         `${cppTypeOf(node.target)}(static_cast<const ${cppTypeOf(node.target)}&>(*(${text})))`
       : `${cppTypeOf(node.target)}(${text})`
   // The census's asserted-union dispatch (`nodes.ts`'s `assertedUnionFor`).
-  if (node.capability.kind === 'static' && node.capability.materializer.id === ASSERTED_UNION_MATERIALIZER)
-    return assertedUnionText(node.source, node.target, text, false)
-  if (node.capability.kind === 'static' && node.capability.materializer.id === ASSERTED_UNION_COPY_MATERIALIZER)
-    return assertedUnionText(node.source, node.target, text, true)
+  if (
+    node.capability.kind === 'static' &&
+    (node.capability.materializer.id === ASSERTED_UNION_MATERIALIZER ||
+      node.capability.materializer.id === ASSERTED_UNION_COPY_MATERIALIZER)
+  ) {
+    const { id, assertedCallbacks } = node.capability.materializer
+    return assertedUnionText(
+      node.source,
+      node.target,
+      text,
+      id === ASSERTED_UNION_COPY_MATERIALIZER,
+      false,
+      assertedCallbacks && { site: ctx, plans: assertedCallbacks }
+    )
+  }
   if (node.capability.kind === 'static' && node.capability.materializer.id === FRAME_ARGUMENT_UNION_MATERIALIZER)
     return assertedUnionText(node.source, node.target, text, false, true)
   // The census's asserted record-to-class view (`nodes.ts`'s `assertedViewFor`).

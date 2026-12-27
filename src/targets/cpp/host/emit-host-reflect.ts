@@ -1,5 +1,6 @@
 import type { CallOperation } from '../../../ir/model.js'
-import { nativeReflectFieldTransportOf } from '../../../ir/native-reflect-field.js'
+import { nativeReflectFieldTransportOf, reflectedCallableRecordOf } from '../../../ir/native-reflect-field.js'
+import { operationConversionText } from '../emit-certified-conversion.js'
 import { createCppEmitBlockedError, operandText, type EmitContext } from '../emit-context.js'
 import { boxedValueText, nativeHandleSidecarDeleteText, propertyKeyText, unboxedReadText } from '../emit-dynamic-properties.js'
 import { regexpRoleOf } from '../prototype/emit-prototype-regexp.js'
@@ -165,7 +166,25 @@ export const nativeReflectCallText = (ctx: EmitContext, operation: CallOperation
       `const gea::PropertyKey __gea_key = ${property}; ${constructorSetup}`
     if (method === 'get') {
       if (!operation.result) return `(void)gea::callableDynamicGet(${receiver}, ${property})`
-      return unboxedReadText(operation.result.representation, `gea::callableDynamicGet(${receiver}, ${property})`, site)
+      const read = `gea::callableDynamicGet(${receiver}, ${property})`
+      const record = reflectedCallableRecordOf(operation)
+      if (record !== null) {
+        const view = operationConversionText(
+          ctx,
+          operation,
+          'call-result',
+          { kind: 'dynamic', reason: 'declared-any-never-narrowed' },
+          record,
+          read
+        )
+        if (view === null)
+          throw createCppEmitBlockedError(
+            'call-abi:object-value-conversions',
+            'Reflect.get has no live record view for this Function property'
+          )
+        return view
+      }
+      return unboxedReadText(operation.result.representation, read, site)
     }
     if (method === 'has') {
       return `([&]() -> bool { ${prepare} return __gea_callable.functionObjectIdentity()->properties->hasProperty(__gea_key) || gea::callableDynamicGet(__gea_callable, __gea_key).tag() != gea::Value::Tag::Undefined; })()`

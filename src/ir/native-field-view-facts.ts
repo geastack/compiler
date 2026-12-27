@@ -130,7 +130,22 @@ export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOpe
         ...(operation.nativeObjectDataSlot.materialization === undefined ? [] : [operation.nativeObjectDataSlot.materialization])
       ]
     : []),
+  // A Function property read can adapt its stored record into a live view
+  // inside the read itself, without a separate convert operation.
+  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.optionalRead
+    ? [operation.nativeCallableDataSlot.optionalRead.present]
+    : []),
+  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.presentRead
+    ? [operation.nativeCallableDataSlot.presentRead.conversion]
+    : []),
   ...(operation.kind === 'convert' ? [operation.conversionUse] : []),
+  // CopyDataProperties installs a live view when a narrow record is
+  // copied into a wider slot or dictionary entry. Its conversion lives
+  // in the copy plan instead of a separate convert operation. Include
+  // those same certified leaves for subsequent field reads and writes.
+  ...(operation.kind === 'spread-copy' && operation.spreadConversionPlan
+    ? [...operation.spreadConversionPlan.leaves.values()].map((leaf) => leaf.id)
+    : []),
   ...(operation.conversionRecipes ?? []).map((recipe) => recipe.conversion),
   ...(operation.kind === 'get' ? (operation.methodValueRecipes ?? []).map((recipe) => recipe.conversion) : []),
   ...(operation.kind === 'call' ? (operation.objectValueConversions ?? []).map((recipe) => recipe.conversion) : []),
@@ -1134,6 +1149,14 @@ const storeConversionOf = (
 ): ConversionNodeId | null => {
   const node = conversions.nodeFor(operation.value.representation, target)
   if (recipeIsMaterializableWithoutPriorSourceGuard(node, conversions.nodeById)) return node.id
+  // An own class-method override is stored with its receiver erased. The
+  // structural member still has the class receiver in its public frame.
+  // Use the same checked, identity-preserving adapter as its inverse read.
+  const sourceFrame = abiOfCallee(operation.value.representation)
+  if (sourceFrame?.receiver?.kind === 'class-ref' && abiOfCallee(target)?.receiver === null) {
+    const method = conversions.nativeMethodFor(operation.value.representation, target)
+    if (method && recipeIsMaterializableWithoutPriorSourceGuard(method, conversions.nodeById)) return method.id
+  }
   const source = operation.correlatedSourceFields?.find((field) => field.key === key)?.source
   if (source === undefined || !isMaterializable(node.capability)) return null
   return recipeIsMaterializableWithoutPriorSourceGuard(conversions.nodeFor(source, target), conversions.nodeById) ? node.id : null
@@ -1303,7 +1326,12 @@ export const nativeFieldViewReceiptMatches = (
       })
     )
   }
-  if ('targets' in expected && 'targets' in actual)
+  if ('targets' in expected && 'targets' in actual) {
+    // As for reads, publication and certification can visit allocations in
+    // different orders. The native adapter dispatches by target, never by
+    // position. Consume each exact target/conversion pair once, including
+    // the no-setter route, without admitting duplicates or missing routes.
+    const held = new Map(actual.targets.map((entry) => [entry.target === null ? null : representationKey(entry.target), entry.conversion]))
     return (
       expected.value === actual.value &&
       JSON.stringify(expected.originalAllocations ?? []) === JSON.stringify(actual.originalAllocations ?? []) &&
@@ -1316,15 +1344,12 @@ export const nativeFieldViewReceiptMatches = (
           expected.open.materializer === actual.open.materializer &&
           representationKey(expected.open.carrier) === representationKey(actual.open.carrier)) &&
       expected.targets.length === actual.targets.length &&
-      expected.targets.every((entry, index) => {
-        const held = actual.targets[index]!
-        return (
-          entry.conversion === held.conversion &&
-          (entry.target === null
-            ? held.target === null
-            : held.target !== null && representationKey(entry.target) === representationKey(held.target))
-        )
+      held.size === actual.targets.length &&
+      expected.targets.every((entry) => {
+        const key = entry.target === null ? null : representationKey(entry.target)
+        return held.get(key) === entry.conversion && held.delete(key)
       })
     )
+  }
   return false
 }

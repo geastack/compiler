@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { ConversionNode } from '../conversion/algebra.js'
 import { createConversionNodes } from '../conversion/nodes.js'
 import { structuralConversionKey } from '../conversion/structural-plan.js'
-import type { DeclarationId, IrValueId } from '../identity/ids.js'
+import type { DeclarationId, IrValueId, StructuralTypeId } from '../identity/ids.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { representationKey, type Representation } from '../representation/model.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
@@ -17,6 +17,7 @@ import {
   hostTemplateConversionInputsOf
 } from './host-template-conversions.js'
 import type { CallOperation, GetOperation, IrOperation } from './model.js'
+import { operationConversionsOf } from './operation-conversions.js'
 
 const number: Representation = { kind: 'scalar', domain: 'number' }
 const string: Representation = { kind: 'string' }
@@ -196,6 +197,38 @@ test('native Array callbacks and absent results cite only their actual internal 
   assert.equal(pop[0]!.target, dynamic)
 })
 
+test('a union slice certifies every whole array and refuses an unproven narrowing', () => {
+  const sum = (first: Representation, second: Representation): Representation => ({
+    kind: 'tagged-union',
+    arms: [
+      { tag: 'first', semanticType: 'first' as StructuralTypeId, runtimeDiscriminator: { kind: 'carrier' }, value: first },
+      { tag: 'second', semanticType: 'second' as StructuralTypeId, runtimeDiscriminator: { kind: 'carrier' }, value: second }
+    ]
+  })
+  const entry = record(number)
+  const numbers = array(number)
+  const entries = array(entry)
+  const receiver = sum(numbers, entries)
+  const slice = definitionFor('', 'slice', receiver)
+  const inputs = (target: Representation) => hostTemplateConversionInputsOf(call([], target), slice, deriver, classes)
+  assert.deepEqual(inputs(receiver), [
+    { role: 'prototype-result', source: numbers, target: receiver },
+    { role: 'prototype-result', source: entries, target: receiver }
+  ])
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  for (const recipe of operationConversionsOf(inputs(receiver), census)) {
+    const node = census.nodeById(recipe.conversion)
+    assert.ok(node)
+    assert.notEqual(node.capability.kind, 'never')
+  }
+  const narrowed = inputs(numbers)
+  assert.deepEqual(narrowed, [{ role: 'prototype-result', source: entries, target: numbers }])
+  const [recipe] = operationConversionsOf(narrowed, census)
+  assert.ok(recipe)
+  assert.equal(census.nodeById(recipe.conversion)?.capability.kind, 'never')
+  assert.deepEqual(hostTemplateConversionInputsOf({ ...call([], receiver), result: null }, slice, deriver, classes), [])
+})
+
 test('ownKeys retains both native PropertyKey lanes in the published result element', () => {
   const element: Representation = {
     kind: 'tagged-union',
@@ -300,6 +333,42 @@ test('an optional Object walk seals its exact canonical callback nodes independe
   )
   assert.equal(hostObjectWalkPlanMatches(operation, plan, definitionOf, deriver, classes, census), true)
   assert.equal(hostObjectWalkPlanMatches(operation, { ...plan, routes: new Map() }, definitionOf, deriver, classes, census), false)
+})
+
+test('an Object.assign walk seals the concrete class storage used by the emitter', () => {
+  const declaration = 'camera' as DeclarationId
+  const target: Representation = { kind: 'class-ref', declaration, shapeId: 'camera', ownership: 'shared-refcount', ancestors: [] }
+  const donor = record(number)
+  const layout: import('../projection/classes.js').ClassLayout = {
+    declaration,
+    instance: target,
+    base: null,
+    nativeBase: null,
+    construct: null,
+    constructor: null,
+    name: 'Camera',
+    length: 0,
+    fields: [],
+    fieldOwnership: [],
+    methods: [],
+    accessors: [],
+    staticFields: [],
+    staticMethods: [],
+    staticAccessors: [],
+    nativeStorage: { fields: [{ key: 'x', value: number, required: true }], omittedOverlays: [] }
+  }
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const operation = call([target, donor], target)
+  const plan = hostObjectWalkPlanOf(
+    operation,
+    definitionFor('ObjectConstructor', 'assign'),
+    deriver,
+    new Map([[declaration, layout]]),
+    census
+  )
+  const route = plan?.routes.get(hostObjectRouteKey(donor, `assign:${representationKey(target)}`))
+  assert.equal(route?.get(structuralConversionKey(dynamic, number)), census.nodeFor(dynamic, number))
+  assert.equal(route?.has(structuralConversionKey(dynamic, string)), false)
 })
 
 test('a rejected creation-order callback leaves the admissible static Object copy intact', () => {

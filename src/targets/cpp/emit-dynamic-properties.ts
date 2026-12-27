@@ -1,3 +1,4 @@
+import { derivedRecordFieldsOf } from '../../projection/fields.js'
 import { nativeConstructorPropertyClassesOf, nativeConstructorPropertyMissing } from '../../ir/native-constructor-reads.js'
 import { nativePrototypeMethodOf } from '../../ir/native-prototype-calls.js'
 import type { Ownership, Representation } from '../../representation/model.js'
@@ -36,6 +37,7 @@ import { runtimeClassLayoutsOf } from '../../projection/classes.js'
 import { classPrototypeReadOf } from '../../projection/class-prototype.js'
 import { intrinsicMemberValueOf } from './host/emit-host-object.js'
 import { toStringText } from './emit-tostring.js'
+import { typeofAnswersFor } from './emit-typeof.js'
 import { alignedValueText, dynamicCarrierBoxText, dynamicTagFor, recipeText, unboxedLoadText } from './emit-narrowing.js'
 import { certifiedConversionText, operationConversionText } from './emit-certified-conversion.js'
 import { dictionaryTableOf } from './emit-properties.js'
@@ -51,6 +53,7 @@ import { classStaticFieldStorageKeysOf, classMemberOf } from './class-layout.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
 import { classConstructorStaticMemberTextFor, computedClassPrototypeMethodText } from './class-properties/emit-class-properties.js'
 import { hostMemberOf } from './host/host-members.js'
+import { typedArrayConstructorProtocol, typedArrayConstructorStateText } from './typed-array-constructor-value.js'
 import { cppRegExpNativeTypes } from './regexp-types.js'
 import {
   nativeCallableDataMaterializerText,
@@ -536,6 +539,27 @@ export const deferredCallableShapeMethodClaim = (
   return { receiverKind: 'callable-shape', member: staticKey, receiver: { kind: 'operand', operand: receiver }, receiverElement: null }
 }
 
+/** A callable's own facts live on its identity, including any redefinition
+ * by the program. A union arm has its own typed receiver expression but
+ * reads that same table, independent of the arm's call signature. */
+export const callableOwnFactText = (
+  ctx: EmitContext,
+  operation: GetOperation,
+  receiver: () => string,
+  kind: Representation['kind'],
+  key: string | undefined
+): string | null => {
+  if (key !== 'name' && key !== 'length') return null
+  if (kind !== 'callable-identity' && !isNativeCallableCarrier(kind)) return null
+  const site = `a Function own-property read of "${key}"`
+  const property = propertyKeyText(ctx, operation.key, site)
+  const read =
+    kind === 'callable-identity'
+      ? `gea::functionIdentityDynamicGet(${receiver()}, ${property})`
+      : `gea::callableDynamicGet(${receiver()}, ${property})`
+  return unboxedReadText(operation.result.representation, read, site)
+}
+
 export const callableSidecarGetText = (ctx: EmitContext, operation: GetOperation): string | null => {
   if (operation.nativeCallablePrototype) return nativeCallablePrototypeReadText(ctx, operation.nativeCallablePrototype)
   const representation = operation.receiver.representation
@@ -546,18 +570,11 @@ export const callableSidecarGetText = (ctx: EmitContext, operation: GetOperation
   // `.call` to, no expando the backend put there, and a computed key would
   // need the `Function.prototype` walk the arms below only reach through a
   // callable -- all of which stay refused, by the manifest and by here.
-  if (representation.kind === 'callable-identity') {
-    const fact = ctx.staticKeyTexts.get(operation.key.value)
-    if (fact !== 'name' && fact !== 'length') return null
-    const site = `a Function own-property read of "${fact}"`
-    return unboxedReadText(
-      operation.result.representation,
-      `gea::functionIdentityDynamicGet(${operandText(ctx, operation.receiver)}, ${propertyKeyText(ctx, operation.key, site)})`,
-      site
-    )
-  }
+  const key = ctx.staticKeyTexts.get(operation.key.value)
+  const fact = callableOwnFactText(ctx, operation, () => operandText(ctx, operation.receiver), representation.kind, key)
+  if (fact !== null) return fact
   if (!isNativeCallableCarrier(representation.kind)) return null
-  if (nativeCallableTypedDataReadRequiresAuthority(operation, ctx.staticKeyTexts.get(operation.key.value) ?? null))
+  if (nativeCallableTypedDataReadRequiresAuthority(operation, key ?? null))
     throw createCppEmitBlockedError(
       'property-access:function:get:native-data-slot',
       'a typed Function data read has no selected native storage receipt'
@@ -575,7 +592,6 @@ export const callableSidecarGetText = (ctx: EmitContext, operation: GetOperation
   // `constantTexts` only later folds (a render-time `typeof` result) is not a
   // member name the program wrote, and treating it as one would misroute a
   // genuinely computed key into the fixed-member arm.
-  const key = ctx.staticKeyTexts.get(operation.key.value)
   if (key === undefined) {
     if (representation.kind !== 'function-value-dispatch' && representation.kind !== 'function-and-constructor') return null
     // A runtime string key reaches the one shared function-object table, the
@@ -619,7 +635,7 @@ export const callableSidecarGetText = (ctx: EmitContext, operation: GetOperation
       'a Function own-property read of "prototype"'
     )
   }
-  const fixed = key === 'name' || key === 'length' || (representation.kind === 'function-and-constructor' && key === 'prototype')
+  const fixed = representation.kind === 'function-and-constructor' && key === 'prototype'
   if (!fixed && nonExpandoFunctionMemberNames.has(key) && key !== 'call' && key !== 'apply' && key !== 'bind') return null
   const site = fixed ? `a Function own-property read of "${key}"` : 'a static callable expando read'
   // Unless the program shadowed it, `fn.apply` is Function.prototype's own
@@ -689,6 +705,37 @@ const builtinCallableMethodText = (produced: Representation, key: string, read: 
     `return ${type}(+[](void* gea_environment${formals.map((formal) => `, ${formal}`).join('')}) -> ${result} { ` +
     `alignas(void*) unsigned char gea_slot[sizeof(void*)]; const gea::Value* gea_source = gea::unpackEnvironment<gea::Value>(gea_environment, gea_slot); ${body} }, ` +
     `gea::packEnvironment<gea::Value>(gea_builtin)); }()`
+  )
+}
+
+/** A key absent on the static base can be an actual field on its subclass.
+ * Use the same certified structural conversion as a direct subclass read.
+ * Match the boxed payload before converting and evaluate the getter once. */
+function derivedRecordRead(
+  ctx: EmitContext,
+  receiver: Representation,
+  key: string | undefined,
+  result: Representation,
+  read: string,
+  site: string
+): string {
+  if (key === undefined) return unboxedReadText(result, read, site)
+  const arms = new Map<string, string>()
+  const value = 'gea_derived_value'
+  for (const source of derivedRecordFieldsOf(ctx.classes, receiver, key, result)) {
+    const payload = source.kind === 'optional' ? source.payload : source
+    const node = ctx.conversions.nodeFor(source, result)
+    if (!node || !ctx.conversionIsCertified?.(node.id)) continue
+    const converted = recipeText(ctx, node, unboxedReadText(source, value, site))
+    if (converted === null) continue
+    const type = cppTypeOf(payload)
+    arms.set(type, `if (${value}.payloadType() == gea::detail::payloadTypeTagFor<${type}>()) return ${converted};`)
+  }
+  if (!arms.size) return unboxedReadText(result, read, site)
+  return (
+    `([&]() -> ${cppTypeOf(result)} { const gea::Value ${value} = ${read}; ` +
+    `if (${value}.tag() == gea::Value::Tag::Object) { ${[...arms.values()].join(' ')} } ` +
+    `return ${unboxedReadText(result, value, site)}; })()`
   )
 }
 
@@ -1202,6 +1249,16 @@ export const constructorValueDispatchTypedMemberText = (
 ): string | null => {
   if (receiver.kind !== 'constructor-value-dispatch' || published.kind === 'dynamic') return null
   const arms: string[] = []
+  if (key === 'BYTES_PER_ELEMENT' && published.kind === 'scalar' && published.domain === 'number') {
+    const result = receiver.abi.result
+    for (const value of result.kind === 'tagged-union' ? result.arms.map((arm) => arm.value) : [result]) {
+      if (value.kind !== 'typed-array') continue
+      const property = hostMemberOf(ctx.hosts.members, typedArrayConstructorProtocol(value.element), key)
+      if (property?.kind !== 'property' || property.emit === null) return null
+      arms.push(`if (gea_constructor.environment == ${typedArrayConstructorStateText(value.element)}) return ${property.emit}; `)
+    }
+  }
+  const intrinsicArms = arms.length
   for (const layout of nativeConstructorPropertyClassesOf(receiver, ctx.classes, key, published) ?? []) {
     if (layout.construct === null) continue
     const family: Representation = { kind: 'constructor-family', members: [layout.declaration], abi: layout.construct }
@@ -1233,7 +1290,8 @@ export const constructorValueDispatchTypedMemberText = (
     `([&](const auto& gea_constructor) -> ${cppTypeOf(published)} { gea::Value gea_own; ` +
     `if (gea::constructorOwnProperty(gea_constructor, ${keyText}, gea_own)) ` +
     refuse(`"${key}" was written onto a constructor whose typed read has no conversion from an own property`) +
-    ` const void* gea_class = gea::constructorClassDeclaration(gea_constructor); ${arms.join('')}` +
+    (intrinsicArms === arms.length ? ' ' : ' const void* gea_class = gea::constructorClassDeclaration(gea_constructor); ') +
+    arms.join('') +
     refuse(`the class this constructor evaluates declares no static "${key}"`) +
     ` })(${receiverText})`
   )
@@ -1337,7 +1395,14 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
     // `arrayMemberRefusals` refuses a member the array carrier itself cannot
     // render: a program that reaches here is not turned into a silent
     // TypeError or a SIGABRT, it is told at compile time which method and why.
-    if (arrayPrototypeMethods.has(staticKey)) {
+    // The borrowed call rewrite always consumes the read as a callee. A
+    // data read can share its spelling (e.g. a subclass's optional `map`
+    // field reached through a base instance). Keep the refusal for every
+    // callable or unknown result, and every direct callee.
+    if (
+      arrayPrototypeMethods.has(staticKey) &&
+      (ctx.calleeOnlyValues.has(operation.result.id) || typeofAnswersFor(operation.result.representation)?.includes('function') !== false)
+    ) {
       throw createCppEmitBlockedError(
         `property-access:${representation.kind}:get:false`,
         `"Array.prototype.${staticKey}" has no rendering off a "${representationKey(representation)}" receiver -- only a genuine array carrier ` +
@@ -1376,7 +1441,7 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
   // Prototype and own-property alternatives publish one certified carrier.
   // Its native logical-this entry forwards the receiver supplied by each call.
   const result = prototypeMethod === null ? operation.result.representation : prototypeMethod.carrier
-  const decoded = unboxedReadText(result, read, site)
+  const decoded = derivedRecordRead(ctx, operation.receiver.representation, staticKey, result, read, site)
   const own =
     result.kind === 'dynamic' || isPatternSidecarReceiver(operation.receiver)
       ? decoded

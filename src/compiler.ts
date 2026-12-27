@@ -8,6 +8,7 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 import { writeHeapSnapshot } from 'v8'
 import type { PackageSource } from './semantics/package-sources.js'
+import type { ResolutionProbe } from './semantics/program.js'
 import { projectAbis, type AbiProjectionBlocker } from './projection/abi.js'
 import { publishConversionRecipes } from './ir/publish-conversion-recipes.js'
 import { discardUnreadCallResults } from './ir/dead-values.js'
@@ -58,7 +59,7 @@ import { publishRepresentations } from './representation/publish.js'
 import { valueRecordTypesOf } from './representation/value-records.js'
 import { createAmbientTypeRealizationTransform, type AmbientTypeRealization } from './semantics/ambient-type-realization-transform.js'
 import { declarationOverlayTransform } from './semantics/declaration-overlay-transform.js'
-import { importMetaUrlTransform } from './semantics/import-meta-url-transform.js'
+import { createImportMetaUrlTransform } from './semantics/import-meta-url-transform.js'
 import { createSubclassMemberOverlayTransform, type DeclarerReader } from './semantics/subclass-member-overlay-transform.js'
 import { aliasThisFieldDeclarationTransform } from './semantics/alias-this-field-declaration-transform.js'
 import { definePropertySourceTransform } from './semantics/define-property-source-transform.js'
@@ -106,9 +107,11 @@ import type { IrBlockId, IrBody } from './ir/model.js'
 import { virtualDispatchVerdictOf } from './projection/dispatch.js'
 import { splitGeneratorBodies } from './ir/generator-split.js'
 import { shakeProgram } from './ir/shake.js'
+import { mutatedClassFieldsOf } from './ir/mutated-class-fields.js'
 import { pruneProvenBranches } from './ir/proven-branches.js'
 import { threadShortCircuitJoins } from './ir/short-circuit-threading.js'
 import { codeFreeFieldReadOf, reuseFieldReads } from './ir/field-read-reuse.js'
+import { programCellConstantsOf } from './ir/integers.js'
 import { dropUnreadPureConversions } from './ir/pure-conversion-reuse.js'
 import { publishEmissionRepresentationsOf, type EmissionRepresentationPublication } from './ir/emission-representations.js'
 import { finalizeTypedComputedReads, reflectionExposureOf, type ReflectionExposure } from './ir/reflection-demand.js'
@@ -216,6 +219,7 @@ export interface CompilationRequest {
   readonly javaScriptSources?: boolean
   /** File text this compilation uses instead of what is on disk, by absolute path. */
   readonly sourceOverlay?: ReadonlyMap<string, string>
+  readonly resolutionProbe?: ResolutionProbe
   /** How each file's own import specifiers resolve, when the build is the authority. */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   /** Bundler-stated CommonJS edges, keyed by requiring file and specifier. */
@@ -247,6 +251,8 @@ export interface CompilationRequest {
    * plus a shared header and a program unit.
    */
   readonly translationUnits?: CppTranslationUnitLayout
+  /** Application graphs keep split linkage independent of internal AST ordinals. */
+  readonly stableSplitLinkage?: boolean
   /**
    * The stem the emitted files are named from (`<stem>.cpp`, and under
    * `per-file` also `<stem>.hpp` and `<stem>.<module>.cpp`). The CLI passes the
@@ -427,9 +433,10 @@ const ambientTypeRealizationsOf = (plugins: readonly PluginInstance[]): Readonly
 export const sourceTransformsFor = (
   plugins: readonly PluginInstance[],
   rootFileNames: readonly string[],
-  dynamicFallback = false
+  dynamicFallback = false,
+  projectFileName?: string | null
 ): readonly SourceTransform[] => [
-  importMetaUrlTransform,
+  createImportMetaUrlTransform(projectFileName ?? rootFileNames[0]),
   // Authenticate the capture's original module prefix before class rewrites
   // insert declarations into it. The final ledger still owns intrinsic integrity.
   capturedObjectAssignSourceTransform,
@@ -675,6 +682,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     javaScriptSources: request.javaScriptSources ?? false,
     dynamicFallback: request.dynamicFallback ?? false,
     ...(request.sourceOverlay ? { sourceOverlay: request.sourceOverlay } : {}),
+    ...(request.resolutionProbe ? { resolutionProbe: request.resolutionProbe } : {}),
     ...(request.moduleResolution ? { moduleResolution: request.moduleResolution } : {}),
     ...(request.requireModuleResolution ? { requireModuleResolution: request.requireModuleResolution } : {}),
     ...(request.typesOnlyPackages ? { typesOnlyPackages: request.typesOnlyPackages } : {}),
@@ -768,7 +776,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     hostPropertySetters,
     hostHandleGetterResults,
     hostNullableHandleGetterBackings,
-    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback)
+    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback, request.projectFileName)
   })
   // The frontend's host-protocol census reaches the deriver as a policy rather
   // than as a table the deriver reads: `derive.ts` may not know what a JSX
@@ -1083,6 +1091,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // a template. A plugin row and a backend renderer for one protocol would be
   // two authorities, which is why the renderer is consulted only when no row
   // claims the protocol.
+  const reactiveClassFields = new Map<DeclarationId, ReadonlySet<string>>(
+    plugins.flatMap((plugin) => [...plugin.capabilities.reactiveClassFields])
+  )
   const hosts: HostSpellings = {
     members: hostMembers,
     nativeSingletonFieldReaders: new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeSingletonFieldReaders ?? [])])),
@@ -1153,7 +1164,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // live map rather than a copy, so flattening it here sees the whole
     // answer. See `PluginCapabilities.reactiveClassFields`.
     reactive: {
-      fields: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.reactiveClassFields])),
+      // Narrowed in place after call dispatch, once the lowered program can say
+      // which gated fields it changes -- see `mutatedClassFieldsOf` below.
+      fields: reactiveClassFields,
       // One answer, not a union, for the same reason `fragment` is one: a field
       // is held in one cell type. The last plugin to state one wins, and a
       // configuration with none leaves every field a plain member.
@@ -1609,7 +1622,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // or held between two of these steps, lived through every pass after it.
   const publishNativeOperationFacts = (
     take: () => ReadonlyMap<PhysicalBodyId, IrBody>,
-    operationClasses: ReadonlyMap<DeclarationId, ClassLayout>
+    operationClasses: ReadonlyMap<DeclarationId, ClassLayout>,
+    loopPlanning: 'provisional' | 'with-program-constants'
   ): ReadonlyMap<PhysicalBodyId, IrBody> => {
     const calleeRendering = slotsForClasses(operationClasses).input
     // Taken into `bodies` first, not passed inline: an inline call's result
@@ -1621,6 +1635,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       bodies,
       publishConversionRecipes({
         calleeRendering,
+        loopPlanning,
         wellKnownSymbols: frontend.wellKnownSymbols,
         bodies,
         placements: splitPlacements,
@@ -1747,7 +1762,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // of the program's IR -- or an array or iterator over one -- alive through
   // every later round and on into certification.
   const dispatchRound = (exposure: ReflectionExposure | undefined): void => {
-    const recipes = publishNativeOperationFacts(takeDispatched, shaken!.classes)
+    const recipes = publishNativeOperationFacts(takeDispatched, shaken!.classes, 'provisional')
     dispatchedBodies = keepUnchangedBodies(
       recipes,
       fillCallDispatchTargets(
@@ -1765,6 +1780,27 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   }
   if (dispatchedBodies && shaken && dispatchVerdict) dispatchRound(undefined)
   stage('call-dispatch')
+  // A component field a template reads is a cell only if the program can
+  // change it after construction (`PluginCapabilities.mutationGatedReactiveClassFields`).
+  // Decided on the final bodies, before any struct renders, so every reader of
+  // `hosts.reactive.fields` downstream sees one answer.
+  if (dispatchedBodies && shaken) {
+    const gated = new Map<DeclarationId, ReadonlySet<string>>(
+      plugins.flatMap((plugin) => [
+        ...(plugin.capabilities.mutationGatedReactiveClassFields ?? new Map<DeclarationId, ReadonlySet<string>>())
+      ])
+    )
+    if (gated.size > 0) {
+      const changed = mutatedClassFieldsOf(dispatchedBodies.values(), shaken.classes, gated)
+      for (const [owner, keys] of gated) {
+        const stated = reactiveClassFields.get(owner)
+        if (stated === undefined) continue
+        const kept = new Set([...stated].filter((key) => !keys.has(key) || changed.get(owner)?.has(key) === true))
+        if (kept.size === 0) reactiveClassFields.delete(owner)
+        else reactiveClassFields.set(owner, kept)
+      }
+    }
+  }
   // Physical emission dependencies come from the final program. The sealed
   // plan stays intact as carrier authority and as the incomplete-shake fallback.
   const resolveClassRef = physicalClassInstanceResolverOf(
@@ -2005,13 +2041,17 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     unsealedBodies = null
     return taken
   }
-  let operationBodies = unsealedBodies ? publishNativeOperationFacts(takeUnsealed, executableClasses) : null
+  // The earlier dispatch recipes must carry loop citations through
+  // dropUnreadPureConversions. From here the first reader is certification,
+  // which uses the final operations and their program constants below.
+  let operationBodies = unsealedBodies ? publishNativeOperationFacts(takeUnsealed, executableClasses, 'with-program-constants') : null
   unsealedBodies = null
   const finalRecipesOf = (): ReadonlyMap<PhysicalBodyId, IrBody> => {
     const taken = operationBodies!
     operationBodies = null
     return publishConversionRecipes({
       calleeRendering: slotsForClasses(executableClasses).input,
+      loopPlanning: 'with-program-constants',
       wellKnownSymbols: frontend.wellKnownSymbols,
       bodies: taken,
       placements: splitPlacements,
@@ -2029,8 +2069,14 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     finalRecipeBodies = null
     const plainFieldRead = plainFieldReadOf(executableClasses, representations.deriver)
     const codeFreeFieldRead = codeFreeFieldReadOf([...taken.values()], executableClasses, representations.deriver)
+    // The same bodies the emitter's integer census reads its program
+    // constants from, so this plan hoists no read the final one keeps.
+    const programConstants = programCellConstantsOf([...taken.values()])
     return new Map(
-      [...taken].map(([id, body]) => [id, publishDenseLoopPlan(body, splitPlacements, conversionCensus, plainFieldRead, codeFreeFieldRead)])
+      [...taken].map(([id, body]) => [
+        id,
+        publishDenseLoopPlan(body, splitPlacements, conversionCensus, plainFieldRead, codeFreeFieldRead, programConstants)
+      ])
     )
   }
   const certifiedBodies = finalRecipeBodies ? denseLoopPlannedOf() : null
@@ -2133,6 +2179,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           ...(frontend.declaredFloats.size > 0 ? { declaredFloats: frontend.declaredFloats } : {}),
           nativeCallbackParameters: frontend.nativeFunctionSignatures.callbackParameters,
           layout: request.translationUnits ?? 'single',
+          stableSplitLinkage: request.stableSplitLinkage === true,
           unitBaseName: request.unitBaseName ?? 'unit',
           sourceFileNames: frontend.sourceFileNames,
           ...(request.debugSource === true

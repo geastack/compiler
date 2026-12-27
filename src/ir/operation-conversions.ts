@@ -7,7 +7,14 @@ import { abiOfCallee, constructAbiOfCallee } from '../projection/callee.js'
 import { nativeExpandoSidecarOf } from '../projection/native-expando.js'
 import { regexpDynamicSetValueOf, regexpFieldStorageOf } from '../projection/regexp-fields.js'
 import { canonicalIndexLiteral } from '../representation/array-index.js'
-import { classMemberOf, declaredRecordFieldOf, recordFieldsOfShape, recordIndexesOfShape } from '../projection/fields.js'
+import {
+  classMemberOf,
+  declaredRecordFieldOf,
+  isSuperReceiver,
+  recordFieldsOfShape,
+  recordIndexesOfShape,
+  virtualSetterDispatchOf
+} from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import {
@@ -38,7 +45,7 @@ import type { HostSpellings } from '../targets/cpp/host/host-members.js'
 import { propertyReadConversionInputsOf } from './property-read-conversions.js'
 import { nativeCallableArgumentEntryOf, type NativeCallableEntryProof } from './native-callable-argument.js'
 import { nativeDataPropertyOf } from '../representation/native-data-properties.js'
-import { nativeReflectFieldTransportOf } from './native-reflect-field.js'
+import { nativeReflectFieldTransportOf, reflectedCallableRecordOf } from './native-reflect-field.js'
 import type { HostMethodAlias } from './host-method-aliases.js'
 import { nativeUnionMethodTargetMatches } from './native-union-method-targets.js'
 
@@ -316,7 +323,21 @@ export const operationConversionInputsOf = (
       if (accessor && abis && receiver.kind === 'class-ref' && keyText !== null) {
         const member = classMemberOf(classes, receiver.declaration, keyText)
         const setter = member?.kind === 'accessor' ? member.accessor.setter : null
-        const slot = setter ? abis.get(setter)?.parameters[0]?.value : null
+        const direct = setter ? abis.get(setter) : undefined
+        const isSuper = isSuperReceiver(body?.abi, receiver, definitionOf?.(operation.receiver.value)?.kind === 'receiver')
+        const dispatch = setter
+          ? virtualSetterDispatchOf(
+              classes,
+              virtualFrames,
+              receiver,
+              keyText,
+              direct,
+              operation.value.representation,
+              isSuper,
+              (callable) => abis.get(callable)
+            )
+          : undefined
+        const slot = (dispatch?.frame ?? direct)?.parameters[0]?.value
         if (slot) add('field-write', operation.value.representation, slot)
       }
       if (
@@ -368,6 +389,8 @@ export const operationConversionInputsOf = (
       if (operation.result && operation.result.representation.kind !== 'void')
         add('call-result', operation.callee.representation, operation.result.representation)
     }
+    const reflectedRecord = reflectedCallableRecordOf(operation)
+    if (reflectedRecord !== null) add('call-result', dynamic, reflectedRecord)
     if (operation.intrinsicReflection === 'set') {
       const value = operation.arguments[2]
       const receiver = operation.arguments[0]?.representation
@@ -472,7 +495,7 @@ export const operationConversionInputsOf = (
       if (operation.entry?.kind !== 'discarded-ordinary-reflect') add('construct-result', abi.result, operation.result.representation)
     }
     const target = operation.result.representation
-    if (target.kind === 'keyed-collection' && (target.family === 'map' || target.family === 'set')) {
+    if (target.kind === 'keyed-collection' && (target.family === 'map' || target.family === 'weak-map' || target.family === 'set')) {
       const seed = (source: Representation): void => {
         if (source.kind === 'optional') return seed(source.payload)
         if (source.kind === 'tagged-union') {
@@ -481,6 +504,7 @@ export const operationConversionInputsOf = (
         }
         if (target.family === 'set') {
           if (source.kind === 'array-object' || source.kind === 'iterator') add('collection-seed', source.element, target.key)
+          else if (source.kind === 'typed-array') add('collection-seed', { kind: 'scalar', domain: 'number' }, target.key)
           else if (source.kind === 'keyed-collection' && source.family === 'set') add('collection-seed', source.key, target.key)
         } else if (target.value !== null) {
           if (source.kind === 'keyed-collection' && source.family === 'map' && source.value !== null) {
@@ -497,6 +521,18 @@ export const operationConversionInputsOf = (
       }
       const source = operation.arguments[0]?.representation
       if (source) seed(source)
+    }
+    // `new WeakRef(target)` stores its one argument as the target carrier; `new FinalizationRegistry(cleanup)`
+    // calls its callback with a held value, so the held carrier enters the callback's first parameter.
+    if (target.kind === 'keyed-collection' && target.family === 'weak-ref') {
+      const source = operation.arguments[0]?.representation
+      if (source) add('collection-seed', source, target.key)
+    }
+    if (target.kind === 'keyed-collection' && target.family === 'finalization-registry') {
+      const callback = operation.arguments[0]
+      const abi = callback && abiOfCallee(callback.representation)
+      const parameter = abi?.parameters[0]
+      if (parameter) add('prototype-callback', target.key, parameter.value)
     }
   }
   if (

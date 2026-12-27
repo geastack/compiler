@@ -112,6 +112,8 @@ export interface SemanticOperand {
   readonly asserted?: true
   /** This actual passed the sealed Array.isArray guard for the same binding revision. */
   readonly guardedArrayArgument?: true
+  /** This indexed copy reads a monomorphic constructed view from a wider field slot. */
+  readonly constructedTypedArrayInput?: true
   /** Closed source proof selects existing native leaves before text conversion. */
   readonly guardedTextOperand?: { readonly kind: 'typeof'; readonly types: readonly string[] } | { readonly kind: 'non-array' }
   /**
@@ -133,10 +135,11 @@ export interface SemanticOperand {
    */
   readonly nativeBaseView?: true
   /**
-   * A `return`'s value that names a fresh local array no other reference can
-   * observe again (`unshared-array-result.ts`'s `unsharedReturnedArray`, the
-   * array kind of `fresh-table-last-use.ts`): a `const` local built from an
-   * array literal, filled and read in place, returned as its last use. Its
+   * A `return`'s value or a call argument that names a fresh array no other
+   * reference can observe again (`unshared-array-result.ts`'s
+   * `unsharedReturnedArray`/`unsharedArrayArgument`, the array kind of
+   * `fresh-table-last-use.ts`): an array literal, or a `const` local built
+   * from one, filled and read in place, handed on as its last use. Its
    * elements may be moved ONCE into the slot's element carrier
    * (`ConvertOperation.rebuild`'s `unshared-array`, releasing the source),
    * which for an array another alias could reach would lose that alias's

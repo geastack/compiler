@@ -164,10 +164,15 @@ test('a narrowed presence load composes the upcast it performs', () => {
   const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
   const optional: Representation = { kind: 'optional', absence: 'undefined', payload: child }
   const node = conversions.nodeFor(optional, point)
-  assert.ok(node.capability.kind === 'static')
-  assert.equal(node.capability.materializer.id, 'chain:narrowed-load')
+  // A shared handle stores its own undefined, so the load is a total selection:
+  // the present arm is upcast and the absent arm becomes the handle's undefined.
+  assert.ok(node.capability.kind === 'atom')
+  assert.equal(node.capability.materializer.id, 'gea::native-sum::select')
   assertNative(node, true)
-  assert.equal(alignedValueText(siteOf(conversions), 'presence-load', optional, point, 'held'), `${cppTypeOf(point)}((*held))`)
+  const emitted = alignedValueText(siteOf(conversions), 'presence-load', optional, point, 'held')
+  assert.ok(emitted)
+  assert.ok(emitted.includes('return GeaSelectionTarget((*(gea_selection)));'), 'the present arm is upcast to the base handle')
+  assert.ok(emitted.includes(`return ${cppTypeOf(point)}::undefined();`), "the absent arm is the handle's own undefined")
 })
 
 test('class casts and the empty handle keep the same pointee', () => {

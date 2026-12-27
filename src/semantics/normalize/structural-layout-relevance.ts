@@ -59,17 +59,14 @@ import ts from '#typescript'
  * recurse into -- now falls straight through to the same "not modeled, so
  * not trusted" default every other unrecognized shape gets, below.
  *
- * The residual gap this narrower reasoning leaves, named honestly rather than
- * hidden: a genuinely-NAMED, call-signature-only interface used as directly
- * STORED data (`onChange: OnChange<T>`, not `HandlerInterface`'s own
- * invoke-only usage) still folds its type parameters as not-relevant, the
- * same way `HandlerInterface` correctly does, because this module has no
- * whole-program fact distinguishing "reached only by invocation" from
- * "stored, read back, passed around" for a member it can already prove has
- * no OWN data fields. Closing that would need a use-site (escape) census this
- * module does not have; the common real-world idiom for a stored callback --
- * an inline function-type annotation, `(v: T) => void` -- is the anonymous
- * case above and is NOT affected by this gap.
+ * A named interface's own call and construct signatures are nonetheless its
+ * value's convention, so they are asked the same layout question a field's
+ * type is (the member loop below): `interface ProxyNodeClass<N> { new
+ * (...params: never[]): N }` proves `N`, because its result IS `N`'s carrier.
+ * `HandlerInterface` still folds `S` on that same question: its signatures
+ * mention `S` only inside the `Hono<E, S, BasePath>` they return, a position
+ * `Hono`'s own fields prove irrelevant. A declaration file's
+ * call-signature-only interface folds outright (the early answer below).
  *
  * Fails closed at every turn: an ambient (`.d.ts`) declaration with no stated
  * storage fields keeps every parameter relevant (`Promise`, `Array`, `Map`,
@@ -323,6 +320,29 @@ export const layoutRelevantParameterIndices = (
       const propertyType = checker.getTypeAtLocation(member)
       parameterTypes.forEach((parameterType, index) => {
         if (!relevant.has(index) && typeMentionsParameter(checker, propertyType, parameterType, 0)) relevant.add(index)
+      })
+    }
+    // A source interface's own call and construct signatures ARE its value:
+    // `interface ProxyNodeClass<N> { new (...params: never[]): N }` derives
+    // to a construct convention whose result is `N`'s carrier, so a value
+    // of it held anywhere -- a parameter, a field -- is a different native
+    // callable per `N`. Folding `N` keyed `ProxyNodeClass<Leaf>` and
+    // `ProxyNodeClass<Pick>` to one anchor, and the copy of a generic
+    // `construct<N>(NodeClass: ProxyNodeClass<N>)` reached with `Pick`
+    // then constructed through a slot answering `Leaf`. A declaration file's
+    // call-signature-only interface keeps the early answer above: it is the
+    // library's description of a convention, never a value this program
+    // builds through it.
+    for (const member of declaration.members) {
+      if (!ts.isCallSignatureDeclaration(member) && !ts.isConstructSignatureDeclaration(member)) continue
+      const signature = checker.getSignatureFromDeclaration(member)
+      if (!signature) {
+        for (const [index] of parameterTypes.entries()) relevant.add(index)
+        continue
+      }
+      const mentioned = [...signature.getParameters().map((slot) => checker.getTypeOfSymbol(slot)), signature.getReturnType()]
+      parameterTypes.forEach((parameterType, index) => {
+        if (!relevant.has(index) && mentioned.some((type) => typeMentionsParameter(checker, type, parameterType, 0))) relevant.add(index)
       })
     }
     // A parameter that reaches storage through the HERITAGE clause is as

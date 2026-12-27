@@ -29,10 +29,12 @@ import {
   cppRecordFieldName,
   cppRecordFieldPresenceName,
   cppBodyName,
+  cppCloseCompletionIn,
   cppStringLiteral,
   cppTypeOf,
   cppUndefinedIn,
-  cppUndefinedValue
+  cppUndefinedValue,
+  defaultsToUndefined
 } from './types.js'
 import { alignedValueText } from './emit-narrowing.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
@@ -690,6 +692,22 @@ export const emitGetIterator = (ctx: EmitContext, lines: string[], operation: Ge
     lines.push(`${cursorName} = ${cppTypeOf(representation)}(${sourceText()});`)
     return
   }
+  // A typed array's own iteration (ECMA-262 23.2.3.37 `%TypedArray%.prototype
+  // .values`) is an Array Iterator over the view: one Number per index, the
+  // index and the view's length re-read at every step (23.1.5.1), so a write
+  // or a shrinking buffer under the loop is observed rather than snapshotted.
+  // The cursor is `iterator(number)` (`representation/publish.ts`), and the
+  // per-step reader is `gea::Iterator`'s entry-reader constructor.
+  if (target.kind === 'typed-array' && !absent) {
+    const cursorName = defineValue(ctx, operation.result)
+    lines.push(
+      `${cursorName} = ${cppTypeOf(representation)}(std::function<bool(std::size_t, double&)>(` +
+        `[gea_view = ${sourceText()}](std::size_t gea_index, double& gea_out) -> bool { ` +
+        `if (!gea_view || gea_index >= gea_view->size()) return false; ` +
+        `gea_out = static_cast<double>((*gea_view)[gea_index]); return true; }));`
+    )
+    return
+  }
   // A source that IS a cursor -- a `Generator<T, ...>`, carried as
   // `iterator(T)` (`representation/derive.ts`) -- is its own iterator record:
   // ECMA-262 27.5.1.2 `%GeneratorPrototype%[@@iterator]` returns `this`. So the
@@ -1340,6 +1358,23 @@ const staticallyObjectCloseResult = (representation: Representation): boolean =>
   return representation.kind === 'tagged-union' && representation.arms.every((arm) => staticallyObjectCloseResult(arm.value))
 }
 
+/**
+ * Refuses a drain (a spread, `Array.from`, `Promise.all`) over a generator
+ * whose resume channel cannot carry `undefined`. A drain steps the generator
+ * with no argument, so a paused `yield` resumes with `undefined` (ECMA-262
+ * 27.5.3.3), which a `number` or `string` channel would answer with `0` or
+ * `""`. A channel that has an `undefined` gets it from the yield itself
+ * (`emit.ts`'s `emitYield`).
+ */
+export const refuseDrainWithoutResumeUndefined = (cursor: Extract<Representation, { kind: 'iterator' }>, drain: string): void => {
+  if (cursor.source !== 'generator' || defaultsToUndefined(cursor.resume) || cppUndefinedIn(cursor.resume) !== null) return
+  throw createCppEmitBlockedError(
+    `conversion:undefined->${representationKey(cursor.resume)}`,
+    `${drain} resumes this generator's paused yield with undefined, but its resume channel ` +
+      `"${representationKey(cursor.resume)}" cannot carry undefined`
+  )
+}
+
 /** Statements implementing IteratorClose for either an admitted dynamic value or a concrete typed iterator record. */
 const iteratorCloseStatements = (
   ctx: EmitContext,
@@ -1368,10 +1403,7 @@ const iteratorCloseStatements = (
         'cannot close a non-generator native sequence cursor'
       )
     }
-    const absent =
-      representation.completion.kind === 'undefined' || representation.completion.kind === 'void'
-        ? '{}'
-        : cppUndefinedIn(representation.completion)
+    const absent = cppCloseCompletionIn(representation.completion)
     if (absent === null) {
       throw createCppEmitBlockedError(
         `conversion:undefined->${representationKey(representation.completion)}`,

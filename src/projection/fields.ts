@@ -1,8 +1,16 @@
 import type { DeclarationId, FunctionId, StructuralTypeId } from '../identity/ids.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
+import { bodiesOfRecordAccessor } from '../representation/model.js'
 import type { CallableAbi, RecordAccessor, RecordField, RecordIndexSidecar, Representation } from '../representation/model.js'
-import { walkRepresentation } from '../representation/model.js'
-import { classDynamicMethodShadowOf, classPresentMethodArmsOf, methodCopyHeldBy } from './dispatch.js'
+import { representationKey, walkRepresentation } from '../representation/model.js'
+import {
+  classDynamicMethodShadowOf,
+  classFamilyOverridesOf,
+  classPresentMethodArmsOf,
+  extendsClass,
+  methodCopyHeldBy,
+  virtualDispatchKey
+} from './dispatch.js'
 import { abiOfCallee } from './callee.js'
 import type { RecordLayoutPolicy } from '../representation/policies.js'
 import { dynamicFieldAbsencePolicy } from '../representation/field-descriptor-policy.js'
@@ -53,6 +61,7 @@ export type RecordShapeLayouts = Required<
     | 'classUninstantiable'
     | 'classSubtreeOf'
     | 'classMethodFor'
+    | 'classExpandoFor'
     | 'classDirectMethodFor'
   >
 >
@@ -69,6 +78,13 @@ export const recordShapeLayoutsOf = (
     )
   )
   const fieldsOf = (shapeId: string): readonly RecordField[] | null => nativeFields.get(shapeId) ?? recordFieldsOfShape(deriver, shapeId)
+  type ClassSubtree = readonly {
+    readonly declaration: DeclarationId
+    readonly construct: CallableAbi | null
+    readonly instance: Representation | null
+  }[]
+  const subtrees = new Map<DeclarationId, ClassSubtree>()
+  let subtreeTableSize = classes.size
   return {
     forShape: (shapeId) => fieldsOf(shapeId),
     indexesForShape: (shapeId) => recordIndexesOfShape(deriver, shapeId),
@@ -80,6 +96,14 @@ export const recordShapeLayoutsOf = (
     classUninstantiable: (declaration) => classes.get(declaration)?.uninstantiable === true,
     classSubtreeOf: (declaration) => {
       if (!classes.has(declaration)) return null
+      // Asked once per field of every class-ref view, and each answer walks
+      // every class's base chain; the table does not change under one policy.
+      if (subtreeTableSize !== classes.size) {
+        subtrees.clear()
+        subtreeTableSize = classes.size
+      }
+      const known = subtrees.get(declaration)
+      if (known) return known
       const extendsIt = (candidate: DeclarationId): boolean => {
         const seen = new Set<DeclarationId>()
         for (
@@ -94,10 +118,13 @@ export const recordShapeLayoutsOf = (
       }
       // A class no evaluation reaches, or none can instantiate, is never the
       // class an existing instance was allocated as.
-      return [...classes.values()]
+      const subtree = [...classes.values()]
         .filter((layout) => layout.layoutOnly !== true && layout.uninstantiable !== true && extendsIt(layout.declaration))
         .map((layout) => ({ declaration: layout.declaration, construct: layout.construct, instance: layout.instance ?? null }))
+      subtrees.set(declaration, subtree)
+      return subtree
     },
+    classExpandoFor: (declaration, key) => classes.get(declaration)?.nativeStorage?.expandoWrites?.includes(key) === true,
     classMethodFor: (declaration, key) => {
       const member = classMemberOf(classes, declaration, key)
       return member?.kind === 'method' && member.method.callable !== null
@@ -368,12 +395,14 @@ export const propertyReadResultRepresentationOf = (
 ): Representation | null => {
   const carrier = receiver.kind === 'optional' ? receiver.payload : receiver
   const site = carrier.kind === 'class-ref' ? classMemberOf(classes, carrier.declaration, key) : null
-  const getter =
-    site?.kind === 'accessor'
-      ? site.accessor.getter
-      : carrier.kind === 'record' || carrier.kind === 'native-record-ref'
-        ? recordAccessorsOfShape(deriver, carrier.shapeId)?.find((accessor) => accessor.key === key)?.getter
-        : null
+  const recordAccessor =
+    site === null && (carrier.kind === 'record' || carrier.kind === 'native-record-ref')
+      ? recordAccessorsOfShape(deriver, carrier.shapeId)?.find((accessor) => accessor.key === key)
+      : undefined
+  // A per-object member reads through its record's dispatcher, which yields
+  // the member's own value carrier whichever implementer answers.
+  if (recordAccessor?.implementers !== undefined) return recordAccessor.value
+  const getter = site?.kind === 'accessor' ? site.accessor.getter : (recordAccessor?.getter ?? null)
   if (getter) return abis.get(getter)?.result ?? null
   if (site?.kind === 'accessor' || site?.kind === 'method') return null
   // Host records own their read protocol; a described field does not prove
@@ -459,6 +488,27 @@ const memberSiteAlong = (
   return null
 }
 
+/** A static base can omit a property whose actual storage is on a subclass.
+ * A structural read needs its conversion even if no direct subclass read
+ * occurs elsewhere. Keep the candidate set identical in census and emission. */
+export function derivedRecordFieldsOf(
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  receiver: Representation,
+  key: string,
+  result: Representation
+): readonly Representation[] {
+  const target = result.kind === 'optional' ? result.payload : result
+  if (receiver.kind !== 'class-ref' || target.kind !== 'native-record-ref' || target.native !== null) return []
+  const sources: Representation[] = []
+  for (const [id, layout] of classes) {
+    const source = layout.fields.find((field) => field.key === key && !field.syntheticSubclassMemberOverlay)?.representation
+    if (!source || !extendsClass(classes, id, receiver.declaration)) continue
+    const payload = source.kind === 'optional' ? source.payload : source
+    if (payload.kind === 'native-record-ref' && payload.native === null && payload.shapeId !== target.shapeId) sources.push(source)
+  }
+  return sources
+}
+
 /** Which instance member a key names on a class, walking its bases; `null` when none declares it. */
 export const classMemberOf = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
@@ -473,6 +523,75 @@ export const classMemberOf = (
     (layout) => ({ fields: layout.fields, accessors: layout.accessors, methods: layout.methods }),
     prefer
   )
+
+/** A receiver operation typed at a different class from its frame denotes super. */
+export const isSuperReceiver = (frame: CallableAbi | null | undefined, receiver: Representation, receiverOperation: boolean): boolean =>
+  receiverOperation &&
+  frame?.receiver?.kind === 'class-ref' &&
+  receiver.kind === 'class-ref' &&
+  frame.receiver.declaration !== receiver.declaration
+
+interface SetterArm {
+  readonly allocation: DeclarationId
+  readonly owner: DeclarationId
+  readonly setter: FunctionId
+}
+
+interface VirtualSetterDispatch {
+  readonly frame: CallableAbi
+  /** null dispatches through the root virtual member. */
+  readonly overrides: readonly SetterArm[] | null
+}
+
+/** The root entry normally adapts the argument to the overriding body. But a
+ * derived setter can accept a wider union than the root. When every setter
+ * below that receiver accepts its exact frame, dispatch that frame directly
+ * by allocation, without first projecting the value back into the root type. */
+export const virtualSetterDispatchOf = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  frames: ReadonlyMap<string, CallableAbi> | undefined,
+  receiver: Representation,
+  key: string,
+  direct: CallableAbi | null | undefined,
+  written: Representation,
+  isSuper: boolean,
+  abiOf: (callable: FunctionId) => CallableAbi | null | undefined
+): VirtualSetterDispatch | undefined => {
+  if (isSuper || receiver.kind !== 'class-ref') return undefined
+  const frame = frames?.get(virtualDispatchKey(receiver.declaration, key, 'set'))
+  if (!frame) return undefined
+  const root = { frame, overrides: null }
+  const entry = frame.parameters[0]?.value
+  const formal = direct?.parameters[0]?.value
+  if (!entry || !direct || !formal || representationKey(entry) === representationKey(formal)) return root
+  if (classFamilyOverridesOf(classes, receiver.declaration, key).length === 0) return undefined
+  if (representationKey(entry) === representationKey(written)) return root
+  const domain = formal.kind === 'optional' ? formal.payload : formal
+  if (receiver.ownership !== 'shared-refcount' || domain.kind !== 'tagged-union') return root
+  const base = classMemberOf(classes, receiver.declaration, key)
+  if (base?.kind !== 'accessor' || base.accessor.setter === null) return root
+  const overrides: SetterArm[] = []
+  for (const [allocation, layout] of classes) {
+    if (layout.uninstantiable || layout.allocationAbsent || !extendsClass(classes, allocation, receiver.declaration)) continue
+    const member = classMemberOf(classes, allocation, key)
+    if (layout.nativeBase !== null || member?.kind !== 'accessor' || member.accessor.setter === null) return root
+    const setter = member.accessor.setter
+    if (setter === base.accessor.setter) continue
+    const abi = abiOf(setter)
+    if (
+      !abi ||
+      abi.receiver?.kind !== 'class-ref' ||
+      abi.receiver.declaration !== member.owner ||
+      abi.parameters.length !== 1 ||
+      abi.restFrom !== null ||
+      abi.argumentsFrame !== direct.argumentsFrame ||
+      representationKey(abi.parameters[0]!.value) !== representationKey(formal)
+    )
+      return root
+    overrides.push({ allocation, owner: member.owner, setter })
+  }
+  return overrides.length === 0 ? undefined : { frame: direct, overrides }
+}
 
 /** The one physical slot shared by own shadows of an inherited method. */
 export const classMethodOverrideOf = (
@@ -640,10 +759,7 @@ export const recordAccessorBodiesOf = (
   const accessorBodies = new Set<FunctionId>()
   const visited = new Set<Representation>()
   const record = (accessors: readonly RecordAccessor[]): void => {
-    for (const accessor of accessors) {
-      if (accessor.getter) accessorBodies.add(accessor.getter)
-      if (accessor.setter) accessorBodies.add(accessor.setter)
-    }
+    for (const accessor of accessors) for (const body of bodiesOfRecordAccessor(accessor)) accessorBodies.add(body)
   }
   for (const representation of representations) {
     for (const found of walkRepresentation(representation, visited)) {

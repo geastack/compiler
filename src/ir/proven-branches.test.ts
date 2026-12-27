@@ -3,6 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { compile } from '../compiler.js'
+import { noPluginCapabilities, type CompilerPlugin } from '../plugins/model.js'
 import {
   nodeOfOperation,
   operationOfResult,
@@ -659,4 +660,28 @@ test('a decided typeof equality prunes the branch it guards, keeping the compari
     'the comparison still executes'
   )
   assert.deepEqual(verifyIrBody(pruned), [])
+})
+
+test('a typeof guard of a host constant whose carrier has no settled present answer stays a runtime question', () => {
+  const entry = resolve('test/fixtures/global-this-host-builtin.ts')
+  const provider: CompilerPlugin = {
+    name: 'constant-provider',
+    instantiate: () => ({
+      producers: () => [],
+      lower: () => false,
+      capabilities: { ...noPluginCapabilities, nativeConstants: new Map([['hostToken', 'gea::Value::undefined()']]) }
+    })
+  }
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: null,
+    plugins: [provider],
+    sourceOverlay: new Map([
+      [entry, "export {}; declare const hostToken: any; console.log(typeof hostToken !== 'undefined' ? 'present' : 'absent');"]
+    ])
+  })
+  assert.deepEqual(result.refusals, [])
+  assert.ok(result.source !== null)
+  assert.match(result.source, /typeOfTag\(\(gea::Value::undefined\(\)\)\)/)
+  assert.match(result.source, /"absent"/)
 })

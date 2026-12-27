@@ -241,7 +241,7 @@ export const nativeOwnAssignmentOf = (
       source: operand.source,
       nullable: argument.nullable,
       roots,
-      ...(argument.described === undefined ? {} : { described: { keys: [...argument.described.keys] } })
+      ...(argument.described === undefined ? {} : { described: { ...argument.described, keys: [...argument.described.keys] } })
     })
   }
   if (sources.length !== operands.filter((operand) => operand.role === 'argument').length - 1) return report('argument-count')

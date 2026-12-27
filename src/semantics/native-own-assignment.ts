@@ -72,7 +72,9 @@ export interface NativeOwnAssignment {
     /** No closed allocation family holds this source: its representation
      * describes its own keys. `keys` are its static type's declared data
      * members, the ones a target can owe native storage for; any other key
-     * its carrier holds at run time is enumerated then. `roots` is empty. */
-    readonly described?: { readonly keys: readonly string[] }
+     * its carrier holds at run time is enumerated then. `roots` is empty.
+     * Only a fresh data literal with the same spelled keys proves there
+     * are no additional keys to enumerate. */
+    readonly described?: { readonly keys: readonly string[]; readonly completeLiteralKeys?: true }
   }[]
 }

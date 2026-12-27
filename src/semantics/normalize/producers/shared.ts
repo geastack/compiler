@@ -18,7 +18,7 @@ import { implementationSignatureOf, physicalOverloadTypeAt } from '../structural
 import { inheritedImplementationOf } from '../merged-declaration.js'
 export { unwrapErasedExpression as unwrapErased } from './erasure.js'
 import { unwrapErasedExpression } from './erasure.js'
-import { heritageCopyOf } from '../structural-generics.js'
+import { heritageCopyOf, substitutedReceiverMemberOf } from '../structural-generics.js'
 
 /**
  * Helpers every producer needs, kept in one place.
@@ -247,12 +247,7 @@ const calleeValueDeclarationAt = (context: ProducerContext, node: ts.Expression)
  */
 export const substitutedReceiverMemberType = (context: ProducerContext, node: ts.Expression): ts.Type | null => {
   if (!ts.isPropertyAccessExpression(node)) return null
-  const receiver = context.checker.getTypeAtLocation(node.expression)
-  if ((receiver.flags & ts.TypeFlags.TypeParameter) === 0) return null
-  const bound = context.types.substituteTypeParameter(receiver)
-  if (bound === receiver) return null
-  const member = bound.getProperty(node.name.text)
-  return member ? context.checker.getTypeOfSymbolAtLocation(member, node) : null
+  return substitutedReceiverMemberOf(context.checker, context.types.substituteTypeParameter, node)?.type ?? null
 }
 
 const physicalMemberOverloadTypeAt = (context: ProducerContext, node: ts.Expression): ts.Type | null => {
@@ -472,10 +467,11 @@ const constructedGenericClassOf = (context: ProducerContext, declaration: ts.Dec
   return owner && ts.isClassLike(owner) && context.specializations.copiesMayDifferInLayout(owner) ? owner : null
 }
 
-const instanceCopyOfMethodReceiver = (
+export const instanceCopyOfMethodReceiver = (
   context: ProducerContext,
   node: ts.Expression,
-  declaration: ts.Declaration
+  declaration: ts.Declaration,
+  includeFolded = false
 ): SpecializationPath | null => {
   const callee = unwrapErasedExpression(node)
   if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return null
@@ -486,7 +482,12 @@ const instanceCopyOfMethodReceiver = (
   // parameter in it open -- an overloaded `Collection<Key>.find(filter)`
   // published `Filter<TSchema>` over conditionals nothing could fill.
   const overloaded = implementationSignatureOf(context.checker, declaration) !== null
-  if (!owner || !ts.isClassLike(owner) || !(overloaded || context.specializations.copiesMayDifferInLayout(owner))) return null
+  if (
+    !owner ||
+    !ts.isClassLike(owner) ||
+    !(overloaded || context.specializations.copiesMayDifferInLayout(owner) || (includeFolded && context.specializations.isGeneric(owner)))
+  )
+    return null
   if (!(ts.isMethodDeclaration(declaration) || ts.isGetAccessorDeclaration(declaration) || ts.isPropertyDeclaration(declaration)))
     return null
   if (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Static) return null
@@ -982,7 +983,30 @@ export const resolvedCalleeSignatureType = (context: ProducerContext, node: ts.E
       presentReturn
     )
   const frameTypes = copyBoundFrameTypesAt(context, call, declaration) ?? calleeTypes
-  return frameTypes.resolvedSignatureTypeOf(signature, ts.isNewExpression(call) ? 'construct' : 'call', presentReturn)
+  const resolved = frameTypes.resolvedSignatureTypeOf(signature, ts.isNewExpression(call) ? 'construct' : 'call', presentReturn)
+  // `hook.read && hook.read(index)` performs two Gets. The checker
+  // narrows the second to a function, but a getter can change its answer
+  // and a union receiver can still name classes without the method.
+  // Retain the resolved signature and the method's declared absence until
+  // EvaluateCall, which checks the callee after evaluating the arguments.
+  if (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isCallExpression(call) &&
+    call.expression === node &&
+    !isShortCircuitingCall(call) &&
+    signature.declaration &&
+    ts.isMethodSignature(signature.declaration) &&
+    signature.declaration.questionToken
+  ) {
+    const member = context.checker.getSymbolAtLocation(node.name)
+    if (member && member.flags & ts.SymbolFlags.Optional) {
+      const stated = context.checker.getTypeOfSymbol(member)
+      const narrowed = context.checker.getTypeAtLocation(node)
+      if (stated !== narrowed && context.checker.getNonNullableType(stated) === narrowed)
+        return context.table.intern({ kind: 'union', members: [resolved, context.types.typeOf(context.checker.getUndefinedType())] })
+    }
+  }
+  return resolved
 }
 
 export const calleeAwareTypeAt = (context: ProducerContext, node: ts.Expression): StructuralTypeId => {
@@ -1272,6 +1296,21 @@ export const isNativeIterableSetType = (context: ProducerContext, type: Structur
 }
 
 /**
+ * Whether a structural type is one of the nine non-BigInt typed arrays the
+ * deriver carries as `typed-array` -- a SPREAD source only, never a general
+ * iteration cursor. Spreading one drains `%TypedArray%.prototype.values`
+ * (ECMA-262 23.2.3.37) to completion, one Number per index in order, which is
+ * exactly a range copy of the view's elements; no program code runs between
+ * steps, so the copy is observably the iteration. `for`-`of` and array
+ * destructuring are deliberately left out: those keep their own refusals until
+ * a typed-array cursor exists.
+ */
+export const isTypedArraySpreadSource = (context: ProducerContext, type: StructuralTypeId): boolean => {
+  const shape = context.table.get(type).shape
+  return shape.kind === 'declared' && context.typedArrayElements.has(shape.declaration)
+}
+
+/**
  * Whether a structural type is the standard `Map<K, V>` -- the fourth source
  * whose iteration needs no dynamic `@@iterator` lookup, and the only one whose
  * element is not storage the source already holds.
@@ -1436,6 +1475,7 @@ export const hasNativeIterationCursor = (context: ProducerContext, type: Structu
     isNativeIterableSetType(context, type) ||
     isNativeIterableMapType(context, type) ||
     isNativeIterableStringType(context, type) ||
+    isTypedArraySpreadSource(context, type) ||
     isGeneratorType(context, type) ||
     isNativeMapIteratorType(context, type) ||
     isFixedArityTupleType(context, type) ||

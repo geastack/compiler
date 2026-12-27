@@ -1,3 +1,4 @@
+import { appPlatform } from './app-platform.mjs'
 import './host-toolchain.mjs'
 import { installLatestGeastack } from './install-latest-geastack.mjs'
 import { readdirSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, copyFileSync, rmSync } from 'node:fs'
@@ -58,7 +59,7 @@ const sourceFilesIn = (dir) => {
 /**
  * The file an application starts from, or `null` when it has no single entry.
  *
- * The manifest's own `gea.entry` first, for the same reason `appPlatform` below
+ * The manifest's own `gea.entry` first, for the same reason `appPlatform`
  * reads the manifest: it is what the shipping build opens, and a convention
  * kept only here is a second rule that can disagree with it. It did -- one app
  * starts from `index.device.tsx`, matched none of the four conventional names,
@@ -115,24 +116,6 @@ const nativeDirectoriesOf = (appDir) => {
     }
   }
   return [...new Set(directories)].filter((directory) => existsSync(directory))
-}
-
-/**
- * The platform an app declares for itself, or `null` when it declares none.
- *
- * Read from the app's own manifest rather than inferred from what its emitted
- * C++ happens to name: the manifest is what the shipping build reads, and a
- * second rule here could disagree with it.
- */
-const appPlatform = (appDir) => {
-  const manifest = join(appDir, 'package.json')
-  if (!existsSync(manifest)) return null
-  try {
-    const targets = JSON.parse(readFileSync(manifest, 'utf8'))?.gea?.targets ?? {}
-    return targets.ios === true ? 'ios' : null
-  } catch {
-    return null
-  }
 }
 
 const appsIn = (dir) => {

@@ -1,4 +1,4 @@
-import type { DeclarationId, StructuralTypeId } from '../../identity/ids.js'
+import type { DeclarationId, FunctionId, StructuralTypeId } from '../../identity/ids.js'
 import type {
   AbiParameter,
   CallableAbi,
@@ -46,11 +46,45 @@ export const sanitizeForCppIdentifier = (raw: string): string => {
   return sanitized
 }
 
+// A pre-order syntax ordinal changes when an earlier body gains even one
+// expression. Keep those IDs as the compiler's keys and number the actual
+// link names in first-use order within each family, as for union aliases.
+// A fresh table belongs to exactly one split emission, including its forwards,
+// definitions and final dynamic argument views.
+type LinkageNames = {
+  readonly global: Map<string, string>
+  readonly record: Map<string, string>
+  readonly body: Map<string, string>
+  readonly callable: Map<string, string>
+  readonly nominal: Map<string, string>
+}
+
+export const withSplitLinkage = <T>(split: boolean, emit: () => T): T => {
+  const previous = unionAliasing.linkage
+  unionAliasing.linkage = split ? { global: new Map(), record: new Map(), body: new Map(), callable: new Map(), nominal: new Map() } : null
+  try {
+    return emit()
+  } finally {
+    unionAliasing.linkage = previous
+  }
+}
+
+const linkName = (family: keyof LinkageNames, prefix: string, id: string): string => {
+  const names = unionAliasing.linkage?.[family]
+  if (!names) return sanitizeForCppIdentifier(id)
+  let name = names.get(id)
+  if (name === undefined) {
+    name = prefix + names.size
+    names.set(id, name)
+  }
+  return name
+}
+
 /** The emitted file-scope variable name for a binding cell a run-once region owns. */
-export const cppGlobalName = (declaration: DeclarationId): string => `gea_global_${sanitizeForCppIdentifier(declaration)}`
+export const cppGlobalName = (declaration: DeclarationId): string => `gea_global_${linkName('global', 'decl_', declaration)}`
 
 /** The emitted struct name for a closed record shape (or a native record's own shape). The one authority other sections must also call. */
-export const cppRecordStructName = (shapeId: string): string => `gea_record_${sanitizeForCppIdentifier(shapeId)}`
+export const cppRecordStructName = (shapeId: string): string => `gea_record_${linkName('record', 'type_', shapeId)}`
 
 /**
  * An injective identifier encoding for an opaque structural identity.
@@ -456,12 +490,14 @@ const cppLowercaseLibraryMacros = new Set([
   'alloca',
   'assert',
   'errno',
+  'far', // Windows SDK legacy pointer qualifiers expand to empty tokens.
   'h_addr',
   'i386',
   'linux',
   'major',
   'makedev',
   'minor',
+  'near',
   'offsetof',
   'sa_handler',
   'sa_sigaction',
@@ -663,6 +699,29 @@ export const cppUndefinedIn = (representation: Representation): string | null =>
   }
   return null
 }
+
+/**
+ * Whether a carrier's default-constructed value is its `undefined`, decided by
+ * kind: an empty or `undefined` carrier, a `dynamic` box (`Tag::Undefined`),
+ * and an optional whose absence is `undefined`. A shared `Ref` defaults to
+ * `null`, and a tagged union to whichever arm `DefaultUnionArmIndex` picks, so
+ * a site that needs `undefined` there spells it with `cppUndefinedIn`.
+ */
+export const defaultsToUndefined = (representation: Representation): boolean =>
+  representation.kind === 'void' ||
+  representation.kind === 'undefined' ||
+  representation.kind === 'dynamic' ||
+  (representation.kind === 'optional' && representation.absence === 'undefined')
+
+/**
+ * What IteratorClose (ECMA-262 7.4.11) hands a generator's `return()`: no
+ * argument, so the `undefined` of the cursor's completion channel. A channel
+ * with no value (`void`/`undefined`) takes its empty storage. Null when the
+ * channel cannot carry `undefined`: a later `next()` reads the completion back
+ * (the generator's `finally` can yield), and `""` or `0` would answer it.
+ */
+export const cppCloseCompletionIn = (completion: Representation): string | null =>
+  completion.kind === 'undefined' || completion.kind === 'void' ? '{}' : cppUndefinedIn(completion)
 
 const carriesConstantLiteral = (representation: Representation, literal: ConstantLiteral): boolean => {
   if (representation.kind === 'tagged-union') return representation.arms.some((arm) => carriesConstantLiteral(arm.value, literal))
@@ -887,10 +946,10 @@ export const fieldPropertyKeyText = (key: string): string =>
     : literalPropertyKeyText(key)
 
 /** The emitted class name for a nominal class declaration. */
-export const cppClassName = (declaration: DeclarationId): string => `gea_class_${sanitizeForCppIdentifier(declaration)}`
+export const cppClassName = (declaration: DeclarationId): string => `gea_class_${linkName('nominal', 'decl_', declaration)}`
 
 /** The emitted function that performs one class's `[[Construct]]`: allocate, run field initializers, run the constructor body. */
-export const cppConstructName = (declaration: DeclarationId): string => `gea_construct_${sanitizeForCppIdentifier(declaration)}`
+export const cppConstructName = (declaration: DeclarationId): string => `gea_construct_${linkName('nominal', 'decl_', declaration)}`
 
 /**
  * The emitted function that runs one class's initialization against an object
@@ -902,10 +961,10 @@ export const cppConstructName = (declaration: DeclarationId): string => `gea_con
  * emitted, because only such a class is ever initialized through a receiver it
  * did not allocate.
  */
-export const cppInitializeName = (declaration: DeclarationId): string => `gea_initialize_${sanitizeForCppIdentifier(declaration)}`
+export const cppInitializeName = (declaration: DeclarationId): string => `gea_initialize_${linkName('nominal', 'decl_', declaration)}`
 
 /** The emitted function name for one executable body: a function, or a module/class-evaluation region. */
-export const cppBodyName = (owner: string): string => `gea_body_${sanitizeForCppIdentifier(owner)}`
+export const cppBodyName = (owner: string): string => `gea_body_${linkName('body', 'fn_decl_', owner)}`
 
 /**
  * The SOURCE DECLARATION a monomorphic copy belongs to: the owner id minus its
@@ -937,7 +996,7 @@ export const callableDeclarationOf = (owner: string): string => {
  * declaration, so the tag finally is what its own comment says.
  */
 export const cppCallableDeclarationTagName = (owner: string): string =>
-  `gea_decl_tag_${sanitizeForCppIdentifier(callableDeclarationOf(owner))}`
+  `gea_decl_tag_${linkName('callable', 'fn_decl_', callableDeclarationOf(owner))}`
 
 /** The one static module-record accessor for a resolved CommonJS module body. */
 export const cppCommonJsModuleName = (owner: string): string => `gea_commonjs_module_${sanitizeForCppIdentifier(owner)}`
@@ -1133,10 +1192,12 @@ export const storageSlotIsNarrowed = (slot: string): boolean => narrowedStorageS
 
 const unionAliasing: {
   active: boolean
+  split: boolean
+  linkage: LinkageNames | null
   readonly aliases: Map<string, string>
   readonly functions: Map<string, UnitFunction>
   readonly functionStems: Map<string, number>
-} = { active: false, aliases: new Map(), functions: new Map(), functionStems: new Map() }
+} = { active: false, split: false, linkage: null, aliases: new Map(), functions: new Map(), functionStems: new Map() }
 
 /**
  * A conversion the unit defines once and every use site calls by name.
@@ -1154,12 +1215,15 @@ const unionAliasing: {
  */
 export interface UnitFunction {
   readonly name: string
+  /** Source text belongs to its function's module in a split program. */
+  readonly sourceOwner?: FunctionId
   /** `R name(P p)`, without linkage or a terminator. */
   readonly signature: string
   readonly body: string
 }
 
-export const beginUnionAliasing = (): void => {
+export const beginUnionAliasing = (split = false): void => {
+  unionAliasing.split = split
   unionAliasing.aliases.clear()
   unionAliasing.functions.clear()
   unionAliasing.functionStems.clear()
@@ -1198,15 +1262,18 @@ export const withoutUnitFunctions = <T>(probe: () => T): T => {
   }
 }
 
-export const unitFunctionName = (stem: string, signatureOf: (name: string) => string, body: string): string | null => {
+export const unitFunctionName = (stem: string, signatureOf: (name: string) => string, body: string, owner?: FunctionId): string | null => {
   if (!unionAliasing.active || unitFunctionProbeDepth > 0) return null
-  const key = `${signatureOf('\u0000')}\u0000${body}`
+  // Equal source strings in two files must not couple their link names. An
+  // edit to either declaration would otherwise rename the other file's call.
+  const sourceOwner = unionAliasing.split ? owner : undefined
+  const key = `${sourceOwner ?? ''}\u0000${signatureOf('\u0000')}\u0000${body}`
   const existing = unionAliasing.functions.get(key)
   if (existing !== undefined) return existing.name
   const seen = unionAliasing.functionStems.get(stem) ?? 0
   unionAliasing.functionStems.set(stem, seen + 1)
   const name = seen === 0 ? stem : `${stem}_${seen}`
-  unionAliasing.functions.set(key, { name, signature: signatureOf(name), body })
+  unionAliasing.functions.set(key, { name, signature: signatureOf(name), body, ...(sourceOwner === undefined ? {} : { sourceOwner }) })
   return name
 }
 
@@ -1341,7 +1408,11 @@ export const cppTypeOf = (representation: Representation, ownership: Ownership |
             ? 'gea::Set'
             : representation.family === 'weak-map'
               ? 'gea::WeakMap'
-              : 'gea::WeakSet'
+              : representation.family === 'weak-set'
+                ? 'gea::WeakSet'
+                : representation.family === 'weak-ref'
+                  ? 'gea::JsWeakRef'
+                  : 'gea::FinalizationRegistry'
       const key = cppTypeOf(representation.key)
       const arguments_ = representation.value === null ? key : `${key}, ${cppTypeOf(representation.value)}`
       return cppOwnershipWrap(ownership ?? representation.ownership, `${template}<${arguments_}>`)

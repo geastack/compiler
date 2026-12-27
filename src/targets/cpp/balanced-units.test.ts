@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { balanceCppUnits } from './balanced-units.js'
+import { balanceCppUnits, splitCppProgram, type CppUnitItem } from './balanced-units.js'
 import { createCppDocumentBuilder, emptyCppFacts, render } from './document.js'
 import type { CppRenderedUnit } from './translation-unit.js'
 
@@ -41,4 +41,35 @@ test('large and non-module units remain separate; unrelated buckets stay stable 
     after.map((entry) => entry.fileName)
   )
   assert.equal(before.filter((entry, index) => entry.source !== after[index]?.source).length, 1)
+})
+
+test('large programs split tables and virtual methods without moving the globals', () => {
+  const plain = (text: string) => ({ text, facts: emptyCppFacts })
+  const methods = Array.from({ length: 10 }, (_, i) => [plain(`method-${i}`)])
+  const tables = Array.from({ length: 10 }, (_, i) => [plain(`field-${i}`)])
+  const program = (items: readonly CppUnitItem[]) => {
+    const builder = createCppDocumentBuilder()
+    builder.append(plain('globals'))
+    for (const item of items) for (const artifact of item) builder.append(artifact)
+    builder.append(plain('entry'))
+    return render(builder.seal())
+  }
+  const split = (budget: number) => splitCppProgram('game', program, [plain('start')], [plain('end')], methods, tables, budget)
+  const small = split(256)
+  assert.equal(small.length, 1)
+  assert.equal(small[0]?.source, program([...methods, ...tables]))
+  const medium = split(128)
+  assert.equal(medium[0]?.source, program(methods))
+  const large = split(48)
+  assert.equal(large[0]?.source, program([]))
+  for (const units of [medium, large]) {
+    assert.equal(units[0]?.fileName, 'game.cpp')
+    assert.equal(new Set(units.map((unit) => unit.fileName)).size, units.length)
+    const text = units.map((unit) => unit.source).join('\n')
+    for (const [member] of [...methods, ...tables]) assert.equal(text.split(member!.text).length, 2)
+    for (const unit of units.slice(1)) {
+      assert.ok(unit.source.startsWith('start\n') && unit.source.endsWith('end'))
+      assert.ok(unit.source.length <= (units === large ? 48 : 128))
+    }
+  }
 })

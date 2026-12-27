@@ -112,6 +112,8 @@ export interface MaterializerContract {
   readonly checkedNativeFieldRead?: { readonly checked: ConversionNode }
   /** An asserted record's per-class origin loads (`nodes.ts`'s `assertedViewFor`). */
   readonly assertedView?: import('./nodes.js').AssertedViewPlan
+  /** A callback stored by dropping every argument can still answer another fixed frame. */
+  readonly assertedCallbacks?: readonly import('./nodes.js').AssertedCallback[]
   /**
    * The materializer loads ONE arm of a sum: `guarded-load` reads the arm a
    * tag test selected, `native-sum` the alternative a native selection chose.
@@ -163,6 +165,8 @@ export interface MaterializerContract {
   readonly callableIdentityTransport?: 'preserved'
   /** Selection steps sealed by the conversion authority, consumed without reclassifying arms in the target. */
   readonly nativeSelection?: NativeSelectionRecipe
+  /** An unproven load of an absent cell reads the payload's own `undefined` rather than raising: the payload carrier stores it. */
+  readonly absentPayload?: 'native-undefined'
 }
 
 export interface ConversionField {

@@ -69,6 +69,7 @@ export const internalOperationConversionInputsOf = (
         const source = slot.value.representation
         if (source.kind === 'array-object') add('array-element', source.element, target)
         else if (source.kind === 'keyed-collection' && source.family === 'set') add('array-element', source.key, target)
+        else if (source.kind === 'typed-array') add('array-element', { kind: 'scalar', domain: 'number' }, target)
       }
     }
   }

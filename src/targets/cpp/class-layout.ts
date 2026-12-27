@@ -8,7 +8,7 @@ import type { CaptureIndex, EmitContext } from './emit-context.js'
 import type { ClassField, ClassLayout, ClassMethod } from '../../projection/classes.js'
 import { classFamilyOverridesOf } from '../../projection/dispatch.js'
 export { classFamilyOverridesOf }
-import { classMemberOf, classStaticMemberOf, type ClassMemberSite } from '../../projection/fields.js'
+import { classMemberOf, classStaticMemberOf, isSuperReceiver, type ClassMemberSite } from '../../projection/fields.js'
 export { classMemberOf, classStaticMemberOf, type ClassMemberSite }
 import type { ConstantLiteral } from '../../semantics/model/operands.js'
 import { representationKey, type RecordField, type Representation } from '../../representation/model.js'
@@ -606,13 +606,7 @@ export const fieldDeclaringStructOf = (
  * this total query rather than relying on an enclosing receiver-kind guard.
  */
 export const dispatchesStatically = (ctx: EmitContext, receiver: IrOperand): boolean => {
-  const frameReceiver = ctx.abi?.receiver
-  return (
-    ctx.receiverValues.has(receiver.value) &&
-    frameReceiver?.kind === 'class-ref' &&
-    receiver.representation.kind === 'class-ref' &&
-    frameReceiver.declaration !== receiver.representation.declaration
-  )
+  return isSuperReceiver(ctx.abi, receiver.representation, ctx.receiverValues.has(receiver.value))
 }
 
 /**

@@ -10,6 +10,7 @@ import type { CallOperation, IrOperand, IrResult } from '../../../ir/model.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import { dictionaryKeyDomainOf, representationKey } from '../../../representation/model.js'
 import { hasReferenceIdentity } from '../../../representation/collections.js'
+import { unionSliceResultOf } from '../../../ir/host-template-conversions.js'
 import { promiseThenResultOf } from '../../../ir/promise-reaction-conversions.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
 import { alignedValueText, callableObjectAbi, readOnlyMapViewText } from '../emit-narrowing.js'
@@ -422,7 +423,8 @@ const promiseReactionText = (
   }
   const resultType = cppTypeOf(carrier)
   const handlerAbi = (handler: IrOperand, role: 'rejection' | 'fulfillment') => {
-    const abi = callableObjectAbi(handler.representation)
+    const value = handler.representation
+    const abi = callableObjectAbi(role === 'rejection' && value.kind === 'optional' ? value.payload : value)
     if (!abi || abi.receiver !== null || abi.restFrom !== null || !trailingParametersTakeUndefined(abi)) {
       throw createCppEmitBlockedError(
         `host-invocation:${label}`,
@@ -581,9 +583,15 @@ const promiseReactionText = (
     return `${catchResultName}.adopt(${arm});`
   }
   const rejectedAbi = handlerAbi(onRejected, 'rejection')
+  // An absent onRejected is the default Thrower. Forward the same reason
+  // from its reaction job before attempting to decode or call a handler.
+  const optionalRejection = onRejected.representation.kind === 'optional'
+  const forward = optionalRejection
+    ? `if (!${catchHandlerName}.has_value()) { ${catchResultName}.reject(gea_catch_rejection); return; } `
+    : ''
   const rejectedBody = settledText(
     rejectedAbi,
-    catchHandlerName,
+    optionalRejection ? `(*${catchHandlerName})` : catchHandlerName,
     argumentText(rejectedAbi, thrownValueCarrier, caughtReasonName, 'prototype/emit-prototype-invoke.ts:253', 'reason')
   )
   // A `Promise<void>` receiver has no value to hand a fulfilled arm, so
@@ -642,6 +650,7 @@ const promiseReactionText = (
     `${caughtSettledName}.observe(` +
     `${fulfilledArm}, ` +
     `[${catchResultName}, ${catchHandlerName}](const std::exception_ptr& gea_catch_rejection) mutable { ` +
+    forward +
     `GEA_EH_TRY_VALUE(gea_catch_caught) { std::rethrow_exception(gea_catch_rejection); } ` +
     `GEA_EH_CATCH_VALUE(gea_catch_caught, ${caughtReasonName}) { GEA_EH_TRY_ANY(gea_eh_failed) { ${rejectedBody} } ` +
     `GEA_EH_CATCH_ANY(gea_eh_failed) { ${catchResultName}.reject(GEA_EH_CURRENT(gea_eh_failed)); } GEA_EH_END } GEA_EH_END }); return ${catchResultName}; }())`
@@ -884,6 +893,57 @@ const returnedReceiverText = (
   return `gea::refStaticCast<${cppTypeOf(published)}::element_type>(${text})`
 }
 
+/**
+ * `WeakRef.prototype.deref` and `FinalizationRegistry.prototype.register`/`unregister`
+ * (ECMA-262 26.1.3.2, 26.2.3.2-3). A target and an unregister token are observed by identity in
+ * their own carrier, never converted: converting an object into the declared `T` could rebuild it
+ * as a different object, which would observe the wrong thing. Only the held value is stored.
+ */
+const weakTargetHolderCallText = (
+  ctx: EmitContext,
+  carrier: Extract<Representation, { kind: 'keyed-collection' }>,
+  member: string,
+  receiverText: string,
+  args: readonly IrOperand[],
+  result: IrResult | null,
+  operation: CallOperation
+): string => {
+  const site = carrier.family === 'weak-ref' ? 'WeakRef' : 'FinalizationRegistry'
+  const refuse = (reason: string): never => {
+    throw createCppEmitBlockedError(`host-invocation:${site}.prototype.${member}`, reason)
+  }
+  if (carrier.family === 'weak-ref') {
+    if (member !== 'deref' || args.length !== 0)
+      return refuse(`"${site}.prototype.${member}" with ${args.length} argument(s) is not deref()`)
+    const invocation = `${receiverText}->deref()`
+    if (!result || result.representation.kind === 'void') return invocation
+    const source: Representation = { kind: 'optional', payload: carrier.key, absence: 'undefined' }
+    const converted = operationConversionText(ctx, operation, 'prototype-result', source, result.representation, invocation)
+    if (converted === null) return refuse('WeakRef.prototype.deref has no conversion from its target carrier to the published call result')
+    return converted
+  }
+  if (member === 'unregister') {
+    const token = args[0]
+    if (!token || args.length !== 1) return refuse('FinalizationRegistry.prototype.unregister takes exactly one token')
+    if (!hasReferenceIdentity(token.representation)) return refuse('an unregister token must be an object (ECMA-262 26.2.3.3 step 3)')
+    return `${receiverText}->unregister(${operandText(ctx, token)})`
+  }
+  if (member !== 'register' || args.length < 2 || args.length > 3)
+    return refuse('FinalizationRegistry.prototype.register takes a target, a held value and an optional token')
+  const [target, held, token] = args as readonly [IrOperand, IrOperand, IrOperand | undefined]
+  if (!hasReferenceIdentity(target.representation))
+    return refuse('a FinalizationRegistry target must be an object (ECMA-262 26.2.3.2 step 3)')
+  if (token && !hasReferenceIdentity(token.representation))
+    return refuse('an unregister token must be an object (ECMA-262 26.2.3.2 step 5)')
+  const heldText = operationConversionText(ctx, operation, 'prototype-argument', held.representation, carrier.key, operandText(ctx, held))
+  if (heldText === null)
+    return refuse(
+      `a held value carried as "${representationKey(held.representation)}" has no conversion into "${representationKey(carrier.key)}"`
+    )
+  const tokenText = token ? `, ${operandText(ctx, token)}` : ''
+  return `${receiverText}->registerTarget(${operandText(ctx, target)}, ${heldText}${tokenText})`
+}
+
 const keyedCollectionCallText = (
   ctx: EmitContext,
   carrier: Extract<Representation, { kind: 'keyed-collection' }>,
@@ -894,6 +954,9 @@ const keyedCollectionCallText = (
   operation: CallOperation
 ): string => {
   const family = carrier.family
+  if (family === 'weak-ref' || family === 'finalization-registry') {
+    return weakTargetHolderCallText(ctx, carrier, member, receiverText, args, result, operation)
+  }
   if (member === 'forEach' && (family === 'map' || family === 'set')) {
     const callback = args[0]
     const abi = callback && callableObjectAbi(callback.representation)
@@ -1267,7 +1330,8 @@ const renderPrototypeMethodCall = (
   ctx: EmitContext,
   read: PrototypeMethodRead,
   receiverText: string,
-  operation: CallOperation
+  operation: CallOperation,
+  mixedArm = false
 ): string | NativeScalarCall | null => {
   if (read.receiverKind === 'bigint') {
     if (read.member === 'valueOf') return receiverText
@@ -1384,7 +1448,28 @@ const renderPrototypeMethodCall = (
         `"${read.member}" was recorded as a deferred %TypedArray%.prototype read with no element spelling`
       )
     }
-    return typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    const invocation = typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    // The mixed-union caller owns its per-arm result conversion.
+    if (mixedArm) return invocation
+    // A generic function may specialize its receiver to one numeric view
+    // while publishing a union result. Preserve the width of that view.
+    const source = read.receiver.kind === 'operand' ? read.receiver.operand.representation : undefined
+    const target = operation.result?.representation
+    if (
+      source?.kind === 'typed-array' &&
+      target?.kind === 'tagged-union' &&
+      (read.member === 'slice' || read.member === 'subarray' || read.member === 'fill')
+    ) {
+      const converted = alignedValueText(ctx, 'prototype/emit-prototype-invoke.ts:682', source, target, invocation)
+      if (converted === null) {
+        throw createCppEmitBlockedError(
+          `conversion:${representationKey(source)}->${representationKey(target)}`,
+          `no union result arm accepts the receiver of TypedArray.${read.member}`
+        )
+      }
+      return converted
+    }
+    return invocation
   }
   if (read.receiverKind === 'typed-array-union') {
     const carrier = read.typedArrayUnionCarrier
@@ -1403,9 +1488,17 @@ const renderPrototypeMethodCall = (
       }
       const receiver = `${receiverText}.get<${index}>()`
       const invocation = typedArrayCallText(ctx, read.member, receiver, typedArrayElementSpelling(arm.value), operation.arguments)
-      if (operation.result === null || operation.result.representation.kind === 'void') return invocation
+      // Even discarded branches of a C++ conditional need a common type.
+      // View-returning methods preserve each arm's own element width.
+      if (operation.result === null || operation.result.representation.kind === 'void') return `static_cast<void>(${invocation})`
       const source: Representation =
-        read.member === 'set' ? { kind: 'undefined' } : read.member === 'toBase64' ? { kind: 'string' } : arm.value
+        read.member === 'set'
+          ? { kind: 'undefined' }
+          : read.member === 'toBase64' || read.member === 'toString'
+            ? { kind: 'string' }
+            : read.member === 'some'
+              ? { kind: 'scalar', domain: 'boolean' }
+              : arm.value
       const converted = alignedValueText(ctx, 'prototype/emit-prototype-invoke.ts:682', source, operation.result.representation, invocation)
       if (converted === null) {
         throw createCppEmitBlockedError(
@@ -1431,9 +1524,9 @@ const renderPrototypeMethodCall = (
       )
     }
     const resultType = operation.result === null ? 'void' : cppTypeOf(operation.result.representation)
-    // A DISCARDED result and an absent arm together are the one combination
-    // whose branches cannot agree on a type by themselves. The absent arm's
-    // `throwAbsentUnionMember<void>` is `void` -- there is no result cell for
+    // A discarded result and an absent arm cannot agree on a type by
+    // themselves. The absent arm's `throwAbsentUnionMember<void>` is
+    // `void` -- there is no result cell for
     // it to be instantiated at -- while a live arm still evaluates to whatever
     // its own method returns, and `Array.prototype.push` returns a number even
     // when nobody reads it. C++'s conditional operator has no common type for
@@ -1445,9 +1538,11 @@ const renderPrototypeMethodCall = (
     //
     // Discarding both sides explicitly is what the statement already means --
     // 13.3.6.1 throws on the absent arm and 23.1.3.20 returns a length nobody
-    // reads on the live one -- and it is applied only when an arm really is
-    // absent, so a union whose arms all answer keeps the text it had.
-    const discardedWithAbsentArm = operation.result === null && arms.some((armRead) => armRead === null)
+    // reads on the live one. Discarded slices also have different C++
+    // result types even when every arm implements the method.
+    const discardBranches =
+      (operation.result === null || operation.result.representation.kind === 'void') &&
+      (read.member === 'slice' || arms.some((armRead) => armRead === null))
     const branches = arms.map((armRead, index) => {
       const armCarrier = carrier.arms[index]?.value
       if (armRead === null) {
@@ -1459,14 +1554,25 @@ const renderPrototypeMethodCall = (
           `${cppStringLiteral(armCarrier ? representationKey(armCarrier) : 'arm')})`
         )
       }
-      const text = renderPrototypeMethodCall(ctx, armRead, `${receiverText}.get<${index}>()`, operation)
+      const text = renderPrototypeMethodCall(ctx, armRead, `${receiverText}.get<${index}>()`, operation, true)
       if (typeof text !== 'string') {
         throw createCppEmitBlockedError(
           `host-invocation:union.${read.member}`,
           `a mixed-union arm's "${read.member}" renders as a native scalar call, which has no per-arm spelling here`
         )
       }
-      if (discardedWithAbsentArm) return `(void)(${text})`
+      if (discardBranches) return `(void)(${text})`
+      if (read.member === 'slice' && armCarrier !== undefined && operation.result !== null) {
+        const source = unionSliceResultOf(armRead.arrayCarrier ?? armCarrier)
+        const target = operation.result.representation
+        const converted = operationConversionText(ctx, operation, 'prototype-result', source, target, text)
+        if (converted === null)
+          throw createCppEmitBlockedError(
+            'host-invocation:union.slice',
+            `a slice arm cannot convert "${representationKey(source)}" to "${representationKey(target)}"`
+          )
+        return converted
+      }
       // A primitive's `valueOf` answers the primitive itself, so each arm's
       // answer is that arm's own carrier and lands in its arm of the result --
       // the arms of `number | string` have no common C++ type to meet in.

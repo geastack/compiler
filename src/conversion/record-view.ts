@@ -1,5 +1,6 @@
 import type { CallableAbi, RecordField, RecordIndexSidecar, Representation } from '../representation/model.js'
 import { representationKey, standInRefuses } from '../representation/model.js'
+import { nullableHandle } from '../representation/optional.js'
 import type { RecordLayoutPolicy } from '../representation/policies.js'
 import type { DeclarationId, FunctionId } from '../identity/ids.js'
 
@@ -156,9 +157,10 @@ export type RecordFieldRead =
       /**
        * `index`: an open source's own string index, not the identity-keyed
        * table -- the key a closed target names that the open document keeps
-       * among its dynamic members.
+       * among its dynamic members. A class sidecar is a named write to
+       * a key outside the physical class layout, proved by projection.
        */
-      readonly from?: 'index'
+      readonly from?: 'index' | 'class'
     }
   /** The source's own field, converted by the registry's pair answer. */
   | {
@@ -248,6 +250,9 @@ export type RecordViewPlan =
        * optional's payload, so every walker reads the present pair as is.
        */
       readonly absentIndex?: number
+      /** An unpacked Ref can itself carry either sentinel, independently of the outer optional. */
+      readonly nullIndex?: number
+      readonly undefinedIndex?: number
     }
   | {
       readonly kind: 'optional'
@@ -801,6 +806,30 @@ const emptyTableArmCannotHold = (layouts: RecordLayoutPolicy, source: Representa
   return sourceFields !== null && sourceFields.some((field) => field.required && !absent(field.value))
 }
 
+// The chosen object arm is the home of a live reference. Its null and
+// undefined sentinels must enter the matching explicit absence arms before
+// projection, just as when widening the reference without changing layout.
+const recordArmPlan = (
+  source: Representation,
+  target: TaggedUnion,
+  home: { readonly index: number; readonly payload: RecordViewPlan | null },
+  absentIndex?: number
+): RecordViewPlan => {
+  const nullable = nullableHandle(source)
+  const nullIndex = nullable ? target.arms.findIndex((arm) => arm.value.kind === 'null') : -1
+  const undefinedIndex = nullable ? target.arms.findIndex((arm) => arm.value.kind === 'undefined') : -1
+  return {
+    kind: 'arm',
+    source,
+    target,
+    index: home.index,
+    payload: home.payload,
+    ...(absentIndex === undefined ? {} : { absentIndex }),
+    ...(nullIndex < 0 ? {} : { nullIndex }),
+    ...(undefinedIndex < 0 ? {} : { undefinedIndex })
+  }
+}
+
 export const structuralRecordViewPlan = (
   layouts: RecordLayoutPolicy,
   source: Representation,
@@ -878,7 +907,7 @@ export const structuralRecordViewPlan = (
       homes.length > 1 ? homes.filter((candidate) => !widensFieldIntoDynamic(layouts, source, target.arms[candidate.index]!.value)) : homes
     const home =
       exact.length === 1 ? exact[0] : (widestHome(layouts, target, exact) ?? heldRequiredKeysHome(layouts, source, target, exact))
-    if (home !== undefined) return { kind: 'arm', source, target, index: home.index, payload: home.payload }
+    if (home !== undefined) return recordArmPlan(source, target, home)
     return null
   }
   // `requireImageRecord(image)` passes `optional(A | B)` into `undefined
@@ -900,7 +929,7 @@ export const structuralRecordViewPlan = (
         if (payload !== null) homes.push({ index, payload })
       }
       const home = homes.length === 1 ? homes[0] : undefined
-      if (home !== undefined) return { kind: 'arm', source: source.payload, target, index: home.index, payload: home.payload, absentIndex }
+      if (home !== undefined) return recordArmPlan(source.payload, target, home, absentIndex)
     }
   }
   // A bare sum carrying the target optional's absence as an ARM: the absent
@@ -1089,6 +1118,15 @@ export const structuralRecordViewPlan = (
     }
     if (!held) {
       if (field.required && !onlyAdds) return null
+      // An intersection may add a property to a class without adding a
+      // physical slot. A separate structural projection of that instance
+      // must use the expando's checked reader, even when its optional field
+      // has a different layout from the value the writer supplied.
+      if (source.kind === 'class-ref' && !undeclaredByMember && layouts.classExpandoFor?.(source.declaration, field.key)) {
+        if (field.key.startsWith('sym(') || !convertible(SIDECAR_VALUE, field.value)) return null
+        fields.push({ field, read: { kind: 'sidecar', from: 'class' } })
+        continue
+      }
       if (
         !undeclaredByMember &&
         carriesDynamicSidecar(source) &&

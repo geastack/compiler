@@ -1,5 +1,6 @@
 import { nodeOfOperation as nodeOfOperationRt, operationOfResult as operationOfResultRt } from './identity/ids.js' // RTTEMP
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
+import { compilerRuntime, writeIfChanged } from './cli-runtime.js'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compile } from './compiler.js'
@@ -304,8 +305,19 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
  */
 const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[]): number => {
   const graph = readModuleGraph(parsed.input, parsed.stage, parsed.entry)
+  // An optional build-system input list. The frontend owns module resolution,
+  // so report both its successful and failed lookups instead of asking the
+  // build driver to reproduce the compiler's package and source selection.
+  const dependencies = process.env['GEA_MODULE_DEPENDENCIES'] === '1'
+  const files = new Map<string, boolean>()
+  const directories = new Map<string, boolean>()
+  const resolutionProbe = (kind: 'file' | 'directory', path: string, exists: boolean): void => {
+    const paths = kind === 'file' ? files : directories
+    paths.set(resolve(path), exists)
+  }
   const result = compile({
     rootFileNames: [graph.entry],
+    ...(dependencies ? { resolutionProbe } : {}),
     projectFileName: parsed.noProject ? null : (parsed.projectFileName ?? findProjectFile(dirname(graph.entry))),
     javaScriptSources: true,
     dynamicFallback: parsed.dynamicFallback,
@@ -326,29 +338,19 @@ const runModuleGraph = (parsed: EmitRequest, plugins: readonly CompilerPlugin[])
     ...(parsed.entrySymbol === null ? {} : { entrySymbol: parsed.entrySymbol }),
     ...(parsed.releaseGlobalsSymbol === null ? {} : { releaseGlobalsSymbol: parsed.releaseGlobalsSymbol })
   })
-  return report(result, parsed.outDir)
+  const status = report(result, parsed.outDir)
+  if (status === 0 && dependencies) {
+    const sources = [...result.sourceFileNames.values()].map((file) => resolve(file))
+    const inputs = { version: 1, sources, files: [...files], directories: [...directories] }
+    writeIfChanged(join(parsed.outDir, 'geatsc-modules.json'), JSON.stringify(inputs) + '\n')
+  }
+  return status
 }
 
 type CompileResult = ReturnType<typeof compile>
 
 /** This compiler's own installation, from the module doing the asking rather than the caller's cwd. */
 const compilerRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-
-/**
- * Write a file only when its content changes.
- *
- * The C++ build decides what to recompile by mtime -- its own objects against
- * the units, and through depfiles against every header a unit includes. An
- * emit that rewrote every file made every generation a full rebuild: 20
- * unchanged units and both precompiled headers were rebuilt after one source
- * was touched, because the header and `gea_runtime.h` were newer than every
- * object. The emitted text is deterministic, so identical content is the same
- * fact and leaves the file, and its mtime, alone.
- */
-const writeIfChanged = (path: string, content: string): void => {
-  if (existsSync(path) && readFileSync(path, 'utf8') === content) return
-  writeFileSync(path, content)
-}
 
 /**
  * `generated_support.hpp` — the second artifact the calling pipeline reads back.
@@ -475,15 +477,7 @@ const report = (result: CompileResult, outDirName: string): number => {
   // nothing about where this compiler keeps its header -- and should not: which
   // runtime a unit needs is the compiler's fact, stated by putting it there.
   // Same placement `scripts/corpus.mjs` already uses to compile emitted units.
-  const runtimeDirectory = join(compilerRoot, 'src/targets/cpp/runtime')
-  for (const header of readdirSync(runtimeDirectory)
-    .filter((name) => name.endsWith('.h'))
-    .sort())
-    writeIfChanged(join(outDir, header), readFileSync(join(runtimeDirectory, header), 'utf8'))
-  writeIfChanged(
-    join(outDir, 'gea_runtime_builtins.cpp'),
-    readFileSync(join(compilerRoot, 'src/targets/cpp/runtime/gea_runtime_builtins.cpp'), 'utf8')
-  )
+  compilerRuntime(compilerRoot).sync(outDir)
   const written = result.units.map((unit) => ({ unit, path: join(outDir, unit.fileName) }))
   for (const { unit, path } of written) writeIfChanged(path, `${unit.source}\n`)
   if (result.debugInfo !== undefined) writeIfChanged(join(outDir, 'gea-debug-source.json'), JSON.stringify(result.debugInfo))

@@ -15,6 +15,7 @@ import {
 import { nativeObjectDataGetText, nativeObjectDataSetText } from './emit-native-object-data.js'
 import { nativeDocumentEntryText } from './emit-native-document-entry.js'
 import { nativeCallableOptionalDataReadText } from './emit-native-callable-data.js'
+import { bindingReference } from './emit-binding-reference.js'
 import type { DefineOwnPropertyOperation, GetOperation, IrOperand, SetOperation } from '../../ir/model.js'
 import { staticNullishPropertyReceiverOf } from '../../ir/native-property-coercibility.js'
 import type { DeclarationId, FunctionId, IrValueId } from '../../identity/ids.js'
@@ -72,7 +73,8 @@ import {
   cppUndefinedIn
 } from './types.js'
 import { isNativeError } from './error-types.js'
-import { cppVirtualMemberName, virtualDispatchKey } from './virtual-methods.js'
+import { cppVirtualMemberName } from './virtual-methods.js'
+import { virtualSetterDispatchOf } from '../../projection/fields.js'
 import {
   recordAccessorsOfShape,
   declaredFieldRepresentationOf,
@@ -82,8 +84,16 @@ import {
   tailAwareFieldWriteText,
   tailAwareFieldReadText,
   declaredFieldCreationText,
-  staticKeyOrderText
+  staticKeyOrderText,
+  cppStructNameOf
 } from './records.js'
+import {
+  isPerObjectAccessor,
+  perObjectAccessorDefineDataText,
+  perObjectAccessorReadText,
+  perObjectAccessorWriteText,
+  perObjectReceiverStruct
+} from './record-accessor-slots.js'
 import { tracksKeyOrder } from './key-order-tracking.js'
 import { recordLayoutOfShapeId } from '../../projection/fields.js'
 import { classFieldAccessorArmsOf } from '../../projection/dispatch.js'
@@ -471,6 +481,10 @@ export const accessorEnvironmentArguments = (
   return [storedEnvironmentText(body, member)]
 }
 
+/** The per-object accessor (`RecordAccessor.implementers`) a record receiver backs `key` with, or `null`. */
+const perObjectAccessorOf = (ctx: EmitContext, receiver: Representation, key: string): RecordAccessor | null =>
+  recordAccessorsFor(ctx, receiver)?.find((entry) => entry.key === key && isPerObjectAccessor(entry)) ?? null
+
 const recordAccessorBody = (ctx: EmitContext, receiver: IrOperand, key: string, half: 'getter' | 'setter'): FunctionId | null => {
   const accessors = recordAccessorsFor(ctx, receiver.representation)
   if (!accessors) return null
@@ -532,6 +546,13 @@ const namespaceMemberText = (ctx: EmitContext, operation: GetOperation): string 
   )
 }
 
+/** An integer cell this function keeps in a local variable of its own, by name. */
+const ownIntegerCellText = (ctx: EmitContext, declaration: DeclarationId): string | null => {
+  if (!ctx.integerBindings.has(declaration)) return null
+  const cell = bindingReference(ctx, declaration, 'a dense index read')
+  return cell.owned && !cell.boxed && cell.frame === undefined ? cell.name : null
+}
+
 /**
  * One dense window's element, and the flag that says the pointer may be used.
  *
@@ -574,11 +595,20 @@ const denseCellText = (
       : integral
         ? `${flag} && (${key}) >= 0`
         : `${flag} && (${key}) >= 0 && static_cast<double>(static_cast<long long>(${key})) == (${key})`
+  // A neighbour of a cell looked up this turn: the distance goes on the address
+  // last, where it is part of the load or store.
+  const base = access.displacement === undefined ? null : ownIntegerCellText(ctx, access.displacement.cell)
+  const beside = access.displacement
+  const pointer =
+    base === null || beside === undefined
+      ? cppDensePointerName(access.array)
+      : `gea::cellBeside<${beside.by}>(${cppDensePointerName(access.array)} + static_cast<std::size_t>(${base}))`
+  const index = base === null ? `static_cast<std::size_t>(${key})` : '0'
   return {
-    pointer: cppDensePointerName(access.array),
-    index: `static_cast<std::size_t>(${key})`,
+    pointer,
+    index,
     flag: `GEA_LIKELY(${guarded})`,
-    text: `${cppDensePointerName(access.array)}[static_cast<std::size_t>(${ctx.denseIndices.get(operation.key.value) ?? operandText(ctx, operation.key)})]${operation.receiver.representation.kind === 'typed-array' ? '' : '.value'}`
+    text: `${pointer}[${index}]${operation.receiver.representation.kind === 'typed-array' ? '' : '.value'}`
   }
 }
 
@@ -790,6 +820,18 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   }
   if (operation.nativeCallableDataSlot) {
     const receipt = operation.nativeCallableDataSlot
+    if (operation.receiver.representation.kind === 'optional') {
+      const leaves = unionPropertyLeaves(operation.receiver.representation, operandText(ctx, operation.receiver))
+      const reads = leaves.map(({ representation, text }) =>
+        representation.kind === 'null' || representation.kind === 'undefined'
+          ? `gea::host::throwGetPropertyOfNullish<${cppTypeOf(operation.result.representation)}>("${representation.kind}")`
+          : `gea::callableNativeDataGet<${cppTypeOf(receipt.storage)}>(${text}, ${propertyKeyText(ctx, operation.key, 'native Function data read')})`
+      )
+      const read = dispatchedLeafExpression(leaves, reads)
+      if (read === null) throw new Error('an optional Function field read lost its receiver arms')
+      lines.push(`${defineValue(ctx, operation.result)} = ${read};`)
+      return
+    }
     const optional = nativeCallableOptionalDataReadText(ctx, operation)
     if (optional !== null) {
       lines.push(`${defineValue(ctx, operation.result)} = ${optional};`)
@@ -953,6 +995,15 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   }
   if (declaredHostMethodRead(ctx, operation)) return
   const accessorKey = ctx.staticKeyTexts.get(operation.key.value)
+  const perObject = accessorKey === undefined ? null : perObjectAccessorOf(ctx, operation.receiver.representation, accessorKey)
+  if (perObject !== null) {
+    const representation = operation.receiver.representation
+    const struct = perObjectReceiverStruct(representation, cppStructNameOf(representation))
+    lines.push(
+      `${defineValue(ctx, operation.result)} = ${perObjectAccessorReadText(struct, perObject, operandText(ctx, operation.receiver))};`
+    )
+    return
+  }
   const getter = accessorKey === undefined ? null : recordAccessorBody(ctx, operation.receiver, accessorKey, 'getter')
   if (getter !== null) {
     const receiverText = operandText(ctx, operation.receiver)
@@ -1056,7 +1107,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
     lines.push(`${bufferName} = ${sharedArrayBufferAccess};`)
     return
   }
-  const dataViewAccess = dataViewAccessText(ctx, operation.receiver, operation.key, operation.result.id)
+  const dataViewAccess = dataViewAccessText(ctx, operation)
   if (dataViewAccess !== null) {
     if (dataViewAccess === '') return
     const viewName = defineValue(ctx, operation.result)
@@ -2097,7 +2148,13 @@ export const emitFieldStore = (
   // Only for a RECORD receiver. A class field's reactivity is stated by the
   // plugin (`ReactiveCellPlan.fields`), and this map is not that authority;
   // an element record's is derived from what JSX binds, which is exactly this.
+  //
+  // Not for a store through a getter's result (`this.curGen.amplitudeV = v`):
+  // there the revision is the class field's own (`w1__rev`), and the slots
+  // that read it reach the member through getters and helpers this map, which
+  // is keyed by what slots read off a record directly, does not see.
   if (
+    origin.throughAccessor !== true &&
     struct !== null &&
     key !== undefined &&
     (receiverKind === 'record' || receiverKind === 'native-record-ref') &&
@@ -2106,6 +2163,7 @@ export const emitFieldStore = (
     return
   }
   lines.push(`${reactiveRevisionText(ctx, origin)}.notify();`)
+  for (const other of origin.also ?? []) lines.push(`${reactiveRevisionText(ctx, other)}.notify();`)
 }
 
 /**
@@ -2514,7 +2572,7 @@ const emitFieldStoreLines = (
       lines.push(
         floatStore
           ? `${typedArrayReceiver}->setElementFloatAtIndex(${index}, static_cast<float>(${operandText(ctx, operation.value)}));`
-          : `${typedArrayReceiver}->setElementAtIndex(${index}, ${operandText(ctx, operation.value)});`
+          : `${typedArrayReceiver}->${isIntegerStorageValue(ctx, operation.value.value) ? 'setElementIntegerAtIndex' : 'setElementAtIndex'}(${index}, ${operandText(ctx, operation.value)});`
       )
       finishTypedArrayStore()
       return
@@ -2541,6 +2599,24 @@ const emitFieldStoreLines = (
           : 'setElementAtIndex'
       : 'setElement'
     const general = `${typedArrayReceiver}->${writer}(${operandText(ctx, operation.key)}, ${written});`
+    const cached = operation.kind === 'set' ? ctx.stableIndexLimits.get(operation) : undefined
+    if (cached && integerKey && (integerValue || floatValue)) {
+      const index = operandText(ctx, operation.key)
+      const type = cppScalarType(operation.receiver.representation.element)
+      lines.push(`{ const auto gea_index = ${index};`)
+      const contained =
+        cached.view?.mask == null
+          ? `gea::TypedArray<${type}>::columnContains(gea_index, ${cached.name}_size)`
+          : (cached.view.flag ?? `${cached.name} != nullptr`)
+      // A masked index fits a machine word. Handing the slow call a wider one
+      // would keep its upper half alive throughout the loop.
+      const slowIndex = cached.view?.mask == null ? 'gea_index' : 'static_cast<std::int32_t>(gea_index)'
+      lines.push(
+        `if (GEA_LIKELY(${contained})) gea::TypedArray<${type}>::${floatValue ? 'writeFloatInBounds' : 'writeIntegerInBounds'}(${cached.name}, static_cast<std::size_t>(gea_index), ${written}); else ${typedArrayReceiver}->writeColumnSlow(${slowIndex}, ${written}); }`
+      )
+      finishTypedArrayStore()
+      return
+    }
     // A `float` into an integer view truncates on the FPU (`writeFloatAsIntegerInBounds`).
     const floatIntoInteger =
       !integerValue &&
@@ -2716,8 +2792,63 @@ const emitFieldStoreLines = (
     if (operation.result) defineValueAlias(ctx, operation.result, receiverText)
     return
   }
+  const perObject = classSetter === null ? perObjectAccessorOf(ctx, operation.receiver.representation, fieldName) : null
+  if (perObject !== null) {
+    const representation = operation.receiver.representation
+    const struct = perObjectReceiverStruct(representation, cppStructNameOf(representation))
+    const converted = alignedValueText(
+      ctx,
+      'emit-properties.ts:per-object-accessor',
+      operation.value.representation,
+      perObject.value,
+      rawValueText
+    )
+    if (converted === null) {
+      throw createCppEmitBlockedError(
+        `conversion:${representationKey(operation.value.representation)}->${representationKey(perObject.value)}`,
+        `writes "${fieldName}" as a ${shortCarrierText(operation.value.representation)} into a per-object accessor member held as ` +
+          `${shortCarrierText(perObject.value)}, and no conversion is installed between them`
+      )
+    }
+    if (operation.kind === 'set') {
+      const write = perObjectAccessorWriteText(struct, perObject, receiverText, converted)
+      if (write !== null) lines.push(`${write};`)
+      else if (operation.strict)
+        lines.push(
+          `gea::host::throwRuntimeError("TypeError", ${cppStringLiteral(`Cannot set property ${fieldName}, which has only a getter`)});`
+        )
+    } else {
+      // Only the literal's own CreateDataPropertyOrThrow: a definition with
+      // any other attributes would need the member's attribute cell to become
+      // per-object too.
+      const { writable, enumerable, configurable } = operation.attributes
+      if (!writable || !enumerable || !configurable) {
+        throw createCppEmitBlockedError(
+          'property-access:record:per-object-accessor:define',
+          `defining "${fieldName}" with restricted attributes over a per-object accessor member is not rendered`
+        )
+      }
+      lines.push(perObjectAccessorDefineDataText(perObject, receiverText, converted))
+    }
+    if (operation.result) defineValueAlias(ctx, operation.result, receiverText)
+    return
+  }
   const setter = classSetter ?? recordAccessorBody(ctx, operation.receiver, fieldName, 'setter')
-  const setterParameter = setter === null ? null : ctx.abiOfCallable(setter)?.parameters[0]?.value
+  const directSetter = setter === null ? null : ctx.abiOfCallable(setter)
+  const setterDispatch =
+    setter === null
+      ? undefined
+      : virtualSetterDispatchOf(
+          ctx.classes,
+          ctx.virtualDispatch,
+          operation.receiver.representation,
+          fieldName,
+          directSetter,
+          operation.value.representation,
+          dispatchesStatically(ctx, operation.receiver),
+          (callable) => ctx.abiOfCallable(callable)
+        )
+  const setterParameter = (setterDispatch?.frame ?? directSetter)?.parameters[0]?.value
   if (setter !== null && !setterParameter) {
     throw createCppEmitBlockedError(`call-abi:accessor-setter:${fieldName}`, `setter "${fieldName}" has no emitted parameter convention`)
   }
@@ -2780,11 +2911,16 @@ const emitFieldStoreLines = (
   // overridden getter does: `rule.weight = v` on a receiver typed as the base
   // must reach the subclass's own setter, and binding the base's body would
   // write the wrong one with nothing to show for it at compile time.
-  const setterDispatch =
-    setter === null || operation.receiver.representation.kind !== 'class-ref'
-      ? undefined
-      : ctx.virtualDispatch.get(virtualDispatchKey(operation.receiver.representation.declaration, fieldName, 'set'))
-  if (setter !== null && setterDispatch !== undefined && !dispatchesStatically(ctx, operation.receiver)) {
+  if (setter !== null && setterDispatch?.overrides) {
+    const branches = setterDispatch.overrides.map(
+      ({ allocation, owner, setter: selected }) =>
+        `if (gea::host::hasNativeClassLayoutRef<${cppClassName(allocation)}>(gea_set_receiver)) { ` +
+        `${cppBodyName(selected)}(gea::host::downcastClassRef<${cppClassName(owner)}>(gea_set_receiver), ${valueText}); }`
+    )
+    lines.push(
+      `{ const auto& gea_set_receiver = ${receiverText}; ${branches.join(' else ')} else { ${cppBodyName(setter)}(gea_set_receiver, ${valueText}); } }`
+    )
+  } else if (setter !== null && setterDispatch !== undefined) {
     lines.push(`${receiverText}->${cppVirtualMemberName(fieldName, 'set')}(${valueText});`)
   } else if (setter !== null) {
     const environment = accessorEnvironmentArguments(ctx, operation.receiver.representation, fieldName, setter, 'setter', receiverText)

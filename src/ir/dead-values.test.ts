@@ -75,3 +75,10 @@ test('discarded native pop results require no unsupported Listener-to-public-cal
     false
   )
 })
+
+test('an unread typeof of a host constant renders nothing', () => {
+  const result = compile({ rootFileNames: [resolve('test/fixtures/unread-typeof-host-constant.js')], projectFileName: null })
+  assert.deepEqual(result.refusals, [])
+  assert.ok(result.source !== null)
+  assert.doesNotMatch(result.source, /gea::Value::Tag v\d+;/)
+})

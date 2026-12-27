@@ -29,8 +29,8 @@ export type DynamicWrapperPlan =
         readonly index: number
         readonly classifier: ClassifierContract
         readonly conversion: ConversionNode
-        /** The arm's payload is a live view of any object holding the arm's
-         * required keys, so an object the exact classifier misses -- another
+        /** The arm's payload is a checked structural read of an object holding
+         * the arm's required keys, so an object the exact classifier misses -- another
          * layout of the same interface, a Document -- is selected by shape
          * after every exact test, in arm order. */
         readonly byShape?: true
@@ -75,6 +75,7 @@ export const dynamicWrapperPlanOf = (
   }
   if (target.kind !== 'tagged-union' || installed.kind !== 'sum') return null
   const arms: Array<Extract<DynamicWrapperPlan, { kind: 'union' }>['arms'][number]> = []
+  const owned = nullableOwnedRecordArm(target)
   // Every Array arm's classifier admits a dynamic Array, so several Array arms
   // always overlap on that one domain; their exact native payloads never do.
   // The dynamic Array is then told apart by its elements at runtime instead.
@@ -98,9 +99,10 @@ export const dynamicWrapperPlanOf = (
     // discriminant; only an exact-payload classifier needs the shape fallback.
     const byShape =
       classifier.recordDiscriminator === undefined &&
-      conversion.capability.kind === 'static' &&
-      conversion.capability.materializer.documentRecordView !== undefined &&
-      (armValue.kind === 'record' || armValue.kind === 'record-with-index' || armValue.kind === 'native-record-ref')
+      (armValue === owned ||
+        (conversion.capability.kind === 'static' &&
+          conversion.capability.materializer.documentRecordView !== undefined &&
+          (armValue.kind === 'record' || armValue.kind === 'record-with-index' || armValue.kind === 'native-record-ref')))
     const byEntries = armValue.kind === 'dictionary' && armValue.key === 'string' && armValue.value.kind !== 'dynamic'
     arms.push(
       byShape
@@ -113,6 +115,30 @@ export const dynamicWrapperPlanOf = (
     )
   }
   return arms.length === 0 ? null : { kind: 'union', source, target, arms }
+}
+
+// A nullable structural value has just one possible object home. A writer
+// may have stored a wider layout in the expando. The owned product reader
+// checks its keys and values just as it does outside the union. Distinct
+// object alternatives still need their own unambiguous classifiers.
+export const nullableOwnedRecordArm = (target: Representation): Representation | null => {
+  if (target.kind !== 'tagged-union') return null
+  let record: Representation | null = null
+  for (const { value, runtimeDiscriminator } of target.arms) {
+    if (value.kind === 'null' || value.kind === 'undefined') continue
+    if (
+      record !== null ||
+      value.kind !== 'record' ||
+      value.ownership !== 'owned' ||
+      value.accessors.length > 0 ||
+      runtimeDiscriminator.kind === 'record-literal' ||
+      !value.fields.some((field) => field.required) ||
+      value.fields.some((field) => field.key.startsWith('sym('))
+    )
+      return null
+    record = value
+  }
+  return record
 }
 
 const arrayViewArm = (conversion: ConversionNode): boolean =>

@@ -53,6 +53,7 @@ import {
   callableObjectAbi,
   resultAdapterTransportOf,
   adaptsConstructorIntoDispatch,
+  typedArrayConstructorAdapterText,
   boxDiscriminantsOfArm,
   type BoxDiscriminant,
   conversionRecipeOf,
@@ -1211,6 +1212,9 @@ const cppConversionTables = (
             allocates: false,
             nativeFieldProtocol: 'unused',
             nativePayloadTransport: 'preserved',
+            // Reading an unset `undefined` cell is no error in ECMAScript (ECMA-262
+            // 6.1.1): where the payload has a state for it, that is what the read gets.
+            ...(source.absence === 'undefined' && carriesNativeUndefined(target) ? { absentPayload: 'native-undefined' as const } : {}),
             ...nativeClassReferenceIdentityOf(source, target)
           }
         }
@@ -1595,6 +1599,15 @@ const cppConversionTables = (
       // the environment (and so the constructor's identity) is kept and only the
       // construct entry is adapted -- see `emit-narrowing.ts`'s
       // `constructorDispatchAdapterText`, asked here so the two cannot disagree.
+      // A standard typed-array constructor stored into a construct slot: see
+      // `typed-array-constructor-value.ts`, asked here so the two cannot disagree.
+      if (typedArrayConstructorAdapterText(source, target, 'gea_probe') !== null) {
+        const domain = `typed-array-constructor-adapter:${representationKey(source)}->${representationKey(target)}`
+        return {
+          classifier: { id: 'gea::ConstructorObject::typed-array', domain },
+          materializer: { id: 'gea::ConstructorObject::typed-array', domain, allocates: false }
+        }
+      }
       if (adaptsConstructorIntoDispatch(source, target)) {
         const domain = `constructor-dispatch-adapter:${representationKey(source)}->${representationKey(target)}`
         return {

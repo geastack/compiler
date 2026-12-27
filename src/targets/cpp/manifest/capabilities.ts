@@ -1337,6 +1337,11 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // on the unclaimed `protocol:iterator:get-method:string` instead, which is
     // the fail-closed direction.
     'protocol:iterator:get-iterator:string',
+    // The same cursor over a typed array (ECMA-262 23.2.3.37): an index walk
+    // of the view, one Number per step, read through `gea::Iterator`'s
+    // entry-reader constructor (`emit-iterator.ts`); `producers/shared.ts`'s
+    // `hasNativeIterationCursor` keeps a `get-method` step from being minted.
+    'protocol:iterator:get-iterator:typed-array',
     // A `Generator<T, TReturn, TNext>` (ECMA-262 27.5), carried as the same
     // `iterator(T)` cursor because a generator IS its own iterator:
     // `%GeneratorPrototype%[@@iterator]` returns `this`, so `get-iterator` over

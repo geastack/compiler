@@ -16,7 +16,9 @@
 #
 # What it does, in order:
 #
-#   1. On the build machine (WSL, $WSL_HOST), in the dedicated release workspace
+#   1. On the machine named by GATE_HOST (an ssh host; WSL_HOST runs it in a
+#      Windows machine's WSL instead), in the
+#      dedicated release workspace
 #      $GATE_ROOT (~/geastack-release-check), every repository the release suite
 #      reads is fetched from GitHub and its working tree is put at
 #      origin/release -- the published state. examples, demos and benchmarks are
@@ -34,9 +36,9 @@
 #      what the suite imports. The builds it would skip because a dist/ exists
 #      are deleted first, so they are rebuilt for the commit now checked out.
 #   4. `npm run release:check` runs in the workspace's compiler with
-#      GEASTACK_ROOT=$GATE_ROOT on every CPU, in a systemd unit capped at 16 GB,
-#      with the build checks run 4 at a time (GEATSC_BUILD_CHECK_JOBS) and the
-#      compiler suite on 8 workers (TEST_JOBS), and this script
+#      GEASTACK_ROOT=$GATE_ROOT on every CPU, in a systemd unit given all of the
+#      machine's memory but 2 GB, with the build checks and the compiler suite
+#      sized from its CPU count (GEATSC_BUILD_CHECK_JOBS, TEST_JOBS), and this script
 #      waits for it, then prints the failures and the exit code. The full log is
 #      $GATE_ROOT/release-gate.log on the build machine.
 #
@@ -52,8 +54,13 @@
 # targets/node_modules -- none of it the compiler's change.
 set -euo pipefail
 
-HOST=${WSL_HOST:-build-machine}
-GATE_ROOT=${GATE_ROOT:-/home/username/geastack-release-check}
+# GATE_HOST is the ssh host the gate runs on: a plain Linux machine that runs
+# nothing else meanwhile. WSL_HOST instead names a Windows machine whose WSL
+# distro (GATE_WSL_DISTRO) runs it. One of the two must be set.
+HOST=${GATE_HOST:-${WSL_HOST:-}}
+[ -n "$HOST" ] || { echo "release-gate: set GATE_HOST (a Linux ssh host) or WSL_HOST (a Windows ssh host running WSL)" >&2; exit 2; }
+DISTRO=${GATE_WSL_DISTRO-}
+[ -n "${GATE_HOST-}" ] || [ -z "${WSL_HOST-}" ] || DISTRO=${DISTRO:-Ubuntu-24.04}
 prepare_only=0
 wait_only=0
 candidates=()
@@ -97,7 +104,12 @@ for c in $(which -a rsync 2>/dev/null) /opt/homebrew/bin/rsync /usr/local/bin/rs
 done
 [ -n "$RSYNC" ] || { echo "release-gate: needs rsync 3.2.3+ (brew install rsync); /usr/bin/rsync is openrsync" >&2; exit 1; }
 
-wsl() { ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=40 "$HOST" 'wsl -d Ubuntu-24.04 -- bash -s'; }
+# The remote shell, and the rsync that runs beside it.
+if [ -n "$DISTRO" ]; then shell="wsl -d $DISTRO -- bash" rsync_path="wsl -d $DISTRO -- rsync"
+else shell=bash rsync_path=rsync
+fi
+wsl() { ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=40 "$HOST" "$shell -s"; }
+GATE_ROOT=${GATE_ROOT:-$(echo 'echo "$HOME"' | wsl)/geastack-release-check}
 
 echo "release-gate: candidate(s)${candidate_list}(from the Mac: ${mac[*]:-none}); every other repository from its release branch"
 
@@ -126,7 +138,7 @@ EOF
 # node_modules (compiler/test/fixtures/commonjs-module-record), so only the
 # top-level install and the .gitignore'd output are left out.
 for candidate in ${mac[@]+"${mac[@]}"}; do
-  "$RSYNC" -a --delete --mkpath --rsync-path="wsl -d Ubuntu-24.04 -- rsync" -e ssh \
+  "$RSYNC" -a --delete --mkpath --rsync-path="$rsync_path" -e ssh \
     --exclude=.git --exclude=/node_modules --exclude=.DS_Store --filter=':- .gitignore' \
     "$geastack/$candidate/" "$HOST:$GATE_ROOT/$candidate/"
   echo "release-gate: $candidate copied from the Mac ($(git -C "$geastack/$candidate" rev-parse --short HEAD), $(git -C "$geastack/$candidate" status --porcelain | wc -l | tr -d ' ') uncommitted path(s))"
@@ -136,6 +148,8 @@ done
 if wsl <<EOF
 set -euo pipefail
 . ~/.nvm/nvm.sh >/dev/null
+# The performance lane builds its Rust comparison servers with cargo.
+[ -d "\$HOME/.cargo/bin" ] && PATH="\$HOME/.cargo/bin:\$PATH"
 root=$GATE_ROOT
 exec 9>"\$root.lock"
 flock -n 9 || { echo "release-gate: another gate holds \$root.lock" >&2; exit 1; }
@@ -152,13 +166,19 @@ unit=geastack-release-gate
 # and stretched the run past two hours). Only the build checks are bounded:
 # unbounded, build-checks.mjs starts every check at once, and that alone
 # outgrew the memory cap (the first gate run was OOM-killed there).
-build_check_jobs=\${GEATSC_BUILD_CHECK_JOBS:-4}
+cpus=\$(nproc)
+build_check_jobs=\${GEATSC_BUILD_CHECK_JOBS:-\$((cpus > 8 ? cpus / 2 : 4))}
 # The compiler suite (test/run.mjs) sizes its pool from the machine's FREE
 # memory, not this unit's cap, and beside the release lanes 14 workers reached
 # 16 GB (the second gate run). 8 is what the pinned runs used and fit.
-test_jobs=\${TEST_JOBS:-8}
+# The machine runs nothing else during a gate, so the suite gets every CPU and
+# the unit all of the memory but 2 GB.
+test_jobs=\${TEST_JOBS:-\$cpus}
+memory=\$(( \$(awk '/^MemTotal/ { print int(\$2 / 1048576) }' /proc/meminfo) - 2 ))
+# The unit outlives the session that started it only with lingering on.
+loginctl enable-linger "\$USER" 2>/dev/null || true
 systemctl --user reset-failed \$unit 2>/dev/null || true
-systemd-run --user --unit=\$unit --slice=geastack.slice -p MemoryMax=16G -p MemorySwapMax=0 \
+systemd-run --user --unit=\$unit --slice=geastack.slice -p MemoryMax="\${memory}G" -p MemorySwapMax=0 \
   --setenv=GEATSC_BUILD_CHECK_JOBS="\$build_check_jobs" --setenv=TEST_JOBS="\$test_jobs" \
   --setenv=PATH="\$PATH" --setenv=HOME="\$HOME" --setenv=GEASTACK_ROOT="\$root" --working-directory="\$root/compiler" \
   bash -c 'npm run release:check > "\$GEASTACK_ROOT/release-gate.log" 2>&1; echo "EXIT \$?" >> "\$GEASTACK_ROOT/release-gate.log"' >/dev/null 2>&1
@@ -178,7 +198,7 @@ fi
 # `--wait` re-attaches here to a gate that is already running.
 fails=0
 while :; do
-  state=$(ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$HOST" 'wsl -d Ubuntu-24.04 -- bash -c "while systemctl --user is-active -q geastack-release-gate; do sleep 20; done; systemctl --user is-active geastack-release-gate"' 2>/dev/null </dev/null) || true
+  state=$(ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$HOST" "$shell -c "'"while systemctl --user is-active -q geastack-release-gate; do sleep 20; done; systemctl --user is-active geastack-release-gate"' 2>/dev/null </dev/null) || true
   case $state in
     inactive | failed) break ;;
     *) fails=$((fails + 1)); [ $fails -lt 40 ] || { echo "release-gate: lost the build machine" >&2; exit 1; }; sleep 3 ;;

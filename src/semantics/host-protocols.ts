@@ -1159,7 +1159,9 @@ const keyedCollectionFamilies: ReadonlyMap<string, KeyedCollectionFamily> = new 
   ['Set', 'set'],
   ['ReadonlySet', 'set'],
   ['WeakMap', 'weak-map'],
-  ['WeakSet', 'weak-set']
+  ['WeakSet', 'weak-set'],
+  ['WeakRef', 'weak-ref'],
+  ['FinalizationRegistry', 'finalization-registry']
 ])
 
 /** The keyed-collection interfaces that are read-only views over their family's storage -- see `keyedCollectionFamilies`. */

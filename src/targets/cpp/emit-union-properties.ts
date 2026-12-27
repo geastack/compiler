@@ -61,7 +61,7 @@ import {
   constructorViewFieldFor
 } from './class-properties/emit-class-properties.js'
 import { overriddenMethodValueText, publishedMethodCopyOf } from './class-properties/computed-method-value.js'
-import { constructorValueDispatchTypedMemberText, propertyKeyText } from './emit-dynamic-properties.js'
+import { callableOwnFactText, constructorValueDispatchTypedMemberText, propertyKeyText } from './emit-dynamic-properties.js'
 import { toStringTextOver, type ToStringLayouts } from './emit-tostring.js'
 import { hostUnionGetterOf } from '../../ir/host-template-conversions.js'
 import { fillHostTemplate, hostMemberOf } from './host/host-members.js'
@@ -239,6 +239,8 @@ const armRuntimeFieldText = (
   if (arm.kind === 'null' || arm.kind === 'undefined') {
     return `gea::host::throwGetPropertyOfNullish<${cppTypeOf(published)}>("${arm.kind}")`
   }
+  const callableFact = callableOwnFactText(ctx, operation, () => armExprText, arm.kind, key)
+  if (callableFact !== null) return callableFact
   const hostGetter = hostUnionGetterOf(ctx.hosts, arm, key, published)
   if (hostGetter !== null) {
     const text = fillHostTemplate(hostGetter.emit, armExprText, [])
@@ -1115,6 +1117,10 @@ export const deferredUnionToStringClaim = (ctx: EmitContext, receiver: IrOperand
  */
 export const toStringLayoutsOf = (ctx: EmitContext): ToStringLayouts => ({
   ...ctx.layouts,
+  hasOrdinaryObjectTag: (declaration) =>
+    ctx.classes.has(declaration) &&
+    classMemberOf(ctx.classes, declaration, 'toString') === null &&
+    classFamilyOverridesOf(ctx.classes, declaration, 'toString').length === 0,
   virtualMethodCallFor: (declaration, key) => {
     const abi = ctx.virtualDispatch.get(virtualDispatchKey(declaration, key, 'call'))
     // ToPrimitive calls it with no arguments (7.1.1.1 step 5.b.i), so every
@@ -1358,11 +1364,15 @@ const nativeHostLeafSetText = (
   const protocol = hostReceiverProtocolOf(leaf.representation)?.protocol
   const row = protocol === undefined ? undefined : hostMemberOf(ctx.hosts.members, protocol, key)
   if (row?.kind !== 'property' || row.store === null || row.sidecar) return null
+  // A concrete host handle has the same setter contract as a direct store.
+  // A getter can be absent (e.g. a write-only listener) or have a different
+  // carrier. Preserve the separate numeric field rule for record-backed rows.
   const read = row.resultRepresentation ?? row.unionResultRepresentation
   const value =
     row.storeArgument === 'nullable-dom-string'
       ? nullableDomStringStoreValueText(ctx, valueType, valueText)
-      : read?.kind === 'scalar' && read.domain === 'number' && valueType.kind === 'scalar' && valueType.domain === 'number'
+      : (leaf.representation.kind === 'native-handle' && leaf.representation.native !== null) ||
+          (read?.kind === 'scalar' && read.domain === 'number' && valueType.kind === 'scalar' && valueType.domain === 'number')
         ? valueText
         : null
   return value === null ? null : fillHostTemplate(row.store, leaf.text, [], null, value)

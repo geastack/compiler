@@ -4,7 +4,7 @@ import type { CallableAbi, RecordField, Representation } from '../../../represen
 import { abiKey, representationKey } from '../../../representation/model.js'
 import { abiOfCallee } from '../../../projection/callee.js'
 import type { GetOperation } from '../../../ir/model.js'
-import { exactComputedPrototypeMethodsOf } from '../../../ir/native-method-frames.js'
+import { exactComputedPrototypeMethodsOf, prototypeMethodCarrierOf } from '../../../ir/native-method-frames.js'
 import type { DeclarationId, FunctionId } from '../../../identity/ids.js'
 import { runtimeClassLayoutsOf, sharedStaticOwnerOf, type ClassLayout } from '../../../projection/classes.js'
 import { classMethodOverrideOf, classPrototypeMethodMutableOf } from '../../../projection/fields.js'
@@ -206,22 +206,32 @@ export const classMethodValueText = (
   const heldReceiver = override === null && !shadowed ? receiverText : 'gea_method_receiver'
   const state = `${heldReceiver}->gea_method_state`
   const bodyValue = `gea::nativeClassMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}>(${state}, ${payload})`
+  const carrier = prototypeMethodCarrierOf(valueRepresentation)
   const materialized =
-    nativeMethodValueRecipeText(ctx, operation, key, bodyRepresentation, valueRepresentation, bodyValue, 'prototype', method.callable) ??
-    operationConversionText(ctx, operation, 'method-frame', bodyRepresentation, valueRepresentation, bodyValue)
+    nativeMethodValueRecipeText(ctx, operation, key, bodyRepresentation, carrier, bodyValue, 'prototype', method.callable) ??
+    operationConversionText(ctx, operation, 'method-frame', bodyRepresentation, carrier, bodyValue)
   if (materialized === null) {
     throw createCppEmitBlockedError(
-      `conversion:${representationKey(bodyRepresentation)}->${representationKey(valueRepresentation)}`,
+      `conversion:${representationKey(bodyRepresentation)}->${representationKey(carrier)}`,
       `method "${key}" body convention cannot fill its published method-value convention`
     )
   }
-  const publicAbi = abiOfCallee(valueRepresentation)
+  const publicAbi = abiOfCallee(carrier)
   // A prototype adapter stores the source only, so every instance shares
   // it safely; each invocation supplies its own logical receiver.
-  const originalValue =
+  const originalMethod =
     publicAbi !== null && abiKey(publicAbi) !== abiKey(bodyAbi)
-      ? `gea::nativeClassAdaptedMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}, ${valueType}>(${state}, [&]() { return ${materialized}; })`
+      ? `gea::nativeClassAdaptedMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}, ${cppTypeOf(carrier)}>(${state}, [&]() { return ${materialized}; })`
       : materialized
+  const originalValue =
+    carrier === valueRepresentation
+      ? originalMethod
+      : operationConversionText(ctx, operation, 'method-frame', carrier, valueRepresentation, originalMethod)
+  if (originalValue === null)
+    throw createCppEmitBlockedError(
+      `conversion:${representationKey(carrier)}->${representationKey(valueRepresentation)}`,
+      `method "${key}" cannot fill its optional property read`
+    )
   const fallback = nativePrototypeMethodFallbackText(
     ctx,
     receiverRepresentation,
@@ -565,10 +575,43 @@ export const reactiveClassFieldClaim = (ctx: EmitContext, operation: GetOperatio
   const site = classMemberOf(ctx.classes, receiver.declaration, key)
   if (!site || site.kind !== 'field') return null
   const struct = cppClassName(site.owner)
+  // Lowering marks a read reactive from the plugin's statement; whether the
+  // field kept a cell is the struct's own answer, which may be narrower (a
+  // component field nothing changes after construction stays a plain member).
+  const revision = ctx.hosts.reactive.revisions.get(struct)?.has(key) === true
+  if (!revision && ctx.hosts.reactive.celled.get(struct)?.has(key) !== true) return null
   return {
-    kind: ctx.hosts.reactive.revisions.get(struct)?.has(key) === true ? 'revision' : 'cell',
+    kind: revision ? 'revision' : 'cell',
     origin: { struct, key, receiver: operation.receiver }
   }
+}
+
+/**
+ * The revision cells a getter read's result belongs to, or `null`:
+ * `this.curGen` where `curGen` returns `this.w1` or `this.w2` (see
+ * `accessorRevisionFieldsOf`). Only a getter this read calls directly -- an
+ * overridden one dispatches to a body chosen at run time, whose answer is not
+ * this one's.
+ */
+export const reactiveAccessorClaim = (ctx: EmitContext, operation: GetOperation): ReactiveRevisionOrigin | null => {
+  const answers = ctx.hosts.reactive.accessorRevisionFields
+  if (answers === undefined || answers.size === 0) return null
+  const receiver = operation.receiver.representation
+  if (receiver.kind !== 'class-ref') return null
+  const key = ctx.staticKeyTexts.get(operation.key.value)
+  if (key === undefined) return null
+  const site = classMemberOf(ctx.classes, receiver.declaration, key)
+  if (site?.kind !== 'accessor' || !site.accessor.getter) return null
+  if (classFamilyOverridesOf(ctx.classes, receiver.declaration, key).length > 0) return null
+  const fields = answers.get(site.accessor.getter)
+  if (fields === undefined || fields.length === 0) return null
+  const [first, ...rest] = fields.map((field): ReactiveRevisionOrigin => ({
+    struct: field.struct,
+    key: field.key,
+    receiver: operation.receiver,
+    throughAccessor: true
+  }))
+  return rest.length === 0 ? first! : { ...first!, also: rest }
 }
 
 /**
@@ -810,7 +853,10 @@ export const virtualCalleeClaim = (
   ctx: EmitContext,
   operation: GetOperation
 ): { readonly member: string; readonly abi: CallableAbi } | null => {
-  const receiver = operation.receiver.representation
+  // Only immediate virtual calls reach this prepass. For checked indexed
+  // accesses the IR proved that the call holds the Get's present payload.
+  const source = operation.receiver.representation
+  const receiver = source.kind === 'optional' ? source.payload : source
   if (receiver.kind !== 'class-ref') return null
   const key = ctx.staticKeyTexts.get(operation.key.value)
   if (key === undefined) return null

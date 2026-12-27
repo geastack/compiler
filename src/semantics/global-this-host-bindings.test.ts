@@ -1430,6 +1430,146 @@ test('call and bind preserve unsafe explicit receiver provenance', () => {
   `)
 })
 
+test('reflective reads and member-only parameters do not put the global object into data', () => {
+  const probes = `
+    interface Process {}
+    declare var hostProcess: Process
+    interface Host { process?: { argv?: string[] }; location?: { search?: string } }
+    function select(host: Host): boolean {
+      if (host.process?.argv?.includes('--flag')) return true
+      return (host.location?.search ?? '') !== ''
+    }
+    export const selected = select(globalThis)
+    export const proc: unknown = Reflect.get(globalThis, 'process')
+    export const hasLocation = Reflect.has(globalThis, 'location')
+    declare const opaque: unknown
+    ;(opaque as any).method()
+  `
+  assert.ok(!globalHostMutationTaintOf(probes).has('*'), [...globalHostMutationTaintOf(probes)].join(','))
+  // A parameter whose body hands it on is an escape, as is a reader that was
+  // replaced: neither is a read of the global object any more.
+  const handedOn = probes.replace("if (host.process?.argv?.includes('--flag')) return true", 'escapeHost(host)')
+  assert.ok(globalHostMutationTaintOf(`declare function escapeHost(value: unknown): void\n${handedOn}`).has('*'))
+  assert.ok(globalHostMutationTaintOf(`${probes}\n;(Reflect as any).get = (target: unknown) => target`).has('*'))
+})
+
+test('an unknown-key reflective write that cannot reach the global object leaves its bindings alone', () => {
+  const writes = `
+    interface Process {}
+    declare var hostProcess: Process
+    declare function make(): object
+    const holder = make()
+    declare const key: string
+    declare const extras: Record<string, unknown>
+    Reflect.set(holder, key, 1)
+    Object.assign(holder, extras)
+  `
+  const taint = globalHostMutationTaintOf(writes)
+  // Still a write that might land on any intrinsic object, so every intrinsic proof stays refused...
+  assert.ok(taint.has('*') && taint.surfaceKeys.every, [...taint].join(','))
+  // ...but the global object never entered data, so no host binding can have been replaced.
+  assert.equal(taint.hasGlobalSurfaceWildcard?.(), false)
+  // Once the global object is a value the receiver may hold, the same writes replace bindings again.
+  const escaped = globalHostMutationTaintOf(`declare function keep(value: unknown): void\nkeep(globalThis)\n${writes}`)
+  assert.equal(escaped.hasGlobalSurfaceWildcard?.(), true)
+})
+
+test('open-key bulk assignments on closed member allocations preserve the realm', () => {
+  const taint = globalHostMutationAuditOf(
+    `export {}
+    declare function getPatch(): Record<string, number>
+    const patch=getPatch()
+    class Model { attributes: Record<string, number>; constructor(){ this.attributes={} } }
+    function replace(other:Model){other.attributes=getPatch()}
+    let active:Model|null=null
+    for(let i=0;i<2;++i){
+      if(!active){
+        active=new Model()
+        Object.assign(active.attributes, patch)
+      }
+    }
+    replace(new Model())`,
+    [],
+    [],
+    undefined,
+    true,
+    new Map(),
+    false,
+    true
+  ).taint
+  assert.equal(taint.has('*'), false)
+  assert.equal(taint.surfaceKeys.every, false)
+})
+
+test('a bulk mutator follows every actual of an unchanged formal to its own allocated member', () => {
+  const check = (calls: string, extra = '') =>
+    globalHostMutationAuditOf(
+      `export {}
+    interface Extras {}
+    type Fields=Partial<Record<keyof Extras, Extras[keyof Extras]>>
+    declare function getPatch():Record<string,number>
+    declare function external():{data:object}
+    class Clip { data:Extras={}; reset(data:Extras){this.data=data} }
+    function merge(target:Fields, source:Extras|null){${extra} Object.assign(target,source)}
+    const active=new Clip()
+    const other=new Clip()
+    other.reset(external().data)
+    const patch=getPatch()
+    ${calls}`,
+      [],
+      [],
+      undefined,
+      true,
+      new Map(),
+      false,
+      true
+    ).taint
+  assert.equal(check('merge(active.data,patch)').has('*'), false)
+  for (const [calls, extra] of [
+    ['merge(other.data,patch)', ''],
+    ['merge(active.data,patch);merge(other.data,patch)', ''],
+    ['merge(active.data,patch);merge(external().data,patch)', ''],
+    ['const c=external();merge(c.data,patch)', ''],
+    ['const c={get data(){return external().data}};merge(c.data,patch)', ''],
+    ['const alias=active;alias.data=external().data;merge(active.data,patch)', ''],
+    ['merge(active.data,patch);merge(globalThis,patch)', ''],
+    ['merge(active.data,patch);merge(Object,patch)', ''],
+    ['merge(active.data,patch)', 'target=external().data;']
+  ] as const) {
+    const taint = check(calls, extra)
+    assert.ok(taint.has('*') && taint.surfaceKeys.every, calls + extra)
+  }
+})
+
+test('open-key bulk assignments keep the wildcard for global and unproved external receivers', () => {
+  for (const write of [
+    'Object.assign(globalThis, patch)',
+    'Object.assign(external().attributes, patch)',
+    'const active = Math.random() ? new Model() : external(); Object.assign(active.attributes, patch)',
+    'const active = { get attributes(){ return external().attributes } }; Object.assign(active.attributes, patch)',
+    'const active: {attributes:object}=new Model(); const alias=active; alias.attributes=external().attributes; Object.assign(active.attributes, patch)',
+    'function merge<T extends object>(model:{attributes:T}){ Object.assign(model.attributes,patch) } merge(external())'
+  ]) {
+    const taint = globalHostMutationAuditOf(
+      `export {}
+      declare function getPatch():Record<string,number>
+      const patch=getPatch()
+      declare function external(): {attributes:object}
+      const unrelated={attributes:{}}
+      class Model { attributes: Record<string,number>; constructor(){ this.attributes={} } }
+      ${write}`,
+      [],
+      [],
+      undefined,
+      true,
+      new Map(),
+      false,
+      true
+    ).taint
+    assert.ok(taint.has('*') && taint.surfaceKeys.every, write)
+  }
+})
+
 test('a genuinely opaque method receiver remains fail-closed', () => {
   assertWildcardHostTaint(`
     declare const opaque: unknown

@@ -59,6 +59,97 @@ const verdict = (root = abi(base), override = abi(derived), capturing = false) =
     createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
   )
 
+test('a shared generic root forwards an unambiguous override to a compatible nullable view only', () => {
+  const narrow = 'dispatch-base-narrow' as DeclarationId
+  const wide = 'dispatch-base-wide' as DeclarationId
+  const wideMethod = 'dispatch-wide-method' as FunctionId
+  const nullable: Representation = { kind: 'optional', payload: number, absence: 'null' }
+  const probe = (wideAbi: CallableAbi, actual: CallableAbi = abi(derived)) => {
+    const hierarchy = new Map(classes)
+    hierarchy.set(base, {
+      ...layout(base, baseMethod),
+      copies: [narrow, wide],
+      methods: [
+        { key: 'read', callable: baseMethod, publishedBy: narrow },
+        { key: 'read', callable: wideMethod, publishedBy: wide }
+      ]
+    })
+    hierarchy.set(derived, { ...layout(derived, derivedMethod), baseCopies: new Map([[derived, narrow]]) })
+    const verdict = virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => (id === baseMethod ? abi(base) : id === wideMethod ? wideAbi : actual),
+      () => true,
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+    return verdict.families.find((row) => row.family.implementors.some((member) => member.callable === wideMethod))
+  }
+  const wider = abi(base, nullable)
+  const compatible = probe(wider)
+  assert.ok(compatible)
+  assert.ok(compatible.family.implementors.some((member) => member.callable === derivedMethod))
+  for (const other of [
+    abi(base, { kind: 'string' }),
+    { ...wider, parameters: [] },
+    { ...wider, parameters: [{ ...wider.parameters[0]!, value: { kind: 'string' } as const }] }
+  ]) {
+    const unrelated = probe(other)
+    assert.ok(unrelated)
+    assert.equal(
+      unrelated.family.implementors.some((member) => member.callable === derivedMethod),
+      false
+    )
+  }
+  assert.equal(probe(wider, abi(derived, { kind: 'string' })), undefined, 'an unavailable result adapter refuses the wider family')
+})
+
+test('a folded virtual slot preserves the inherited body only for an unambiguous base copy', () => {
+  const first = 'dispatch-base-first' as DeclarationId
+  const second = 'dispatch-base-second' as DeclarationId
+  const otherMethod = 'dispatch-base-other-method' as FunctionId
+  const sibling = 'dispatch-sibling' as DeclarationId
+  const probe = (copies: DeclarationId[], captures: boolean = false) => {
+    const hierarchy = new Map(classes)
+    hierarchy.set(base, {
+      ...layout(base, baseMethod),
+      copies: [first, second],
+      methods: [
+        { key: 'read', callable: baseMethod, publishedBy: first },
+        { key: 'read', callable: otherMethod, publishedBy: second }
+      ]
+    })
+    hierarchy.set(derived, { ...layout(derived, derivedMethod), baseCopies: new Map([[derived, second]]) })
+    hierarchy.set(sibling, {
+      ...layout(sibling, derivedMethod),
+      instance: { kind: 'class-ref', declaration: sibling, shapeId: sibling, ancestors: [base], ownership: 'shared-refcount' },
+      base,
+      methods: [],
+      baseCopies: new Map(copies.map((copy, i) => [`${sibling}@${i}` as DeclarationId, copy]))
+    })
+    return virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => abi(id === derivedMethod ? derived : base),
+      (id) => !(captures && id === otherMethod),
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+  }
+  const family = probe([second]).families[0]!.family
+  assert.deepEqual(
+    family.implementors.map(({ declaration, callable }) => [declaration, callable]),
+    [
+      [base, baseMethod],
+      [derived, derivedMethod],
+      [sibling, otherMethod]
+    ]
+  )
+  for (const copies of [[first], [first, second], []]) {
+    assert.equal(
+      probe(copies).families[0]!.family.implementors.some((member) => member.declaration === sibling),
+      false
+    )
+  }
+  assert.equal(probe([second], true).families.length, 0, 'a capturing inherited adapter must pass the usual virtual checks')
+})
+
 test('method values select the nearest implementation for each exact allocation, including inherited overrides', () => {
   const leaf = 'dispatch-leaf' as DeclarationId
   const family = new Map(classes)
@@ -133,4 +224,32 @@ test('boxing result adapters and capturing overrides never acquire native transp
   const capturing = verdict(abi(base), abi(derived), true)
   assert.equal(capturing.families.length, 0)
   assert.equal(capturing.refused.length, 1)
+})
+
+test('a rest mismatch keeps the root refused while a narrower receiver still dispatches every override', () => {
+  const leaf = 'dispatch-leaf' as DeclarationId
+  const leafMethod = 'dispatch-leaf-method' as FunctionId
+  const hierarchy = new Map(classes)
+  hierarchy.set(leaf, { ...layout(leaf, leafMethod), base: derived })
+  const check = (leafAbi: CallableAbi) =>
+    virtualDispatchVerdictOf(
+      hierarchy,
+      (id) => (id === baseMethod ? { ...abi(base), restFrom: 0 } : id === derivedMethod ? abi(derived) : leafAbi),
+      () => true,
+      createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    )
+  const result = check(abi(leaf))
+  assert.deepEqual(
+    result.refused.map((entry) => entry.owner),
+    [base]
+  )
+  assert.deepEqual(
+    result.families.map((entry) => entry.family.root),
+    [derived]
+  )
+  assert.deepEqual(
+    result.families[0]?.family.implementors.map((entry) => entry.declaration),
+    [derived, leaf]
+  )
+  assert.equal(check({ ...abi(leaf), restFrom: 0 }).families.length, 0)
 })

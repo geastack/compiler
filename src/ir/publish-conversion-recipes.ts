@@ -15,10 +15,10 @@ import { plainFieldReadOf } from './plain-field-read.js'
 import { hostNamespaceReadsOf } from './host-namespace-reads.js'
 import { allOperationsOf, type GetOperation, type IrBlock, type IrBlockId, type IrBody, type IrOperation } from './model.js'
 import { operationConversionInputsOf, operationConversionsOf } from './operation-conversions.js'
-import { deferredMethodValuesOf, nativeMethodSourceInputsOf } from './native-method-frames.js'
+import { deferredMethodValuesOf, nativeMethodSourceInputsOf, prototypeMethodCarrierOf } from './native-method-frames.js'
 import { spreadCopyConversionPlanOf } from './spread-conversions.js'
 import { settledVirtualCallFramesOf } from './virtual-call-frames.js'
-import { hostObjectWalkPlanOf } from './host-template-conversions.js'
+import { hostObjectWalkPlanOf, typedArrayFromLengthOnly } from './host-template-conversions.js'
 import { buildHostMethodAliasIndex } from './host-method-aliases.js'
 import { createReadOnlyDictionaryAuthority } from './read-only-dictionary.js'
 import { mergeConversionPlanOf } from './merge-conversions.js'
@@ -63,13 +63,13 @@ export const methodConversionInputsOf = (
 ): readonly MethodConversionInput[] => {
   if (body && deferredMethodValuesOf(body).has(operation.result.id)) return []
   const target = operation.result.representation
-  const targetAbi = abiOfCallee(target)
+  const targetAbi = abiOfCallee(prototypeMethodCarrierOf(target))
   if (targetAbi === null) return []
   const inputs = new Map<string, MethodConversionInput>()
-  const add = (key: string, callable: FunctionId | null, origin: 'prototype' | 'own', source: Representation): void => {
-    if (nativeUnboundMethodContractOf(source, target) === null) return
-    const input = { key, callable, origin, source, target }
-    inputs.set(`${origin}:${key}:${callable ?? ''}:${representationKey(source)}->${representationKey(target)}`, input)
+  const add = (key: string, callable: FunctionId | null, origin: 'prototype' | 'own', source: Representation, carrier = target): void => {
+    if (nativeUnboundMethodContractOf(source, carrier) === null) return
+    const input = { key, callable, origin, source, target: carrier }
+    inputs.set(`${origin}:${key}:${callable ?? ''}:${representationKey(source)}->${representationKey(carrier)}`, input)
   }
   for (const receiver of propertyArmsOf(operation.receiver.representation)) {
     const bufferMethod = keyText === null ? null : nativeBufferMethodDescriptorOf(receiver, keyText, target)
@@ -114,7 +114,7 @@ export const methodConversionInputsOf = (
       }
       if (member?.kind === 'method')
         for (const method of nativeMethodSourceInputsOf(operation, key, classes, abis, body))
-          add(method.key, method.callable, method.origin, method.source)
+          add(method.key, method.callable, method.origin, method.source, method.target)
     }
   }
   return [...inputs.values()]
@@ -150,6 +150,8 @@ export const methodValueRecipesMatch = (
 
 export interface PublishConversionRecipesInput {
   readonly calleeRendering?: CalleeRenderingInput
+  /** After the last body rewrite, the caller plans loops over the final program constants. */
+  readonly loopPlanning?: 'provisional' | 'with-program-constants'
   readonly bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   readonly placements: ReadonlyMap<DeclarationId, BindingPlacement>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
@@ -180,8 +182,13 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
     ? nativeCallableFlowOf(nativeBodyList, input.placements, input.classes, input.conversions, undefined, input.deriver)
     : undefined
   const virtualFrames = settledVirtualCallFramesOf([...input.bodies.values()], input.classes, input.conversions)
-  const plainFieldRead = plainFieldReadOf(input.classes, input.deriver)
-  const codeFreeFieldRead = codeFreeFieldReadOf([...input.bodies.values()], input.classes, input.deriver)
+  const loopReads =
+    input.loopPlanning === 'with-program-constants'
+      ? null
+      : {
+          plain: plainFieldReadOf(input.classes, input.deriver),
+          codeFree: codeFreeFieldReadOf([...input.bodies.values()], input.classes, input.deriver)
+        }
   const hostMethodAliases = buildHostMethodAliasIndex([...input.bodies.values()], input.placements, input.hosts)
   const bodies = new Map<PhysicalBodyId, IrBody>()
   for (const [id, body] of nativeBodies) {
@@ -268,6 +275,9 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         return {
           ...operation,
           conversionRecipes,
+          ...(typedArrayFromLengthOnly(operation, (value) => definitions.get(value) ?? null, body, hostMethodAliases)
+            ? { typedArrayFromLengthOnly: true as const }
+            : {}),
           ...(nonNormalReceiverProof === undefined ? {} : { nonNormalReceiverProof }),
           ...(hostObjectWalkPlan === undefined ? {} : { hostObjectWalkPlan })
         }
@@ -294,9 +304,10 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         }
       ])
     )
+    const published = { ...body, blocks, hostNamespaceCensus }
     bodies.set(
       id,
-      publishDenseLoopPlan({ ...body, blocks, hostNamespaceCensus }, input.placements, input.conversions, plainFieldRead, codeFreeFieldRead)
+      loopReads ? publishDenseLoopPlan(published, input.placements, input.conversions, loopReads.plain, loopReads.codeFree) : published
     )
   }
   const needsReadProof = [...bodies.values()].some((body) =>

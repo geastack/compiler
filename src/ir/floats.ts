@@ -112,6 +112,7 @@ export const narrowableFloatsOf = (
   // `Math.fround` authenticated by its native protocol, as `numericIntrinsicsOf`
   // authenticates `Math.imul`: a user object named Math has no such protocol.
   const froundCallees = new Set<IrValueId>()
+  const sqrtCallees = new Set<IrValueId>()
   const absCallees = new Set<IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of block.operations) {
@@ -120,6 +121,7 @@ export const narrowableFloatsOf = (
       if (receiver.kind !== 'native-handle' || receiver.native !== null || receiver.protocol !== 'Math') continue
       const key = stringKeys.get(operation.key.value)
       if (key === 'fround') froundCallees.add(operation.result.id)
+      else if (key === 'sqrt') sqrtCallees.add(operation.result.id)
       else if (key === 'abs') absCallees.add(operation.result.id)
     }
   }
@@ -140,6 +142,7 @@ export const narrowableFloatsOf = (
   type Definition =
     | { readonly kind: 'source' }
     | { readonly kind: 'negate'; readonly operand: IrValueId }
+    | { readonly kind: 'sqrt'; readonly operand: IrValueId }
     | { readonly kind: 'arithmetic'; readonly operands: readonly IrValueId[] }
     | { readonly kind: 'phi'; readonly incoming: readonly IrValueId[] }
     | { readonly kind: 'cell'; readonly declaration: DeclarationId }
@@ -218,16 +221,21 @@ export const narrowableFloatsOf = (
         int32Operands.add(operation.result.id)
       // `Math.abs` clears the sign and nothing else: a float32 operand gives a
       // float32 result, exactly as unary `-` does (`Math.abs(zr - pr)` in a
-      // periodicity test stays in single precision).
+      // periodicity test stays in single precision). A square root additionally
+      // requires a rounding use on every path. Even for a float input,
+      // Math.floor(Math.sqrt(x)) must retain the full Number result.
       if (
         operation.kind === 'call' &&
-        absCallees.has(operation.callee.value) &&
+        (absCallees.has(operation.callee.value) || sqrtCallees.has(operation.callee.value)) &&
         operation.arguments.length === 1 &&
         isNumberScalar(operation.arguments[0]!) &&
         operation.result !== null &&
         isNumberScalar(operation.result)
       ) {
-        definitions.set(operation.result.id, { kind: 'negate', operand: operation.arguments[0]!.value })
+        definitions.set(operation.result.id, {
+          kind: sqrtCallees.has(operation.callee.value) ? 'sqrt' : 'negate',
+          operand: operation.arguments[0]!.value
+        })
         use(operation.arguments[0]!.value, false)
         use(operation.callee.value, false)
         continue
@@ -323,7 +331,7 @@ export const narrowableFloatsOf = (
     for (const [value, definition] of definitions) {
       if (derived.has(value)) continue
       const operands =
-        definition.kind === 'negate'
+        definition.kind === 'negate' || definition.kind === 'sqrt'
           ? [definition.operand]
           : definition.kind === 'arithmetic'
             ? definition.operands
@@ -350,8 +358,8 @@ export const narrowableFloatsOf = (
         const holds =
           definition.kind === 'source'
             ? true
-            : definition.kind === 'negate'
-              ? exact(definition.operand)
+            : definition.kind === 'negate' || definition.kind === 'sqrt'
+              ? exact(definition.operand) && (definition.kind !== 'sqrt' || roundedUses.get(value) === true)
               : definition.kind === 'arithmetic'
                 ? derived.has(value)
                   ? definition.operands.every((operand) => exact(operand) || int32Operands.has(operand) || literalConstants.has(operand))
@@ -381,7 +389,7 @@ export const narrowableFloatsOf = (
         if (grounded.has(value)) continue
         const definition = definitions.get(value)!
         const reached =
-          definition.kind === 'source' || definition.kind === 'arithmetic'
+          definition.kind === 'source' || definition.kind === 'arithmetic' || definition.kind === 'sqrt'
             ? true
             : definition.kind === 'negate'
               ? grounded.has(definition.operand)

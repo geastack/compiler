@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConversionNode } from './algebra.js'
-import { dynamicWrapperDependenciesOf, dynamicWrapperPlanMatches, dynamicWrapperPlanOf } from './dynamic-wrapper.js'
+import { dynamicWrapperDependenciesOf, dynamicWrapperPlanMatches, dynamicWrapperPlanOf, nullableOwnedRecordArm } from './dynamic-wrapper.js'
 import { createConversionNodes } from './nodes.js'
 import { recipeClosureOf } from './recipe-closure.js'
 import { nativeFieldViewPlansOf } from './native-field-view.js'
@@ -366,6 +366,25 @@ const unionOf = (...values: Representation[]): Representation => ({
     runtimeDiscriminator: { kind: 'carrier' as const },
     value
   }))
+})
+
+test('only an unambiguous nullable owned record with required fields can use a checked shape fallback', () => {
+  const owned = { ...record, ownership: 'owned' as const }
+  const nil: Representation = { kind: 'null' }
+  const target = unionOf({ kind: 'undefined' }, owned, nil)
+  assert.equal(nullableOwnedRecordArm(target), owned)
+  const census = censusOf()
+  const node = census.nodeFor(dynamic, target)
+  const emitted = recipeText(siteOf(census, node), node, 'readValueOnce()')!
+  assert.equal(emitted.split('readValueOnce()').length - 1, 1)
+  assert.match(emitted, /dynamicRecordHasField/)
+  assert.equal(nullableOwnedRecordArm(unionOf(owned, { ...owned, shapeId: 'other' }, nil)), null)
+  assert.equal(nullableOwnedRecordArm(unionOf(owned, dynamic, nil)), null)
+  assert.equal(
+    nullableOwnedRecordArm(unionOf({ ...owned, fields: owned.fields.map((field) => ({ ...field, required: false })) }, nil)),
+    null
+  )
+  assert.equal(nullableOwnedRecordArm(unionOf(record, nil)), null)
 })
 
 test('an adapter argument needs every arm boxable, not a reader for each arm', () => {

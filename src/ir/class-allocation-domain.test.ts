@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { DeclarationId } from '../identity/ids.js'
-import { regionId } from '../identity/ids.js'
+import { declarationId, functionId, regionId } from '../identity/ids.js'
 import type { ClassLayout } from '../projection/classes.js'
 import { classMethodValueArmsOf } from '../projection/dispatch.js'
-import type { RepresentationDeriver } from '../representation/derive.js'
+import { createRepresentationDeriver } from '../representation/derive.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import { createConversionNodes } from '../conversion/nodes.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
@@ -78,7 +78,7 @@ const construct: Extract<IrNonTerminatorOperation, { kind: 'construct' }> = {
   arguments: [],
   result: result('child-instance', instance(child))
 }
-const deriver = { layoutOf: () => null } as unknown as RepresentationDeriver
+const deriver = createRepresentationDeriver(new Map())
 const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
 const flowOf = (bodies: readonly IrBody[], classes: ReadonlyMap<DeclarationId, ClassLayout>) =>
   nativeCallableFlowOf(bodies, new Map(), classes, conversions, undefined, deriver)
@@ -190,6 +190,28 @@ test('implicit constructions keep exact generic copies live without allocating t
   const allocations = classAllocationDomainOf([body(constructions)], family, new Map(), deriver, flowOf([body(constructions)], family))
   assert.deepEqual([...allocations], [textCopy, booleanCopy])
   assert.equal(allocations.has(template), false)
+})
+
+test('a written constructor target keeps only the generic copy its callee names', () => {
+  const first = declarationId('generic-cell', 0, '0')
+  const second = declarationId('generic-cell', 0, '1')
+  const source = functionId(declarationId('generic-cell', 1))
+  const family = new Map(
+    [first, second].map((id, index) => [id, { ...layout(id), constructor: functionId(declarationId('generic-cell', 1, String(index))) }])
+  )
+  const selected = (id: DeclarationId): readonly DeclarationId[] => {
+    const operation: typeof construct = {
+      ...construct,
+      callee: operand('cell', constructor(id)),
+      newTarget: operand('cell', constructor(id)),
+      target: { kind: 'exact', target: { kind: 'function', functionId: source, constructable: true }, evidence: [] },
+      result: result('instance', instance(id))
+    }
+    const bodies = [body([operation])]
+    return [...classAllocationDomainOf(bodies, family, new Map(), deriver, flowOf(bodies, family))]
+  }
+  assert.deepEqual(selected(first), [first])
+  assert.deepEqual(selected(second), [second])
 })
 
 test('a source constructor copy resolves through its published shared physical layout', () => {

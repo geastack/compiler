@@ -48,7 +48,27 @@ export type PrimitiveShape = (typeof primitiveShapes)[number]
 export interface StructuralAccessor {
   readonly getter: DeclarationId | null
   readonly setter: DeclarationId | null
+  /**
+   * Present when the member is backed per OBJECT rather than per shape: a
+   * declared data member (`readonly active: boolean`) that two object
+   * literals implement differently -- each with its own `get active()`, or one
+   * with a getter and another with plain data. Shapes intern by type, so every
+   * such literal allocates the one shape and no single body can answer for all
+   * of them; each allocation instead names which implementer it is, and a read
+   * dispatches on that. `getter` and `setter` are `null` whenever this is
+   * present, so a consumer that only knows the static form finds no body to
+   * call and refuses rather than calling one implementer's body for another's
+   * object. See `structural-declarations.ts`'s `censusDeclaredMembers`.
+   */
+  readonly implementers?: readonly StructuralAccessorImplementer[]
 }
+
+/** One way an allocation backs a per-object accessor member: its own bodies, or a plain data property. */
+export type StructuralAccessorImplementer =
+  { readonly kind: 'accessor'; readonly getter: DeclarationId | null; readonly setter: DeclarationId | null } | { readonly kind: 'data' }
+
+const keyOfAccessorImplementer = (implementer: StructuralAccessorImplementer): string =>
+  implementer.kind === 'data' ? 'data' : `${implementer.getter ?? '-'}/${implementer.setter ?? '-'}`
 
 /** One member of an object shape. */
 export interface StructuralMember {
@@ -503,7 +523,8 @@ export const symbolPropertyKeyDeclarationOf = (key: string): string | null => {
 // same shape and must not intern as one.
 const keyOfMember = (member: StructuralMember): string =>
   `${keyOfPropertyKey(member.key)}${member.optional ? '?' : ''}:${member.type}` +
-  (member.accessor ? `~${member.accessor.getter ?? '-'}/${member.accessor.setter ?? '-'}` : '')
+  (member.accessor ? `~${member.accessor.getter ?? '-'}/${member.accessor.setter ?? '-'}` : '') +
+  (member.accessor?.implementers ? `{${member.accessor.implementers.map(keyOfAccessorImplementer).join('|')}}` : '')
 
 const keyOfPropertyKey = (key: PropertyKeyShape): string => {
   if (key.kind === 'symbol') return symbolPropertyKeyText(key.declaration)

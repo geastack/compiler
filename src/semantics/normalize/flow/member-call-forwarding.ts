@@ -168,8 +168,22 @@ const mentionsThis = (body: ts.Node): boolean => {
 const inProgramMentionsOf = (
   checker: ts.TypeChecker,
   flow: ValueFlowIndex,
-  body: ts.FunctionDeclaration
+  body: ts.FunctionDeclaration | ts.ArrowFunction
 ): readonly ts.Expression[] | null => {
+  // Class proxies often capture the constructor in an arrow and forward
+  // it from the returned closure. Inventory the private const binding just
+  // as for a named declaration. An exported, mutable or aliased binding
+  // cannot establish a closed set of callers here.
+  if (ts.isArrowFunction(body)) {
+    const binding = outermostErasureOf(body).parent
+    if (
+      !ts.isVariableDeclaration(binding) ||
+      !ts.isIdentifier(binding.name) ||
+      immutableConstructorAliasValueOf(checker, flow, binding) !== outermostErasureOf(body)
+    )
+      return null
+    return flow.referencesToDeclaration(binding).filter((reference) => reference !== binding.name && !isTypePositionReference(reference))
+  }
   const name = ts.getNameOfDeclaration(body)
   const own = flow
     .referencesToDeclaration(body)
@@ -203,8 +217,8 @@ const parameterBoundValuesOf = (
   reference?: ts.Identifier
 ): readonly ts.Expression[] | null => {
   const body = parameter.parent
-  if (!ts.isFunctionDeclaration(body) || body.body === undefined) return null
-  if (!sourceBindingIsUnwritten(flow, body) || !flow.callableBodyIsIndexed(body)) return null
+  if ((!ts.isFunctionDeclaration(body) && !ts.isArrowFunction(body)) || body.body === undefined) return null
+  if ((ts.isFunctionDeclaration(body) && !sourceBindingIsUnwritten(flow, body)) || !flow.callableBodyIsIndexed(body)) return null
   const block = body.body
   const readStatement =
     reference && ts.findAncestor(reference, ts.isFunctionLike) === body

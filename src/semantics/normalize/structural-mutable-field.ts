@@ -19,6 +19,8 @@ import { privateDirectArgumentsOf } from './property-key-domain.js'
 import { runtimeParametersOf, statedModuleSetOf } from './flow/targets.js'
 import { carriesUnsubstitutedGeneric } from './parameter-bindings.js'
 import { declaredValueTypeOf } from './structural-declarations.js'
+import { typedArrayInstanceInterfaceNames } from '../host-protocols.js'
+import { isStandardInterfaceType } from './derived-expression-type.js'
 import { dictionaryArmIndexOf } from './fresh-dictionary-storage.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import { isStrictContext } from './producers/shared.js'
@@ -123,10 +125,12 @@ export const createMutableFieldResolver = (
   nativeConstructorFieldsFor: (key: string) => ReadonlyMap<ts.Node, ts.Type> | undefined = () => undefined,
   nativeModuleCellOf: (receiver: ts.Expression) => ts.VariableDeclaration | null = () => null,
   parameterReceiverAt: (receiver: ts.Identifier) => ts.Type | null = () => null,
-  layoutReceiverAt: (receiver: ts.Expression) => ts.Type | null = () => null
+  layoutReceiverAt: (receiver: ts.Expression) => ts.Type | null = () => null,
+  specializedReceiverAt: (access: ts.PropertyAccessExpression) => ts.Type | null = () => null
 ): {
   readonly storageTypeOf: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly readTypeAt: (node: ts.Node) => StructuralTypeId | null
+  readonly constructedReceiverAt: (node: ts.Expression, storage: StructuralTypeId, indexed: boolean) => StructuralTypeId | null
   readonly ordinaryNamedDataReadAt: (node: ts.PropertyAccessExpression) => OrdinaryNamedDataRead | null
   readonly ordinaryNamedDataWriteAt: (node: ts.PropertyAccessExpression) => StructuralTypeId | null
   readonly readerLayoutOf: (node: ts.ArrayLiteralExpression) => StructuralTypeId | null
@@ -145,6 +149,8 @@ export const createMutableFieldResolver = (
   const writtenValues = indexed?.values ?? NO_VALUES
   const pending = new Set<DataDeclaration>()
   const caughtSlotLayouts = new WeakMap<DataDeclaration, StructuralTypeId>()
+  const unattributedLayouts = new WeakMap<DataDeclaration, { floor: StructuralTypeId; storage: StructuralTypeId }>()
+  const constructedReceivers = new WeakMap<ts.Node, { storage: StructuralTypeId; receiver: StructuralTypeId; typedArray: boolean }>()
   const watchedRecordOrigin = process.env['GEA_RECORD_LAYOUT_ORIGIN_DEBUG']
   const cache = new Map<DataDeclaration, Map<StructuralTypeId, StructuralTypeId | null>>()
   const receiverOriginsOf = (receiver: ts.Expression) =>
@@ -403,6 +409,40 @@ export const createMutableFieldResolver = (
     }
     values.forEach(include)
     return members.size === 1 ? [...members][0]! : table.intern({ kind: 'union', members: [...members] })
+  }
+  // Every object literal of the stated modules, by the plain property names it
+  // assigns. One walk per module set answers what each untyped key question
+  // otherwise re-walked the whole program for.
+  const literalsByAssignedName = new WeakMap<
+    NonNullable<ReturnType<typeof statedModuleSetOf>>,
+    ReadonlyMap<string, readonly ts.ObjectLiteralExpression[]>
+  >()
+  const literalsAssigningName = (
+    moduleSet: NonNullable<ReturnType<typeof statedModuleSetOf>>,
+    key: string
+  ): readonly ts.ObjectLiteralExpression[] => {
+    let byName = literalsByAssignedName.get(moduleSet)
+    if (!byName) {
+      const index = new Map<string, ts.ObjectLiteralExpression[]>()
+      const visit = (n: ts.Node): void => {
+        if (
+          ts.isPropertyAssignment(n) &&
+          (ts.isIdentifier(n.name) || ts.isStringLiteralLike(n.name)) &&
+          ts.isObjectLiteralExpression(n.parent)
+        ) {
+          const literals = index.get(n.name.text)
+          if (literals) literals.push(n.parent)
+          else index.set(n.name.text, [n.parent])
+        }
+        ts.forEachChild(n, visit)
+      }
+      for (const file of moduleSet.files) {
+        if (file.isDeclarationFile) continue
+        for (const stmt of moduleSet.reachable ? moduleSet.reachable.statementsOf(file) : file.statements) visit(stmt)
+      }
+      literalsByAssignedName.set(moduleSet, (byName = index))
+    }
+    return byName.get(key) ?? []
   }
   const unenteredMethodPropCache = new WeakMap<ts.FunctionExpression, boolean>()
   let unenteredMethodPropIndex: {
@@ -1096,6 +1136,7 @@ export const createMutableFieldResolver = (
     try {
       const extra = new Set<StructuralTypeId>()
       const publish = (additions: ReadonlySet<StructuralTypeId>, retainStated = true): StructuralTypeId | null => {
+        if (unattributedLayouts.get(declaration)?.floor === stated) unattributedLayouts.delete(declaration)
         const result = additions.size === 0 ? null : join(retainStated ? [stated, ...additions] : [...additions])
         trace?.(`publish floor=${stated} additions=${[...additions].join(',')}`, declaration, result ?? undefined)
         let answers = cache.get(declaration)
@@ -1279,6 +1320,7 @@ export const createMutableFieldResolver = (
         })
       const ownedWrites = new Set<ts.Expression>()
       let unsupportedOwnedWrite = false
+      let projectedWriter = false
       // Start from the allocation and ask for the values of this one slot.
       // Resolving every same-named access first duplicates the closure walk
       // and can start with an unrelated receiver from a different allocation.
@@ -1466,37 +1508,18 @@ export const createMutableFieldResolver = (
                 if (rawShape?.kind === 'primitive' && rawShape.primitive === 'any') {
                   const moduleSet = flow ? statedModuleSetOf(flow) : null
                   if (moduleSet !== null && expectedKeys.size > 0) {
-                    let uniqueOwnerShape = true
-                    const checkKeyShape = (n: ts.Node): void => {
-                      if (!uniqueOwnerShape) return
-                      if (
-                        ts.isPropertyAssignment(n) &&
-                        (ts.isIdentifier(n.name) || ts.isStringLiteralLike(n.name)) &&
-                        n.name.text === key &&
-                        ts.isObjectLiteralExpression(n.parent)
-                      ) {
-                        const props = n.parent.properties
-                        if (
-                          props.length !== expectedKeys.size ||
-                          !props.every(
-                            (p) =>
-                              ts.isPropertyAssignment(p) &&
-                              (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
-                              expectedKeys.has(p.name.text)
-                          )
-                        ) {
-                          uniqueOwnerShape = false
-                          return
-                        }
-                      }
-                      ts.forEachChild(n, checkKeyShape)
-                    }
-                    for (const file of moduleSet.files) {
-                      if (file.isDeclarationFile) continue
-                      const stmts = moduleSet.reachable ? moduleSet.reachable.statementsOf(file) : file.statements
-                      for (const stmt of stmts) checkKeyShape(stmt)
-                      if (!uniqueOwnerShape) break
-                    }
+                    const uniqueOwnerShape = literalsAssigningName(moduleSet, key).every((literal) => {
+                      const props = literal.properties
+                      return (
+                        props.length === expectedKeys.size &&
+                        props.every(
+                          (p) =>
+                            ts.isPropertyAssignment(p) &&
+                            (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) &&
+                            expectedKeys.has(p.name.text)
+                        )
+                      )
+                    })
                     if (uniqueOwnerShape) return true
                   }
                 }
@@ -1677,6 +1700,39 @@ export const createMutableFieldResolver = (
               continue
             }
             if (!checker.isTypeAssignableTo(actual, literalFloor!)) {
+              // A spread can publish the cell under its original key while
+              // the table's open descriptor obscures the exact receiver.
+              // Such a write can replace this cell's payload. Never cite
+              // the initializer alone to select its method receiver.
+              const container = unattributed.parent
+              const owner = unwrapErasedExpression(access.expression)
+              if (
+                !projectedWriter &&
+                ts.isPropertyAssignment(declaration) &&
+                ts.isNewExpression(declaration.initializer) &&
+                ts.isPropertyAssignment(container) &&
+                (ts.isIdentifier(container.name) || ts.isStringLiteralLike(container.name)) &&
+                (ts.isPropertyAccessExpression(owner) || ts.isElementAccessExpression(owner))
+              ) {
+                const path = keyOf(owner)
+                if (path === container.name.text) projectedWriter = true
+                if (path === null && ts.isIdentifier(owner.expression)) {
+                  const tables = sourceProof(() => session.valuesOf(owner.expression))
+                  if (
+                    tables?.some(
+                      (table) =>
+                        table === container.parent ||
+                        (ts.isObjectLiteralExpression(table) &&
+                          table.properties.some(
+                            (entry) =>
+                              ts.isSpreadAssignment(entry) &&
+                              sourceProof(() => session.valuesOf(entry.expression))?.includes(container.parent)
+                          ))
+                    )
+                  )
+                    projectedWriter = true
+                }
+              }
               const carrier = read(value)
               trace?.('compatible-receiver-fallback', value, carrier)
               extra.add(carrier)
@@ -1960,7 +2016,22 @@ export const createMutableFieldResolver = (
         if (additions === null) return null
         for (const value of additions) extra.add(value)
       }
-      return publish(extra, retainStated)
+      const layout = publish(extra, retainStated)
+      // An open receiver adds compatible writes to every possible literal's
+      // storage. Record when that conservative bound is the sole reason a
+      // constructed value no longer has a single receiver ABI. An actual
+      // writer of this allocation must keep arm-wise dispatch.
+      if (
+        layout !== null &&
+        roots.size === 0 &&
+        !projectedWriter &&
+        unattributed !== null &&
+        ts.isPropertyAssignment(declaration) &&
+        ts.isNewExpression(declaration.initializer) &&
+        (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0
+      )
+        unattributedLayouts.set(declaration, { floor: stated, storage: layout })
+      return layout
     } finally {
       pending.delete(declaration)
     }
@@ -2522,8 +2593,13 @@ export const createMutableFieldResolver = (
     monomorphicConstructorReadAt,
     ordinaryNamedDataReadAt: (node) => constructorRelayedNamedReadAt(node) ?? ordinaryNamedDataReadAt(node),
     ordinaryNamedDataWriteAt,
+    constructedReceiverAt: (node, storage, indexed) => {
+      const view = constructedReceivers.get(node)
+      return view && view.storage === storage && (!indexed || view.typedArray) && table.reusable(view.receiver) ? view.receiver : null
+    },
     readTypeAt: (node) => {
       if (!session || (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node))) return null
+      constructedReceivers.delete(node)
       if (ts.isPropertyAccessExpression(node)) {
         if (
           ts.isPropertyAssignment(node.parent) &&
@@ -2570,6 +2646,7 @@ export const createMutableFieldResolver = (
       let changed = false
       let allInferredSlots = true
       let allCaughtSlots = true
+      let constructedReceiver: ts.Type | null = null
       for (const root of roots) {
         if (!ts.isNewExpression(root) && !ts.isObjectLiteralExpression(root)) return null
         const member = checker.getPropertyOfType(checker.getTypeAtLocation(root), key)
@@ -2594,6 +2671,8 @@ export const createMutableFieldResolver = (
         )
           read(root)
         const held = storageTypeOf(member, stated)
+        const widened = held !== null && roots.length === 1 ? unattributedLayouts.get(declaration) : undefined
+        if (widened?.floor === stated && widened.storage === held) constructedReceiver = original
         const caughtSlot = held !== null && caughtSlotLayouts.get(declaration) === held
         allCaughtSlots &&= caughtSlot
         const erased = openType(checker, original) && seed === null
@@ -2611,7 +2690,9 @@ export const createMutableFieldResolver = (
       // foreign writes without claiming that a narrower annotation is a
       // runtime guard, or shrinking a deliberately wider public read.
       if (!changed) return null
-      const observed = checker.getTypeAtLocation(node)
+      // The public floor is the member this copy actually observes. Keep
+      // all physical writers, including incompatible aliases, in storage.
+      const observed = (ts.isPropertyAccessExpression(node) ? specializedReceiverAt(node) : null) ?? checker.getTypeAtLocation(node)
       const arrayStorage = (id: StructuralTypeId): boolean => {
         if (table.isOpen(id) || !table.reusable(id)) return false
         const shape = table.get(id).shape
@@ -2708,7 +2789,25 @@ export const createMutableFieldResolver = (
           if (fits) return typeOf(dictionary)
         }
       }
-      return join([typeOf(observed), ...storage])
+      const readType = typeOf(observed)
+      const result = join([readType, ...storage])
+      if (constructedReceiver && readType !== result && closedValueType(result) && !observed.isUnionOrIntersection()) {
+        const symbol = observed.getSymbol()
+        if (symbol && (symbol.flags & ts.SymbolFlags.Class) !== 0 && typeOf(constructedReceiver) === readType)
+          constructedReceivers.set(node, { storage: result, receiver: readType, typedArray: false })
+        // A declared view can admit a wider backing buffer than its own
+        // constructor creates. Require the exact lib view and assignment.
+        else if (
+          symbol &&
+          constructedReceiver.getSymbol() === symbol &&
+          typedArrayInstanceInterfaceNames.includes(symbol.name) &&
+          symbol.declarations?.some((declaration) => declaration.getSourceFile().hasNoDefaultLib) &&
+          isStandardInterfaceType(checker, node, symbol.name, observed) &&
+          checker.isTypeAssignableTo(constructedReceiver, observed)
+        )
+          constructedReceivers.set(node, { storage: result, receiver: readType, typedArray: true })
+      }
+      return result
     }
   }
 }

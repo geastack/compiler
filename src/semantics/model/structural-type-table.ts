@@ -164,14 +164,17 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
   // names the same values as A | B | C | undefined | null. Keeping the inner
   // union as an arm hides one absence from carrier selection and gives the
   // same type different identities depending on how inference grouped it.
-  // Expand only known union shapes. Open anchors remain references; following
-  // an object/class member here would change the type rather than normalize it.
+  // A recursive alias reserves a declared id before filling its body. Once
+  // filled, that union participates just like a direct one: adding undefined
+  // to a nullable alias must keep both absence tags visible. Open anchors
+  // and references inside object/class members or containers remain intact.
   const canonicalShape = (shape: StructuralShape): StructuralShape => {
     if (shape.kind !== 'union') return shape
     const members = new Set<StructuralTypeId>()
     const expanding = new Set<StructuralTypeId>()
     const visit = (id: StructuralTypeId): void => {
-      const member = byId.get(id)
+      const anchor = byId.get(id)
+      const member = anchor?.kind === 'declared' && anchor.body !== null ? byId.get(anchor.body) : anchor
       if (member?.kind !== 'union' || expanding.has(id)) {
         members.add(id)
         return
@@ -337,18 +340,46 @@ export const createStructuralTypeTable = (): StructuralTypeTable => {
     }
     scan(shape)
   }
+  // A shape is written once per id (`intern`, or `complete`/`abandon` of an
+  // anchor that had none), so the ids it cites never change and the scan that
+  // finds them runs once per id rather than once per question.
+  const citedIds = new Map<StructuralTypeId, readonly StructuralTypeId[]>()
+  const citedIdsOf = (id: StructuralTypeId, shape: StructuralShape): readonly StructuralTypeId[] => {
+    let cited = citedIds.get(id)
+    if (!cited) {
+      const found: StructuralTypeId[] = []
+      forEachCitedId(shape, (next) => found.push(next))
+      citedIds.set(id, (cited = found))
+    }
+    return cited
+  }
+  // Both answers are permanent once known. `abandoned` only grows and shapes
+  // never change, so reaching an abandoned id stays true. A reach that met no
+  // open anchor is closed -- nothing in it can gain a citation or be abandoned
+  // later, since only open anchors are -- so every id it visited stays false.
+  const citingAbandoned = new Set<StructuralTypeId>()
+  const closedClean = new Set<StructuralTypeId>()
   const citesAbandoned = (id: StructuralTypeId): boolean => {
+    if (citingAbandoned.has(id)) return true
+    if (closedClean.has(id)) return false
     const seen = new Set<StructuralTypeId>()
     const pending: StructuralTypeId[] = [id]
+    let closed = true
     while (pending.length > 0) {
       const next = pending.pop()
       if (next === undefined || seen.has(next)) continue
       seen.add(next)
-      if (abandoned.has(next)) return true
+      if (abandoned.has(next) || citingAbandoned.has(next)) {
+        citingAbandoned.add(id)
+        return true
+      }
+      if (closedClean.has(next)) continue
+      if (openAnchors.has(next)) closed = false
       const shape = byId.get(next)
       if (!shape) continue
-      forEachCitedId(shape, (cited) => pending.push(cited))
+      for (const cited of citedIdsOf(next, shape)) pending.push(cited)
     }
+    if (closed) for (const visited of seen) closedClean.add(visited)
     return false
   }
   const reuseChecks = new Map<StructuralTypeId, number>()

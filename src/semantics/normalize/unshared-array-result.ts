@@ -361,6 +361,16 @@ const nonEscapingArrayUse = (checker: ts.TypeChecker, use: ts.Identifier): boole
 export const unsharedReturnedArray = (checker: ts.TypeChecker, statement: ts.ReturnStatement): boolean =>
   statement.expression !== undefined && isFreshOrLastUseOfFreshLocal(checker, statement.expression, arrayKind(checker))
 
+/**
+ * An argument the caller can never observe again: an array literal written in
+ * the argument list, or a local array at its last use. Whatever the callee
+ * does with the array -- write it, keep it, compare it -- it does to the only
+ * copy there is, so the array may be rebuilt once at the formal's element
+ * carrier, exactly as a returned one is at the result's.
+ */
+export const unsharedArrayArgument = (checker: ts.TypeChecker, argument: ts.Expression): boolean =>
+  isFreshOrLastUseOfFreshLocal(checker, argument, arrayKind(checker))
+
 /** The one body a call runs, and the formal an argument binds; `null` without an exact target proof. */
 export type ArgumentFormalOf = (
   call: ts.CallExpression,

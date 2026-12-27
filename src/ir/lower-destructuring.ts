@@ -9,6 +9,7 @@ import { holdsProxyArm, lowerProxyUnionAccess } from './lower-proxy.js'
 import {
   convertTo,
   namedOperand,
+  narrowedBindingRead,
   reactiveFieldReadOf,
   recordLayoutOf,
   registerResult,
@@ -132,10 +133,16 @@ const indexOfArrayPatternElement = (
 
 const lowerObjectPatternStep = (ctx: LoweringContext, flow: FlowController, block: IrBlockId, operation: DestructuringOperation): void => {
   const lineage = requireLineage(operation)
+  const representation = requireResultRepresentation(ctx, operation, 'value', 'an object destructuring step')
+  if (operation.resolvedBinding !== undefined) {
+    // Namespace receivers are paths. Snapshot the export's current value
+    // here, before evaluating a default or extracting the next element.
+    registerResult(ctx, operation, narrowedBindingRead(ctx, block, lineage, operation, operation.resolvedBinding, representation))
+    return
+  }
   const receiver = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'base'))
   const keyOperand = namedOperand(operation, 'key')
   const key = resolveRequiredOperand(ctx, block, lineage, keyOperand)
-  const representation = requireResultRepresentation(ctx, operation, 'value', 'an object destructuring step')
   // `const { initialize } = mod` over an optional dependency's
   // `Module | makeErrorModule(...)`: the pattern's `[[Get]]` is a proxy's
   // `[[Get]]` when the union holds the proxy arm, so it branches on the arm
@@ -212,7 +219,8 @@ const isTupleUnionCarrier = (representation: Representation): boolean =>
   representation.kind === 'tagged-union' && representation.arms.every((arm) => isTupleCarrier(arm.value.kind))
 
 /** Whether a carrier is a source this pattern reads by SNAPSHOT rather than in place -- see `lowerArrayPatternSource`. */
-const isSnapshotSource = (kind: string): boolean => kind === 'string' || kind === 'keyed-collection' || kind === 'native-record-ref'
+const isSnapshotSource = (kind: string): boolean =>
+  kind === 'string' || kind === 'keyed-collection' || kind === 'native-record-ref' || kind === 'typed-array'
 
 /**
  * Whether a carrier is ALREADY the native cursor `gea::Iterator<E>` --

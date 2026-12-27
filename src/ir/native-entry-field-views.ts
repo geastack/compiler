@@ -5,7 +5,7 @@ import { representationKey, type Representation } from '../representation/model.
 import type { ConstructOperation, IrOperand } from './model.js'
 import { nativeFieldViewCarrierNeedsReceipt, nativeFieldViewReceiptMatches, type NativeFieldViewRead } from './native-field-view-facts.js'
 
-/** The "0"/"1" reads `new Map(entries)` performs on each entry, through a live view's own routes. */
+/** The "0"/"1" reads Map and WeakMap perform on each entry, through a live view's own routes. */
 export interface NativeEntryFieldReads {
   readonly key: NativeFieldViewRead
   readonly value: NativeFieldViewRead
@@ -21,7 +21,13 @@ interface MapSeed {
 const mapSeedOf = (operation: ConstructOperation): MapSeed | null => {
   const result = operation.result.representation
   const argument = operation.arguments[0]
-  if (result.kind !== 'keyed-collection' || result.family !== 'map' || result.value === null || argument === undefined) return null
+  if (
+    result.kind !== 'keyed-collection' ||
+    (result.family !== 'map' && result.family !== 'weak-map') ||
+    result.value === null ||
+    argument === undefined
+  )
+    return null
   const source = argument.representation
   if (source.kind !== 'array-object') return null
   return { argument, entry: source.element, key: result.key, value: result.value }

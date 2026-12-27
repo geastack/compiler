@@ -36,6 +36,21 @@ export interface TypeParameterSubstitution {
   readonly substituteTypeParameter: (candidate: ts.Type) => ts.Type
 }
 
+/** Re-resolve the same member on the concrete receiver of this generic copy.
+ * The checker saw only the constraint while checking the generic body. */
+export const substitutedReceiverMemberOf = (
+  checker: ts.TypeChecker,
+  substitute: TypeParameterSubstitution['substituteTypeParameter'],
+  node: ts.PropertyAccessExpression
+): { receiver: ts.Type; member: ts.Symbol; type: ts.Type } | null => {
+  const receiver = checker.getTypeAtLocation(node.expression)
+  if ((receiver.flags & ts.TypeFlags.TypeParameter) === 0) return null
+  const bound = substitute(receiver)
+  if (bound === receiver) return null
+  const member = bound.getProperty(node.name.text)
+  return member ? { receiver: bound, member, type: checker.getTypeOfSymbolAtLocation(member, node) } : null
+}
+
 /**
  * Searched innermost first: a parameter shadowed by a nested generic's own
  * parameter of the same declaration cannot happen -- declarations are distinct

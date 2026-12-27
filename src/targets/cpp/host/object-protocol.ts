@@ -144,13 +144,11 @@ export type ObjectView =
 /**
  * A known shape's own field list, whichever way the carrier names it.
  *
- * A `record` carries its fields inline; a `native-record-ref` and a
- * `class-ref` carry a `shapeId` and nothing else (`representation/model.ts`),
- * so their list comes from `recordFieldsOfShape` -- the SAME authority
- * `cppRecordDeclarations` builds the struct body from. That identity is the
- * point: the C++ struct's members and the key list this enumerates have to be
- * one answer, and asking the deriver is what makes them one rather than two
- * that agree today.
+ * A record carries fields inline. A class uses the physical slots that
+ * cppRecordDeclarations emits, including inherited storage. A constructor
+ * assignment to an accessor may appear in the checker's shape even though
+ * it creates no own field or presence bit. Unprojected shapes use the
+ * deriver's record fields.
  *
  * `native !== null` returns nothing on purpose. A host-stated struct's own
  * enumerable properties are the host's to define -- this compiler emits no
@@ -160,7 +158,8 @@ export type ObjectView =
  */
 const knownShapeFieldsOf = (ctx: EmitContext, representation: Representation): readonly RecordField[] | null => {
   if (representation.kind === 'record' || representation.kind === 'record-with-index') return representation.fields
-  if (representation.kind === 'class-ref') return recordFieldsOfShape(ctx.deriver, representation.shapeId)
+  if (representation.kind === 'class-ref')
+    return ctx.classes.get(representation.declaration)?.nativeStorage?.fields ?? recordFieldsOfShape(ctx.deriver, representation.shapeId)
   if (representation.kind !== 'native-record-ref' || representation.native !== null) return null
   return recordFieldsOfShape(ctx.deriver, representation.shapeId)
 }

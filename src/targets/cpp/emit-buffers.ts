@@ -18,6 +18,7 @@ import {
 } from './emit-context.js'
 import { cppAbiParameterType, cppRecordFieldName, cppRecordFieldPresenceName, cppScalarType, cppStringLiteral, cppTypeOf } from './types.js'
 import { recordFieldsOfShape } from '../../projection/fields.js'
+import { typedArrayConstructorValueText } from './typed-array-constructor-value.js'
 
 /** Builtin `@@toStringTag` values carried directly by the binary-view family. */
 export const binaryToStringTagText = (representation: Representation): string | null => {
@@ -28,6 +29,7 @@ export const binaryToStringTagText = (representation: Representation): string | 
 /** Render the native load selected by the shared data-property schema. */
 export const nativeDataPropertyText = (receiver: string, representation: Representation, property: NativeDataProperty): string | null => {
   if (property.kind === 'to-string-tag') return cppStringLiteral(property.tag)
+  if (property.kind === 'typed-array-constructor') return typedArrayConstructorValueText(property.result)
   if (property.kind === 'length') {
     if (representation.kind === 'string') return `static_cast<double>(gea::runtime::string::utf16Length(${receiver}))`
     if (representation.kind === 'array-object' || representation.kind === 'typed-array') return `${receiver}->length()`
@@ -202,7 +204,8 @@ export const emitDataViewConstruct = (
     )
   }
   const buffer = operation.arguments[0]
-  if (!buffer || buffer.representation.kind !== 'array-buffer') {
+  const block = buffer && dataViewBlockText(ctx, buffer)
+  if (!buffer || !block) {
     throw createCppEmitBlockedError(
       'call-abi:construct:data-view',
       `constructs a DataView over a "${buffer?.representation.kind ?? 'missing'}" argument; ECMA-262 25.3.2.1 takes an ` +
@@ -224,7 +227,22 @@ export const emitDataViewConstruct = (
   // reads a NaN as -- see `gea::DataView`'s constructor. Spelled here rather
   // than defaulted in C++ so the two absences stay distinguishable.
   const lengthText = length ? numberArgumentText(ctx, length, 'byteLength') : 'std::numeric_limits<double>::quiet_NaN()'
-  lines.push(`${name} = gea::makeRef<gea::DataView>(${operandText(ctx, buffer)}, ${offsetText}, ${lengthText});`)
+  lines.push(`${name} = gea::makeRef<gea::DataView>(${block}, ${offsetText}, ${lengthText});`)
+}
+
+/** A plain native view's buffer property may have entered the wider ArrayBufferLike cell of its declaration. */
+const dataViewBlockText = (ctx: EmitContext, buffer: IrOperand): string | null => {
+  const carrier = buffer.representation
+  if (carrier.kind === 'array-buffer') return operandText(ctx, buffer)
+  if (carrier.kind !== 'tagged-union') return null
+  const read = ctx.propertyReadOrigins.get(buffer.value)
+  if (!read || ctx.staticKeyTexts.get(read.key.value) !== 'buffer') return null
+  const property = nativeDataPropertyOf(read.receiver.representation, 'buffer')
+  if (property?.kind !== 'buffer' || property.result.kind !== 'array-buffer') return null
+  const index = carrier.arms.findIndex((arm) => representationKey(arm.value) === representationKey(property.result))
+  if (index < 0) return null
+  const source = operandText(ctx, buffer)
+  return `(${source}.is<${index}>() ? ${source}.get<${index}>() : gea::host::unhomedUnionArm<${cppTypeOf(property.result)}>(${source}.index()))`
 }
 
 /** One numeric constructor argument, refused by name when the program carries it as anything but a number. */
@@ -503,17 +521,28 @@ export const deferredDataViewMethodClaim = (
 }
 
 /** The DataView reading of a property access, or `null` when the receiver is not one. */
-export const dataViewAccessText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrValueId | null): string | null => {
+export const dataViewAccessText = (ctx: EmitContext, operation: GetOperation): string | null => {
+  const { receiver, key, result } = operation
   if (receiver.representation.kind !== 'data-view') return null
   const receiverText = operandText(ctx, receiver)
   // Same static-key claim as `arrayBufferAccessText` above: the pre-render
   // map, so a render-time-folded text is never mistaken for a static member name.
   const staticKey = ctx.staticKeyTexts.get(key.value)
   if (wellKnownSymbolMemberOf(ctx, key) === 'toStringTag') return binaryToStringTagText(receiver.representation)
-  if (staticKey === 'byteLength') return `${receiverText}->byteLength()`
-  if (staticKey === 'byteOffset') return `${receiverText}->byteOffset()`
-  if (staticKey === 'buffer') return `${receiverText}->buffer()`
   if (staticKey !== undefined) {
+    const property = nativeDataPropertyOf(receiver.representation, staticKey)
+    if (property) {
+      const read = nativeDataPropertyText(receiverText, receiver.representation, property)
+      if (read !== null) {
+        const aligned = operationConversionText(ctx, operation, 'field-read', property.result, result.representation, read)
+        if (aligned === null)
+          throw createCppEmitBlockedError(
+            'property-access:data-view:get:false',
+            `DataView.${staticKey} has no installed field conversion to ${representationKey(result.representation)}`
+          )
+        return aligned
+      }
+    }
     if (deferredDataViewMethodClaim(ctx.staticKeyTexts, receiver, key) !== null) {
       if (result === null) {
         throw createCppEmitBlockedError(
@@ -539,6 +568,18 @@ export const dataViewAccessText = (ctx: EmitContext, receiver: IrOperand, key: I
   )
 }
 
+// Typed-array bounds and DataView offsets may come from absent object
+// properties. Read the actual operand once before applying the JS default.
+const numericViewArgument = (ctx: EmitContext, argument: IrOperand, missing: string): string => {
+  const carrier = argument.representation
+  const text = operandText(ctx, argument)
+  if (carrier.kind === 'undefined') return missing
+  if (carrier.kind === 'null') return '0.0'
+  if (carrier.kind !== 'optional' || carrier.payload.kind !== 'scalar' || carrier.payload.domain !== 'number') return text
+  const fallback = carrier.absence === 'null' ? '0.0' : missing
+  return `([&](const auto& bound) -> double { return bound.has_value() ? *bound : ${fallback}; })(${text})`
+}
+
 /**
  * The DataView call, fused with its deferred `[[Get]]`.
  *
@@ -557,7 +598,9 @@ export const dataViewCallText = (ctx: EmitContext, member: string, receiver: str
     )
   }
   const fixed = accessor.write ? 2 : 1
-  const offsetAndValue = args.slice(0, fixed).map((argument) => operandText(ctx, argument))
+  const offsetAndValue = args
+    .slice(0, fixed)
+    .map((argument, index) => numericViewArgument(ctx, argument, index === 0 ? '0.0' : 'std::numeric_limits<double>::quiet_NaN()'))
   if (offsetAndValue.length < fixed) {
     throw createCppEmitBlockedError(
       `host-member-call:DataView.${member}`,
@@ -584,6 +627,11 @@ export const dataViewCallText = (ctx: EmitContext, member: string, receiver: str
 const booleanArgumentText = (ctx: EmitContext, argument: IrOperand, member: string): string => {
   const carrier = argument.representation
   if (carrier.kind === 'scalar' && carrier.domain === 'boolean') return operandText(ctx, argument)
+  if (carrier.kind === 'undefined' || carrier.kind === 'null') return 'false'
+  if (carrier.kind === 'optional' && carrier.payload.kind === 'scalar' && carrier.payload.domain === 'boolean') {
+    const value = operandText(ctx, argument)
+    return `((${value}).has_value() && *(${value}))`
+  }
   throw createCppEmitBlockedError(
     `host-member-call:DataView.${member}`,
     `DataView.prototype.${member} received its littleEndian argument as "${carrier.kind}"; ECMA-262 25.3.1.1 applies ToBoolean ` +
@@ -599,7 +647,13 @@ const booleanArgumentText = (ctx: EmitContext, argument: IrOperand, member: stri
  * on that same line: an index is about an element and these are about the
  * block, and the block is what this file is about.
  */
-export const typedArrayBufferMembers: ReadonlySet<string> = new Set<string>(['buffer', 'byteLength', 'byteOffset', 'BYTES_PER_ELEMENT'])
+export const typedArrayBufferMembers: ReadonlySet<string> = new Set<string>([
+  'buffer',
+  'byteLength',
+  'byteOffset',
+  'BYTES_PER_ELEMENT',
+  'constructor'
+])
 
 /** `%TypedArray%.prototype` methods this file renders, which defer at the `[[Get]]` and fuse with the call. */
 
@@ -643,9 +697,10 @@ export const typedArrayCallText = (
     }
     return `gea::runtime::base64::toUint8Base64(${receiver})`
   }
-  const rangeStart = (index: number): string => (args[index] === undefined ? '0.0' : operandText(ctx, args[index] as IrOperand))
+  const rangeStart = (index: number): string =>
+    args[index] === undefined ? '0.0' : numericViewArgument(ctx, args[index] as IrOperand, '0.0')
   const rangeEnd = (index: number): string =>
-    args[index] === undefined ? `${receiver}->length()` : operandText(ctx, args[index] as IrOperand)
+    args[index] === undefined ? `${receiver}->length()` : numericViewArgument(ctx, args[index] as IrOperand, `${receiver}->length()`)
   // ECMA-262 23.2.3.32: `%TypedArray%.prototype.toString` IS
   // `Array.prototype.toString`, which is `join()` with the default separator
   // -- a comma between elements and nothing else. The runtime's own
@@ -667,6 +722,51 @@ export const typedArrayCallText = (
       )
     }
     return `gea::runtime::array::join(${receiver})`
+  }
+  if (member === 'some' || member === 'map') {
+    // The callback sees the live view, with the original length fixed at entry.
+    // Only accept frames whose arguments and result already have the required
+    // carriers. A thisArg or an adapter needs a separate conversion receipt.
+    const callback = args[0]
+    const carrier = callback?.representation
+    const abi = carrier?.kind === 'function-value-dispatch' ? carrier.abi : null
+    const expected = member === 'some' ? 'scalar(boolean)' : 'scalar(number)'
+    if (
+      !callback ||
+      args.length !== 1 ||
+      !abi ||
+      abi.receiver !== null ||
+      abi.restFrom !== null ||
+      abi.parameters.length > 3 ||
+      abi.parameters.some(({ value }, i) =>
+        i === 2
+          ? value.kind !== 'typed-array' || typedArrayElementSpelling(value) !== element
+          : representationKey(value) !== 'scalar(number)'
+      ) ||
+      representationKey(abi.result) !== expected
+    ) {
+      throw createCppEmitBlockedError(
+        `host-member-call:TypedArray.${member}`,
+        `TypedArray.${member} requires a compatible numeric callback`
+      )
+    }
+    return `gea::TypedArray<${element}>::${member}<${abi.parameters.length}>(${receiver}, ${operandText(ctx, callback)})`
+  }
+  if (member === 'sort') {
+    if (args.length !== 0) {
+      throw createCppEmitBlockedError('host-member-call:TypedArray.sort', 'TypedArray.sort with a comparator needs a callback frame')
+    }
+    return `gea::TypedArray<${element}>::sort(${receiver})`
+  }
+  if (member === 'copyWithin') {
+    const index = (i: number, fallback: string): string => {
+      const arg = args[i]
+      if (!arg || arg.representation.kind === 'undefined') return fallback
+      if (arg.representation.kind !== 'scalar' || arg.representation.domain !== 'number')
+        throw createCppEmitBlockedError('host-member-call:TypedArray.copyWithin', 'copyWithin requires numeric indices')
+      return operandText(ctx, arg)
+    }
+    return `gea::TypedArray<${element}>::copyWithin(${receiver}, ${index(0, '0.0')}, ${index(1, '0.0')}, ${index(2, 'std::numeric_limits<double>::infinity()')})`
   }
   if (member === 'subarray' || member === 'slice') {
     return `${receiver}->${member}(${rangeStart(0)}, ${rangeEnd(1)})`
@@ -700,29 +800,26 @@ export const typedArrayCallText = (
   // Two sources, two ECMA-262 algorithms (23.2.3.26 steps 5 and 6), and the
   // difference is real: a typed-array source is read through its own element
   // type, while an Array source may hold HOLES that read as `undefined`.
-  const single = typedArraySetSourceOf(carrier)
-  if (single === 'typed-array') {
-    return `(${receiver}->setFrom(*${operandText(ctx, source)}, ${offset}), gea::Undefined{})`
-  }
-  if (single === 'number-array') {
-    return `(${receiver}->setFromArray(${operandText(ctx, source)}, ${offset}), gea::Undefined{})`
-  }
-  if (single === 'array-like') {
-    return `(gea::typedArraySetFromValue(*${receiver}, ${operandText(ctx, source)}, ${offset}), gea::Undefined{})`
-  }
-  if (carrier.kind === 'tagged-union' && typedArraySetSourceAccepted(carrier)) {
-    const sourceText = operandText(ctx, source)
-    const branches = carrier.arms.map((arm, index) => {
-      const value = `${sourceText}.get<${index}>()`
-      const kind = typedArraySetSourceOf(arm.value)
+  if (typedArraySetSourceAccepted(carrier)) {
+    const render = (source: Representation, value: string): string => {
+      if (source.kind === 'optional') {
+        const present = render(source.payload, `(*${value})`)
+        const absent = '(gea::host::throwRuntimeError("TypeError", "Cannot convert undefined or null to object"), gea::Undefined{})'
+        return `(${value}.has_value() ? ${present} : ${absent})`
+      }
+      if (source.kind === 'tagged-union') {
+        const branches = source.arms.map((arm, index) => render(arm.value, `${value}.get<${index}>()`))
+        return branches.reduceRight<string>(
+          (rest, branch, index) => (index === branches.length - 1 ? branch : `${value}.is<${index}>() ? ${branch} : (${rest})`),
+          ''
+        )
+      }
+      const kind = typedArraySetSourceOf(source)
       if (kind === 'typed-array') return `(${receiver}->setFrom(*${value}, ${offset}), gea::Undefined{})`
       if (kind === 'array-like') return `(gea::typedArraySetFromValue(*${receiver}, ${value}, ${offset}), gea::Undefined{})`
       return `(${receiver}->setFromArray(${value}, ${offset}), gea::Undefined{})`
-    })
-    return branches.reduceRight<string>(
-      (rest, branch, index) => (index === branches.length - 1 ? branch : `${sourceText}.is<${index}>() ? ${branch} : (${rest})`),
-      ''
-    )
+    }
+    return render(carrier, operandText(ctx, source))
   }
   throw createCppEmitBlockedError(
     'host-member-call:TypedArray.set',

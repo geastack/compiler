@@ -37,6 +37,7 @@ import { bindingKindOf } from './binding-kind.js'
 import { iteratorYieldStructuralType, iteratorYieldTypesOf } from './iteration-yield.js'
 import { isDynamicIterationSource, mintIteratorSteps } from './protocol.js'
 import { ordinaryObjectDataWriteIsAbsent } from '../callable-data-write.js'
+import { namespaceExportCellOf } from '../flow/targets.js'
 
 /**
  * The result carrying the value a binding element finally receives.
@@ -372,7 +373,15 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     // `getTypeOfSymbolAtLocation` with no `isUnusableEvidence`/overload
     // handling of its own.
     const member = memberTypeOf(context.checker, base, key, element)
-    if (member) return context.types.typeOf(member)
+    if (member) {
+      // With exactOptionalPropertyTypes, TypeScript can answer the declared
+      // value type at a binding element. An optional property can still be
+      // absent at Get time, before the binding's initializer runs.
+      const property = context.checker.getPropertyOfType(context.checker.getNonNullableType(base), key)
+      const read =
+        property && property.flags & ts.SymbolFlags.Optional ? context.checker.getNullableType(member, ts.TypeFlags.Undefined) : member
+      return context.types.typeOf(read)
+    }
     const index = context.checker.getIndexTypeOfType(context.checker.getNonNullableType(base), ts.IndexKind.String)
     return index ? context.types.typeOf(index) : bound
   }
@@ -418,11 +427,14 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
         { readsMutableState: true, writesMutableState: false, allocates: false, callsUserCode: true }
       )
       const keySource = key.source
-      operations.push(
-        keySource.kind === 'constant' && keySource.literal === 'string' && ordinaryObjectDataWriteIsAbsent(keySource.text, element, context)
-          ? { ...getOperation, ordinaryObjectPrototypeKeyAbsent: true }
-          : getOperation
-      )
+      const staticKey = keySource.kind === 'constant' && keySource.literal === 'string' ? keySource.text : null
+      const member =
+        staticKey !== null && known && ts.isExpression(known.at) ? namespaceExportCellOf(context.checker, known.at, staticKey) : null
+      const binding = member && context.identities.symbolValueDeclarationId(member, element)
+      if (binding !== null) operations.push({ ...getOperation, resolvedBinding: binding })
+      else if (staticKey !== null && ordinaryObjectDataWriteIsAbsent(staticKey, element, context))
+        operations.push({ ...getOperation, ordinaryObjectPrototypeKeyAbsent: true })
+      else operations.push(getOperation)
       const edge = baseEdge(getId)
       if (edge) edges.push(edge)
       const keyEdge = resultEdge(key.source, getId, 'key', 0)

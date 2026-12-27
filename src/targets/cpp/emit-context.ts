@@ -424,6 +424,16 @@ export interface ReactiveRevisionOrigin {
   readonly struct: string
   readonly key: string
   readonly receiver: IrOperand
+  /**
+   * The other cells a store through this value ticks. A getter that answers one
+   * of several fields (`curGen` is `w1` or `w2`) gives its result every one it
+   * can answer: which one it held is decided at run time, and a tick of a
+   * revision no slot is stale on costs one re-read, where a missing one leaves
+   * the slot wrong.
+   */
+  readonly also?: readonly ReactiveRevisionOrigin[]
+  /** Reached through a getter's result rather than read out of the field itself. */
+  readonly throughAccessor?: true
 }
 
 /**
@@ -575,7 +585,7 @@ export interface PrototypeMethodRead {
    */
   readonly mixedUnionCarrier?: Extract<Representation, { kind: 'tagged-union' }>
   readonly mixedUnionArms?: readonly (PrototypeMethodRead | null)[]
-  readonly collectionFamily?: 'map' | 'set' | 'weak-map' | 'weak-set'
+  readonly collectionFamily?: 'map' | 'set' | 'weak-map' | 'weak-set' | 'weak-ref' | 'finalization-registry'
   /**
    * The receiver's own key and value carriers, for a `'keyed-collection'`
    * read and never for any other.
@@ -765,6 +775,7 @@ export interface GemvFillLoop {
 /** A typed-array run copied element by element, answered by `gea::denseCopyGuarded` (`ir/copy-loops.ts`). */
 export interface CopyFillLoop {
   readonly kind: 'copy'
+  readonly multiplyHigh: string | null
   readonly scale: { readonly gain: string; readonly shift: number } | null
   readonly exit: IrBlockId
   /** As `GemvFillLoop.preheader`: a short run is copied once per outer turn. */
@@ -777,7 +788,22 @@ export interface CopyFillLoop {
   readonly fromOffset: string
 }
 
-export type FillLoop = AppendFillLoop | PcmFillLoop | DotFillLoop | GemvFillLoop | CopyFillLoop
+/** Runs of 8- and 16-bit elements computed eight at a time where the chip can, by `gea::lanes::run` (`ir/lane-loops.ts`). */
+export interface LanesFillLoop {
+  readonly kind: 'lanes'
+  readonly exit: IrBlockId
+  /** Always one: asked in the header, a refused loop would ask again on every turn. */
+  readonly preheader: IrBlockId
+  readonly counter: string
+  readonly bound: string
+  /** The `gea::lanes::Program`, and what it is run on. */
+  readonly program: string
+  readonly windows: readonly string[]
+  readonly scalars: readonly string[]
+  readonly tables: readonly string[]
+}
+
+export type FillLoop = AppendFillLoop | PcmFillLoop | DotFillLoop | GemvFillLoop | CopyFillLoop | LanesFillLoop
 
 /**
  * Every per-body fact `emitBody` settles before it renders a single line,
@@ -887,6 +913,7 @@ export interface EmitBodyFacts {
    * depended on.
    */
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
+  readonly objectPrototypeTests: ReadonlySet<IrValueId>
   /** See `EmitContext.calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /** See `EmitContext.recordFieldSources`. */
@@ -1493,6 +1520,7 @@ export interface EmitContext {
    */
   readonly functionSourceSnapshotNames: ReadonlyMap<IrValueId, string>
   readonly callCallees: ReadonlyMap<IrValueId, IrValueId>
+  readonly objectPrototypeTests: ReadonlySet<IrValueId>
   /** Values read only as a call's callee -- `ir/facts.ts`'s `calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /**
@@ -1909,6 +1937,8 @@ export interface EmitContext {
   readonly integerDivisions: ReadonlySet<IrValueId>
   /** See `IntegerNarrowing.nonZeroDivisors`. */
   readonly nonZeroDivisors: ReadonlySet<IrValueId>
+  /** See `IntegerNarrowing.narrowDivisions`. */
+  readonly narrowDivisions: ReadonlySet<IrValueId>
   /** See `IntegerNarrowing.declaredWidths`. */
   readonly declaredWidths: ReadonlyMap<IrValueId, DeclaredIntegerWidth>
   /** See `IntegerNarrowing.exactNumericConversions`; settled before rendering. */
@@ -1952,6 +1982,22 @@ export interface EmitContext {
    * are admitted.
    */
   readonly borrowedWindowCells: ReadonlySet<DeclarationId>
+  readonly borrowedIndexedReads: ReadonlySet<IrValueId>
+  readonly stableIndexLimits: ReadonlyMap<
+    IrValueId | SetOperation,
+    {
+      readonly owner: DeclarationId
+      readonly preheader: IrBlockId
+      readonly name: string
+      readonly view?: {
+        readonly guard: string
+        readonly mask: number | null
+        readonly prefix?: string | undefined
+        /** Set when every masked view of the loop answers to one test. */
+        readonly flag?: string
+      }
+    }
+  >
   /**
    * Field reads, and the merges of them, that render as a pointer to the field
    * (`ir/borrowed-field-reads.ts`), decided by `emitBody` before rendering.
@@ -2163,6 +2209,7 @@ export interface EmitBodyPrepassFacts {
   readonly roundingArithmetic: Set<IrValueId>
   readonly integerDivisions: Set<IrValueId>
   readonly nonZeroDivisors: Set<IrValueId>
+  readonly narrowDivisions: Set<IrValueId>
   readonly declaredWidths: Map<IrValueId, DeclaredIntegerWidth>
   readonly exactNumericConversions: Set<IrValueId>
   readonly declaredIntegerCells: Map<DeclarationId, DeclaredIntegerWidth>
@@ -2194,6 +2241,22 @@ export interface EmitBodyPrepassFacts {
   readonly denseRegions: DenseRegion[]
   readonly denseOutlined: Map<number, DenseRegion>
   readonly borrowedWindowCells: Set<DeclarationId>
+  readonly borrowedIndexedReads: Set<IrValueId>
+  readonly stableIndexLimits: Map<
+    IrValueId | SetOperation,
+    {
+      readonly owner: DeclarationId
+      readonly preheader: IrBlockId
+      readonly name: string
+      readonly view?: {
+        readonly guard: string
+        readonly mask: number | null
+        readonly prefix?: string | undefined
+        /** Set when every masked view of the loop answers to one test. */
+        readonly flag?: string
+      }
+    }
+  >
   readonly fieldPointerValues: Set<IrValueId>
   readonly fieldPointerMergeInputs: Set<IrValueId>
   readonly denseLengths: Map<IrValueId, number>
@@ -2331,6 +2394,7 @@ export const createEmitContext = (
   const roundingArithmetic = new Set<IrValueId>()
   const integerDivisions = new Set<IrValueId>()
   const nonZeroDivisors = new Set<IrValueId>()
+  const narrowDivisions = new Set<IrValueId>()
   const declaredWidths = new Map<IrValueId, DeclaredIntegerWidth>()
   const exactNumericConversions = new Set<IrValueId>()
   const declaredIntegerCells = new Map<DeclarationId, DeclaredIntegerWidth>()
@@ -2363,6 +2427,22 @@ export const createEmitContext = (
   const denseRegions: DenseRegion[] = []
   const denseOutlined = new Map<number, DenseRegion>()
   const borrowedWindowCells = new Set<DeclarationId>()
+  const borrowedIndexedReads = new Set<IrValueId>()
+  const stableIndexLimits = new Map<
+    IrValueId | SetOperation,
+    {
+      readonly owner: DeclarationId
+      readonly preheader: IrBlockId
+      readonly name: string
+      readonly view?: {
+        readonly guard: string
+        readonly mask: number | null
+        readonly prefix?: string | undefined
+        /** Set when every masked view of the loop answers to one test. */
+        readonly flag?: string
+      }
+    }
+  >()
   const fieldPointerValues = new Set<IrValueId>()
   const fieldPointerMergeInputs = new Set<IrValueId>()
   const denseLengths = new Map<IrValueId, number>()
@@ -2451,6 +2531,7 @@ export const createEmitContext = (
     functionSourceReads: bodyFacts.functionSourceReads,
     functionSourceSnapshotNames: bodyFacts.functionSourceSnapshotNames,
     callCallees: bodyFacts.callCallees,
+    objectPrototypeTests: bodyFacts.objectPrototypeTests,
     calleeOnlyValues: bodyFacts.calleeOnlyValues,
     conversionSources: bodyFacts.conversionSources,
     conversionUses: bodyFacts.conversionUses,
@@ -2514,6 +2595,7 @@ export const createEmitContext = (
     roundingArithmetic,
     integerDivisions,
     nonZeroDivisors,
+    narrowDivisions,
     declaredWidths,
     exactNumericConversions,
     declaredIntegerCells,
@@ -2526,6 +2608,8 @@ export const createEmitContext = (
     denseGroups,
     denseOutlined,
     borrowedWindowCells,
+    borrowedIndexedReads,
+    stableIndexLimits,
     fieldPointerValues,
     fieldPointerMergeInputs,
     computeOrigins: bodyFacts.computeOrigins,
@@ -2566,6 +2650,7 @@ export const createEmitContext = (
       roundingArithmetic,
       integerDivisions,
       nonZeroDivisors,
+      narrowDivisions,
       declaredWidths,
       exactNumericConversions,
       declaredIntegerCells,
@@ -2597,6 +2682,8 @@ export const createEmitContext = (
       denseRegions,
       denseOutlined,
       borrowedWindowCells,
+      borrowedIndexedReads,
+      stableIndexLimits,
       fieldPointerValues,
       fieldPointerMergeInputs,
       denseLengths,
@@ -2621,13 +2708,15 @@ export const createEmitContext = (
  * something this does not.
  */
 export const storageTypeOf = (ctx: EmitContext, value: IrValueId, representation: Representation): string =>
-  ctx.typeQueryValues.has(value)
-    ? 'gea::Value::Tag'
-    : ctx.integerValues.has(value)
-      ? declaredIntegerTypeOf(ctx.declaredWidths.get(value))
-      : ctx.float32.values.has(value)
-        ? cppNarrowedFloatType
-        : cppTypeOf(representation)
+  ctx.objectPrototypeTests.has(value)
+    ? 'bool'
+    : ctx.typeQueryValues.has(value)
+      ? 'gea::Value::Tag'
+      : ctx.integerValues.has(value)
+        ? declaredIntegerTypeOf(ctx.declaredWidths.get(value))
+        : ctx.float32.values.has(value)
+          ? cppNarrowedFloatType
+          : cppTypeOf(representation)
 
 /**
  * The C++ integer an `int`/`i32` annotation holds its values in: `int32_t` for
@@ -3031,7 +3120,12 @@ export const cppStaticPrefixCallableText = (
   const facts = ctx.functionFacts.get(functionId)
   if (facts === undefined) return `gea::staticPrefixCallable<${templateArguments}>()`
   const literal = cppStringViewLiteral(facts.source)
-  const source = unitFunctionName(`${cppThunkName(functionId)}_source`, (name) => `std::string_view ${name}()`, `return ${literal};`)
+  const source = unitFunctionName(
+    `${cppThunkName(functionId)}_source`,
+    (name) => `std::string_view ${name}()`,
+    `return ${literal};`,
+    functionId
+  )
   return (
     `gea::staticPrefixCallable<${templateArguments}>(` +
     `${cppStringViewLiteral(facts.name)}, ${facts.length}, ${source === null ? literal : `${source}()`})`
@@ -3063,7 +3157,12 @@ export const cppThunkEntryText = (
   // 40 each. The text is spelled once, in a unit function that returns it
   // (`unitFunctionName`); outside a unit rendering it stays inline.
   const literal = cppStringViewLiteral(facts.source)
-  const source = unitFunctionName(`${cppThunkName(functionId)}_source`, (name) => `std::string_view ${name}()`, `return ${literal};`)
+  const source = unitFunctionName(
+    `${cppThunkName(functionId)}_source`,
+    (name) => `std::string_view ${name}()`,
+    `return ${literal};`,
+    functionId
+  )
   return frame(
     `gea::CallableObject<${facts.abiType}>::entryWithFacts<${thunk}>(` +
       `${cppStringViewLiteral(facts.name)}, ${facts.length}, ${source === null ? literal : `${source}()`})`

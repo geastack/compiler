@@ -785,10 +785,10 @@ export interface PluginCapabilities {
    * Stated by the plugin because "which classes have reactive state" is a
    * library's question and not TypeScript's: a field of a class is a field of a
    * class, and nothing in the language says that assigning one should re-render
-   * anything. gea answers it from its own two bases (`contract.ts`'s
-   * `geaReactiveBaseNames`) -- and answers it NARROWLY, because its own
-   * documentation promises that a plain `Component` pays nothing for
-   * reactivity.
+   * anything. gea answers it per field (`component-classes.ts`'s
+   * `GeaReactiveFieldCensus`): every field of a `Store`, and a component's
+   * field when a template can read it, so a component pays only for the
+   * state its screen shows.
    *
    * Unlike every other table here, this one is filled DURING the compilation
    * rather than stated up front: a class declaration is not known until the
@@ -804,6 +804,16 @@ export interface PluginCapabilities {
     type: import('#typescript').Type
   ) => boolean
   readonly reactiveClassFields: ReadonlyMap<DeclarationId, ReadonlySet<string>>
+  /**
+   * The entries of `reactiveClassFields` that need a cell only if the program
+   * changes them after their instance is built -- a component's fields, which
+   * are reactive because a template reads them, as opposed to a store's, which
+   * any code may read. The compiler keeps such a field a cell only when the
+   * lowered program writes it, or writes into or loses sight of the object it
+   * holds, outside construction (`ir/mutated-class-fields.ts`). Read, like
+   * `reactiveClassFields`, only after normalization.
+   */
+  readonly mutationGatedReactiveClassFields?: ReadonlyMap<DeclarationId, ReadonlySet<string>>
   /**
    * The C++ cell a reactive field's storage is wrapped in, as a template whose
    * one argument is the carrier the field would otherwise have had.

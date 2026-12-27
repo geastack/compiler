@@ -69,3 +69,29 @@ test('ordinary invocation does not retain Function reflection metadata', () => {
   assert.equal(result.source !== null, true, JSON.stringify(result.refusals))
   assert.deepEqual(functionReflectionDemandOf(result.irBodies ?? []), { facts: false, sources: false })
 })
+
+test('loose nullish checks on optional callbacks do not retain metadata for the whole program', () => {
+  const entry = resolve('test/runtime/nullish-callback-reflection.ts')
+  for (const comparison of ['o.callback != null', 'null == o.callback', 'undefined != o.callback', 'o.callback == undefined']) {
+    const result = compile({
+      rootFileNames: [entry],
+      projectFileName: null,
+      closedScriptScope: true,
+      includeIr: true,
+      sourceOverlay: new Map([
+        [
+          entry,
+          `export {};
+        interface Options { callback?: (() => void) | null }
+        function check(o: Options): boolean { return ${comparison} }
+        function answer(): void { console.log(7) }
+        console.log(check({callback:answer}), check({callback:null}), check({}))`
+        ]
+      ])
+    })
+    assert.ok(result.source, JSON.stringify(result.refusals))
+    assert.ok(result.irBodies?.length)
+    assert.deepEqual(functionReflectionDemandOf(result.irBodies), { facts: false, sources: false }, comparison)
+    assert.doesNotMatch(result.source, /entryWithFacts</)
+  }
+})

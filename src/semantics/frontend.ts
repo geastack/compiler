@@ -149,6 +149,7 @@ import type { ReturnBindingCensus } from './normalize/return-bindings.js'
 import { isStableForInKeyRead, withLocalBindings } from './normalize/local-bindings.js'
 import { withFieldBindings } from './normalize/field-bindings.js'
 import { censusCollectionBindings, type CollectionBindingCensus } from './normalize/collection-bindings.js'
+import { numericArrayStorageResolver } from './normalize/numeric-array-storage.js'
 import { censusObjectBagBindings, emptyObjectBagCensus, type ObjectBagCensus } from './normalize/object-bag-bindings.js'
 import { indexValueFlow, sameValueFlowContent } from './normalize/flow/value-flow.js'
 import {
@@ -179,7 +180,7 @@ import {
   nodeIsReachable,
   type ProgramReachability
 } from './normalize/reachability.js'
-import { createProgram, defaultCompilerOptions } from './program.js'
+import { createProgram, defaultCompilerOptions, type ResolutionProbe } from './program.js'
 import { createJsxRuntimeModuleResolver } from './jsx-runtime-provider.js'
 import { createFrontendTiming, progress, progressed } from './frontend-timing.js'
 import type { DiagnosticSourcePreparationAudit } from './diagnostic-source-preparation.js'
@@ -396,6 +397,7 @@ export interface FrontendInput {
   readonly javaScriptSources?: boolean
   /** File text this compilation uses instead of what is on disk -- see `ProgramInput.sourceOverlay`. */
   readonly sourceOverlay?: ReadonlyMap<string, string>
+  readonly resolutionProbe?: ResolutionProbe
   /** How each file's own import specifiers resolve -- see `ProgramInput.moduleResolution`. */
   readonly moduleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
   readonly requireModuleResolution?: ReadonlyMap<string, ReadonlyMap<string, string>>
@@ -1561,6 +1563,7 @@ const runFrontendAttempt = (
     dynamicFallback: input.dynamicFallback ?? false,
     projectFileName: input.projectFileName ?? null,
     ...(input.sourceOverlay ? { sourceOverlay: input.sourceOverlay } : {}),
+    ...(input.resolutionProbe ? { resolutionProbe: input.resolutionProbe } : {}),
     ...(input.moduleResolution ? { moduleResolution: input.moduleResolution } : {}),
     ...(input.requireModuleResolution ? { requireModuleResolution: input.requireModuleResolution } : {}),
     ...(input.typesOnlyPackages ? { typesOnlyPackages: input.typesOnlyPackages } : {}),
@@ -1660,7 +1663,7 @@ const runFrontendAttempt = (
     buildIsAlwaysStrict(compiled.program.getCompilerOptions()),
     new Set([...(input.nativeTypes?.keys() ?? [])].filter((name) => !input.nativeTypesByDeclaration?.has(name)))
   )
-  const specializations = censusSpecializations(compiled.checker, compiled.sourceFiles, reachable, namespacePaths)
+  const specializations = censusSpecializations(compiled.checker, compiled.sourceFiles, reachable, namespacePaths, instantiations)
   timing.mark('instantiations-and-specializations')
   // `GEA_SPECIALIZATIONS_DEBUG=<name>` prints what each copy (`@<ordinal>`) of
   // the named generic declaration is filled with. A copy's identity is an
@@ -4255,6 +4258,53 @@ const runFrontendAttempt = (
     sealedNominalOwnerLayoutAt(owner)
     return sealedTraversalSnapshots.get(snapshot) ?? null
   }
+  // An immutable structural annotation describes the available properties, but
+  // cannot replace a host object with a record. Retain the concrete protocol
+  // arms of the initializer alongside the annotated layout of its record arm.
+  const structuralHostChoiceAt = (node: ts.Node): ts.Type | null => {
+    if (!hostMutationFactsSealed || !hosts.protocols.size) return null
+    const binding = ts.isVariableDeclaration(node) ? node : ts.isIdentifier(node) ? valueFlow.targetOf(node)?.declaration : undefined
+    if (
+      !binding ||
+      !ts.isVariableDeclaration(binding) ||
+      !ts.isIdentifier(binding.name) ||
+      !binding.type ||
+      !binding.initializer ||
+      !ts.isVariableDeclarationList(binding.parent) ||
+      (binding.parent.flags & ts.NodeFlags.Const) === 0
+    )
+      return null
+    const checker = compiled.checker
+    const source = checker.getTypeAtLocation(binding.initializer)
+    if (!source.isUnion()) return null
+    const contract = checker.getTypeFromTypeNode(binding.type)
+    const native = (type: ts.Type): boolean => {
+      const symbol = type.getSymbol()
+      const declaration = symbol && identities.symbolDeclarationId(symbol, binding)
+      return !!declaration && hosts.protocols.get(declaration)?.native != null
+    }
+    if (
+      !(contract.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) ||
+      contract.isClass() ||
+      native(contract) ||
+      !checker.isTypeAssignableTo(source, contract) ||
+      (ts.isIdentifier(node) && !checker.isTypeAssignableTo(contract, checker.getTypeAtLocation(node)))
+    )
+      return null
+    const handles = source.types.filter(native)
+    if (
+      !handles.length ||
+      handles.length === source.types.length ||
+      source.types.some(
+        (arm) =>
+          !handles.includes(arm) &&
+          arm !== contract &&
+          ((arm.flags & ts.TypeFlags.Object) === 0 || ((arm as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) === 0)
+      )
+    )
+      return null
+    return checkerUnionOf(checker, [...handles, contract])
+  }
   const typedHostGetterKeys = new Set(
     [
       ...(input.hostScalarGetterResults?.keys() ?? []),
@@ -4262,6 +4312,7 @@ const runFrontendAttempt = (
       ...(input.hostHandleGetterResults?.keys() ?? [])
     ].map((row) => row.slice(row.lastIndexOf('.') + 1))
   )
+  const numericArrayStorageAt = numericArrayStorageResolver(compiled.checker, valueFlow, receiptUnderIntrinsicObligations)
   const types = createStructuralMapper(
     compiled.checker,
     identities,
@@ -4308,6 +4359,8 @@ const runFrontendAttempt = (
     (call) => receiptUnderIntrinsicObligations(() => sourceValueSessionOf(compiled.checker, valueFlow).ordinaryOwnCallableSourceOf(call)),
     (call) => receiptUnderIntrinsicObligations(() => sourceAccessorDescriptorOf(compiled.checker, valueFlow, call)),
     (node) =>
+      (hostMutationFactsSealed ? numericArrayStorageAt(node) : null) ??
+      structuralHostChoiceAt(node) ??
       sealedOwnDataSourceLayoutAt(node) ??
       projectedNativeCallbackRelayParameterAt(node) ??
       projectedNativeTraversalEntryTypeAt(node) ??
@@ -5022,6 +5075,9 @@ const runFrontendAttempt = (
     if (!reactiveReads.has(type)) reactiveReads.set(type, !!input.reactiveReceiver?.(context, type))
     return reactiveReads.get(type) === true
   }
+  // Declared ahead of the producer context, which shares it, and filled by the
+  // host census below -- before `normalizeProgram` runs any producer.
+  const typedArrayElements = new Map<DeclarationId, TypedArrayElementDomain>()
   const context: Omit<ProducerContext, 'ordinals' | 'evaluationOrdinals'> = {
     voidCallReturnsUndefinedAt,
     ...(input.hostScalarGetterResults === undefined ? {} : { hostScalarGetterResults: input.hostScalarGetterResults }),
@@ -5706,6 +5762,7 @@ const runFrontendAttempt = (
     reassignedBindings: createReassignedBindingCensus(compiled.checker, valueFlow),
     namespacePaths,
     keyedCollections,
+    typedArrayElements,
     collections,
     bags,
     parameters,
@@ -5841,7 +5898,6 @@ const runFrontendAttempt = (
     absent
   }
   progress('structural @2020 typedArrayElements')
-  const typedArrayElements = new Map<DeclarationId, TypedArrayElementDomain>()
   progress('structural @2021 hostProtocolBindings')
   hostProtocolBindings(hostInput, hosts)
   progress('structural @2022 ambientHostBindings')

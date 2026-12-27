@@ -338,6 +338,7 @@ export interface CallBuiltinModuleLookup {
 /** Evaluated `[[Call]]` and `[[Construct]]`, plus tagged-template application. */
 export interface InvocationOperation extends SemanticOperationBase {
   /** Exact host declaration and evaluated argument carriers accepted by its runtime validator. */
+  readonly methodOwnerCopy?: DeclarationId
   readonly checkedNativeArguments?: CheckedNativeArguments
   /** The exact provider consumes its only positional argument through ECMAScript ToString. */
   readonly nativeStringArgument?: 0
@@ -531,8 +532,20 @@ export type SemanticTargetProof =
  * where the object comes from; what it is not is a fresh identity per
  * evaluation, and every consumer that reads this kind has to honour that.
  */
+/**
+ * Which implementer an object literal is for one per-object accessor member of
+ * the shape it allocates: an index into that member's
+ * `StructuralAccessor.implementers`, under the member's record key.
+ */
+export interface AllocatedAccessorImplementation {
+  readonly key: string
+  readonly implementer: number
+}
+
 export interface AllocationOperation extends SemanticOperationBase {
   readonly family: 'allocation'
+  /** One entry per per-object accessor member this object literal backs. See `AllocatedAccessorImplementation`. */
+  readonly accessorImplementations?: readonly AllocatedAccessorImplementation[]
   /** Actual object-literal syntax uses the standard prototype, with no colon __proto__ initializer. */
   readonly ordinaryObjectPrototype?: true
   readonly allocated:
@@ -842,6 +855,8 @@ export interface DeclarationLifecycleOperation extends SemanticOperationBase {
 export interface DestructuringOperation extends SemanticOperationBase {
   readonly family: 'destructuring'
   readonly form: 'object-source' | 'object-pattern' | 'array-pattern' | 'array-pattern-close' | 'rest-element' | 'default-value'
+  /** Static object-binding key over a module namespace, read at this extraction step. */
+  readonly resolvedBinding?: DeclarationId
   /** The intact ordinary prototype lacks the exact extracted key. Own descriptor absence remains a separate allocation proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
 }

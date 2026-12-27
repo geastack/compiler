@@ -36,9 +36,23 @@ export const createUnionDeriver = (
 ): ((shape: Extract<StructuralShape, { kind: 'union' }>) => Representation) => {
   const { shapeOf, derive, isNeverType } = context
 
+  // A record intersection can store the checker's resolved object directly.
+  // Use that same object for the tag census and the arm's literal proof:
+  // adding an optional field leaves a required discriminant intact. Nominal
+  // and deferred intersections may have a different carrier, so never infer
+  // their tags from a reduction the record deriver didn't use.
+  const discriminantShapeOf = (id: StructuralTypeId): StructuralShape | null => {
+    const shape = shapeOf(id)
+    if (shape?.kind !== 'intersection' || shape.resolved === null) return shape
+    const stored = deriveStored(id)
+    return (stored.kind === 'record' || stored.kind === 'record-with-index') && stored.shapeId === shape.resolved
+      ? shapeOf(shape.resolved)
+      : null
+  }
+
   /** The literal text discriminating each arm, when one member key does so. */
   const discriminantOf = (arms: readonly StructuralTypeId[]): { key: string; tags: readonly string[] } | null => {
-    const shapes = arms.map(shapeOf)
+    const shapes = arms.map(discriminantShapeOf)
     const objects = shapes.flatMap((shape) => (shape && shape.kind === 'object' ? [shape] : []))
     if (objects.length !== arms.length) return null
     const first = objects[0]
@@ -396,7 +410,7 @@ export const createUnionDeriver = (
       if (tag === undefined) return []
       const value = deriveStored(member)
       const arm = armOf(tag, value, member)
-      const shape = shapeOf(member)
+      const shape = discriminantShapeOf(member)
       const field =
         shape?.kind === 'object'
           ? shape.members.find((field) => field.key.kind === 'string' && field.key.value === discriminant.key)

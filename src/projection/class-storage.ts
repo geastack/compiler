@@ -7,12 +7,14 @@ import { operandOf } from '../semantics/model/operands.js'
 import type { ClassLayout } from './classes.js'
 import type { SlotCensus } from './slots.js'
 import { abiOfCallee } from './callee.js'
-import { recordFieldsOfShape } from './fields.js'
+import { classMemberOf, recordFieldsOfShape } from './fields.js'
 
 /** Physical slots are separate from the flattened checker view and overlay evidence. */
 export interface NativeClassStorage {
   readonly fields: readonly RecordField[]
   readonly omittedOverlays: readonly string[]
+  /** Named writes the class layout does not own, stored in the instance's expando. */
+  readonly expandoWrites?: readonly string[]
 }
 
 /**
@@ -31,11 +33,11 @@ export const nativeClassFieldUsesOf = (
   ownerDispatchedReads: ReadonlySet<OperationId> = new Set<OperationId>()
 ): ReadonlyMap<DeclarationId, ReadonlySet<string>> => {
   const used = new Map<DeclarationId, Set<string>>()
-  const mark = (receiver: Representation, key: string | null): void => {
-    if (receiver.kind === 'optional') return mark(receiver.payload, key)
-    if (receiver.kind === 'borrowed-ref') return mark(receiver.referent, key)
+  const mark = (receiver: Representation, key: string | null, write = false): void => {
+    if (receiver.kind === 'optional') return mark(receiver.payload, key, write)
+    if (receiver.kind === 'borrowed-ref') return mark(receiver.referent, key, write)
     if (receiver.kind === 'tagged-union') {
-      for (const arm of receiver.arms) mark(arm.value, key)
+      for (const arm of receiver.arms) mark(arm.value, key, write)
       return
     }
     if (receiver.kind !== 'class-ref') return
@@ -57,6 +59,11 @@ export const nativeClassFieldUsesOf = (
         used.set(receiver.declaration, fields)
       }
       declaration = layout.base
+    }
+    if (write && key !== null && !shadowed.has(key) && classMemberOf(classes, receiver.declaration, key) === null) {
+      const fields = used.get(receiver.declaration) ?? new Set<string>()
+      fields.add(key)
+      used.set(receiver.declaration, fields)
     }
   }
   // A structural view reads fields even though the graph contains no `get`
@@ -136,7 +143,7 @@ export const nativeClassFieldUsesOf = (
     if (!receiver) continue
     if (key?.source.kind !== 'constant') continue
     const carrier = receiver.source.kind === 'result' ? plan.selected.get(receiver.source.result) : undefined
-    mark(carrier ?? deriver.derive(receiver.type), key.source.text)
+    mark(carrier ?? deriver.derive(receiver.type), key.source.text, operation.internalMethod === 'set')
   }
   return used
 }
@@ -187,6 +194,10 @@ export const projectNativeClassStorage = (
     const own = raw.filter((field) => {
       if (inheritedKeys.has(field.key)) return false
       const evidence = declared.get(field.key)
+      // The checker can infer a field from `this.x = value` in a constructor
+      // even when x selects a prototype setter. That assignment does not
+      // define an own slot and its input type is not the getter's result.
+      if (evidence === undefined && classMemberOf(classes, declaration, field.key)?.kind === 'accessor') return false
       if (evidence?.syntheticSubclassMemberOverlay && !uses.get(declaration)?.has(field.key)) {
         omittedOverlays.push(field.key)
         return false
@@ -196,7 +207,11 @@ export const projectNativeClassStorage = (
     })
     // A retained overlay reserves a typed slot for a base-view access; it does
     // not create a JavaScript own property. Only a real write makes it present.
+    const expandoWrites = [...(uses.get(declaration) ?? [])].filter(
+      (key) => !inheritedKeys.has(key) && !raw.some((field) => field.key === key)
+    )
     const storage = {
+      ...(expandoWrites.length > 0 ? { expandoWrites } : {}),
       fields: [
         ...inherited,
         ...own.map((selected) => {

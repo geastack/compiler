@@ -326,3 +326,265 @@ test('a closed typed Function slot cannot fall back to boxed storage when inheri
   assert.equal(result.certificate, null)
   assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
 })
+
+const returned = readFileSync(resolve('test/runtime/native-function-factory-data.runtime.ts'), 'utf8')
+
+test('a closed factory installs native data and closure fields on each result before it escapes', () => {
+  const result = compileSource(returned)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation }) => operation.kind === 'get')
+  assert.deepEqual(reads.map(({ receipt }) => receipt.key).sort(), ['enabled', 'pixels', 'pixels', 'reset'])
+  for (const { receipt } of reads) {
+    // Cross-frame reads must use the live owner table, never another body's SSA operand.
+    assert.equal(receipt.presentRead, undefined)
+    assert.equal(receipt.optionalRead, undefined)
+    assert.equal(receipt.materialization, null)
+  }
+  assert.match(result.source!, /gea::callableNativeDataGet/)
+  assert.doesNotMatch(result.source!, /gea::callableDynamicSet/)
+})
+
+test('a conditional factory write cannot prove that every returned Function has the field', () => {
+  const result = compileSource(returned.replace('handler.pixels =', 'if (initial > 0) handler.pixels ='))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a factory result published to an earlier reader cannot borrow a later installation', () => {
+  const result = compileSource(
+    returned.replace('handler.pixels =', 'read(handler); handler.pixels =') +
+      `
+    function read(input: ReturnType<typeof make>) {
+      console.log(input.pixels[0])
+    }
+  `
+  )
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+const liftedMethod = readFileSync(resolve('test/runtime/native-function-optional-method-data.runtime.ts'), 'utf8')
+
+test('lifting a receiver-independent closed method preserves both the optional entry and Function identity', () => {
+  const result = compileSource(liftedMethod)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation, receipt }) => operation.kind === 'get' && receipt.key === 'join')
+  assert.equal(reads.length, 4)
+  for (const { receipt } of reads) {
+    assert.equal(receipt.storage.kind, 'optional')
+    assert.ok(receipt.optionalRead)
+    assert.equal(receipt.materialization, null)
+  }
+})
+
+test('an optional method that depends on its original receiver cannot borrow the receiver-independent write', () => {
+  const result = compileSource(
+    liftedMethod
+      .replace('interface Job {', 'interface Job { amount: number')
+      .replace('  join(): void', '  join(this: Job): void')
+      .replace('const job = {\n  join() {\n    counter++', 'const job = {\n  amount: 1,\n  join(this: Job) {\n    counter += this.amount')
+      .replaceAll('join?.()', 'join?.call(job)')
+  )
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('invoking a closed class-held native function with a scalar does not publish it to an open consumer', () => {
+  const result = compileSource(`
+    export {}
+    function make(initial: number) {
+      function handler(by: number): number { return initial += by }
+      handler.pixels = new Float32Array([initial, initial + 1])
+      handler.settings = () => ({ active: initial > 0 })
+      handler.reset = (value: number) => { initial = value }
+      return handler
+    }
+    class User {
+      readonly h: ReturnType<typeof make>
+      constructor(n: number) { this.h = make(n) }
+      run() {
+        const h = this.h
+        if (h.settings().active) h.reset(h.pixels[0]!)
+        return h(1)
+      }
+    }
+    const u = new User(3)
+    if (u.run() !== 4) throw Error('value')
+  `)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ operation }) => operation.kind === 'get')
+      .map(({ receipt }) => receipt.key)
+      .sort(),
+    ['pixels', 'reset', 'settings']
+  )
+})
+
+const transferred = readFileSync(resolve('test/runtime/native-function-transferred-data.runtime.ts'), 'utf8')
+
+test('a closed native callback retains its own data across storage and optional selection', () => {
+  const result = compileSource(transferred)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ operation, receipt }) => operation.kind === 'get' && receipt.key === 'values')
+  assert.equal(reads.length, 4)
+  for (const { receipt } of reads) {
+    assert.equal(receipt.storage.kind, 'typed-array')
+    assert.equal(receipt.materialization, null)
+  }
+})
+
+test('a stored callback observed by opaque code cannot rely on its original installation', () => {
+  const result = compileSource(transferred.replace('runners.run()', 'console.log(runners.steps[0]); runners.run()'))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a guarded native callback read cannot borrow another optional chain’s receiver', () => {
+  const result = compileSource(readFileSync(resolve('test/runtime/native-function-guarded-data.runtime.ts'), 'utf8'))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = operationsOf(result).filter((op) => op.kind === 'get' && op.nativeCallableDataSlot?.key === 'data')
+  assert.equal(reads.length, 2)
+  const [first, second] = reads
+  assert.ok(first?.kind === 'get' && second?.kind === 'get')
+  const changed = { ...first, receiver: second.receiver }
+  const bodies = new Map(
+    (result.irBodies ?? []).map((body) => [
+      body.owner,
+      {
+        ...body,
+        blocks: new Map(
+          [...body.blocks].map(([id, block]) => [
+            id,
+            {
+              ...block,
+              operations: block.operations.map((op) => (op === first ? changed : op))
+            }
+          ])
+        )
+      }
+    ])
+  )
+  const expected = nativeCallableDataSlotsOf(
+    nativeCallableDataSlotInputOf({
+      bodies,
+      graph: result.graph,
+      deriver: result.representations.deriver,
+      placements: result.projection.placements,
+      classes: result.projection.classes,
+      conversions: result.conversionCensus,
+      nativeCallableData: result.representations.nativeCallableData,
+      programConversions: null
+    })
+  )
+  assert.ok(!expected.has(changed))
+  assert.ok(expected.has(second))
+})
+
+const awaitingCallback = readFileSync(resolve('test/runtime/native-function-awaited-data.runtime.ts'), 'utf8')
+
+test('a direct async result preserves its optional native callback and visible own data', () => {
+  const result = compileSource(awaitingCallback)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ operation }) => operation.kind === 'get')
+      .map(({ receipt }) => receipt.key),
+    ['info']
+  )
+})
+
+test('awaiting cannot authenticate a thenable, an escaped callback or an indirect promise', () => {
+  for (const source of [
+    awaitingCallback.replace('return run', "Reflect.set(run, 'then', () => 3); return run"),
+    awaitingCallback.replace('ready(4)', 'console.log(ready); ready(4)'),
+    awaitingCallback.replace('const ready = await prepare(true)', 'const pending = prepare(true); const ready = await pending')
+  ]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.equal(result.certificate, null)
+    assert.ok(
+      result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'),
+      JSON.stringify(result.refusals)
+    )
+  }
+})
+
+const guardedMethod = readFileSync(resolve('test/runtime/native-function-guarded-method-data.runtime.ts'), 'utf8')
+
+test('a guarded native method reads its own data from the same optional receiver', () => {
+  const result = compileSource(guardedMethod)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const reads = operationsOf(result).filter((op) => op.kind === 'get' && op.nativeCallableDataSlot?.key === 'settings')
+  assert.equal(reads.length, 2)
+})
+
+test('an optional method guard never hides another exposure of its callable receiver', () => {
+  const result = compileSource(guardedMethod + '\nconsole.log(renderer.focus)\n')
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+const fieldCallback = readFileSync(resolve('test/runtime/native-function-class-field-data.runtime.ts'), 'utf8')
+
+test('a receiver-free callback stored in a native class field can use its original scalar frame', () => {
+  const result = compileSource(fieldCallback)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const writes = operationsOf(result).filter((operation) => operation.kind === 'set' && operation.nativeCallableDataWrite)
+  assert.equal(writes.length, 2)
+})
+
+test('publishing a class field callback remains observable even after an authentic call', () => {
+  const result = compileSource(fieldCallback + '\nconsole.log(renderer.update)\n')
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+const cachedCallback = readFileSync(resolve('test/runtime/native-function-map-data.runtime.ts'), 'utf8')
+
+test('a native map retains callback identity and storage across lookup', () => {
+  for (const source of [cachedCallback, cachedCallback.replace('new WeakMap', 'new Map')]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.ok(result.certificate, JSON.stringify(result.refusals))
+    assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+    const reads = receiptsOf(result).filter(({ operation }) => operation.kind === 'get')
+    assert.match(result.source, /\(\*gea_data_value\)\.isUndefined\(\)/)
+    assert.deepEqual(reads.map(({ receipt }) => receipt.key).sort(), ['active', 'active', 'active', 'initial'])
+    for (const { receipt } of reads) assert.equal(receipt.materialization, null)
+  }
+})
+
+test('publishing a callback cache or obtaining values through opaque code cannot preserve owner proof', () => {
+  for (const source of [
+    cachedCallback.replace('const cached =', 'console.log(actions); const cached ='),
+    cachedCallback.replace('const cached =', 'declare function alternate(): Action; actions.set(first,alternate()); const cached =')
+  ]) {
+    const result = compileSource(source)
+    assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+    assert.equal(result.certificate, null)
+    assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+  }
+})

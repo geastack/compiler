@@ -111,14 +111,16 @@ export const nativeFieldViewOpenWriteHomesOf = (
   receiver: Representation,
   plans: ReadonlyMap<string, readonly NativeFieldViewPlan[]>,
   layoutOf: Pick<RepresentationDeriver, 'layoutOf'> | null | undefined,
-  sourcePlansOf: (plan: NativeFieldViewPlan) => ReadonlySet<NativeFieldViewPlan> | null = () => null
+  sourcePlansOf: (plan: NativeFieldViewPlan) => ReadonlySet<NativeFieldViewPlan> | null = () => null,
+  namedWrite: string | null = null
 ): { readonly homes: readonly Representation[]; readonly named: ReadonlySet<string> } | null => {
   if (receiver.kind === 'optional' || receiver.kind === 'borrowed-ref')
     return nativeFieldViewOpenWriteHomesOf(
       receiver.kind === 'optional' ? receiver.payload : receiver.referent,
       plans,
       layoutOf,
-      sourcePlansOf
+      sourcePlansOf,
+      namedWrite
     )
   if (receiver.kind !== 'record' && receiver.kind !== 'record-with-index' && receiver.kind !== 'native-record-ref') return null
   if (receiver.ownership !== 'shared-refcount') return null
@@ -163,6 +165,15 @@ export const nativeFieldViewOpenWriteHomesOf = (
     for (const plan of plans.get(carrier.shapeId) ?? []) {
       if (reaching !== null && !reaching.has(plan)) continue
       name(plan.fields)
+      // A class with a concrete writable descriptor for this exact key
+      // does not need an expando. Other original records in the same view
+      // still need their own homes. Never infer this for open keys.
+      if (
+        namedWrite !== null &&
+        plan.source.kind === 'class-ref' &&
+        plan.fields.some((field) => field.key === namedWrite && !field.descriptorForward && field.write !== null)
+      )
+        continue
       if (!isDocumentPlan(plan)) pending.push({ carrier: plan.source, via: plan })
     }
   }

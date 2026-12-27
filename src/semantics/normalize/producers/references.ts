@@ -1,5 +1,5 @@
 import ts from '#typescript'
-import { nativeSidecarLogicalLocalTypeAt } from './properties.js'
+import { inferredPropertyLocalTypeAt } from './properties.js'
 import { genericClassAliasTargetSymbol } from '../../class-alias.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
 import { enclosingCallIfCallee, flowNarrowsType, unwrapErasedExpression } from './erasure.js'
@@ -36,9 +36,10 @@ import { bindingKindOf } from './binding-kind.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
 import { isTypeofOperand, valueSymbolAt } from '../unresolvable-names.js'
 import type { UnresolvableNameCensus } from '../unresolvable-names.js'
-import { argumentsObjectValueAt } from './bindings.js'
+import { argumentsObjectValueAt, isArgumentsObjectIdentifier } from './bindings.js'
 import { calleeAwareTypeAt, dynamicSpreadSourceTypeOf, isAssignmentOperatorKind } from './shared.js'
 import { enumMemberReference } from './enums.js'
+import { globalBindingMayBeReplaced } from '../host-mutation-keys.js'
 
 export const literalConstantOf = (expression: ts.Expression): { text: string; literal: ConstantLiteral } | null => {
   if (ts.isStringLiteralLike(expression)) return { text: expression.text, literal: 'string' }
@@ -319,6 +320,21 @@ export const citeExpressionResult = (
   const owner = completing ?? real
 
   const family = completing ? ('property' as OperationFamily) : familyOf(owner, facts.namespacePaths)
+  // `import.meta.url` never reaches here: `import-meta-url-transform.ts`
+  // rewrites it to the module's own `file:` URL. Every other read of
+  // `import.meta` is host-defined (ECMA-262 16.2.1.6.4 HostGetImportMetaProperties)
+  // and a native build's host defines nothing else, so it is refused by name.
+  if (!family && ts.isMetaProperty(real) && real.keywordToken === ts.SyntaxKind.ImportKeyword) {
+    const member = ts.isPropertyAccessExpression(real.parent) && real.parent.expression === real ? real.parent.name.text : null
+    return {
+      kind: 'unmodelled',
+      reason:
+        member === null
+          ? '`import.meta` as an object is host-defined, and a native build provides only `import.meta.url`'
+          : `\`import.meta.${member}\` is host-defined, not ECMAScript (a bundler extension such as a build-time file glob), ` +
+            'and a native build provides only `import.meta.url`'
+    }
+  }
   if (!family) {
     return {
       kind: 'unmodelled',
@@ -624,7 +640,7 @@ const buildReference = (
   const type =
     (truthyCallable ? context.types.typeOf(truthyCallable) : null) ??
     (exactRead ? context.table.intern({ kind: 'primitive', primitive: exactRead }) : null) ??
-    (ts.isIdentifier(node) ? nativeSidecarLogicalLocalTypeAt(context, node) : null) ??
+    (ts.isIdentifier(node) ? inferredPropertyLocalTypeAt(context, node) : null) ??
     // An annotated alias (`const A: Ctor = Cls`) reads the class's own constructor object: the annotation types
     // the alias for the checker, but no cell holds a structural construct signature.
     (aliasedClass && annotatedAliasOf(namedSymbol)
@@ -737,7 +753,7 @@ const buildReference = (
   if (
     declaration !== null &&
     (context.hostSingletonBindings.has(declaration) || context.hostNamespaceBindings.has(declaration)) &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(declaration))
+    globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration)
   ) {
     return {
       kind: 'blocked',
@@ -760,7 +776,7 @@ const buildReference = (
     declaration !== null &&
     symbol?.valueDeclaration !== undefined &&
     isScriptGlobalObjectPropertyDeclaration(symbol.valueDeclaration) &&
-    (context.globalHostMutationTaint.hasEntry('*') || context.globalHostMutationTaint.hasEntry(declaration))
+    globalBindingMayBeReplaced(context.globalHostMutationTaint, declaration)
   ) {
     return {
       kind: 'blocked',
@@ -1200,6 +1216,26 @@ export const createReferenceProducer = (context: ProducerContext): FamilyProduce
       // this an ordinary name resolution -- the one thing `arguments` is not.
       const phantomOrdinal = context.argumentsObjects.phantomOrdinalOf(node)
       if (phantomOrdinal !== null) return buildArgumentsObjectReference(candidate, node, phantomOrdinal, context)
+      // The magic binding in a function with no arguments slot: a
+      // TypeScript function whose declared rest parameter or overloads keep
+      // it from taking the synthetic one (`implicitArgumentsSlotOf`). Its
+      // value is the list the CALLER passed, before any default applies, and
+      // no convention records that list or its length; an ordinary name
+      // resolution here would cite a cell nobody declares and surface only as
+      // a consumer's dropped citation.
+      if (isArgumentsObjectIdentifier(node, context.checker)) {
+        return {
+          kind: 'blocked',
+          blocker: blocked(
+            candidate.id,
+            'reference',
+            'the `arguments` object of a function whose signature carries no arguments frame: a TypeScript function that declares ' +
+              'a rest parameter or overloads receives its declared parameters only, and no calling convention records the list (or the ' +
+              'count) its caller passed',
+            null
+          )
+        }
+      }
       const classification = classifyIdentifier(node)
       if (classification.kind === 'skip') return { kind: 'operations', operations: [], edges: [] }
       if (classification.kind === 'blocked') {

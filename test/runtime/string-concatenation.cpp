@@ -35,6 +35,31 @@ int main() {
     gea::appendStrings(out, {std::string_view(out), "!"});
     assert(out == doubled + doubled + "!");
   }
+  {
+    // A multi-piece append grows the capacity the way one `append` of each
+    // piece would: a few dozen times over 100,000 appends rather than every
+    // few calls. The final bound leaves the growth factor to the library.
+    std::string grown, appended;
+    std::size_t growths = 0;
+    for (int i = 0; i < 100000; ++i) {
+      const auto capacity = grown.capacity();
+      if (i % 2 == 0) gea::appendStrings(grown, {std::string_view("x"), ","});
+      else gea::appendStrings(grown, "y", gea::host::detail::NumberText(7LL));
+      growths += grown.capacity() != capacity;
+      appended.append(i % 2 == 0 ? "x" : "y");
+      appended.append(i % 2 == 0 ? "," : "7");
+    }
+    assert(grown == appended && growths < 64 && grown.capacity() <= 2 * appended.capacity());
+  }
+#if defined(_LIBCPP_VERSION)
+  {
+    // One append to a string with no spare capacity still gets an exact fit
+    // on libc++, even right after the loop above grew another string.
+    std::string full(1000, 'a');
+    gea::appendStrings(full, {std::string_view("0123456789"), "abcdefghij"});
+    assert(full.size() == 1020 && full.capacity() < full.size() + 16);
+  }
+#endif
   const auto maximum = std::string{}.max_size();
   for (auto length : {maximum, std::numeric_limits<std::size_t>::max()}) {
     std::size_t total = 24;

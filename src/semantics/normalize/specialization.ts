@@ -1,6 +1,7 @@
 import ts from '#typescript'
 import { checkerUnionOf } from '../checker-union.js'
 import { genericFunctionChoiceMembersOf } from './generic-function-choice.js'
+import { emptyInstantiationCensus, optionalInstantiationOf, type InstantiationCensus } from './instantiation.js'
 import type { ProgramReachability } from './reachability.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
 import { layoutRelevantParameterIndices, parametersInInstanceStorage, storedDataDiffers } from './structural-layout-relevance.js'
@@ -144,7 +145,8 @@ export interface SpecializationCensus {
    * `specializationAt`: the type's own arguments, substituted by the asking
    * copy, looked up among the tuples this census minted. `null` for a type
    * that is not an instantiation of a censused generic, or whose arguments
-   * are still holes after substitution.
+   * are still holes after substitution. A union of instances names a copy
+   * only when every arm resolves to that same copy.
    *
    * What lets a use site OUTSIDE a class reach the copy its receiver is an
    * instance of: `numbers.pick('a')` with `numbers: Box<number>` runs
@@ -596,6 +598,26 @@ const unify = (
       return
     }
   }
+  // An overload can expose just one callback of its implementation's
+  // `Positional | Named<T>`. The union's synthesized call signature uses
+  // an intersection for the argument and loses T. A unique occurrence of
+  // the exact callable alias in the resolved signature identifies the arm
+  // whose own type arguments the checker instantiated. Never choose between
+  // repeated occurrences or infer this from structural compatibility.
+  if (generic.isUnion() && !concrete.isUnion() && concrete.aliasSymbol && concrete.aliasTypeArguments?.length) {
+    const calls = concrete.getCallSignatures()
+    if (calls.length === 1 && calls[0]?.declaration !== undefined) {
+      const matches = generic.types.filter((arm) => arm.aliasSymbol === concrete.aliasSymbol)
+      const matched = matches.length === 1 ? matches[0] : undefined
+      if (
+        matched?.aliasTypeArguments?.length === concrete.aliasTypeArguments.length &&
+        matched.getCallSignatures()[0]?.declaration === calls[0].declaration
+      ) {
+        unify(checker, matched, concrete, depth + 1, record, recordPair)
+        return
+      }
+    }
+  }
   // Two instantiations of one generic type ALIAS. The alias's arguments are
   // not `typeArguments` (see the reference branch below) but the checker
   // keeps them as `aliasTypeArguments`, positionally against the alias's own
@@ -721,17 +743,14 @@ const unify = (
  * the nth would pair a generic's second overload with a concrete's second for
  * no reason beyond position.
  */
-const unifySignatures = (
+const unifyResults = (
   checker: ts.TypeChecker,
-  generics: readonly ts.Signature[],
-  concretes: readonly ts.Signature[],
+  generic: ts.Signature,
+  concrete: ts.Signature,
   depth: number,
   record: (parameter: ts.Type, bound: ts.Type) => void,
-  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null = null
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null
 ): void => {
-  const generic = generics[0]
-  const concrete = concretes[0]
-  if (generics.length !== 1 || concretes.length !== 1 || !generic || !concrete) return
   unify(checker, generic.getReturnType(), concrete.getReturnType(), depth + 1, record, recordPair)
   // A type guard's predicate is part of its return: `getReturnType` answers
   // `boolean` and drops `value is readonly T[]`. A guard
@@ -741,6 +760,16 @@ const unifySignatures = (
   const genericPredicate = checker.getTypePredicateOfSignature(generic)?.type
   const concretePredicate = checker.getTypePredicateOfSignature(concrete)?.type
   if (genericPredicate && concretePredicate) unify(checker, genericPredicate, concretePredicate, depth + 1, record, recordPair)
+}
+
+const unifyParameters = (
+  checker: ts.TypeChecker,
+  generic: ts.Signature,
+  concrete: ts.Signature,
+  depth: number,
+  record: (parameter: ts.Type, bound: ts.Type) => void,
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null
+): void => {
   // `this` IS a parameter -- ECMA-262 gives it a binding in the function
   // environment like any other -- and it is the only one `Signature.parameters`
   // leaves out. A generic whose type parameter appears ONLY there was therefore
@@ -772,6 +801,22 @@ const unifySignatures = (
   }
 }
 
+const unifySignatures = (
+  checker: ts.TypeChecker,
+  generics: readonly ts.Signature[],
+  concretes: readonly ts.Signature[],
+  depth: number,
+  record: (parameter: ts.Type, bound: ts.Type) => void,
+  recordPair: ((open: ts.Type, closed: ts.Type) => void) | null = null,
+  order: 'results-first' | 'parameters-first' = 'results-first'
+): void => {
+  const generic = generics[0]
+  const concrete = concretes[0]
+  if (generics.length !== 1 || concretes.length !== 1 || !generic || !concrete) return
+  const halves = order === 'results-first' ? [unifyResults, unifyParameters] : [unifyParameters, unifyResults]
+  for (const half of halves) half(checker, generic, concrete, depth, record, recordPair)
+}
+
 /** A parameter symbol's declared type, or `null` when the symbol has no declaration to read it at. */
 const typeOfParameter = (checker: ts.TypeChecker, parameter: ts.Symbol): ts.Type | null => {
   const at = parameter.valueDeclaration ?? parameter.declarations?.[0]
@@ -796,9 +841,24 @@ export const censusSpecializations = (
   checker: ts.TypeChecker,
   sourceFiles: readonly ts.SourceFile[],
   reachable: ProgramReachability,
-  namespacePaths: NamespacePathCensus
+  namespacePaths: NamespacePathCensus,
+  instantiations: InstantiationCensus = emptyInstantiationCensus
 ): SpecializationCensus => {
   const containsHole = (type: ts.Type, depth = 0): boolean => containsHoleIn(checker, type, depth)
+  const joinOf = (types: readonly ts.Type[]): ts.Type | null => {
+    const distinct = [...new Set(types)]
+    if (distinct.length === 1) return distinct[0] ?? null
+    return checkerUnionOf(checker, distinct)
+  }
+  // Class arguments can be unions of directly bound parameters and closed
+  // arms. Use the same checker-owned type when inducing the base, comparing
+  // layouts and looking up the copy. A nested hole with no image stays open.
+  const instanceArgumentOf = (argument: ts.Type, substitute: (type: ts.Type) => ts.Type): ts.Type => {
+    const filled = substitute(argument)
+    if (!filled.isUnion() || !containsHole(filled)) return filled
+    const arms = filled.types.map(substitute)
+    return arms.some((arm) => containsHole(arm)) ? filled : (joinOf(arms) ?? filled)
+  }
   // Per generic declaration: the instantiations seen so far, each a tuple of
   // the types filling its parameters, in declaration order. Tuples are compared
   // by the identity of the types in them -- the checker interns types, so two
@@ -1051,8 +1111,8 @@ export const censusSpecializations = (
    * closed under what a recorded copy induces, not stop at what one source line
    * spells out.
    *
-   * Only a filling this copy itself binds is substituted. `extends
-   * Base<Wrapper<T>>` leaves the hole *inside* an argument, and filling that
+   * Only a filling this copy itself binds or a union of such fillings is
+   * substituted. `extends Base<Wrapper<T>>` leaves a nested hole, and filling that
    * needs a type instantiated -- something the public checker API does not
    * offer -- so nothing is recorded and the base stays honestly uninstantiated.
    */
@@ -1071,9 +1131,11 @@ export const censusSpecializations = (
       const symbol = parameters[index]?.getSymbol()
       const filling = args[index]
       if (!symbol || !filling) return
-      const hole = filling !== undefined && isHole(filling) ? filling.getSymbol() : null
-      const resolved = hole ? bound.get(hole) : filling
-      if (!resolved || containsHole(resolved)) return
+      const resolved = instanceArgumentOf(filling, (type) => {
+        const hole = isHole(type) ? type.getSymbol() : undefined
+        return hole ? (bound.get(hole) ?? type) : type
+      })
+      if (containsHole(resolved)) return
       induced.set(symbol, resolved)
     }
     recordTuple(owner, induced, null, depth + 1)
@@ -1100,9 +1162,11 @@ export const censusSpecializations = (
     // no parameter of the base.
     const baseTuples = copies.map((copy) =>
       args.slice(0, parameters.length).map((filling) => {
-        if (!isHole(filling)) return containsHole(filling) ? null : filling
-        const index = own.indexOf(filling.getSymbol())
-        return index < 0 ? null : (copy.arguments[index] ?? null)
+        const resolved = instanceArgumentOf(filling, (type) => {
+          const index = isHole(type) ? own.indexOf(type.getSymbol()) : -1
+          return index < 0 ? type : (copy.arguments[index] ?? type)
+        })
+        return containsHole(resolved) ? null : resolved
       })
     )
     if (baseTuples.some((tuple) => tuple.some((filling) => filling === null))) return false
@@ -1662,7 +1726,8 @@ export const censusSpecializations = (
       if (recorded.length === setMembers.length) setSites.set(node, recorded)
       return
     }
-    const generic = genericSignatureOf(node, resolved)
+    const optional = resolved && optionalInstantiationOf(checker, node, resolved)
+    const generic = optional?.signature ?? genericSignatureOf(node, resolved)
     // A NON-generic overload of a generic implementation still runs that
     // implementation at some filling: `db.list(query, {namesOnly: false})`
     // resolves to the overload returning `ListCursor<Info>`, and the body
@@ -1685,19 +1750,19 @@ export const censusSpecializations = (
     }
     const bound = new Map<ts.Symbol, ts.Type>()
     const pairs = new Map<ts.Type, ts.Type>()
-    unifySignatures(
-      checker,
-      [open],
-      [resolved],
-      0,
-      (parameter, filling) => {
-        const symbol = parameter.getSymbol()
-        if (symbol && !bound.has(symbol)) bound.set(symbol, filling)
-      },
-      (composite, closed) => {
-        if (!pairs.has(composite)) pairs.set(composite, closed)
-      }
-    )
+    const bind = (parameter: ts.Type, filling: ts.Type): void => {
+      const symbol = parameter.getSymbol()
+      if (symbol && !bound.has(symbol)) bound.set(symbol, filling)
+    }
+    const pair = (composite: ts.Type, closed: ts.Type): void => {
+      if (!pairs.has(composite)) pairs.set(composite, closed)
+    }
+    if (optional && owner === declared) {
+      // The checker's resolved return can include the chain's own undefined.
+      // Pair the parameters alone, never that augmented result.
+      for (const [parameter, filling] of optional.bindings) bind(parameter, filling)
+      unifyParameters(checker, open, resolved, 0, bind, pair)
+    } else unifySignatures(checker, [open], [resolved], 0, bind, pair)
     // A written type argument states its parameter outright, and is the only
     // statement of one that no parameter type unifies against: `emit<K>(...args:
     // Parameters<E[K]>)` called as `emit<'started'>(event)` pairs the deferred
@@ -1734,7 +1799,7 @@ export const censusSpecializations = (
     // copy's parameter type, dropping the optionality the body relies on. The
     // tuple binds the implementation's `T` exactly, and that is the whole of
     // what such a copy needs.
-    recordTuple(owner, bound, node, 0, null, owner === declared ? [open, resolved] : null, false, pairs)
+    recordTuple(owner, bound, node, 0, null, owner === declared && !optional ? [open, resolved] : null, false, pairs)
     // A call's resolved return type can name an instantiation the program
     // makes, already spelled by the checker -- and that spelling is the one
     // thing `structural-instantiated-member.ts` needs to read a copy's members
@@ -1975,10 +2040,11 @@ export const censusSpecializations = (
         },
         (composite, closed) => {
           if (!pairs.has(composite)) pairs.set(composite, closed)
-        }
+        },
+        'parameters-first'
       )
       if (bound.size === typeParametersOf(subject).length) {
-        recordTuple(subject, bound, node, 0, null, [open, contextualSignature], false, pairs)
+        recordTuple(subject, bound, node, 0, null, null, false, pairs)
         return
       }
     }
@@ -2024,6 +2090,30 @@ export const censusSpecializations = (
       }
       if (own.size === parameters.length) {
         recordTuple(subject, own, node)
+        return
+      }
+    }
+    // A data property inferred from a generic function uses the program's
+    // unique instantiation of its signature (createTypeParameterSubstitution).
+    // Read the same copy here. In { update }, a second closure over S's
+    // constraint would accept Constraint[] where the slot holds (S[]) => void.
+    // Array storage cannot adapt that mismatch without changing identity.
+    const holder = node.parent
+    if (
+      !contextual &&
+      instantiated === open &&
+      ((ts.isShorthandPropertyAssignment(holder) && holder.name === node) ||
+        (ts.isPropertyAssignment(holder) && holder.initializer === node))
+    ) {
+      const parameters = typeParametersOf(subject)
+      const fillings = new Map<ts.Symbol, ts.Type>()
+      for (const parameter of parameters) {
+        const symbol = checker.getSymbolAtLocation(parameter.name)
+        const filling = instantiations.bindingOf(parameter)
+        if (symbol && filling && !containsHole(filling)) fillings.set(symbol, filling)
+      }
+      if (fillings.size === parameters.length) {
+        recordTuple(subject, fillings, node)
         return
       }
     }
@@ -2658,11 +2748,6 @@ export const censusSpecializations = (
   // `isGeneric` able to say so; `specializationsOf` still answers `[]`, which is
   // what it answered before.
   for (const declaration of declared) built.set(declaration, [])
-  const joinOf = (types: readonly ts.Type[]): ts.Type | null => {
-    const distinct = [...new Set(types)]
-    if (distinct.length === 1) return distinct[0] ?? null
-    return checkerUnionOf(checker, distinct)
-  }
   for (const [declaration, seen] of tuples) {
     const parameters = typeParametersOf(declaration)
     // A generic function literal STORED in a cell that exists once -- a class
@@ -2839,6 +2924,11 @@ export const censusSpecializations = (
       return true
     },
     specializationOfInstance: (receiverType, substitute) => {
+      if (receiverType.isUnion()) {
+        const copies = receiverType.types.map((arm) => census.specializationOfInstance(arm, substitute))
+        const first = copies[0]
+        return first && copies.every((copy) => copy?.declaration === first.declaration && copy.ordinal === first.ordinal) ? first : null
+      }
       // A polymorphic `this` is a type PARAMETER whose symbol is the class
       // itself: it has no type arguments of its own, and its constraint is the
       // class at its own parameters (`Cursor<TItem>`), which `substitute`
@@ -2857,7 +2947,11 @@ export const censusSpecializations = (
       if (parameters.length === 0) return null
       const written = (checker.getTypeArguments(type as ts.TypeReference) ?? []).slice(0, parameters.length)
       if (written.length !== parameters.length) return null
-      const resolved = substitute ? written.map(substitute) : written
+      // An indexed receiver inside a generic class can spell Base<T, T | null>
+      // without a checker-instantiated member for the enclosing class. The
+      // copy still binds T. Ask the checker for the closed union and require
+      // an exact tuple already in the census, just as for a bare parameter.
+      const resolved = substitute ? written.map((argument) => instanceArgumentOf(argument, substitute)) : written
       if (resolved.some((filling) => containsHole(filling))) return null
       const ordinal = ordinalOfArguments(declaration, resolved)
       return ordinal === null ? null : { declaration, ordinal: canonicalOrdinalOf(declaration, ordinal) }
@@ -3086,7 +3180,10 @@ export const censusSpecializations = (
     specializationAt: (node, substitute) => {
       const site = sites.get(node)
       if (!site) return null
-      const ordinal = ordinalAtSite(site, substitute)
+      const ordinal = ordinalAtSite(
+        site,
+        substitute && ts.isExpressionWithTypeArguments(node) ? (type) => instanceArgumentOf(type, substitute) : substitute
+      )
       return ordinal === null ? null : { declaration: site.declaration, ordinal: canonicalOrdinalOf(site.declaration, ordinal) }
     },
     setSpecializationsAt: (node, substitute) => {

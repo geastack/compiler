@@ -560,6 +560,27 @@ const readsANamedMember = (node: ts.Node): boolean => {
   return found
 }
 
+/**
+ * `readsANamedMember`, not counting the member a call names as its callee:
+ * `Math.max(a, b)` and `x.toFixed(1)` read no field by calling, while the
+ * receiver `x` and the arguments are still searched.
+ */
+const readsAMemberOutsideCallees = (node: ts.Node): boolean => {
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression
+    const receiverRead = ts.isPropertyAccessExpression(callee)
+      ? readsAMemberOutsideCallees(callee.expression)
+      : readsAMemberOutsideCallees(callee)
+    return receiverRead || node.arguments.some(readsAMemberOutsideCallees)
+  }
+  if (ts.isPropertyAccessExpression(node)) return true
+  let found = false
+  ts.forEachChild(node, (child) => {
+    if (!found && readsAMemberOutsideCallees(child)) found = true
+  })
+  return found
+}
+
 const containsCall = (node: ts.Node): boolean => {
   if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) return true
   let found = false
@@ -594,8 +615,19 @@ const containsCall = (node: ts.Node): boolean => {
  *   inlined into a child position moves a component invocation out of the
  *   position whose type the checker had.
  * - **A named member somewhere.** See `readsANamedMember`.
+ *
+ * The first rule holds for a CHILD position only. In an attribute or a style
+ * member the value is a string, a number or a flag, never a component, and a
+ * call there is a computation over the fields the slot passes it:
+ * `const deg = (-135 + Math.min(1, props.fraction) * 270).toFixed(1)` read as
+ * `rotate(${deg}deg)` subscribes to `props.fraction`, which the thunk reads
+ * itself, outside every callee. Declining it left a knob's transform the value
+ * it was built with, so the dial turned only when its component was rebuilt.
+ * The gea web compiler inlines the same initializer, calls and all. What such a
+ * claim must still show is a named member read OUTSIDE a callee's own name
+ * (`readsAMemberOutsideCallees`): `Math.max(a, b)` over locals reads nothing.
  */
-const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): string | null => {
+const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression, attribute = false): string | null => {
   let text: string
   if (ts.isIdentifier(expression)) {
     if (!isValueRead(expression)) return null
@@ -617,6 +649,7 @@ const localConstSlotText = (file: ts.SourceFile, expression: ts.Expression): str
   const parsed = ts.createSourceFile('slot.ts', `(${text})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const statement = parsed.statements[0]
   if (!statement || !ts.isExpressionStatement(statement)) return null
+  if (attribute) return readsAMemberOutsideCallees(statement.expression) ? text : null
   if (containsCall(statement.expression)) return null
   if (!readsANamedMember(statement.expression)) return null
   return text
@@ -677,7 +710,7 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       if (positioned && ts.isJsxAttribute(parent) && ts.isObjectLiteralExpression(expression)) {
         for (const property of expression.properties) {
           const value = ts.isPropertyAssignment(property) ? property.initializer : null
-          const inlined = value && !isHandlerLike(value) ? localConstSlotText(file, value) : null
+          const inlined = value && !isHandlerLike(value) ? localConstSlotText(file, value, true) : null
           if (value && inlined !== null) claim(value, false, inlined)
           else if (value && !isHandlerLike(value) && containsPropertyAccess(value)) claim(value, false)
           else visit(property)
@@ -690,7 +723,7 @@ const claimedExpressionsOf = (file: ts.SourceFile): readonly Claim[] => {
       // composition of locals at -- see `enclosingLocalConstInitializer` and
       // `localConstSlotText` for why both readings are wrong here.
       if (positioned && (ts.isIdentifier(expression) || !isRefAttribute(node))) {
-        const inlined = localConstSlotText(file, expression)
+        const inlined = localConstSlotText(file, expression, ts.isJsxAttribute(parent))
         if (inlined !== null) {
           claim(expression, false, inlined)
           return
@@ -810,12 +843,186 @@ const rewriteClaims = (
   return { text: out + text.slice(cursor, to), next: index }
 }
 
+/**
+ * Destructuring snapshots a prop before the slot thunk exists. Keep a named
+ * receiver for JSX reads, retaining ordinary locals for callbacks and callees
+ * (turning fn() into props.fn() would change its receiver). Only straight-line
+ * component bodies with simple, immutable parameters are eligible.
+ */
+const exposeComponentProps = (file: ts.SourceFile): string | null => {
+  const edits: { start: number; end: number; text: string }[] = []
+  const owner = '__geaProps'
+  const visit = (node: ts.Node): void => {
+    if (!ts.isFunctionDeclaration(node) && !ts.isArrowFunction(node)) {
+      ts.forEachChild(node, visit)
+      return
+    }
+    const name = ts.isArrowFunction(node) && ts.isVariableDeclaration(node.parent) ? node.parent.name : node.name
+    const parameter = node.parameters[0]
+    const body = node.body
+    if (
+      !name ||
+      !ts.isIdentifier(name) ||
+      !/^[A-Z]/.test(name.text) ||
+      !body ||
+      !ts.isBlock(body) ||
+      node.parameters.length !== 1 ||
+      !parameter ||
+      !ts.isObjectBindingPattern(parameter.name) ||
+      body.statements.some((statement) => !ts.isReturnStatement(statement) && !ts.isVariableStatement(statement)) ||
+      !containsJsx(body) ||
+      node.getText(file).includes(owner)
+    )
+      return
+    const keys = new Map<string, string>()
+    for (const field of parameter.name.elements) {
+      const key = field.propertyName ?? field.name
+      if (!ts.isIdentifier(field.name) || !ts.isIdentifier(key) || field.initializer || field.dotDotDotToken) return
+      keys.set(field.name.text, key.text)
+    }
+    const changes: typeof edits = []
+    const locals = new Set<string>()
+    let mutable = false
+    const walk = (child: ts.Node, inSlot: boolean, nested: boolean): void => {
+      if (ts.isTypeNode(child)) return
+      if (
+        (ts.isBinaryExpression(child) &&
+          child.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          child.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+        ts.isPostfixUnaryExpression(child) ||
+        (ts.isPrefixUnaryExpression(child) &&
+          (child.operator === ts.SyntaxKind.PlusPlusToken || child.operator === ts.SyntaxKind.MinusMinusToken))
+      )
+        mutable = true
+      if (ts.isIdentifier(child) && keys.has(child.text)) {
+        const parent = child.parent
+        if (!isValueRead(child)) {
+          if (ts.isShorthandPropertyAssignment(parent)) locals.add(child.text)
+          return
+        }
+        if (
+          !inSlot ||
+          nested ||
+          (ts.isCallExpression(parent) && parent.expression === child) ||
+          ts.isTaggedTemplateExpression(parent) ||
+          ts.isJsxOpeningElement(parent) ||
+          ts.isJsxClosingElement(parent) ||
+          ts.isJsxSelfClosingElement(parent)
+        )
+          locals.add(child.text)
+        else changes.push({ start: child.getStart(file), end: child.end, text: owner + '.' + keys.get(child.text) })
+      }
+      ts.forEachChild(child, (part) =>
+        walk(part, inSlot || ts.isJsxExpression(child), nested || ts.isFunctionLike(child) || ts.isClassLike(child))
+      )
+    }
+    walk(body, false, false)
+    if (mutable || !changes.length) return
+    edits.push({ start: parameter.name.getStart(file), end: parameter.name.end, text: owner })
+    const retained = parameter.name.elements.filter((field) => ts.isIdentifier(field.name) && locals.has(field.name.text))
+    if (retained.length)
+      edits.push({
+        start: body.getStart(file) + 1,
+        end: body.getStart(file) + 1,
+        text: 'const { ' + retained.map((field) => field.getText(file)).join(', ') + ' } = ' + owner + '; '
+      })
+    edits.push(...changes)
+  }
+  visit(file)
+  if (!edits.length) return null
+  let text = file.text
+  for (const edit of edits.reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return text
+}
+
+// A virtual list owns the lifetime of the mapped nodes. Turn a direct JSX
+// map into an indexed factory before normal slot lifting, so no eager array
+// of nodes is ever constructed. Explicit content geometry denotes the older
+// API where the caller already supplies a window of positioned children.
+const virtualRows = (file: ts.SourceFile): string | null => {
+  const edits: { start: number; end: number; text: string }[] = []
+  const visit = (node: ts.Node): void => {
+    if (!ts.isJsxElement(node) || node.openingElement.tagName.getText(file) !== 'virtual-list') {
+      ts.forEachChild(node, visit)
+      return
+    }
+    const opening = node.openingElement
+    if (
+      opening.attributes.properties.some(
+        (p) => ts.isJsxAttribute(p) && ['item-count', 'itemCount', 'content-height', 'contentHeight'].includes(p.name.getText(file))
+      )
+    )
+      return
+    const children = node.children.filter((c) => !ts.isJsxText(c) || c.text.trim() !== '')
+    const child = children[0]
+    if (children.length !== 1 || !child || !ts.isJsxExpression(child)) return
+    const call = child.expression
+    if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'map')
+      return
+    const source = call.expression.expression
+    const fn = call.arguments[0]
+    if (
+      !fn ||
+      !ts.isArrowFunction(fn) ||
+      call.arguments.length !== 1 ||
+      fn.parameters.length > 3 ||
+      fn.parameters.some((p) => p.initializer || p.dotDotDotToken)
+    )
+      return
+    // Evaluate a computed source only once. Stable paths stay visible to the
+    // dependency census so a store array's revision updates the count.
+    let index = '__geaRowIndex'
+    let rows = '__geaRows'
+    const original = node.getText(file)
+    while (original.includes(index)) index += '_'
+    while (original.includes(rows)) rows += '_'
+    const expression = source.getText(file)
+    let base = source
+    while (ts.isPropertyAccessExpression(base)) base = base.expression
+    const capture =
+      (!ts.isIdentifier(base) && base.kind !== ts.SyntaxKind.ThisKeyword) ||
+      fn.parameters.some((p) => !ts.isIdentifier(p.name) || (ts.isIdentifier(base) && p.name.text === base.text))
+    const array = capture ? rows : expression
+    const args = ['(' + array + ')[' + index + ']!', index, '(' + array + ')']
+    const bindings = fn.parameters.map((p, i) => 'const ' + p.name.getText(file) + ' = ' + args[i] + '; ').join('')
+    const body = ts.isBlock(fn.body) ? fn.body.getText(file) : 'return (' + fn.body.getText(file) + ')'
+    const tag =
+      opening.getText(file).slice(0, -1) +
+      ' item-count={(' +
+      array +
+      ').length} data-gea-virtual-row={(' +
+      index +
+      ': number) => { ' +
+      bindings +
+      body +
+      ' }} />'
+    const wrapped = '(() => { let ' + rows + ' = ' + expression + '; return ' + tag + ' })()'
+    const childPosition = ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent)
+    edits.push({
+      start: node.getStart(file),
+      end: node.end,
+      text: capture ? (childPosition ? '{' + wrapped + '}' : wrapped) : tag
+    })
+  }
+  visit(file)
+  if (!edits.length) return null
+  let text = file.text
+  for (const edit of edits.reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return text
+}
+
 export const geaReactiveSlotTransform = ({ fileName, text }: PluginSourceFile): string | null => {
   if (!fileName.endsWith('.tsx') && !fileName.endsWith('.jsx')) return null
   if (!text.includes('<')) return null
-  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const parse = (input: string) => ts.createSourceFile(fileName, input, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const input = parse(text)
+  const lazy = virtualRows(input)
+  const original = lazy === null ? input : parse(lazy)
+  const normalized = exposeComponentProps(original)
+  const file = normalized === null ? original : parse(normalized)
+  text = file.text
   const claimed = claimedExpressionsOf(file)
-  if (claimed.length === 0) return null
+  if (claimed.length === 0) return lazy
   // Source order, which for a nested pair is the enclosing claim first -- the
   // order `rewriteClaims` walks in.
   // A zero-width insertion goes before a claim starting at the same offset: it is never inside one there.

@@ -4,7 +4,7 @@ import type { ProducerContext } from '../producer-context.js'
 import { assertsPresence, assertsType, unwrapErased } from './erasure.js'
 import { objectAssignResultOverride, objectCreateResultOverride } from './invocations.js'
 import { logicalMergeTypeOf } from './logical-merge-type.js'
-import { nativeSidecarLogicalLocalTypeAt, propertyExpressionValueTypeAt } from './properties.js'
+import { inferredPropertyLocalTypeAt, propertyExpressionValueTypeAt } from './properties.js'
 import { declaredAbsenceTypeAt } from './references.js'
 import { conditionalMergeTypeOf } from '../conditional-merge-type.js'
 import { sourceForValue } from './shared.js'
@@ -69,7 +69,7 @@ export const citedValueTypeAt = (context: ProducerContext, node: ts.Expression):
     if (ts.isIdentifier(unwrapped)) {
       const exact = context.exactBindingReadAt?.(unwrapped)
       if (exact) return context.table.intern({ kind: 'primitive', primitive: exact })
-      const local = nativeSidecarLogicalLocalTypeAt(context, unwrapped)
+      const local = inferredPropertyLocalTypeAt(context, unwrapped)
       if (local !== null) return local
       const declared = declaredAbsenceTypeAt(context, unwrapped)
       if (declared !== null) return declared

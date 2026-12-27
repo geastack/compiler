@@ -83,6 +83,7 @@ inline void gea_profile_print_backtrace(void* const* frames, int count) { ::back
 #include <tuple>
 #include <utility>
 #include "gea_pcm.h"
+#include "gea_lanes.h"
 #if defined(_WIN32)
 #include <fcntl.h> // _O_BINARY
 #include <io.h>    // _setmode, _fileno
@@ -320,8 +321,19 @@ inline std::size_t allocateRuntimeRealmSlot() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-template <typename Tag, typename T, int Lifetime = 0, typename Factory>
-T& realmSlot(Factory factory) {
+// What a slot's guarded statics have answered. Passing a function-local static
+// is one load where a byte can be read atomically, but a lock wherever it
+// cannot: ESP-IDF turns hardware atomics off for external RAM, and there each
+// object made and each one dropped took several. These are constants to begin
+// with and need no guard, so the statics are only asked for a first answer.
+template <typename Tag, typename T, int Lifetime>
+inline constinit std::atomic<T*> rootRealmSlot{nullptr};
+// One more than the index, for zero to mean none.
+template <typename Tag, typename T, int Lifetime>
+inline constinit std::atomic<std::size_t> realmSlotNumber{0};
+
+template <typename Tag, typename T, int Lifetime, typename Factory>
+[[gnu::noinline, gnu::cold]] T& createRootRealmSlot(Factory factory) {
   // The root realm's value is this specialization's own static, bound the way
   // every runtime singleton is. A specialization the host program shares with
   // code it loads (the collector, the pools) stays one instance. One private
@@ -335,19 +347,39 @@ T& realmSlot(Factory factory) {
   // nodes the host's container code had allocated for that value leaked.
   // Lifetime 2 (state that must outlive static destruction) is never
   // destroyed at the root, as a root slot never was.
-  if (activeRuntimeRealm == nullptr) {
-    if constexpr (Lifetime >= 2) {
-      static T* const root = factory();
-      return *root;
-    } else {
-      static const std::unique_ptr<T> root(factory());
-      return *root;
-    }
+  if constexpr (Lifetime >= 2) {
+    static T* const root = factory();
+    rootRealmSlot<Tag, T, Lifetime>.store(root, std::memory_order_release);
+    return *root;
+  } else {
+    struct Owner {
+      std::unique_ptr<T> value;
+      ~Owner() { rootRealmSlot<Tag, T, Lifetime>.store(nullptr, std::memory_order_release); }
+    };
+    static const Owner root{std::unique_ptr<T>(factory())};
+    rootRealmSlot<Tag, T, Lifetime>.store(root.value.get(), std::memory_order_release);
+    return *root.value;
   }
-  // Allocate one index per specialization across all realms. Hot lookups
-  // read the current realm's table without hashing, locking, or allocating.
-  static const std::size_t index = allocateRuntimeRealmSlot();
-  return activeRuntimeRealm->slot<T>(index, factory, Lifetime);
+}
+
+template <typename Tag, typename T, int Lifetime>
+[[gnu::noinline, gnu::cold]] std::size_t numberRealmSlot() {
+  static const std::size_t number = allocateRuntimeRealmSlot() + 1;
+  realmSlotNumber<Tag, T, Lifetime>.store(number, std::memory_order_release);
+  return number;
+}
+
+template <typename Tag, typename T, int Lifetime = 0, typename Factory>
+T& realmSlot(Factory factory) {
+  if (activeRuntimeRealm == nullptr) {
+    if (T* const root = rootRealmSlot<Tag, T, Lifetime>.load(std::memory_order_acquire)) [[likely]] return *root;
+    return createRootRealmSlot<Tag, T, Lifetime>(factory);
+  }
+  // One index per specialization across all realms. Hot lookups read the
+  // current realm's table without hashing, locking, or allocating.
+  std::size_t number = realmSlotNumber<Tag, T, Lifetime>.load(std::memory_order_acquire);
+  if (number == 0) [[unlikely]] number = numberRealmSlot<Tag, T, Lifetime>();
+  return activeRuntimeRealm->slot<T>(number - 1, factory, Lifetime);
 }
 
 template <typename Tag, typename T, int Lifetime = 0>
@@ -555,7 +587,113 @@ inline const bool terminateFlushInstalled = [] {
 #endif
 }
 
+/** A dense window operand as int64, or false unless it is a whole Number inside +-(2^53 - 1). */
+template <typename T>
+[[gnu::always_inline]] inline bool denseWhole(T value, std::int64_t& out) {
+#if GEA_SOFT_DOUBLE
+  if constexpr (std::is_same_v<T, double>)
+    return doubleBitsInteger(value, out) && out >= -9007199254740991LL && out <= 9007199254740991LL;
+#endif
+  if constexpr (std::is_floating_point_v<T>) {
+    if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
+    out = static_cast<std::int64_t>(value);
+    return static_cast<T>(out) == value;
+  } else {
+    if constexpr (std::is_unsigned_v<T>) {
+      if (value > 9007199254740991ULL) return false;
+    }
+    out = static_cast<std::int64_t>(value);
+    return out >= -9007199254740991LL && out <= 9007199254740991LL;
+  }
+}
+
+#if GEA_SOFT_DOUBLE
+// What `denseBaseReach` answers on a soft-float core: an integer, -1 when it refuses.
+using DenseReach = std::int64_t;
+#else
+// What `denseBaseReach` answers on a hard-float core: a double, NaN when it refuses.
+using DenseReach = double;
+#endif
+
+// `denseBaseReach`'s place for a base the loop sums in 32-bit wrapping
+// arithmetic: see the `denseIndexWindow` overload that takes it.
+struct DenseWrapped {};
+
+/** Whether terms of this reach plus a counter of this magnitude stay inside 2^53 - 1. */
+[[gnu::always_inline]] inline bool denseReaches(DenseReach reach, std::int64_t counter) {
+#if GEA_SOFT_DOUBLE
+  return reach >= 0 && counter <= 9007199254740991LL - reach;
+#else
+  // A `counter` inside 2^53 - 1 makes the bound exact, and a whole `reach`
+  // below it too. A larger one makes the bound negative, which refuses, and so
+  // does NaN.
+  return reach <= static_cast<double>(9007199254740991LL - counter);
+#endif
+}
+
+template <bool Terms>
+[[gnu::always_inline]] inline bool denseNumberWindow(std::size_t size, double seed, double base, double bound, double step,
+                                                     bool inclusive, bool widened, DenseReach reach) {
+  constexpr std::int64_t safe = 9007199254740991;
+#if GEA_SOFT_DOUBLE
+  std::int64_t seedInt, baseInt, boundInt, stepInt;
+  const auto integral = [](double value, std::int64_t& out) __attribute__((always_inline)) {
+    return doubleBitsInteger(value, out) && out >= -safe && out <= safe;
+  };
+  if (!integral(seed, seedInt) || !integral(base, baseInt) || !integral(bound, boundInt) ||
+      !integral(step, stepInt) || stepInt < 0)
+    return false;
+#else
+  const auto integral = [](double value) {
+    return value >= -9007199254740991.0 && value <= 9007199254740991.0 &&
+           static_cast<double>(static_cast<std::int64_t>(value)) == value;
+  };
+  if (!integral(seed) || (!Terms && !integral(base)) || !integral(bound) || !integral(step) || step < 0) return false;
+  const auto seedInt = static_cast<std::int64_t>(seed);
+  const auto boundInt = static_cast<std::int64_t>(bound);
+  const auto stepInt = static_cast<std::int64_t>(step);
+#endif
+  if constexpr (Terms) {
+    const auto last = boundInt - 1 + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
+    if (!denseReaches(reach, std::max(seedInt < 0 ? -seedInt : seedInt, last < 0 ? -last : last))) return false;
+  }
+#if !GEA_SOFT_DOUBLE
+  // Under `reach`, whole terms with magnitudes inside 2^53 - 1 sum exactly, so
+  // `base` is whole and inside +-reach without a test of its own.
+  const auto baseInt = static_cast<std::int64_t>(base);
+#endif
+  const auto low = baseInt + seedInt;
+  const auto high = baseInt + boundInt + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
+  return low >= 0 && high >= low && high <= safe && static_cast<std::uint64_t>(high) <= size;
+}
+
+// An `i32` counter (a seed of 32 bits or fewer) advances in
+// `wrappingAdd<std::int32_t>`. Its last advance, one step past the last value
+// the body sees, must not pass 2^31 - 1: a counter that wraps there is
+// negative, still below a wider bound, and the loop goes on outside the
+// window. `k <= b` with `b = 2^31 - 1` never ends that way. The index then
+// ends at 2^31 as well, where 32-bit sums, wrapped or not, agree with the
+// exact index.
+[[gnu::always_inline]] inline bool denseNarrowCounter(std::int64_t base, std::int64_t bound, std::int64_t step, bool inclusive,
+                                                      bool widened) {
+  const auto high = base + bound + (widened ? step : 0) + (inclusive ? 1 : 0);
+  return high <= 2147483648LL && bound <= 2147483648LL - (inclusive ? 1 : 0) - step;
+}
+
 }  // namespace detail
+
+/**
+ * The address `By` cells past `cell`, as part of the access that uses it.
+ *
+ * Written `cell + By`, a compiler folds the sum into the one that made `cell`,
+ * and a store to each neighbour of one cell then computes its own address from
+ * the start of the array. An element of an array that starts at `cell` keeps
+ * `cell` in a register and the distance in the instruction.
+ */
+template <std::size_t By, typename T>
+[[gnu::always_inline]] inline T* cellBeside(T* cell) {
+  return &(*reinterpret_cast<T(*)[By + 1]>(cell))[By];
+}
 
 // A checked typed window's Number index (`DenseArray.checked`): a whole
 // number inside the element count the preheader took, so it names an element.
@@ -569,40 +707,40 @@ inline const bool terminateFlushInstalled = [] {
 // A loop guard must validate Number operands before converting them to native
 // indices. Fractional/non-finite inputs keep the ordinary access path. Once
 // these inputs are safe integers, the endpoint sums fit in int64_t (at most
-// four safe integers), so neither C++ overflow nor rounded double arithmetic
-// can make an insufficient buffer appear large enough.
+// four safe integers), so C++ overflow cannot make an insufficient buffer
+// appear large enough. The loop's own index `base + counter` is one Number
+// addition whose exact answer, inside the window, it cannot round. A base of
+// several terms is several additions: see `denseBaseReach`.
 inline bool denseIndexWindow(std::size_t size, double seed, double base, double bound,
                              double step, bool inclusive, bool widened) {
-  constexpr double limit = 9007199254740991.0;
-#if GEA_SOFT_DOUBLE
-  constexpr std::int64_t safe = 9007199254740991;
-  std::int64_t seedInt, baseInt, boundInt, stepInt;
-  const auto integral = [](double value, std::int64_t& out) __attribute__((always_inline)) {
-    return detail::doubleBitsInteger(value, out) && out >= -safe && out <= safe;
-  };
-  if (!integral(seed, seedInt) || !integral(base, baseInt) || !integral(bound, boundInt) ||
-      !integral(step, stepInt) || stepInt < 0)
-    return false;
-  const auto low = baseInt + seedInt;
-  const auto high = baseInt + boundInt + (widened ? stepInt : 0) + (inclusive ? 1 : 0);
-#else
-  const auto integral = [](double value) {
-    return value >= -9007199254740991.0 && value <= 9007199254740991.0 &&
-           static_cast<double>(static_cast<std::int64_t>(value)) == value;
-  };
-  if (!integral(seed) || !integral(base) || !integral(bound) || !integral(step) || step < 0) return false;
-  const auto low = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(seed);
-  const auto high = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(bound) +
-                    (widened ? static_cast<std::int64_t>(step) : 0) + (inclusive ? 1 : 0);
-#endif
-  return low >= 0 && high >= low && high <= static_cast<std::int64_t>(limit) &&
-         static_cast<std::uint64_t>(high) <= size;
+  return detail::denseNumberWindow<false>(size, seed, base, bound, step, inclusive, widened, 0);
+}
+
+// An `i32` counter with a Number among the other operands takes the Number
+// window and then the counter's own rule (`detail::denseNarrowCounter`). The
+// overload above would take it too, as a `double`, and lose the counter's
+// width: `x[at + k]` with `at = 2^31 - 5` and `k < n` for a Number `n` then
+// passed on a view of more than 2^31 elements, and the loop wrote at the
+// wrapped, negative index. The window passed, so each operand converts exactly.
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && sizeof(Seed) <= 4 &&
+           !(std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>))
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened) {
+  return detail::denseNumberWindow<false>(size, seed, base, bound, step, inclusive, widened, 0) &&
+         detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound),
+                                    static_cast<std::int64_t>(step), inclusive, widened);
 }
 
 // Every operand already an integer -- an `i32` counter, base and bound: no
 // Number to validate, so the window is plain int64 arithmetic. The double
 // overload above is soft-float on a single-precision FPU, and a short inner
 // loop entered once per output (a conv's per-channel dot) paid it every entry.
+//
+// An `i32` counter the loop adds to an `i32` base in `wrappingAdd<std::int32_t>`,
+// so an index past 2^31 - 1 wraps negative there while the window, in 64 bits,
+// puts it inside a view of more than 2^31 elements: `detail::denseNarrowCounter`.
+// A wider base adds in 64 bits and never wraps; it is refused past 2^31 too.
 template <typename Seed, typename Base, typename Bound, typename Step>
   requires(std::is_integral_v<Seed> && std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>)
 [[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
@@ -611,34 +749,200 @@ template <typename Seed, typename Base, typename Bound, typename Step>
   if (step64 < 0) return false;
   const auto low = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(seed);
   const auto high = static_cast<std::int64_t>(base) + static_cast<std::int64_t>(bound) + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  if constexpr (sizeof(Seed) <= 4) {
+    if (!detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound), step64, inclusive, widened))
+      return false;
+  }
   return low >= 0 && high >= low && static_cast<std::uint64_t>(high) <= size;
 }
 
+// One term of a window's base, summed as the loop sums it. The compiler spells
+// the base as the terms' sum, and C++ would add them in their own types: two
+// `float` terms, or a `float` and a `long long`, sum in `float`, and two
+// `int32_t` terms sum in `int`. The loop adds a `float` term as a `double`, so
+// a `float` sum of 2^30 and 63 rounds to 2^30 where the loop's is 2^30 + 63,
+// and the window checks another base than the one the loop indexes from. An
+// `int32_t` difference of 2^31 - 1 and -1 overflows `int`. Widened first, the
+// check's sum is exact; `denseBaseReach` keeps the loop's own sums exact too.
+template <typename T>
+[[gnu::always_inline]] constexpr auto denseTerm(T value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    return static_cast<double>(value);
+  } else {
+    return static_cast<std::int64_t>(value);
+  }
+}
+
+// A base the program wrote as two or more loop invariants (`x[a + i - b]`,
+// `DenseOffset.terms`). The window checks the terms' sum, but the loop adds
+// them to its counter one at a time in Number arithmetic, so a partial sum
+// past 2^53 rounds and the loop names another element than the one checked:
+// with a = b = 2^53 - 1, `a + 200` rounds to 2^53 + 200 and the loop writes
+// index 201 of a window that ends at 200. When every term is whole and the
+// terms' magnitudes plus the counter's stay inside 2^53 - 1, every partial
+// sum, in whatever order the program adds them, is an exact integer. This
+// answers the magnitudes' sum, which `detail::denseReaches` refuses when a
+// term is not whole.
+//
+// A 32-bit integer term (an `i32`, or an `int` literal) the loop adds in
+// `wrappingAdd<std::int32_t>` when the other operand is 32 bits too, as an
+// `i32` counter is: a partial sum past 2^31 - 1 wraps there, and on a view of
+// more than 2^31 elements the wrapped index is negative while the checked one
+// is inside. The answer then starts at the gap between 2^53 and 2^31, so the
+// magnitudes plus the counter's must stay inside 2^31 - 1, where no 32-bit
+// partial sum wraps. Any one 32-bit term turns this on, whatever the other
+// terms and the counter are, so a `long long` base with one `int` literal is
+// held to 2^31 too though it never wraps: a loose bound costs the fast path of
+// such a base past 2^31, never a wrong index. Exact integer arithmetic below
+// 2^53, on either core.
+template <typename... Terms>
+[[gnu::always_inline]] inline detail::DenseReach denseBaseReach(Terms... terms) {
+  constexpr bool narrow = ((std::is_integral_v<Terms> && sizeof(Terms) <= 4) || ...);
+  constexpr std::int64_t start = narrow ? 9007199254740991LL - 2147483647LL : 0;
+#if GEA_SOFT_DOUBLE
+  std::int64_t reach = start;
+  const auto add = [&reach](auto term) __attribute__((always_inline)) {
+    std::int64_t value;
+    if (!detail::denseWhole(term, value)) return false;
+    reach += value < 0 ? -value : value;
+    return reach <= 9007199254740991LL;
+  };
+  return (add(terms) && ...) ? reach : -1;
+#else
+  // A term past 2^53 makes the sum fail `detail::denseReaches` on its own.
+  double reach = static_cast<double>(start);
+  bool whole = true;
+  ((whole = whole && static_cast<double>(terms) == std::trunc(static_cast<double>(terms)),
+    reach += std::fabs(static_cast<double>(terms))),
+   ...);
+  return whole ? reach : std::numeric_limits<double>::quiet_NaN();
+#endif
+}
+
+// `denseIndexWindow` for a base of several terms, `reach` from
+// `denseBaseReach`: the window above, and no counter value the loop reaches
+// can carry a partial sum past 2^53 - 1.
+inline bool denseIndexWindow(std::size_t size, double seed, double base, double bound, double step, bool inclusive,
+                             bool widened, detail::DenseReach reach) {
+  return detail::denseNumberWindow<true>(size, seed, base, bound, step, inclusive, widened, reach);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && sizeof(Seed) <= 4 &&
+           !(std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>))
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseReach reach) {
+  return detail::denseNumberWindow<true>(size, seed, base, bound, step, inclusive, widened, reach) &&
+         detail::denseNarrowCounter(static_cast<std::int64_t>(base), static_cast<std::int64_t>(bound),
+                                    static_cast<std::int64_t>(step), inclusive, widened);
+}
+
+// An integer base and counter. A 64-bit term is a Number the compiler carries
+// as `long long`, and the loop adds it in `faithfulIntegerSum`, which rounds
+// past 2^53 as a Number does, so it needs `reach` too, and so do `i32` terms,
+// which can wrap at 2^31 (`denseBaseReach`). The compiler widens every term of
+// a base that carries `reach` (`denseTerm`), so the base here is 64 bits even
+// when the terms are `i32`. When the loop adds `long long` terms
+// in plain arithmetic the compiler proved stays inside 2^53, nothing rounds,
+// and the compiler calls the overload without `reach`.
+template <typename Seed, typename Base, typename Bound, typename Step>
+  requires(std::is_integral_v<Seed> && std::is_integral_v<Base> && std::is_integral_v<Bound> && std::is_integral_v<Step>)
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseReach reach) {
+  if (!denseIndexWindow(size, seed, base, bound, step, inclusive, widened)) return false;
+  constexpr std::int64_t safe = 9007199254740991;
+  const auto seed64 = static_cast<std::int64_t>(seed);
+  const auto last = static_cast<std::int64_t>(bound) - 1 + (widened ? static_cast<std::int64_t>(step) : 0) + (inclusive ? 1 : 0);
+  if (seed64 < -safe || seed64 > safe || last < -safe || last > safe) return false;
+  return detail::denseReaches(reach, std::max(seed64 < 0 ? -seed64 : seed64, last < 0 ? -last : last));
+}
+
+namespace detail {
+
+template <bool Terms, typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          DenseReach reach) {
+  constexpr std::int64_t safe = 9007199254740991;
+  std::int64_t seed64, base64, bound64, step64;
+  if (!denseWhole(seed, seed64) || (!Terms && !denseWhole(base, base64)) || !denseWhole(bound, bound64) ||
+      !denseWhole(step, step64) || step64 < 0)
+    return false;
+  const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
+  if (last < seed64 || scale <= 0 || seed64 < -(safe / scale) || last > safe / scale) return false;
+  const auto lowProduct = seed64 * scale;
+  const auto highProduct = last * scale;
+  // An `i32` counter the loop multiplies in `wrappingMultiply<std::int32_t>`:
+  // a product past 2^31 - 1 wraps, and a base of another width then adds to
+  // the wrapped product, not the one checked here. As for `denseIndexWindow`,
+  // the window also ends at 2^31, and the counter's last advance stays below it
+  // (`denseNarrowCounter`).
+  if constexpr (std::is_integral_v<Seed> && sizeof(Seed) <= 4) {
+    if (lowProduct < -2147483648LL || highProduct > 2147483647LL) return false;
+    if (bound64 > 2147483648LL - (inclusive ? 1 : 0) - step64) return false;
+  }
+  if constexpr (Terms) {
+    const auto counter = std::max(lowProduct < 0 ? -lowProduct : lowProduct, highProduct < 0 ? -highProduct : highProduct);
+    if (!denseReaches(reach, counter)) return false;
+    // Whole terms with magnitudes inside 2^53 - 1 sum exactly: `base` is whole.
+    base64 = static_cast<std::int64_t>(base);
+  }
+  const auto low = base64 + lowProduct;
+  const auto high = base64 + highProduct + 1;
+  if constexpr (std::is_integral_v<Seed> && sizeof(Seed) <= 4) {
+    if (high > 2147483648LL) return false;
+  }
+  return low >= 0 && static_cast<std::uint64_t>(high) <= size;
+}
+
+}  // namespace detail
+
 // `denseIndexWindow` for an index `base + counter * scale` (`DenseOffset.scale`):
 // the highest counter the loop reaches times the slope, plus one element.
-// Every operand must be a whole Number inside +-2^53; a scale is at most 2^16,
-// so the products stay inside int64.
+// Every operand must be a whole Number inside +-2^53. A scale reaches 2^16, so
+// a product of two such operands can reach 2^69: it would wrap int64 to a
+// small index that passes. A product past 2^53 also rounds in the loop's own
+// Number arithmetic, which then names a different element than the one checked
+// here. So both end products must stay inside +-(2^53 - 1); any other window
+// takes the checked path. A base of one term then adds to an exact product, and
+// a base of several terms also carries `reach` (`denseBaseReach`).
 template <typename Seed, typename Base, typename Bound, typename Step>
 [[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
                                                           bool inclusive, bool widened, std::int64_t scale) {
-  const auto whole = [](auto value, std::int64_t& out) __attribute__((always_inline)) {
-    if constexpr (std::is_floating_point_v<decltype(value)>) {
-      if (!(value >= -9007199254740991.0 && value <= 9007199254740991.0)) return false;
-      out = static_cast<std::int64_t>(value);
-      return static_cast<decltype(value)>(out) == value;
-    } else {
-      out = static_cast<std::int64_t>(value);
-      return out >= -9007199254740991LL && out <= 9007199254740991LL;
-    }
-  };
-  std::int64_t seed64, base64, bound64, step64;
-  if (!whole(seed, seed64) || !whole(base, base64) || !whole(bound, bound64) || !whole(step, step64) || step64 < 0)
-    return false;
-  const auto last = bound64 - 1 + (widened ? step64 : 0) + (inclusive ? 1 : 0);
-  if (last < seed64) return false;
-  const auto low = base64 + seed64 * scale;
-  const auto high = base64 + last * scale + 1;
-  return low >= 0 && static_cast<std::uint64_t>(high) <= size;
+  return detail::denseScaledIndexWindow<false>(size, seed, base, bound, step, inclusive, widened, scale, 0);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          detail::DenseReach reach) {
+  return detail::denseScaledIndexWindow<true>(size, seed, base, bound, step, inclusive, widened, scale, reach);
+}
+
+// A base of several terms where every value the index computes, the counter
+// and the index included, is an `i32` the loop wraps at 32 bits, and every
+// leaf is an `i32` or a whole literal (`gea::denseWrapped` in place of
+// `denseBaseReach`). Wrapping `+ - *` agree with exact arithmetic modulo 2^32,
+// so the loop's index is the exact index modulo 2^32 whatever its partial
+// sums did. The 32-bit counter's rules hold the exact index inside [0, 2^31),
+// where an `int32_t` has one value of each class, so the two are equal. The
+// reach's cap at 2^31 bought nothing here and cost an `i32` kernel of short
+// inner loops 11% at -O2 over main.
+inline constexpr detail::DenseWrapped denseWrapped{};
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                    bool inclusive, bool widened, detail::DenseWrapped) {
+  static_assert(std::is_integral_v<Seed> && sizeof(Seed) <= 4, "a wrapped base needs the 32-bit counter's rules");
+  return denseIndexWindow(size, seed, base, bound, step, inclusive, widened);
+}
+
+template <typename Seed, typename Base, typename Bound, typename Step>
+[[gnu::always_inline]] inline bool denseScaledIndexWindow(std::size_t size, Seed seed, Base base, Bound bound, Step step,
+                                                          bool inclusive, bool widened, std::int64_t scale,
+                                                          detail::DenseWrapped) {
+  static_assert(std::is_integral_v<Seed> && sizeof(Seed) <= 4, "a wrapped base needs the 32-bit counter's rules");
+  return detail::denseScaledIndexWindow<false>(size, seed, base, bound, step, inclusive, widened, scale, 0);
 }
 
 // The sum of a[i] * b[i] over n int8 pairs, exact: a dense loop the compiler
@@ -1821,6 +2125,28 @@ namespace detail {
 [[gnu::noinline]] inline void appendStringsAliased(std::string& target, std::initializer_list<std::string_view> pieces) {
   target += concatStrings(pieces);
 }
+// libc++'s `reserve` allocates only the length it is given, rounded up to its
+// allocation granule. A reserve of the exact length before each multi-piece
+// append reallocated every few calls, so a loop of `s += a + b` was quadratic.
+// When the buffer this helper grew last comes back for a third growth in a
+// row, it grows by half its capacity instead. A string appended to once still
+// gets an exact fit, and so does a copy that lands once in a freed buffer.
+// libstdc++ and the MSVC STL already grow geometrically inside `reserve`.
+[[gnu::noinline]] inline void reserveAppended(std::string& target, std::size_t length) {
+#if defined(_LIBCPP_VERSION)
+  // The end of the buffer grown last, and whether that growth already found
+  // the same buffer. They choose only the capacity, never the contents.
+  static thread_local std::uintptr_t grownEnd = 0;
+  static thread_local bool again = false;
+  const bool same = reinterpret_cast<std::uintptr_t>(target.data()) + target.capacity() == grownEnd;
+  if (same && again) length = std::max(length, std::min(target.max_size(), target.capacity() + target.capacity() / 2));
+  again = same;
+  target.reserve(length);
+  grownEnd = reinterpret_cast<std::uintptr_t>(target.data()) + target.capacity();
+#else
+  target.reserve(length);
+#endif
+}
 [[gnu::noinline, noreturn]] inline void stringLengthExceeded() { throw std::length_error("string concatenation exceeds max_size"); }
 // Check each addition before it can wrap, including on 32-bit targets. A check
 // of the final sum alone can admit a small result for oversized pieces and
@@ -2013,7 +2339,7 @@ template <typename... Pieces> requires(sizeof...(Pieces) > 0)
     return;
   }
   if (added > target.max_size() - size) [[unlikely]] detail::stringLengthExceeded();
-  if (target.capacity() - size < added) [[unlikely]] target.reserve(size + added);
+  if (target.capacity() - size < added) [[unlikely]] detail::reserveAppended(target, size + added);
 #if defined(__GLIBCXX__) && defined(_GLIBCXX_USE_CXX11_ABI) && _GLIBCXX_USE_CXX11_ABI
   detail::overwriteString(target, size + added, [&](char* buffer, std::size_t count) __attribute__((always_inline)) {
     detail::fillPieces(buffer + size, pieces);
@@ -2036,7 +2362,7 @@ template <typename... Pieces> requires(sizeof...(Pieces) > 0)
   }
   std::size_t added = 0;
   (detail::addStringLength(added, detail::pieceSize(pieces), target.max_size() - size), ...);
-  if (target.capacity() - size < added) [[unlikely]] target.reserve(size + added);
+  if (target.capacity() - size < added) [[unlikely]] detail::reserveAppended(target, size + added);
   detail::overwriteString(target, detail::overwriteWindow(target, size + added), [&](char* buffer, std::size_t count) __attribute__((always_inline)) {
     detail::fillTypedPieces(buffer + size, buffer + count, pieces...);
     return size + added;
@@ -5829,10 +6155,22 @@ struct Ref : detail::RefStorage {
   }
 
   T* get() const { return pointer(); }
-  [[gnu::always_inline]] T* operator->() const {
-    if (!ownsObject()) [[unlikely]] detail::throwNullDereference(isUndefined());
-    return static_cast<T*>(erased_);
+ private:
+  [[gnu::always_inline]] static T* checkedPointer(void* word) {
+    const auto bits = reinterpret_cast<std::uintptr_t>(word);
+    if (bits <= 2) [[unlikely]] detail::throwNullDereference(bits == 2);
+    return static_cast<T*>(word);
   }
+
+ public:
+  // Valid only while a proven borrow keeps its owner alive. Delay the
+  // null/undefined check until a member is actually accessed.
+  struct Borrowed {
+    void* word = nullptr;
+    [[gnu::always_inline]] T* operator->() const { return checkedPointer(word); }
+  };
+  [[gnu::always_inline]] Borrowed borrow() const { return {erased_}; }
+  [[gnu::always_inline]] T* operator->() const { return checkedPointer(erased_); }
   /** `add_lvalue_reference_t` rather than `T&`, for the same reason `std::shared_ptr` spells it that way: `Ref<void>` is the box's own storage, and `void&` is not a type. */
   [[gnu::always_inline]] typename std::add_lvalue_reference<T>::type operator*() const {
     if (!ownsObject()) [[unlikely]] detail::throwNullDereference(isUndefined());
@@ -7020,6 +7358,29 @@ template <typename Held, typename Left, typename Right>
 [[gnu::always_inline]] inline Held wrappingMultiply(Left left, Right right) {
   using Unsigned = std::make_unsigned_t<Held>;
   return static_cast<Held>(static_cast<Unsigned>(static_cast<Held>(left)) * static_cast<Unsigned>(static_cast<Held>(right)));
+}
+
+template <unsigned Shift>
+[[gnu::always_inline]] inline long long roundedWideProduct(std::int32_t x, std::int32_t y) {
+  static_assert(Shift > 0 && Shift < 32);
+  const auto product = static_cast<long long>(x) * y;
+  return (product >> Shift) + ((static_cast<std::uint32_t>(product) >> (Shift - 1)) & 1u);
+}
+
+// Recombine the signed high part and unsigned residue only when the
+// biased low product fits int32. Otherwise preserve the source's >> wrap.
+template <unsigned Shift>
+[[gnu::always_inline]] inline long long splitRoundedProduct(std::int32_t x, long long y) {
+  static_assert(Shift > 0 && Shift < 31);
+  constexpr auto limit = 1LL << (31 - Shift);
+  constexpr auto bias = 1u << (Shift - 1);
+  if (y >= -limit && y < limit) [[likely]] {
+    const auto product = static_cast<long long>(x) * static_cast<std::int32_t>(y);
+    return (product >> Shift) + ((static_cast<std::uint32_t>(product) >> (Shift - 1)) & 1u);
+  }
+  const auto residue = static_cast<std::uint32_t>(x) & ((1u << Shift) - 1u);
+  const auto low = static_cast<std::int32_t>(residue * static_cast<std::uint32_t>(y) + bias);
+  return wrappingAdd<long long>(wrappingMultiply<long long>(x >> Shift, y), low >> Shift);
 }
 
 inline long long integerRemainder(long long dividend, long long divisor) {
@@ -9612,6 +9973,32 @@ struct ConstructorUpcast<ConstructorObject<Result(Arguments...)>, SourceConstruc
     return Result(SourceConstruct(environment, std::forward<Arguments>(arguments)...));
   }
 };
+
+/**
+ * One member of a constructor family invoked with the family's argument list.
+ * A derived class stored into its base's constructor slot may declare fewer
+ * parameters than the base -- TypeScript admits the store, and ECMA-262 hands a
+ * function only the arguments it names -- so the member's own thunk takes the
+ * leading arguments and the rest are dropped. A member declaring MORE than the
+ * family passes is not a member the family could construct.
+ */
+template <auto Construct>
+struct ConstructPrefix;
+
+template <typename Result, typename... Parameters, Result (*Construct)(void*, Parameters...)>
+struct ConstructPrefix<Construct> {
+  template <typename... Arguments>
+  static Result construct(void* environment, Arguments&&... arguments) {
+    static_assert(sizeof...(Parameters) <= sizeof...(Arguments), "a constructor family member declares more parameters than the family passes");
+    return take(environment, std::forward_as_tuple(std::forward<Arguments>(arguments)...), std::make_index_sequence<sizeof...(Parameters)>{});
+  }
+
+ private:
+  template <typename Tuple, std::size_t... Index>
+  static Result take(void* environment, Tuple&& arguments, std::index_sequence<Index...>) {
+    return Construct(environment, std::get<Index>(std::move(arguments))...);
+  }
+};
 }  // namespace detail
 
 /**
@@ -11059,6 +11446,40 @@ struct ArrayObject {
   [[gnu::always_inline]] bool plainDenseThrough(long long last) const {
     return !liveSource && !indexedDescriptors && static_cast<unsigned long long>(last) < cells.size() && holes.empty() && undefineds.empty();
   }
+  // Keep the result of a getter (or a missing element) alive independently
+  // of the array. Only ordinary dense storage can lend its cell directly.
+  [[gnu::always_inline]] const Element& borrowElementAtIndex(long long index, std::optional<Element>& fallback) const {
+    if (plainDenseThrough(index)) [[likely]] return cells[static_cast<std::size_t>(index)].value;
+    return fallback.emplace(readElementAtIndexSlow(index));
+  }
+  // The loop proved that a nonzero dense prefix stays valid. Narrow
+  // integer indices fit a machine word, even on a 32-bit target. Test
+  // their sign separately and widen only at the fallback boundary.
+  [[gnu::always_inline]] const Element& borrowElementWithLimit(auto index, std::size_t limit, const Cell* base,
+                                                             std::optional<Element>& fallback) const {
+    if constexpr (std::is_integral_v<decltype(index)> && sizeof(index) <= sizeof(std::size_t)) {
+      if (index >= 0 && static_cast<std::size_t>(index) < limit) [[likely]]
+        return base[static_cast<std::size_t>(index)].value;
+    } else {
+      if (static_cast<unsigned long long>(static_cast<long long>(index)) < limit) [[likely]]
+        return base[static_cast<std::size_t>(static_cast<long long>(index))].value;
+    }
+    return borrowElementFallback(index, fallback);
+  }
+  // The dense case was already handled by a dominating shape guard.
+  // Keep the exceptional lookup, including refcount cleanup, off the hot path.
+  [[gnu::cold, gnu::noinline]] const Element& borrowElementFallback(auto index, std::optional<Element>& fallback) const {
+    return borrowElementAtIndex(index, fallback);
+  }
+  // Narrow integral indices on dense numeric arrays need only a machine-word
+  // comparison. Missing cells and accessors still go through the full path.
+  template <typename Index> requires (std::is_arithmetic_v<Element> && std::is_integral_v<Index> && sizeof(Index) <= sizeof(std::size_t))
+  [[gnu::always_inline]] Element readElementAtIndex(Index index) const {
+    if (!liveSource && !indexedDescriptors && index >= 0 && static_cast<std::size_t>(index) < cells.size() &&
+        holes.empty() && undefineds.empty()) [[likely]]
+      return cells[static_cast<std::size_t>(index)].value;
+    return readElementAtIndexSlow(static_cast<long long>(index));
+  }
   [[gnu::always_inline]] Element readElementAtIndex(long long index) const {
     if (!liveSource && !indexedDescriptors && static_cast<unsigned long long>(index) < cells.size() && holes.empty() &&
         undefineds.empty()) [[likely]]
@@ -11099,6 +11520,17 @@ struct ArrayObject {
   /** `setElement`'s integer-keyed twin, with Array's own extension rule unchanged. */
   template <typename CompleteElement = Element>
   [[gnu::always_inline]] void setElementAtIndex(long long index, ElementParam<CompleteElement> value) requires (std::is_same_v<CompleteElement, Element>) {
+    if constexpr (std::is_arithmetic_v<CompleteElement>) {
+      if (!liveSource && !indexedDescriptors && !frozen && static_cast<unsigned long long>(index) < cells.size() &&
+          holes.empty() && undefineds.empty()) [[likely]] {
+        cells[static_cast<std::size_t>(index)].value = value;
+        return;
+      }
+    }
+    setIndexedElementGeneral<CompleteElement>(index, value);
+  }
+  template <typename CompleteElement>
+  void setIndexedElementGeneral(long long index, ElementParam<CompleteElement> value) {
     requireMutable();
     if (liveSource || indexedDescriptors) {
       if (index < 0 || index >= 4294967295ll) detail::failNonCanonicalIndex(static_cast<double>(index));
@@ -11580,6 +12012,52 @@ template <typename Input, typename Weights, typename Accumulators, typename Begi
   const std::uint32_t weightBegin = static_cast<std::uint32_t>(weightOffset) + static_cast<std::uint32_t>(begin) * static_cast<std::uint32_t>(stride);
   denseGemvInt8(inputData + inputBegin, weightData + weightBegin, stride, static_cast<std::int32_t>(count), accumulatorData + accumulatorOffset,
                 width);
+  return true;
+}
+
+// (a[i] * b[i]) >>> 16 is exact in Number for all uint16 operands.
+// Both input runs must be safe to read before a vector store. In-place
+// squaring is valid, but a forward dependency needs the original JS loop.
+template <typename View>
+inline bool denseMultiplyHighGuarded(View& out, View& left, View& right, std::int64_t begin, std::int64_t end) {
+  static_assert(std::is_same_v<typename View::value_type, std::uint16_t>);
+  if (begin < 0 || end <= begin || end > INT32_MAX || out.sharedBuffer() || left.sharedBuffer() || right.sharedBuffer()) return false;
+  const auto limit = static_cast<std::size_t>(end);
+  if (limit > out.size() || limit > left.size() || limit > right.size()) return false;
+  auto* dst = out.attachedData() + begin;
+  const auto* a = left.attachedData() + begin;
+  const auto* b = right.attachedData() + begin;
+  auto count = static_cast<std::size_t>(end - begin);
+  const auto d = reinterpret_cast<std::uintptr_t>(dst);
+  const auto l = reinterpret_cast<std::uintptr_t>(a);
+  const auto r = reinterpret_cast<std::uintptr_t>(b);
+  if ((d > l && d - l < count * sizeof(*dst)) || (d > r && d - r < count * sizeof(*dst))) return false;
+  const auto one = [&]() {
+    *dst++ = static_cast<std::uint16_t>((static_cast<std::uint32_t>(*a++) * *b++) >> 16);
+    --count;
+  };
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  if ((((d ^ l) | (d ^ r)) & 15u) != 0) return false;
+  while (count && (reinterpret_cast<std::uintptr_t>(dst) & 15u)) one();
+  while (count >= 8) {
+    const int blocks = std::min<std::size_t>(count / 8, 32);
+    const auto mask = portSET_INTERRUPT_MASK_FROM_ISR();
+    asm volatile(
+        "wsr.sar %[shift]\n"
+        "loopnez %[blocks], 1f\n"
+        "ee.vld.128.ip q0, %[a], 16\n"
+        "ee.vld.128.ip q1, %[b], 16\n"
+        "ee.vmul.u16 q2, q0, q1\n"
+        "ee.vst.128.ip q2, %[dst], 16\n"
+        "1: nop\n"
+        : [a] "+&r"(a), [b] "+&r"(b), [dst] "+&r"(dst)
+        : [blocks] "r"(blocks), [shift] "r"(16)
+        : "memory");
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+    count -= blocks * 8;
+  }
+#endif
+  while (count) one();
   return true;
 }
 
@@ -12124,6 +12602,12 @@ class ArrayBuffer {
       // own alignment: a vector unit loads and stores 16 aligned bytes (the
       // ESP32-P4's QACC block of accumulators, a 128-bit row of weights), so an
       // aligned `Int32Array`/`Int8Array` takes its single-instruction path.
+      // The lead bytes must not wrap the request into a block shorter than
+      // `size_` (a 32-bit `size_t`, or `SharedArrayBuffer`'s own length).
+      if (byteLength > std::numeric_limits<std::size_t>::max() - (kAlignment - 1)) [[unlikely]] {
+        std::fprintf(stderr, "gea: ArrayBuffer of %zu bytes exceeds this target's address space (RangeError)\n", byteLength);
+        gea::detail::abortAfterFlush();
+      }
       heap_.assign(byteLength + kAlignment - 1, fill);
       usingHeap_ = true;
       lead_ = static_cast<std::uint8_t>((kAlignment - (reinterpret_cast<std::uintptr_t>(heap_.data()) & (kAlignment - 1))) & (kAlignment - 1));
@@ -12164,6 +12648,24 @@ class ArrayBuffer {
    */
   ArrayBuffer(Borrowed, std::uint8_t* bytes, std::size_t byteLength) noexcept : data_(bytes), size_(byteLength) {}
 
+  /** Tag for the constructor below. */
+  struct Lent {};
+  using Release = void (*)(void*);
+
+  /**
+   * Views a block that goes back to its host with the last view of it: memory
+   * there is little of, such as a chip's own RAM. The bytes a small buffer
+   * would lie in are free here and hold the way back, so that no other buffer
+   * grows for it.
+   */
+  ArrayBuffer(Lent, std::uint8_t* bytes, std::size_t byteLength, Release release) noexcept : data_(bytes), size_(byteLength), lent_(true) {
+    std::memcpy(inline_, &release, sizeof(release));
+  }
+
+  ~ArrayBuffer() {
+    if (lent_) [[unlikely]] giveBack();
+  }
+
   ArrayBuffer(const ArrayBuffer&) = delete;
   ArrayBuffer& operator=(const ArrayBuffer&) = delete;
   ArrayBuffer(ArrayBuffer&&) = delete;
@@ -12184,6 +12686,7 @@ class ArrayBuffer {
     unalign();
     if (usingHeap_) result = std::move(heap_);
     else result.assign(data_, data_ + size_);
+    if (lent_) [[unlikely]] giveBack();
     size_ = 0;
     data_ = inline_;
     usingHeap_ = false;
@@ -12241,8 +12744,16 @@ class ArrayBuffer {
     if (usingHeap_) return;
     heap_.assign(data_, data_ + size_);
     usingHeap_ = true;
+    if (lent_) [[unlikely]] giveBack();
   }
 
+  // Whoever calls this points `data_` somewhere else, or is the destructor.
+  [[gnu::cold, gnu::noinline]] void giveBack() noexcept {
+    Release release;
+    std::memcpy(&release, inline_, sizeof(release));
+    lent_ = false;
+    release(data_);
+  }
 
 
   static constexpr std::size_t kAlignment = 16;
@@ -12262,6 +12773,7 @@ class ArrayBuffer {
   std::size_t size_ = 0;
   bool usingHeap_ = false;
   bool detached_ = false;
+  bool lent_ = false;
   std::uint8_t lead_ = 0;
 };
 
@@ -12449,7 +12961,11 @@ inline std::size_t relativeIndex(double value, std::size_t length) {
  * this has already proven the value is in range.
  */
 inline std::size_t typedArrayLengthIndex(double length) {
-  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length)) {
+  // ToIndex's own ceiling is 2^53 - 1. A 32-bit `size_t` ends sooner, and a
+  // byte count it cannot hold cannot be allocated either (CreateByteDataBlock's
+  // RangeError).
+  if (!std::isfinite(length) || length < 0.0 || length != std::trunc(length) || length > 9007199254740991.0 ||
+      length > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
     std::fprintf(stderr, "gea: typed array length %f is not a valid ECMA-262 ToIndex value\n", length);
     gea::detail::abortAfterFlush();
   }
@@ -12865,9 +13381,9 @@ class TypedArray {
   [[gnu::always_inline]] const T* attachedData() const { return reinterpret_cast<const T*>(base_); }
   [[gnu::always_inline]] T* attachedData() { return reinterpret_cast<T*>(base_); }
 
-  // The caller owns an admitted NON-SHARED dense window. Shared views are
-  // excluded before emission because only instance access can enter their
-  // backing-store mutex. The element is accessed through a `may_alias` type:
+  // Dense windows exclude shared views. Indexed access also uses these
+  // helpers, taking the backing-store mutex first for shared views.
+  // The element is accessed through a `may_alias` type:
   // differently typed views of one ArrayBuffer overlap, and a plain T*
   // dereference would let the C++ optimizer assume they are disjoint. It is
   // NOT a byte memcpy: GCC for rv32 expands a 4-byte memcpy into a `float` as
@@ -12954,12 +13470,48 @@ class TypedArray {
    * unsigned compare is the whole range check. A binary decoder's byte loops
    * read every byte of every message through this.
    */
-  [[gnu::always_inline]] double elementAtIndex(long long key) const { return static_cast<double>(readUnchecked(requireIndexAt(key))); }
+  [[gnu::always_inline]] double elementAtIndex(auto key) const { return static_cast<double>(readIndexed(key)); }
   /** `elementAtIndex` of an integer view, read into the integer a narrowed result is: no round trip through `double`. */
-  [[gnu::always_inline]] long long elementIntegerAtIndex(long long key) const
+  // A multi-byte view cannot hold more than SIZE_MAX/2 elements.
+  // On 32-bit machines a negative word converted to size_t is therefore
+  // outside every such view. Never truncate a wider key to a machine word.
+  [[gnu::always_inline]] static bool columnContains(auto key, std::size_t length) {
+    if constexpr (sizeof(T) >= 2 && sizeof(key) <= sizeof(std::size_t) && std::is_integral_v<decltype(key)>)
+      return static_cast<std::size_t>(key) < length;
+    return static_cast<unsigned long long>(key) < length;
+  }
+  // Evaluate the index exactly once, including on a failed guard.
+  [[gnu::always_inline]] static long long readColumn(const auto& receiver, const T* data, std::size_t size, auto index) {
+    if (columnContains(index, size)) [[likely]]
+      return readIntegerInBounds(data, static_cast<std::size_t>(index));
+    return receiver->readColumnSlow(index);
+  }
+  // Shared buffers and failed bounds guards retain the complete indexed
+  // semantics without duplicating the ordinary-view fast path at every site.
+  [[gnu::cold, gnu::noinline]] long long readColumnSlow(auto key) const {
+    return elementIntegerAtIndex(key);
+  }
+  [[gnu::cold, gnu::noinline]] void writeColumnSlow(auto key, auto value) {
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<decltype(value), float>) setElementFloatAtIndex(key, value);
+    else setElementIntegerAtIndex(key, value);
+  }
+  // The masked-window preheader already checked the ordinary fast path.
+  // A short, detached or shared view still needs the live index semantics.
+  [[gnu::cold, gnu::noinline]] long long readMaskedFallback(std::int32_t key) const
     requires(std::is_integral_v<T> || std::is_same_v<T, ClampedUint8>)
   {
-    const T value = readUnchecked(requireIndexAt(key));
+    return elementIntegerAtIndex(key);
+  }
+  [[gnu::cold, gnu::noinline]] float readMaskedFallback(std::int32_t key) const
+    requires(std::is_same_v<T, float>)
+  {
+    return elementFloatAtIndex(key);
+  }
+
+  [[gnu::always_inline]] long long elementIntegerAtIndex(auto key) const
+    requires(std::is_integral_v<T> || std::is_same_v<T, ClampedUint8>)
+  {
+    const T value = readIndexed(key);
     if constexpr (std::is_same_v<T, ClampedUint8>) return value.bits;
     else return static_cast<long long>(value);
   }
@@ -12981,27 +13533,24 @@ class TypedArray {
   /** `hasElement`'s integer-keyed twin, for the key `elementAtIndex` takes. */
   [[gnu::always_inline]] bool hasElementAtIndex(long long key) const { return static_cast<unsigned long long>(key) < size(); }
   /** `setElement`'s integer-keyed twin: an index outside the view drops the write, as `setElement` does. */
-  [[gnu::always_inline]] void setElementAtIndex(long long key, double value) {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayElement<T>(value));
+  [[gnu::always_inline]] void setElementAtIndex(auto key, double value) {
+    writeIndexed(key, detail::typedArrayElement<T>(value));
   }
   /** `elementAtIndex` of a float32 view, read as the `float` a float32 result is held in. */
-  [[gnu::always_inline]] float elementFloatAtIndex(long long key) const
+  [[gnu::always_inline]] float elementFloatAtIndex(auto key) const
     requires(std::is_same_v<T, float>)
   {
-    return readUnchecked(requireIndexAt(key));
+    return readIndexed(key);
   }
   /** `setElementAtIndex` of a float32 view for a value already held as a `float`. */
-  [[gnu::always_inline]] void setElementFloatAtIndex(long long key, float value)
+  [[gnu::always_inline]] void setElementFloatAtIndex(auto key, float value)
     requires(std::is_same_v<T, float>)
   {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), value);
+    writeIndexed(key, value);
   }
   /** `setElementAtIndex` for an integer value (`detail::typedArrayIntegerElement`). */
-  [[gnu::always_inline]] void setElementIntegerAtIndex(long long key, long long value) {
-    if (static_cast<unsigned long long>(key) >= size()) return;
-    writeUnchecked(static_cast<std::size_t>(key), detail::typedArrayIntegerElement<T>(value));
+  [[gnu::always_inline]] void setElementIntegerAtIndex(auto key, long long value) {
+    writeIndexed(key, detail::typedArrayIntegerElement<T>(value));
   }
   /** `setElementAtIndex` of an integer view for a `float` value (`writeFloatAsIntegerInBounds`'s rule). */
   [[gnu::always_inline]] void setElementFloatAsIntegerAtIndex(long long key, float value)
@@ -13204,6 +13753,57 @@ class TypedArray {
     return out;
   }
 
+  // Keep the receiver alive across callbacks and evaluate it only once. The
+  // length is fixed on entry, but each element is read from the live view.
+  template <std::size_t Arity, typename Callable>
+  static bool some(gea::Ref<TypedArray> view, const Callable& fn) {
+    view->bytes_->requireAttached();
+    const std::size_t length = view->size();
+    for (std::size_t i = 0; i < length; ++i) {
+      if (callAt<Arity>(view, fn, i)) return true;
+    }
+    return false;
+  }
+
+  template <std::size_t Arity, typename Callable>
+  static gea::Ref<TypedArray> map(gea::Ref<TypedArray> view, const Callable& fn) {
+    view->bytes_->requireAttached();
+    const std::size_t length = view->size();
+    auto out = gea::makeRef<TypedArray>(length);
+    for (std::size_t i = 0; i < length; ++i) {
+      out->setElementAtIndex(static_cast<long long>(i), callAt<Arity>(view, fn, i));
+    }
+    return out;
+  }
+
+  // CompareTypedArrayElements places negative zero first and NaNs last. Keep
+  // the original element bits and write through the view's shared-store path.
+  static gea::Ref<TypedArray> sort(gea::Ref<TypedArray> view) {
+    std::vector<T> items = *view;
+    std::stable_sort(items.begin(), items.end(), [](T left, T right) {
+      const double a = static_cast<double>(left), b = static_cast<double>(right);
+      if (std::isnan(a)) return false;
+      if (std::isnan(b)) return true;
+      if (a == 0 && b == 0) return std::signbit(a) && !std::signbit(b);
+      return a < b;
+    });
+    for (std::size_t i = 0; i < items.size(); ++i) view->writeUnchecked(i, items[i]);
+    return view;
+  }
+
+  // Reuse setFrom's overlap handling for the selected range of this view.
+  static gea::Ref<TypedArray> copyWithin(gea::Ref<TypedArray> view, double target, double start, double end) {
+    view->bytes_->requireAttached();
+    const std::size_t to = view->relativeIndex(target);
+    const std::size_t from = view->relativeIndex(start);
+    const std::size_t stop = view->relativeIndex(end);
+    if (from < stop && to < view->length_) {
+      const std::size_t count = std::min(stop - from, view->length_ - to);
+      view->setFrom(*view->subarray(from, from + count), to);
+    }
+    return view;
+  }
+
   /**
    * ECMA-262 23.2.3.9 `fill`, over the same relative-index normalization, and
    * through the same per-domain write rule an ordinary element store uses.
@@ -13261,6 +13861,18 @@ class TypedArray {
   }
 
  private:
+  // The compiler verifies the numeric callback signature and supplies the
+  // exact prefix of (value, index, view) that its physical frame accepts.
+  template <std::size_t Arity, typename Callable>
+  static auto callAt(const gea::Ref<TypedArray>& view, const Callable& fn, std::size_t index) {
+    static_assert(Arity <= 3);
+    [[maybe_unused]] const double value = view->elementAtIndex(static_cast<long long>(index));
+    if constexpr (Arity == 0) return fn();
+    else if constexpr (Arity == 1) return fn(value);
+    else if constexpr (Arity == 2) return fn(value, static_cast<double>(index));
+    else return fn(value, static_cast<double>(index), view);
+  }
+
   // One predicate for presence, reads and writes. The floating bounds first
   // reject NaN/infinities and prove the signed cast safe. A round trip then
   // rejects fractions without a trunc libcall. The length is compared as an
@@ -13298,6 +13910,37 @@ class TypedArray {
     std::size_t index;
     if (!indexOf(key, index)) [[unlikely]] failIndex(key);
     return index;
+  }
+
+  // Ordinary in-range accesses need only the view length and the backing
+  // buffer's live detach flag. Shared, missing and detached views take the
+  // original checked path, including synchronization and error reporting.
+  [[gnu::always_inline]] bool directIndex(auto key) const {
+    // Preserve the key width through the hot check on 32-bit targets. Narrow
+    // negative indices must still miss even if the buffer exceeds INT32_MAX.
+    using K = decltype(key);
+    if constexpr (std::is_integral_v<K> && sizeof(K) <= sizeof(std::size_t)) {
+      if constexpr (std::is_signed_v<K>) if (key < 0) return false;
+      return static_cast<std::size_t>(key) < length_ && ordinary_.buffer && !ordinary_.buffer->detached();
+    }
+    return static_cast<unsigned long long>(static_cast<long long>(key)) < length_ && ordinary_.buffer && !ordinary_.buffer->detached();
+  }
+  [[gnu::always_inline]] T readIndexed(auto key) const {
+    if (directIndex(key)) [[likely]] return readInBounds(attachedData(), static_cast<std::size_t>(static_cast<long long>(key)));
+    return readIndexedSlow(key);
+  }
+  // Widen only inside the slow callee. Otherwise the high word of a
+  // signed index can remain live (and spill) throughout the fast loop.
+  [[gnu::cold, gnu::noinline]] T readIndexedSlow(auto key) const {
+    return readUnchecked(requireIndexAt(key));
+  }
+  [[gnu::always_inline]] void writeIndexed(auto key, T value) {
+    if (directIndex(key)) [[likely]] storeElement(attachedData(), static_cast<std::size_t>(static_cast<long long>(key)), value);
+    else writeIndexedSlow(key, value);
+  }
+  [[gnu::cold, gnu::noinline]] void writeIndexedSlow(auto raw, T value) {
+    const long long key = raw;
+    if (static_cast<unsigned long long>(key) < size()) writeUnchecked(static_cast<std::size_t>(key), value);
   }
 
   [[gnu::always_inline]] std::size_t requireIndexAt(long long key) const {
@@ -13340,18 +13983,24 @@ class TypedArray {
   [[gnu::always_inline]] void writeUnchecked(std::size_t index, T value) {
     bytes_->requireAttached();
     if (!sharedBuffer_) [[likely]] {
-      std::memcpy(base_ + index * sizeof(T), &value, sizeof(T));
+      storeElement(attachedData(), index, value);
       return;
     }
     writeSharedUnchecked(index, value);
   }
   [[gnu::noinline]] void writeSharedUnchecked(std::size_t index, T value) {
     std::lock_guard lock(sharedBuffer_->memoryMutex());
-    std::memcpy(base_ + index * sizeof(T), &value, sizeof(T));
+    storeElement(attachedData(), index, value);
   }
 
   static std::size_t checkedByteCount(std::size_t length) {
     checkedGeometry(0, length);
+    // On a 32-bit `size_t` a length under `maxLength` can still need more
+    // bytes than the type holds; the product would wrap to a short block.
+    if (length > std::numeric_limits<std::size_t>::max() / sizeof(T)) [[unlikely]] {
+      std::fprintf(stderr, "gea: typed array of %zu elements exceeds this target's address space (RangeError)\n", length);
+      gea::detail::abortAfterFlush();
+    }
     return length * sizeof(T);
   }
 
@@ -13383,7 +14032,24 @@ class TypedArray {
   // released on the next line, once per subarray and host byte result.
   struct AdoptedStorage {};
   explicit TypedArray(AdoptedStorage) noexcept {}
-  void refreshBase() { base_ = bytes_ ? bytes_->data() + byteOffset_ : nullptr; }
+  void refreshBase() {
+    base_ = bytes_ ? bytes_->data() + byteOffset_ : nullptr;
+    ordinary_.buffer = sharedBuffer_ ? nullptr : bytes_.get();
+  }
+
+  // Borrowed from bytes_. Copying the view copies its owner too. Moving it
+  // must clear the cache on the source before its owner can be destroyed.
+  struct OrdinaryBacking {
+    const ArrayBuffer* buffer = nullptr;
+    OrdinaryBacking() = default;
+    OrdinaryBacking(const OrdinaryBacking&) = default;
+    OrdinaryBacking& operator=(const OrdinaryBacking&) = default;
+    OrdinaryBacking(OrdinaryBacking&& from) noexcept : buffer(std::exchange(from.buffer, nullptr)) {}
+    OrdinaryBacking& operator=(OrdinaryBacking&& from) noexcept {
+      buffer = std::exchange(from.buffer, nullptr);
+      return *this;
+    }
+  } ordinary_;
 
   gea::Ref<ArrayBuffer> bytes_;
   gea::Ref<SharedArrayBuffer> sharedBuffer_;
@@ -16767,9 +17433,18 @@ struct FlatPositionIndex {
     while (slots_[slot] != kEmpty) slot = (slot + 1) & mask;
     slots_[slot] = static_cast<std::uint32_t>(position);
   }
-  /** Indexes positions [0, count). */
+  // Front deletes already unlinked the keys. Renumber in place when a
+  // rebuild would choose the same table size. Let a draining queue shrink.
+  bool shiftPrefix(std::size_t removed) {
+    if (count_ <= slots_.size() / 4) return false;
+    for (auto& slot : slots_)
+      if (slot != kEmpty) slot -= static_cast<std::uint32_t>(removed);
+    return true;
+  }
+  /** Indexes positions [from, to). */
   template <typename KeyAt>
-  void rebuild(std::size_t count, KeyAt&& keyAt) {
+  void rebuild(std::size_t from, std::size_t to, KeyAt&& keyAt) {
+    const std::size_t count = to - from;
     std::size_t size = 16;
     unsigned shift = 60;
     while (size < count * 2) {
@@ -16779,27 +17454,23 @@ struct FlatPositionIndex {
     slots_.assign(size, kEmpty);
     shift_ = shift;
     count_ = count;
-    for (std::size_t position = 0; position < count; ++position) place(position, keyAt);
+    for (std::size_t position = from; position < to; ++position) place(position, keyAt);
   }
-  /** `position` was just appended (positions below it are indexed). */
+  /** `position` was just appended (the `count_` positions below it are indexed). */
   template <typename KeyAt>
   void append(std::size_t position, KeyAt&& keyAt) {
     if ((count_ + 1) * 2 > slots_.size()) {
-      rebuild(position + 1, keyAt);
+      rebuild(position - count_, position + 1, keyAt);
       return;
     }
     place(position, keyAt);
     ++count_;
   }
-  /**
-   * Drops `key` (at `position`) while the storage is still unshifted, then
-   * renumbers every later position down one, as the erase about to happen
-   * will shift them. Backward-shift deletion keeps probe runs unbroken.
-   */
+  /** Drops `key`, every other position staying put. Backward-shift deletion keeps probe runs unbroken. */
   template <typename K, typename KeyAt>
-  void erase(const K& key, std::size_t position, KeyAt&& keyAt) {
+  bool drop(const K& key, KeyAt&& keyAt) {
     std::size_t hole = slotOf(key, keyAt);
-    if (hole == npos) return;
+    if (hole == npos) return false;
     const std::size_t mask = slots_.size() - 1;
     slots_[hole] = kEmpty;
     --count_;
@@ -16813,11 +17484,21 @@ struct FlatPositionIndex {
         hole = next;
       }
     }
+    return true;
+  }
+  /**
+   * Drops `key` (at `position`) while the storage is still unshifted, then
+   * renumbers the later positions, up to `end`, down one, as the erase about
+   * to happen will shift them.
+   */
+  template <typename K, typename KeyAt>
+  void erase(const K& key, std::size_t position, std::size_t end, KeyAt&& keyAt) {
+    if (!drop(key, keyAt)) return;
     // Few later positions (a worklist popping its newest member: none) are
     // found by key; many are cheaper to renumber in one pass over the table.
-    const std::size_t later = count_ - position;
+    const std::size_t later = end - 1 - position;
     if (later * 4 < slots_.size()) {
-      for (std::size_t at = position + 1; at <= count_; ++at) slots_[slotOf(keyAt(at), keyAt)] = static_cast<std::uint32_t>(at - 1);
+      for (std::size_t at = position + 1; at < end; ++at) slots_[slotOf(keyAt(at), keyAt)] = static_cast<std::uint32_t>(at - 1);
       return;
     }
     for (std::uint32_t& slot : slots_)
@@ -16938,6 +17619,11 @@ class Map {
       entries_[found].second = std::move(value);
       return;
     }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    // Exhaust spare capacity before shifting, but never grow either vector
+    // just to retain a deleted prefix. Both vectors share the same size.
+    if (head_ && (serials_.size() == serials_.capacity() || entries_.size() == entries_.capacity())) dropDeadHead();
+#endif
     entries_.emplace_back(std::move(key), std::move(value));
     serials_.push_back(nextSerial_++);
     indexAppended();
@@ -16970,12 +17656,33 @@ class Map {
     }
     const std::size_t index = positionOf(key);
     if (index == notFound) return false;
+    if (index == head_ && entries_.size() >= frontDeleteFrom) {
+      // The oldest entry leaves its slot behind rather than shifting every
+      // later entry down one: a queue drained from the front, or a cache
+      // evicting its oldest key, paid that shift on every delete. The slot
+      // gives up what it holds now, as an erase would, and the dead slots are
+      // dropped together once they are half the storage.
+      if constexpr (indexable) {
+        if (!index_.empty()) index_.drop(entries_[index].first, [this](std::size_t at) -> const K& { return entries_[at].first; });
+      }
+      if constexpr (directable) {
+        std::uint32_t slot = 0;
+        if (directOk_ && directSlotOf(entries_[index].first, slot)) direct_[slot] = 0;
+      }
+      [[maybe_unused]] const std::pair<K, V> released = std::move(entries_[index]);
+      if (++head_ * 2 >= entries_.size()) dropDeadHead();
+      return true;
+    }
     if constexpr (indexable) {
-      if (!index_.empty()) index_.erase(entries_[index].first, index, [this](std::size_t at) -> const K& { return entries_[at].first; });
+      if (!index_.empty()) index_.erase(entries_[index].first, index, entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
     entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(index));
     serials_.erase(serials_.begin() + static_cast<std::ptrdiff_t>(index));
     indexRemoved(index);
+    // A delete after the head shrinks the live entries too, so it also drops
+    // the dead slots once they are half the storage; otherwise they could
+    // outnumber the live entries until the next front delete.
+    if (head_ != 0 && head_ * 2 >= entries_.size()) dropDeadHead();
     return true;
   }
 
@@ -16986,6 +17693,7 @@ class Map {
     }
     entries_.clear();
     serials_.clear();
+    head_ = 0;
     if constexpr (indexable) index_.clear();
     if constexpr (directable) {
       direct_.clear();
@@ -16999,8 +17707,9 @@ class Map {
    *
    * The specification's entry List never shrinks: `delete` leaves an EMPTY
    * slot in place, so an iterator's index still names the next entry after a
-   * deletion. This storage erases instead, and a walk by position then skips
-   * the entry that slid into the erased slot -- a
+   * deletion. This storage erases instead (the oldest entry's slot is erased
+   * later, with the other dead slots before `head_`), and a walk by position
+   * then skips the entry that slid into the erased slot -- a
    * `for (const key of map.keys()) { map.delete(key); ... }` loop deleted
    * every other key. Each entry carries the serial of its insertion, strictly
    * increasing in storage order, so "the entry after the last one yielded" is
@@ -17009,7 +17718,9 @@ class Map {
    */
   const std::pair<K, V>* entryAfter(std::uint64_t& serial) const {
     if (view_) [[unlikely]] return view_->entryAfter(serial);
-    const auto next = std::upper_bound(serials_.begin(), serials_.end(), serial);
+    // From the head: a dead slot keeps its serial, so a fresh cursor would
+    // land on it.
+    const auto next = std::upper_bound(serials_.begin() + static_cast<std::ptrdiff_t>(head_), serials_.end(), serial);
     if (next == serials_.end()) return nullptr;
     serial = *next;
     return &entries_[static_cast<std::size_t>(next - serials_.begin())];
@@ -17017,12 +17728,12 @@ class Map {
   /** `double`, not `size_t`: `Map.prototype.size` is a JS number, and `cppScalarType`'s `'number'` domain is `double`. */
   double size() const {
     if (view_) [[unlikely]] return view_->size();
-    return static_cast<double>(entries_.size());
+    return static_cast<double>(entries_.size() - head_);
   }
 
-  const std::vector<std::pair<K, V>>& entries() const {
+  std::span<const std::pair<K, V>> entries() const {
     if (view_) [[unlikely]] return view_->entries();
-    return entries_;
+    return std::span<const std::pair<K, V>>(entries_).subspan(head_);
   }
 
  private:
@@ -17076,6 +17787,13 @@ class Map {
     }
   }
   static constexpr std::size_t indexFrom = 8;
+  /**
+   * The storage size from which a front delete leaves a dead slot. The dead
+   * slots let the storage grow to twice the live entries before they are
+   * dropped, and below this size shifting the few later entries costs less
+   * than that heap. `docs/MAP-SET-HEAP.md` has the measured peaks.
+   */
+  static constexpr std::size_t frontDeleteFrom = 32;
   static constexpr std::size_t notFound = static_cast<std::size_t>(-1);
   using Index = std::conditional_t<indexable, detail::FlatPositionIndex, detail::NoMapIndex>;
 
@@ -17092,7 +17810,9 @@ class Map {
     if constexpr (indexable) {
       if (!index_.empty()) return index_.find(key, [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
-    for (std::size_t index = 0; index < entries_.size(); ++index) {
+    // From the head: a dead slot still holds its key when the key type has
+    // nothing to give up (a moved-from Number is that Number).
+    for (std::size_t index = head_; index < entries_.size(); ++index) {
       if (sameValueZero(entries_[index].first, key)) return index;
     }
     return notFound;
@@ -17100,8 +17820,8 @@ class Map {
   void rebuildIndex() {
     if constexpr (indexable) {
       index_.clear();
-      if (entries_.size() < indexFrom) return;
-      index_.rebuild(entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
+      if (entries_.size() - head_ < indexFrom) return;
+      index_.rebuild(head_, entries_.size(), [this](std::size_t at) -> const K& { return entries_[at].first; });
     }
   }
   void indexAppended() {
@@ -17109,7 +17829,9 @@ class Map {
       if (directOk_) {
         std::uint32_t slot = 0;
         const std::size_t count = entries_.size();
-        if (directSlotOf(entries_.back().first, slot) && slot < directSlotLimit && slot < 64 + 16 * count) {
+        // The bound counts live entries: dead slots before `head_` would let
+        // the table grow past its constant factor.
+        if (directSlotOf(entries_.back().first, slot) && slot < directSlotLimit && slot < 64 + 16 * (count - head_)) {
           if (slot >= direct_.size()) direct_.resize(static_cast<std::size_t>(slot) + 1, 0);
           direct_[slot] = static_cast<std::uint32_t>(count);
           return;
@@ -17138,7 +17860,7 @@ class Map {
       if (directOk_) {
         // Erasing shifted every later entry down one position: renumber.
         std::fill(direct_.begin(), direct_.end(), 0u);
-        for (std::size_t index = 0; index < entries_.size(); ++index) {
+        for (std::size_t index = head_; index < entries_.size(); ++index) {
           std::uint32_t slot = 0;
           directSlotOf(entries_[index].first, slot);
           direct_[slot] = static_cast<std::uint32_t>(index + 1);
@@ -17148,9 +17870,34 @@ class Map {
     }
     (void)from;
   }
+  /** Drops the dead slots before `head_` in one shift, renumbering the position caches once for all of them. */
+  void dropDeadHead() {
+    entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(head_));
+    serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    [[maybe_unused]] const auto removed = head_;
+    head_ = 0;
+    if constexpr (directable) {
+      if (directOk_) {
+        for (std::size_t index = 0; index < entries_.size(); ++index) {
+          std::uint32_t slot = 0;
+          directSlotOf(entries_[index].first, slot);
+          direct_[slot] = static_cast<std::uint32_t>(index + 1);
+        }
+        return;
+      }
+    }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    if constexpr (indexable) {
+      if (index_.shiftPrefix(removed)) return;
+    }
+#endif
+    rebuildIndex();
+  }
 
   std::vector<std::pair<K, V>> entries_;
   std::vector<std::uint64_t> serials_;
+  /** Storage positions before this one are dead slots the oldest entries left (`remove`). */
+  std::size_t head_ = 0;
   std::uint64_t nextSerial_ = 1;
   std::shared_ptr<const detail::MapViewSource<K, V>> view_;
   Index index_;
@@ -17238,13 +17985,60 @@ struct SetViewSource {
   virtual double size() const = 0;
   virtual bool has(const K& key) const = 0;
   virtual const K* itemAfter(std::uint64_t& serial) const = 0;
-  virtual const std::vector<K>& items() const = 0;
+  virtual std::span<const K> items() const = 0;
   /** The source allocation the view reads, so `===` answers for the one object both names hold. */
   virtual const void* identity() const = 0;
   virtual void trace(RefVisitor& visitor) const = 0;
   virtual bool add(const K&) const { return false; }
   virtual bool remove(const K&, bool&) const { return false; }
   virtual bool clear() const { return false; }
+};
+
+/**
+ * `Set<bool>`'s member storage. `std::vector<bool>` packs its members into
+ * bits, so it cannot back `Set::items`'s `std::span<const bool>`, the
+ * `const bool*` the Set Iterator walks (`Set::itemAfter`) or the `const bool&`
+ * the position index reads. A Set of booleans holds two members at most, and
+ * a front delete leaves a dead slot only from `Set::frontDeleteFrom` slots on,
+ * so two inline slots always suffice.
+ */
+class SetBoolItems {
+ public:
+  bool empty() const { return size_ == 0; }
+  std::size_t size() const { return size_; }
+  constexpr std::size_t capacity() const { return 2; }
+  void reserve(std::size_t) {}
+  void clear() { size_ = 0; }
+  void push_back(bool item) {
+    if (size_ == 2) [[unlikely]] std::abort();
+    items_[size_++] = item;
+  }
+  bool& operator[](std::size_t at) { return items_[at]; }
+  const bool& operator[](std::size_t at) const { return items_[at]; }
+  bool* data() { return items_; }
+  const bool* data() const { return items_; }
+  bool* begin() { return items_; }
+  bool* end() { return items_ + size_; }
+  const bool* begin() const { return items_; }
+  const bool* end() const { return items_ + size_; }
+  bool* erase(bool* at) { return erase(at, at + 1); }
+  bool* erase(bool* first, bool* last) {
+    std::copy(last, end(), first);
+    size_ = static_cast<std::uint8_t>(size_ - (last - first));
+    return first;
+  }
+
+ private:
+  bool items_[2] = {};
+  std::uint8_t size_ = 0;
+};
+template <typename K>
+struct SetItemsOf {
+  using type = std::vector<K>;
+};
+template <>
+struct SetItemsOf<bool> {
+  using type = SetBoolItems;
 };
 }  // namespace detail
 
@@ -17301,6 +18095,11 @@ class Set {
       items_.reserve(4);
       serials_.reserve(4);
     }
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    // Exhaust spare capacity before shifting, but never grow either vector
+    // just to retain a deleted prefix. Both vectors share the same size.
+    if (head_ && (serials_.size() == serials_.capacity() || items_.size() == items_.capacity())) dropDeadHead();
+#endif
     items_.push_back(std::move(key));
     serials_.push_back(nextSerial_++);
     if constexpr (indexable) {
@@ -17322,12 +18121,23 @@ class Set {
     }
     const std::size_t index = positionOf(key);
     if (index == notFound) return false;
+    if (index == head_ && items_.size() >= frontDeleteFrom) {
+      // `Map::remove`'s front delete, for the same reason.
+      if constexpr (indexable) {
+        if (!index_.empty()) index_.drop(items_[index], [this](std::size_t at) -> const K& { return items_[at]; });
+      }
+      [[maybe_unused]] const K released = std::move(items_[index]);
+      if (++head_ * 2 >= items_.size()) dropDeadHead();
+      return true;
+    }
     if constexpr (indexable) {
       // Renumbers the later members too, which the erase below shifts down one.
-      if (!index_.empty()) index_.erase(items_[index], index, [this](std::size_t at) -> const K& { return items_[at]; });
+      if (!index_.empty()) index_.erase(items_[index], index, items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
     }
     items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(index));
     serials_.erase(serials_.begin() + static_cast<std::ptrdiff_t>(index));
+    // As `Map::remove` does after a delete after the head.
+    if (head_ != 0 && head_ * 2 >= items_.size()) dropDeadHead();
     return true;
   }
 
@@ -17338,22 +18148,23 @@ class Set {
     }
     items_.clear();
     serials_.clear();
+    head_ = 0;
     if constexpr (indexable) index_.clear();
   }
   double size() const {
     if (view_) [[unlikely]] return view_->size();
-    return static_cast<double>(items_.size());
+    return static_cast<double>(items_.size() - head_);
   }
 
-  const std::vector<K>& items() const {
+  std::span<const K> items() const {
     if (view_) [[unlikely]] return view_->items();
-    return items_;
+    return std::span<const K>(items_).subspan(head_);
   }
 
   /** `Map::entryAfter`'s twin for the Set Iterator (ECMA-262 24.2.5.1), for the same reason. */
   const K* itemAfter(std::uint64_t& serial) const {
     if (view_) [[unlikely]] return view_->itemAfter(serial);
-    const auto next = std::upper_bound(serials_.begin(), serials_.end(), serial);
+    const auto next = std::upper_bound(serials_.begin() + static_cast<std::ptrdiff_t>(head_), serials_.end(), serial);
     if (next == serials_.end()) return nullptr;
     serial = *next;
     return &items_[static_cast<std::size_t>(next - serials_.begin())];
@@ -17367,6 +18178,8 @@ class Set {
 
   static constexpr bool indexable = detail::MapKeyIndexable<K>::value;
   static constexpr std::size_t indexFrom = 8;
+  /** `Map::frontDeleteFrom`'s twin. */
+  static constexpr std::size_t frontDeleteFrom = 32;
   static constexpr std::size_t notFound = static_cast<std::size_t>(-1);
   using Index = std::conditional_t<indexable, detail::FlatPositionIndex, detail::NoMapIndex>;
 
@@ -17374,7 +18187,8 @@ class Set {
     if constexpr (indexable) {
       if (!index_.empty()) return index_.find(key, [this](std::size_t at) -> const K& { return items_[at]; });
     }
-    for (std::size_t index = 0; index < items_.size(); ++index) {
+    // From the head, as `Map::positionOf` scans.
+    for (std::size_t index = head_; index < items_.size(); ++index) {
       if (sameValueZero(items_[index], key)) return index;
     }
     return notFound;
@@ -17382,13 +18196,27 @@ class Set {
   void rebuildIndex() {
     if constexpr (indexable) {
       index_.clear();
-      if (items_.size() < indexFrom) return;
-      index_.rebuild(items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
+      if (items_.size() - head_ < indexFrom) return;
+      index_.rebuild(head_, items_.size(), [this](std::size_t at) -> const K& { return items_[at]; });
     }
   }
+  void dropDeadHead() {
+    items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(head_));
+    serials_.erase(serials_.begin(), serials_.begin() + static_cast<std::ptrdiff_t>(head_));
+    [[maybe_unused]] const auto removed = head_;
+    head_ = 0;
+#if defined(GEA_EMBEDDED_CPP_BOARD)
+    if constexpr (indexable) {
+      if (index_.shiftPrefix(removed)) return;
+    }
+#endif
+    rebuildIndex();
+  }
 
-  std::vector<K> items_;
+  typename detail::SetItemsOf<K>::type items_;
   std::vector<std::uint64_t> serials_;
+  /** `Map::head_`'s twin. */
+  std::size_t head_ = 0;
   std::uint64_t nextSerial_ = 1;
   std::shared_ptr<const detail::SetViewSource<K>> view_;
   Index index_;
@@ -17554,6 +18382,18 @@ template <typename Key>
 const void* weakCollectionIdentity(const Key& key) {
   if constexpr (requires { key.identity(); }) return key.identity();
   else return static_cast<const void*>(key.get());
+}
+
+/**
+ * A handle keys by the identity `operator==` compares (`mapRefKeyIdentity`):
+ * for a native view, the object it views. A class instance held at a
+ * structural type (`const key: object = instance`) is a view over that
+ * instance, and keying by the view's own address made `weakMap.get(key)` miss
+ * the entry `weakMap.set(instance, ...)` wrote, where `Map` and `===` agree.
+ */
+template <typename T>
+const void* weakCollectionIdentity(const Ref<T>& key) {
+  return detail::mapRefKeyIdentity(key);
 }
 
 /**
@@ -17729,6 +18569,167 @@ inline const gea::Ref<WeakSet<K>>& weakSetAdd(const gea::Ref<WeakSet<K>>& set, c
   return set;
 }
 
+/**
+ * The target half of `WeakRef` and `FinalizationRegistry` (ECMA-262 26.1, 26.2): an object
+ * observed without being kept alive. Unlike a weak collection's key, which only has to answer
+ * identity, a target has to be handed BACK (`deref`), so it holds the runtime's real weak handle
+ * per object carrier, and one per arm for a union of object carriers
+ * (`WeakRef<Texture | RenderTarget>`). A carrier with no object behind it cannot be observed
+ * weakly; the compiler admits only reference carriers here, so the primary template is never
+ * instantiated.
+ */
+namespace detail {
+inline std::vector<std::shared_ptr<const void>>& keptObjects();
+}  // namespace detail
+
+template <typename T>
+struct WeakTarget;
+
+template <typename X>
+struct WeakTarget<Ref<X>> {
+  WeakTarget() = default;
+  explicit WeakTarget(const Ref<X>& target) : weak_(target) {}
+  bool expired() const { return weak_.expired(); }
+  Optional<Ref<X>> deref() const {
+    Ref<X> strong = weak_.lock();
+    if (!strong) return Optional<Ref<X>>();
+    return Optional<Ref<X>>(std::move(strong));
+  }
+  /** AddToKeptObjects (9.10.3): the target outlives the current job. */
+  void keepDuringJob() const {
+    Ref<X> strong = weak_.lock();
+    if (strong) detail::keptObjects().push_back(std::make_shared<Ref<X>>(std::move(strong)));
+  }
+
+ private:
+  WeakRef<X> weak_;
+};
+
+template <typename... Arms>
+struct WeakTarget<TaggedUnion<Arms...>> {
+  WeakTarget() = default;
+  explicit WeakTarget(const TaggedUnion<Arms...>& target) : index_(target.index()) {
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((target.template is<Indices>() ? (std::get<Indices>(arms_) = WeakTarget<Arms>(target.template get<Indices>()), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+  }
+  bool expired() const {
+    bool result = true;
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (result = std::get<Indices>(arms_).expired(), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+    return result;
+  }
+  void keepDuringJob() const {
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (std::get<Indices>(arms_).keepDuringJob(), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+  }
+  Optional<TaggedUnion<Arms...>> deref() const {
+    Optional<TaggedUnion<Arms...>> result;
+    [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+      ((index_ == Indices ? (derefArm<Indices>(result), 0) : 0), ...);
+    }(std::index_sequence_for<Arms...>{});
+    return result;
+  }
+
+ private:
+  template <std::size_t Index>
+  void derefArm(Optional<TaggedUnion<Arms...>>& result) const {
+    auto arm = std::get<Index>(arms_).deref();
+    if (arm.has_value()) result = Optional<TaggedUnion<Arms...>>(TaggedUnion<Arms...>::template ofArm<Index>(*arm));
+  }
+  std::size_t index_ = 0;
+  std::tuple<WeakTarget<Arms>...> arms_;
+};
+
+/** `WeakRef` (ECMA-262 26.1): one target, observed; `deref` answers it while something else keeps it alive. */
+template <typename T>
+class JsWeakRef {
+ public:
+  virtual void gea_ref_address_anchor() {}
+  explicit JsWeakRef(const T& target) : target_(target) { target_.keepDuringJob(); }
+  Optional<T> deref() const {
+    target_.keepDuringJob();
+    return target_.deref();
+  }
+
+ private:
+  WeakTarget<T> target_;
+};
+
+/**
+ * `FinalizationRegistry` (ECMA-262 26.2): targets observed weakly, each with a held value kept
+ * strongly, and a cleanup callback run with the held value once its target is gone.
+ *
+ * Objects here die the moment their last owner lets go, so there is no collector to hook. The
+ * registry instead checks its cells whenever the program next uses it (`register`/`unregister`)
+ * and runs the cleanup for every cell whose target has died. ECMA-262 26.2 promises neither when
+ * nor whether a cleanup runs (9.13 CleanupFinalizationRegistry is host-scheduled), so this is a
+ * conforming schedule, and the cells of dead targets do not pile up while the registry is in use.
+ */
+template <typename H>
+class FinalizationRegistry {
+ public:
+  virtual void gea_ref_address_anchor() {}
+  explicit FinalizationRegistry(std::function<void(const H&)> cleanup) : cleanup_(std::move(cleanup)) {}
+
+  template <typename Target>
+  void registerTarget(const Target& target, const H& held) {
+    sweep();
+    cells_.push_back(Cell{std::make_shared<Probe<Target>>(target), held, nullptr});
+  }
+
+  template <typename Target, typename Token>
+  void registerTarget(const Target& target, const H& held, const Token& token) {
+    sweep();
+    cells_.push_back(Cell{std::make_shared<Probe<Target>>(target), held, weakCollectionIdentity(token)});
+  }
+
+  template <typename Token>
+  bool unregister(const Token& token) {
+    sweep();
+    const void* identity = weakCollectionIdentity(token);
+    const std::size_t before = cells_.size();
+    std::erase_if(cells_, [&](const Cell& cell) { return cell.token != nullptr && cell.token == identity; });
+    return cells_.size() != before;
+  }
+
+ private:
+  struct ProbeBase {
+    virtual ~ProbeBase() = default;
+    virtual bool expired() const = 0;
+  };
+  template <typename Target>
+  struct Probe final : ProbeBase {
+    explicit Probe(const Target& target) : target(target) {}
+    bool expired() const override { return target.expired(); }
+    WeakTarget<Target> target;
+  };
+  struct Cell {
+    std::shared_ptr<ProbeBase> probe;
+    H held;
+    const void* token;
+  };
+
+  void sweep() {
+    std::vector<H> dead;
+    for (auto cell = cells_.begin(); cell != cells_.end();) {
+      if (!cell->probe->expired()) {
+        ++cell;
+        continue;
+      }
+      dead.push_back(std::move(cell->held));
+      cell = cells_.erase(cell);
+    }
+    // After the cells are settled: a cleanup may register or unregister on this same registry.
+    for (const H& held : dead) cleanup_(held);
+  }
+
+  std::function<void(const H&)> cleanup_;
+  std::vector<Cell> cells_;
+};
+
 /** A storage snapshot, not an ECMAScript Array identity: no holes, no length define/delete/truncation rule, just the elements a compiler-internal pass captured in order -- `ArrayObject` needs its own hole bookkeeping, this does not. */
 template <typename E>
 class NativeSequence {
@@ -17897,6 +18898,20 @@ struct YieldResumption {
   Return completion{};
 };
 
+/**
+ * A `co_yield` operand that also says how to make the resume channel's
+ * `undefined`, for a channel whose default-constructed value is something
+ * else: a `Ref`'s `undefined()` (a null `Ref` is `null`), or a union's
+ * `undefined` arm (its default arm is `DefaultUnionArmIndex`'s choice). A step
+ * that sends nothing (`arrayNext`) resumes the paused `yield` with what
+ * `makeUndefined` returns (ECMA-262 27.5.3.3); `next(v)` resumes it with `v`.
+ */
+template <typename E, typename MakeUndefined>
+struct YieldWithUndefined {
+  E value;
+  MakeUndefined makeUndefined;
+};
+
 template <typename T, bool = std::is_void_v<T>>
 struct IteratorPromiseReturn;
 
@@ -17949,6 +18964,15 @@ class Iterator {
   using NextStorage = std::conditional_t<std::is_void_v<TNext>, VoidSlot, TNext>;
   /** What `co_yield` evaluates to in this generator's body; see `detail::YieldResumption`. */
   using Resumption = detail::YieldResumption<NextStorage, ReturnStorage>;
+  /**
+   * A yield that names the resume channel's `undefined`; see
+   * `detail::YieldWithUndefined`. A function, not braces: a yielded `int`
+   * converts to a `double` element here as it does in `yield_value(E)`.
+   */
+  template <typename MakeUndefined>
+  static detail::YieldWithUndefined<E, MakeUndefined> yieldWithUndefined(E value, MakeUndefined makeUndefined) {
+    return {std::move(value), std::move(makeUndefined)};
+  }
 
   /**
    * `generator.return(v)`/`.throw(e)` injected at a suspended `yield`
@@ -17972,7 +18996,16 @@ class Iterator {
    */
   struct promise_type : detail::IteratorPromiseReturn<TReturn> {
     E current_value{};
-    NextStorage resume_value{};
+    /**
+     * The value `next(v)` sends to the paused `yield`: `resumeWith`'s own
+     * argument. `resumeWith` sets it only on a started frame, and a started
+     * frame that is not done is paused at a `yield`, so the step it starts
+     * takes the pointer back to null in `await_resume`. A later step that
+     * sends nothing (`arrayNext`, ECMA-262 27.5.3.3) finds it null and cannot
+     * read the value again. A done frame never resumes, so a pointer set on
+     * one is never read. A `void` channel keeps no pointer.
+     */
+    std::conditional_t<std::is_same_v<NextStorage, VoidSlot>, VoidSlot, NextStorage*> resume_value{};
     std::exception_ptr pending_exception;
     bool pending_throw = false;
     bool pending_return = false;
@@ -17981,6 +19014,10 @@ class Iterator {
     std::suspend_always initial_suspend() noexcept { return {}; }
     std::suspend_always final_suspend() noexcept { return {}; }
 
+    /** The `undefined` of a channel whose default-constructed value is `undefined`. */
+    struct DefaultUndefined {
+      NextStorage operator()() const { return NextStorage{}; }
+    };
     /**
      * `co_yield`'s own awaiter, rather than the bare `std::suspend_always`
      * every source file before this template grew resume/abrupt support used:
@@ -17989,9 +19026,16 @@ class Iterator {
      * injected `.throw(e)`, or an injected `.return(v)` -- which is exactly
      * the three-way branch ECMA-262 27.5.3.2 step 6.b-d makes at a
      * `GeneratorYield`.
+     *
+     * A step that sends nothing (`arrayNext`, ECMA-262 27.5.3.3) resumes the
+     * paused `yield` with `undefined`, which `makeUndefined` makes; `next(v)`
+     * resumes it with `v`. A `void` channel carries neither.
      */
-    struct YieldAwaiter {
+    template <typename MakeUndefined>
+    struct YieldAwaiterOf {
       promise_type* promise;
+      // An empty maker takes no room in the frame.
+      [[no_unique_address]] MakeUndefined makeUndefined;
       bool await_ready() noexcept { return false; }
       void await_suspend(handle_type) noexcept {}
       detail::YieldResumption<NextStorage, ReturnStorage> await_resume() {
@@ -18003,12 +19047,25 @@ class Iterator {
           promise->pending_return = false;
           return {true, NextStorage{}, std::move(promise->completion_value)};
         }
-        return {false, std::move(promise->resume_value), ReturnStorage{}};
+        if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+          return {false, VoidSlot{}, ReturnStorage{}};
+        } else {
+          if (NextStorage* sent = std::exchange(promise->resume_value, nullptr)) {
+            return {false, std::move(*sent), ReturnStorage{}};
+          }
+          return {false, makeUndefined(), ReturnStorage{}};
+        }
       }
     };
+    using YieldAwaiter = YieldAwaiterOf<DefaultUndefined>;
     YieldAwaiter yield_value(E value) {
       current_value = std::move(value);
-      return YieldAwaiter{this};
+      return YieldAwaiter{this, {}};
+    }
+    template <typename MakeUndefined>
+    YieldAwaiterOf<MakeUndefined> yield_value(detail::YieldWithUndefined<E, MakeUndefined> yielded) {
+      current_value = std::move(yielded.value);
+      return YieldAwaiterOf<MakeUndefined>{this, std::move(yielded.makeUndefined)};
     }
     // The specialized base declares exactly one of `return_void` and
     // `return_value`. A constrained member here would still form a forbidden
@@ -18397,8 +19454,17 @@ class Iterator {
     // none to hand it, and dropping a sent value silently would answer a
     // program that reads it with `undefined`.
     if (protocol_) gea::host::throwRuntimeError("TypeError", "a value sent to a hand-written iterator's next() is not forwarded");
-    coroutine_->handle.promise().resume_value = std::move(value);
-    return stepCoroutine();
+    // A first `next(v)` has no paused yield to take `v` (ECMA-262 27.5.3.3):
+    // the pointer would outlive this call and reach the first yield that a
+    // later step resumes. Every other step clears it in `await_resume`
+    // (`promise_type::resume_value`), so no guard runs here.
+    if constexpr (std::is_same_v<NextStorage, VoidSlot>) {
+      return stepCoroutine();
+    } else {
+      if (!coroutine_->started) return stepCoroutine();
+      coroutine_->handle.promise().resume_value = &value;
+      return stepCoroutine();
+    }
   }
   /**
    * `generator.return(v)` (ECMA-262 27.5.3.3). A frame that never started, or
@@ -18598,15 +19664,17 @@ class LocalDictionaryCursor {
  * The sibling of `appendSetRange`/`appendCodePointRange`/`appendMapRange` for
  * a source that is ALREADY a cursor: a generator (or any value this compiler
  * carries as `gea::Iterator<E>`) has no storage to range-copy, so the copy IS
- * the walk. Taken by value because walking a cursor consumes it, and a spread
- * of a generator is specified to consume it (ECMA-262 13.2.4.1 drains the
- * iterator); the caller's own cursor is therefore left untouched, which is the
+ * the walk. A spread never reads the completion value and never resumes with
+ * one, so the cursor's TReturn and TNext carriers are left open. Taken by
+ * value because walking a cursor consumes it, and a spread of a generator is
+ * specified to consume it (ECMA-262 13.2.4.1 drains the iterator); the
+ * caller's own cursor is therefore left untouched, which is the
  * behaviour a copy gives for a storage-backed source and the SHARED coroutine
  * frame correctly does not give for a generator -- `[...g]` after `g.next()`
  * resumes where the generator actually is, as the language says.
  */
-template <typename E>
-inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+inline void appendIteratorRange(ArrayObject<E>& out, Iterator<E, TReturn, TNext> source) {
   for (;;) {
     E step = source.arrayNext();
     if (source.done()) return;
@@ -19036,9 +20104,27 @@ inline int& hostCallbackDepth() {
   return depth;
 }
 
+/**
+ * ECMA-262 9.9 [[KeptAlive]]: a `WeakRef`'s target, from `new WeakRef` and every `deref`
+ * (26.1.1.1 step 4, 26.1.3.2 / 9.10.3 AddToKeptObjects), stays alive until the current job ends,
+ * so a program can read a target twice in one job and get the same object. Held here and
+ * dropped when the outermost `HostCallbackScope` closes -- every drain loop and host dispatch
+ * holds one, so that is the end of a job. Keeping them longer than the job is allowed (nothing
+ * promises a target dies); dropping them earlier is not.
+ */
+inline std::vector<std::shared_ptr<const void>>& keptObjects() {
+  GEA_REALM_LOCAL(std::vector<std::shared_ptr<const void>>, kept, {});
+  return kept;
+}
+
 struct HostCallbackScope {
   HostCallbackScope() { ++hostCallbackDepth(); }
-  ~HostCallbackScope() { --hostCallbackDepth(); }
+  ~HostCallbackScope() {
+    if (--hostCallbackDepth() == 0 && !keptObjects().empty()) {
+      std::vector<std::shared_ptr<const void>> released;
+      released.swap(keptObjects());
+    }
+  }
   HostCallbackScope(const HostCallbackScope&) = delete;
   HostCallbackScope& operator=(const HostCallbackScope&) = delete;
 };
@@ -21456,6 +22542,7 @@ struct ValueMetadata {
   const void* (*hostOwnerIdentity)(const void*);
   bool (*nativeViewValue)(const void*, Value&);
   const NativeDocumentOps* document;
+  bool (*objectPrototype)(const void*) = nullptr;
 };
 inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nullptr, nullptr, -1, false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr};
 
@@ -21473,6 +22560,28 @@ inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nul
 template <typename T>
 inline constexpr bool dynamicProtocolOmitted = false;
 
+// Published before program record definitions beside dynamicProtocolOmitted.
+// The compiler also stores object literals with open string keys as dictionaries.
+template <typename T>
+inline constexpr bool ordinaryRecordPayload = false;
+template <typename V>
+inline constexpr bool ordinaryRecordPayload<Dictionary<V>> = true;
+
+template <typename T>
+bool hasIntrinsicRecordPrototype(const void* payload) {
+  const T& ref = *static_cast<const T*>(payload);
+  using Target = typename T::element_type;
+  if constexpr (ordinaryRecordPayload<Target>) return true;
+  if constexpr (requires { ref->gea_method_state; }) {
+    // A literal may borrow a class's data layout while retaining a distinct
+    // allocation identity. A root class's prototype also inherits from Object.
+    if (refPayloadIdentity(ref) == &PlainObjectOperationsFor<Target>::table) return true;
+    const auto& state = ref->gea_method_state;
+    return state && state->prototypeObject.get() == ref.get() && !state->parent;
+  }
+  return false;
+}
+
 template <typename T, int RestFrom = -1, bool ActualArguments = false>
 const ValueMetadata* valueMetadataFor() {
   static const ValueMetadata metadata = [] {
@@ -21484,7 +22593,10 @@ const ValueMetadata* valueMetadataFor() {
     bool (*viewValue)(const void*, Value&) = nullptr;
     const NativeDocumentOps* document = nullptr;
     const NativeArrayOps* elements = nullptr;
+    bool (*objectPrototype)(const void*) = nullptr;
     if constexpr (IsRefPayload<T>::value) {
+      if constexpr (ordinaryRecordPayload<typename T::element_type> || requires(const T& ref) { ref->gea_method_state; })
+        objectPrototype = &hasIntrinsicRecordPrototype<T>;
       if constexpr (!dynamicProtocolOmitted<typename T::element_type>) {
         document = nativeDocumentOpsFor<typename T::element_type>();
         elements = nativeArrayOpsFor<T>();
@@ -21514,7 +22626,7 @@ const ValueMetadata* valueMetadataFor() {
     return ValueMetadata{nativeFieldOpsFor<T>(), nativePrototypeOpsFor<T>(), calls,
                          elements, payloadTypeTagFor<T>(), RestFrom, ActualArguments,
                          IsArrayPayload<T>::value, IsMapPayload<T>::value, IsSetPayload<T>::value, IsNativeErrorRefPayload<T>::value,
-                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document};
+                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document, objectPrototype};
   }();
   return &metadata;
 }
@@ -22037,6 +23149,9 @@ class Value {
   /** The original native object at an explicit dynamic boundary; typed payload recovery still names this view. */
   bool nativeViewValue(Value& out) const { return metadata_->nativeViewValue != nullptr && metadata_->nativeViewValue(payload(), out); }
   const detail::NativeDocumentOps* nativeDocumentOperations() const { return metadata_->document; }
+  bool hasIntrinsicRecordPrototype() const {
+    return metadata_->objectPrototype && metadata_->objectPrototype(payload());
+  }
 
   /**
    * ECMA-262 7.3.14 Call, for the one payload this header can perform it on.
@@ -22097,6 +23212,21 @@ class Value {
 
 // `detail::arrayInlineBytes<Value>` budgets the inline cells of an `ArrayObject<Value>`; a Value larger than it would just keep none.
 static_assert(sizeof(Value) <= detail::arrayInlineBytes<Value>, "an ArrayObject<Value> should hold at least one Value inline");
+
+// With Clang's MS ABI an inline throw compiled into a PCH can emit a
+// CatchableType without Value's copy thunk. The linker can select that record
+// even for throws in later units. std::current_exception then byte-copies
+// the owning handles, and leaving the handler destroys the captured Error.
+// Keep the actual throw in the program unit, after the PCH boundary.
+#if defined(GEA_SPLIT_RUNTIME) && defined(_WIN32) && defined(_MSC_VER) && defined(__clang__)
+namespace detail {
+typedef void (*ValueThrower)(Value) __attribute__((noreturn));
+extern ValueThrower const throwBoxed;
+}
+#define GEA_THROW_BOXED(...) ::gea::detail::throwBoxed((__VA_ARGS__))
+#else
+#define GEA_THROW_BOXED(...) throw (__VA_ARGS__)
+#endif
 
 /**
  * The physical arm for broad source `Function` inside a typed tagged union.
@@ -22182,6 +23312,20 @@ template <typename T>
 gea::Optional<T>&& presentOrThrow(gea::Optional<T>&& value) {
   if (!value.has_value()) throwRuntimeError("TypeError", "Cannot use an absent value where the program requires one");
   return std::move(value);
+}
+/**
+ * The same unproven load out of a cell whose handle stores its own
+ * `undefined`: an absent cell is read as that handle, present, so the recipe
+ * reading it afterwards hands the program `undefined` and nothing raises.
+ */
+template <typename Pointee>
+const gea::Optional<gea::Ref<Pointee>>& presentOrUndefined(const gea::Optional<gea::Ref<Pointee>>& value) {
+  if (value.has_value()) return value;
+  // The undefined word owns no count, so one leaked cell serves every read; built
+  // only on the absent path, like absentDefault, so a present load pays no guard.
+  static const gea::Optional<gea::Ref<Pointee>>* const undefinedCell =
+      new gea::Optional<gea::Ref<Pointee>>(gea::Ref<Pointee>::undefined());
+  return *undefinedCell;
 }
 }
 
@@ -22932,6 +24076,7 @@ class DynamicObject {
 
   /** 10.1.2 -- the `[[Prototype]]` slot. Null for `Object.create(null)` and for the root of every chain this runtime builds. */
   const gea::Ref<DynamicObject>& prototype() const { return prototype_; }
+  bool hasExplicitNullPrototype() const { return explicitNullPrototype_; }
 
   void retainNativePrototype(NativePrototypeView view) {
     nativePrototypeView_ = std::make_unique<NativePrototypeView>(std::move(view));
@@ -22951,6 +24096,7 @@ class DynamicObject {
     for (const DynamicObject* cursor = next.get(); cursor != nullptr; cursor = cursor->prototype_.get()) {
       if (cursor == this) return false;
     }
+    explicitNullPrototype_ = !next;
     prototype_ = std::move(next);
     return true;
   }
@@ -23541,6 +24687,7 @@ class DynamicObject {
   bool extensible_ = true;
   bool nativeFieldsFrozen_ = false;
   bool nativeExpando_ = false;
+  bool explicitNullPrototype_ = false;
 };
 
 /**
@@ -24994,7 +26141,7 @@ inline Value unresolvedRequire(void*, Value) {
   Value error = Value::box(
       Value::Tag::Object, gea::host::createRuntimeError("Error", gea::Optional<std::string>("Cannot find module '" + std::string(specifier) + "'")));
   error.setProperty(PropertyKey::string("code"), Value::box(Value::Tag::String, std::string("MODULE_NOT_FOUND")));
-  throw error;
+  GEA_THROW_BOXED(error);
 }
 
 using BuiltinModuleLoader = Value (*)();
@@ -25839,6 +26986,17 @@ template <typename V>
 struct StringDictionaryEntry<gea::NumericDictionary<V>> {
   using type = V;
 };
+/**
+ * A recursive wrapper (`recursive-containers.ts`: `struct W final :
+ * Dictionary<V> { using Base = Dictionary<V>; }`, the name `JsonObject`
+ * holding `JsonValue` needs to close its own equation) is that dictionary
+ * under another name. Without this a boxed one had no property table: its
+ * keys read as none, and `JSON.stringify` printed `{}`.
+ */
+template <typename T>
+  requires requires { typename T::Base; } && (!std::is_same_v<T, typename T::Base>) && std::is_base_of_v<typename T::Base, T> &&
+           (!std::is_void_v<typename StringDictionaryEntry<typename T::Base>::type>)
+struct StringDictionaryEntry<T> : StringDictionaryEntry<typename T::Base> {};
 
 template <typename T>
 inline constexpr bool isNumericDictionaryTable = false;
@@ -26635,7 +27793,7 @@ gea::Ref<Target> unboxCaughtClassRef(const Value& value) {
   const auto* target = &RefOperationsFor<Target>::table;
   if (value.tag() != Value::Tag::Object || !value.classObject() ||
       (!classIdentityExtends(value.classIdentity(), target) && value.classIdentity() != &PlainObjectOperationsFor<Target>::table)) {
-    throw value;
+    GEA_THROW_BOXED(value);
   }
   return value.classObject().template staticCast<Target>();
 }
@@ -28045,9 +29203,9 @@ const NativeArrayOps* nativeArrayOpsFor() {
  * preserves holes and length, and lets `DynamicCarrier<Element>::in` reject a
  * mismatched element by name rather than reinterpret its bytes.
  */
-template <typename Element>
-gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char* site) {
-  using Target = gea::Ref<ArrayObject<Element>>;
+template <typename Element, typename Storage = ArrayObject<Element>>
+gea::Ref<Storage> unboxDynamicArray(const Value& value, const char* site) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() != Value::Tag::Object || !value.isArrayPayload()) {
     std::fprintf(stderr, "gea: %s expected an Array\n", site);
     gea::detail::abortAfterFlush();
@@ -28058,7 +29216,7 @@ gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char*
     gea::detail::abortAfterFlush();
   } else {
     const std::size_t length = value.dynamicArrayLength(site);
-    auto result = gea::makeRef<ArrayObject<Element>>();
+    auto result = gea::makeRef<Storage>();
     // Append in order (a hole appends a hole) instead of
     // growing to `length` as all holes and then clearing each one -- the grow
     // allocated a flags vector the dense result never needed.
@@ -28077,16 +29235,16 @@ gea::Ref<ArrayObject<Element>> unboxDynamicArray(const Value& value, const char*
  * (`convert`), for an element `DynamicCarrier` has no rule for: a record, which
  * only the compiler can tell from a class. Identity and holes as above.
  */
-template <typename Element, typename Convert>
-gea::Ref<ArrayObject<Element>> unboxDynamicArrayWith(const Value& value, const char* site, Convert&& convert) {
-  using Target = gea::Ref<ArrayObject<Element>>;
+template <typename Element, typename Storage = ArrayObject<Element>, typename Convert>
+gea::Ref<Storage> unboxDynamicArrayWith(const Value& value, const char* site, Convert&& convert) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() != Value::Tag::Object || !value.isArrayPayload()) {
     std::fprintf(stderr, "gea: %s expected an Array\n", site);
     gea::detail::abortAfterFlush();
   }
   if (value.payloadType() == payloadTypeTagFor<Target>()) return value.as<Target>();
   const std::size_t length = value.dynamicArrayLength(site);
-  auto result = gea::makeRef<ArrayObject<Element>>();
+  auto result = gea::makeRef<Storage>();
   result->reserve(length);  // append in order; see above
   for (std::size_t index = 0; index < length; index += 1) {
     Value element;
@@ -28116,11 +29274,14 @@ gea::Ref<Storage> emptyContainerAs(const Source& source, const char* site) {
  * holds the target dictionary is returned by identity; an ordinary dynamic
  * object (`Object.create(null)` read where the program declares a
  * `Record<string, V>`) is rebuilt from its own enumerable string-keyed data
- * properties, each checked through `DynamicCarrier<V>::in`.
+ * properties, each checked through `DynamicCarrier<V>::in`. `Storage` (and
+ * `unboxDynamicArray`'s) is the container's own struct: `Dictionary<V>`, or
+ * the wrapper that closes a recursive type (`JsonObject` holding `JsonValue`),
+ * which is that dictionary under its own name and payload tag.
  */
-template <typename V>
-gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* site) {
-  using Target = gea::Ref<Dictionary<V>>;
+template <typename V, typename Storage = Dictionary<V>>
+gea::Ref<Storage> unboxDynamicDictionary(const Value& value, const char* site) {
+  using Target = gea::Ref<Storage>;
   if (value.tag() == Value::Tag::Object && value.payloadType() == payloadTypeTagFor<Target>()) return value.as<Target>();
   // An `any` Array, Map or native object read as an open `Document` is that
   // object, viewed (`gea::dictionary::aliasOf`): a document serializer hands every
@@ -28139,7 +29300,7 @@ gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* s
   if constexpr (!std::is_same_v<V, Value> && DynamicCarrier<V>::supported) {
     if (value.tag() == Value::Tag::Object && value.payloadType() == payloadTypeTagFor<gea::Ref<Dictionary<Value>>>()) {
       const auto& source = value.as<gea::Ref<Dictionary<Value>>>();
-      auto result = gea::makeRef<Dictionary<V>>();
+      auto result = gea::makeRef<Storage>();
       std::size_t index = 0;
       if (source) source->copyInto(*result, [&](const Value& entry) { return DynamicCarrier<V>::in(entry, index++); });
       return result;
@@ -28154,7 +29315,7 @@ gea::Ref<Dictionary<V>> unboxDynamicDictionary(const Value& value, const char* s
     std::fprintf(stderr, "gea: %s cannot convert this object's dynamic properties to the requested native carrier\n", site);
     gea::detail::abortAfterFlush();
   } else {
-    auto result = gea::makeRef<Dictionary<V>>();
+    auto result = gea::makeRef<Storage>();
     std::size_t index = 0;
     for (const auto& property : table->properties()) {
       if (property.key.isSymbol() || !property.descriptor.enumerable || property.descriptor.isAccessor()) continue;
@@ -28324,7 +29485,7 @@ class DynamicSetSource final : public SetViewSource<Value> {
     current_.emplace(DynamicCarrier<K>::out(*item));
     return &*current_;
   }
-  const std::vector<Value>& items() const override {
+  std::span<const Value> items() const override {
     snapshot_.clear();
     for (const K& item : source_->items()) snapshot_.push_back(DynamicCarrier<K>::out(item));
     return snapshot_;
@@ -32754,7 +33915,17 @@ bool nativeDynamicSet(const gea::Ref<T>& object, const PropertyKey& key, const V
       if (object->gea_ownFieldDescriptor(key, fixed)) return false;
     }
     if constexpr (detail::NativeIndexFieldTable<T>) {
-      if (object->gea_matchesOwnIndex(key)) return object->gea_writeOwnIndex(key, value, nativeIsExtensible(object));
+      if (object->gea_matchesOwnIndex(key)) {
+        // A projected record caches its index entries for typed reads. Its
+        // original still supplies own keys and descriptors to spread and
+        // Object.assign, so new entries must reach that object as well.
+        const auto origin = record::nativeViewReceiver(Ref<void>(object));
+        if (origin.boxObject != nullptr) {
+          auto receiver = origin.dynamicValue();
+          if (!receiver.reflectSet(key, value, receiver)) return false;
+        }
+        return object->gea_writeOwnIndex(key, value, nativeIsExtensible(object));
+      }
     }
   }
   const gea::Ref<DynamicObject> existing = detail::expandoFor(nativePropertyAnchor(object), false);
@@ -33461,6 +34632,14 @@ struct NativeViewOrigin {
   // Serialization observes the original native allocation, never this view's
   // default-initialized slots and never a boxed copy of the typed source.
   void (*writeJSON)(std::string&, const gea::Ref<void>&) = nullptr;
+
+  // An indexed record materialized with all of its fields and index owns
+  // these slots. It retains the original for identity and lifetime, but has
+  // no delegation for its own keys or descriptors. A partial route remains
+  // an error, as does a live view that loses its own-property callbacks.
+  bool ownsIndexedSlots() const {
+    return ownKeys == nullptr && ownDescriptor == nullptr && read == nullptr && !documentEntries && descriptorSnapshot == nullptr;
+  }
 };
 
 inline const NativeViewOrigin* nativeViewRoute(const gea::Ref<void>& view) {
@@ -33512,14 +34691,12 @@ inline bool ownDocumentViewKeys(const Ref<void>& view, std::vector<PropertyKey>&
 /**
  * A live view's own properties ARE its original object's: the view is that
  * object seen through a narrower layout, whose own slots are never sampled.
- * Every view is allocated with an own-descriptor and own-key route to its
- * original (`makeViewWithOrigin`), so a view without one has lost its
- * original, and answering from the view's own slots or from a boxed copy of
- * the original would be a guess.
+ * A materialized indexed record instead answers from its own populated
+ * fields. Only delegating views require the original descriptor route.
  */
 inline bool ownNativeViewDescriptor(const Ref<void>& view, const PropertyKey& key, Optional<PropertyDescriptor>& answer) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return false;
+  if (route == nullptr || route->ownsIndexedSlots()) return false;
   if (ownDocumentViewDescriptor(view, key, answer)) return true;
   if (route->ownDescriptor == nullptr) host::throwRuntimeError("TypeError", "a native view has no original own-descriptor route");
   answer = Optional<PropertyDescriptor>();
@@ -33538,7 +34715,7 @@ inline bool ownNativeViewDescriptor(const Ref<void>& view, const PropertyKey& ke
  */
 inline std::optional<bool> readNativeViewValue(const Ref<void>& view, const PropertyKey& key, Value& answer) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return std::nullopt;
+  if (route == nullptr || route->ownsIndexedSlots()) return std::nullopt;
   Optional<PropertyDescriptor> found;
   ownNativeViewDescriptor(view, key, found);
   if (!found.has_value()) return false;
@@ -33555,7 +34732,7 @@ inline std::optional<bool> readNativeViewValue(const Ref<void>& view, const Prop
 
 inline bool ownNativeViewKeys(const Ref<void>& view, std::vector<PropertyKey>& answer, bool enumerableOnly) {
   const auto* route = nativeViewRoute(view);
-  if (route == nullptr) return false;
+  if (route == nullptr || route->ownsIndexedSlots()) return false;
   if (ownDocumentViewKeys(view, answer, enumerableOnly)) return true;
   if (route->ownKeys == nullptr || route->ownDescriptor == nullptr)
     host::throwRuntimeError("TypeError", "a native view has no original own-key route");
@@ -33771,8 +34948,8 @@ gea::Ref<View> makeViewWithOrigin(const gea::Ref<Source>& source, Arguments&&...
   origin->writeJSON = &json::writeNativeViewSource<Source>;
   origin->document = sourceOrigin == nullptr ? detail::nativeDocumentOpsFor<Source>() : sourceOrigin->document;
   origin->documentEntries = sourceOrigin != nullptr && sourceOrigin->documentEntries;
-  if (sourceOrigin != nullptr) {
-    // A view of a view forwards to its source's routes, which every view has.
+  if (sourceOrigin != nullptr && !sourceOrigin->ownsIndexedSlots()) {
+    // A view of a delegating view follows the same original routes.
     origin->descriptorSnapshot = sourceOrigin->descriptorSnapshot;
     origin->ownDescriptor = +[](const Ref<void>& source, const PropertyKey& key, PropertyDescriptor& answer) {
       Optional<PropertyDescriptor> descriptor;
@@ -33805,7 +34982,32 @@ gea::Ref<View> makeViewWithOrigin(const gea::Ref<Source>& source, Arguments&&...
 #if defined(GEA_PROFILE_ALLOCATIONS)
   detail::profileRefCreated<View>(Operations::blockSize, object);
 #endif
-  return gea::Ref<View>::adopt(object);
+  auto result = gea::Ref<View>::adopt(object);
+  if constexpr (sizeof...(Arguments) != 0 && requires {
+                  source->gea_dynamic;
+                  object->gea_dynamic;
+                  Source::gea_eachOwnField(*source, [](std::string_view, const bool&, const NativeIndexAttributes&) { return false; });
+                } && detail::NativeFieldTable<Source> && detail::NativeFieldTable<View> &&
+                !detail::NativeOwnAccessors<Source> && !detail::NativeOwnAccessors<View>) {
+    // An indexed-to-indexed conversion transfers every named field (or
+    // spills it to the target index), and the complete dynamic sidecar.
+    // Forward nonordinary descriptors to the original. The populated slots
+    // have assignment attributes and cannot represent a hidden field.
+    if ((sourceOrigin == nullptr || sourceOrigin->ownsIndexedSlots()) && nativeOwnFieldsWritable(source) && nativeIsExtensible(source) &&
+        !detail::eachNativeDeclaredField(*source, [](std::size_t, std::string_view, const bool& present, const NativeIndexAttributes& attributes) {
+          return present && (!attributes.writable || !attributes.enumerable || !attributes.configurable);
+        })) {
+      // Preserve insertion order before later writes append keys.
+      const auto keys = nativeOwnPropertyKeys(source);
+      if (!keys.empty()) {
+        auto& order = detail::nativeOwnKeyOrderFor(Ref<void>(result));
+        for (const auto& key : keys) order.create(key);
+      }
+      origin->ownKeys = nullptr;
+      origin->ownDescriptor = nullptr;
+    }
+  }
+  return result;
 }
 
 /** Field values are never sampled at view allocation; both ownership edges are traced. */
@@ -34667,11 +35869,15 @@ void refuseUncopyableExpando(const gea::Ref<T>& source) {
   gea::detail::abortAfterFlush();
 }
 
-/** A view's own struct slots are inert: its properties live behind its routes, so no static slot copy may read it. */
+/** Live views read through the origin. A materialized indexed record instead
+ * carries the declared slots and the complete index, including any source
+ * fields spilled into it. A write to one of those slots must survive a copy. */
 template <typename T>
 bool copiesThroughNativeView(const gea::Ref<T>& source) {
   const auto slot = refHeaderOf(const_cast<void*>(static_cast<const void*>(source.get())))->operations->nativeViewOriginSlot;
-  return slot != nullptr && slot(source.get()) != nullptr;
+  if (slot == nullptr) return false;
+  const auto* route = static_cast<const record::NativeViewOrigin*>(slot(source.get()));
+  return route != nullptr && !route->ownsIndexedSlots();
 }
 }  // namespace detail
 
@@ -34819,8 +36025,15 @@ T readDeclaredField(const gea::Ref<Receiver>& receiver, const char* key, Slot&& 
 }
 }  // namespace record
 
-template <typename T, typename Each>
-bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bool always = false) {
+template <typename T>
+bool readStoredOwnField(const gea::Ref<T>& source, const PropertyKey& key, NativeFieldRead& read) {
+  if constexpr (requires { source->gea_readOwnFieldNative(key, read); })
+    return source->gea_readOwnFieldNative(key, read);
+  return false;
+}
+
+template <typename T, typename Each, typename CopyData = std::nullptr_t>
+bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bool always = false, CopyData copyData = nullptr) {
   static_assert(!detail::NativeOwnAccessors<T> || detail::NativeFieldTable<T>,
                 "a record with own accessors must carry the property protocol: its emitted copy has no arm that runs a getter");
   if constexpr (detail::NativeFieldTable<T>) {
@@ -34829,7 +36042,13 @@ bool copyOwnPropertiesInCreationOrder(const gea::Ref<T>& source, Each&& each, bo
       for (const PropertyKey& key : nativeOwnPropertyKeys(source)) {
         if (key.isSymbol()) continue;
         const Optional<PropertyDescriptor> descriptor = nativeOwnPropertyDescriptor(source, key);
-        if (descriptor.has_value() && descriptor->enumerable) each(key.text(), nativeDynamicGet(source, key));
+        if (!descriptor.has_value() || !descriptor->enumerable) continue;
+        // A typed dictionary can retain a stored record view. Boxing the
+        // view exposes its origin, which need not have the same layout.
+        if constexpr (!std::is_same_v<CopyData, std::nullptr_t>) {
+          if (!descriptor->isAccessor() && !detail::copiesThroughNativeView(source) && copyData(key)) continue;
+        }
+        each(key.text(), nativeDynamicGet(source, key));
       }
       return true;
     }
@@ -41018,6 +42237,37 @@ struct Pattern {
     return cachedStdRegex(gea::runtime::string::utf16RegexUnits(source), flags);
   }
 
+  static bool searchStdRegex(
+      RegexUnits::const_iterator first,
+      RegexUnits::const_iterator last,
+      Utf16Match &match,
+      const Utf16Regex &regex,
+      std::regex_constants::match_flag_type flags) {
+    return std::regex_search(first, last, match, regex, flags);
+  }
+
+  /**
+   * The two `std::regex` operations a pattern runs, held by the pattern itself.
+   *
+   * `String.prototype.replace` on a value of unknown type can be handed a
+   * RegExp, so that code is in programs that never construct one. Calling
+   * `std::regex` from there by name links the engine and, through it, all of
+   * the C++ library's locale support: 190 KB of a firmware image. Only a
+   * constructor names this table, so the engine is linked by the programs
+   * that can make a pattern to run.
+   */
+  struct Engine {
+    const Utf16Regex &(*compile)(const RegexUnits &, std::regex::flag_type);
+    bool (*search)(
+        RegexUnits::const_iterator,
+        RegexUnits::const_iterator,
+        Utf16Match &,
+        const Utf16Regex &,
+        std::regex_constants::match_flag_type);
+  };
+  static constexpr Engine stdEngine{&Pattern::cachedStdRegex, &Pattern::searchStdRegex};
+  const Engine *engine = &stdEngine;
+
   const RegexUnits &matcherSource() const {
     if (unicode) return unicodeCompiledSource;
     static thread_local RegexUnits source;
@@ -41026,7 +42276,7 @@ struct Pattern {
   }
 
   const Utf16Regex &compiledRegex() const {
-    if (compiledCache == nullptr) compiledCache = &cachedStdRegex(matcherSource(), stdFlags());
+    if (compiledCache == nullptr) compiledCache = &engine->compile(matcherSource(), stdFlags());
     return *compiledCache;
   }
 
@@ -41055,25 +42305,25 @@ struct Pattern {
       if (rewrite.needed) {
         // Settled only once both forms compiled: a throw here must not leave
         // the library's loose anchors answering the next call.
-        legacyAtStart = &cachedStdRegex(rewrite.atStart, stdFlags());
-        if (!rewrite.anchoredStart) legacyLater = &cachedStdRegex(rewrite.later, stdFlags());
+        legacyAtStart = &engine->compile(rewrite.atStart, stdFlags());
+        if (!rewrite.anchoredStart) legacyLater = &engine->compile(rewrite.later, stdFlags());
         legacyAtStartGroupOffset = rewrite.startCapture ? 1 : 0;
       }
       legacyAnchorState = rewrite.needed ? 1 : -1;
     }
     if (legacyAnchorState < 0) {
-      return std::regex_search(
+      return engine->search(
           input.cbegin() + static_cast<std::ptrdiff_t>(startUnits), input.cend(), match, compiled, searchFlagsFrom(input, startUnits));
     }
     if (startUnits == 0) {
-      if (std::regex_search(input.cbegin(), input.cend(), match, *legacyAtStart, std::regex_constants::match_continuous)) {
+      if (engine->search(input.cbegin(), input.cend(), match, *legacyAtStart, std::regex_constants::match_continuous)) {
         groupOffset = legacyAtStartGroupOffset;
         return true;
       }
       startUnits = 1;
     }
     if (legacyLater == nullptr || startUnits > input.size()) return false;
-    return std::regex_search(
+    return engine->search(
         input.cbegin() + static_cast<std::ptrdiff_t>(startUnits), input.cend(), match, *legacyLater, std::regex_constants::match_prev_avail);
   }
 #endif
@@ -41175,14 +42425,14 @@ struct Pattern {
       for (auto at = searchBegin; (at = std::find(at, inputUnits.cend(), static_cast<RegexUnit>(lead))) != inputUnits.cend(); ++at) {
         const auto flags =
             searchFlagsFrom(inputUnits, static_cast<std::size_t>(at - inputUnits.cbegin())) | std::regex_constants::match_continuous;
-        if (std::regex_search(at, inputUnits.cend(), match, compiled, flags)) {
+        if (engine->search(at, inputUnits.cend(), match, compiled, flags)) {
           searchBegin = at;
           found = true;
           break;
         }
       }
     } else {
-      found = std::regex_search(searchBegin, inputUnits.cend(), match, compiled, searchFlagsFrom(inputUnits, startUnits));
+      found = engine->search(searchBegin, inputUnits.cend(), match, compiled, searchFlagsFrom(inputUnits, startUnits));
     }
     if (!found) {
       if (stateful) resetLastIndex();
@@ -41235,12 +42485,12 @@ struct Pattern {
       }
     }
     const RegexUnits inputUnits = matcherInput(input);
-#ifdef GEA_REGEX_LEGACY_ANCHORS
     Utf16Match match;
+#ifdef GEA_REGEX_LEGACY_ANCHORS
     std::size_t groupOffset = 0;
     return searchMatcher(inputUnits, 0, match, groupOffset);
 #else
-    return std::regex_search(inputUnits, compiledRegex());
+    return engine->search(inputUnits.cbegin(), inputUnits.cend(), match, compiledRegex(), std::regex_constants::match_default);
 #endif
   }
 };
@@ -41828,7 +43078,7 @@ template <typename T>
  */
 template <typename T>
 [[noreturn]] T unreachableValue() {
-  throw gea::Value::box(gea::Value::Tag::String, std::string("InternalError: entered a branch the compiler proved unreachable"));
+  GEA_THROW_BOXED(gea::Value::box(gea::Value::Tag::String, std::string("InternalError: entered a branch the compiler proved unreachable")));
 }
 
 /**
@@ -42100,7 +43350,9 @@ inline gea::Ref<gea::ArrayObject<std::string>> splitByPattern(
     std::size_t probeGroupOffset = 0;
     if (!pattern.searchMatcher(inputUnits, 0, probe, probeGroupOffset)) out->push(input);
 #else
-    if (!std::regex_search(inputUnits, probe, compiled)) out->push(input);
+    if (!pattern.engine->search(inputUnits.cbegin(), inputUnits.cend(), probe, compiled, std::regex_constants::match_default)) {
+      out->push(input);
+    }
 #endif
     return out;
   }
@@ -42114,8 +43366,8 @@ inline gea::Ref<gea::ArrayObject<std::string>> splitByPattern(
     const std::size_t positionMatcherUnits = static_cast<std::size_t>(match[0].first - inputUnits.cbegin());
 #else
     auto begin = inputUnits.cbegin() + static_cast<std::ptrdiff_t>(cursorMatcherUnits);
-    if (!std::regex_search(begin, inputUnits.cend(), match, compiled, pattern.searchFlagsFrom(inputUnits, cursorMatcherUnits)))
-      break;
+    const auto flags = pattern.searchFlagsFrom(inputUnits, cursorMatcherUnits);
+    if (!pattern.engine->search(begin, inputUnits.cend(), match, compiled, flags)) break;
     const std::size_t positionMatcherUnits = cursorMatcherUnits + static_cast<std::size_t>(match.position(0));
 #endif
     const std::size_t endMatcherUnits = positionMatcherUnits + static_cast<std::size_t>(match.length(0));
@@ -42271,11 +43523,11 @@ inline std::string getSubstitution(
  * walk; a non-global sticky pattern instead starts at its current lastIndex.
  */
 template <typename Visit>
-inline void visitMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
+inline void visitMatchSlices(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
   while (true) {
-    const gea::runtime::regex::MatchSlice match = pattern.matchAt(input);
+    gea::runtime::regex::MatchSlice match = pattern.matchAt(input);
     if (!match.matched) return;
-    visit(*match.captures[0], match.captures, match.position, match.length);
+    visit(match);
     if (!global) return;
     // ES 22.2.6.11 step 11.c: AdvanceStringIndex past a zero-length match, or
     // the walk never terminates. A non-empty match was already advanced by
@@ -42285,6 +43537,25 @@ inline void visitMatches(const std::string &input, const gea::runtime::regex::Pa
           gea::runtime::string::advanceStringIndex(input, match.position, pattern.unicode));
     }
   }
+}
+
+template <typename Visit>
+inline void visitMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, bool global, Visit &&visit) {
+  visitMatchSlices(input, pattern, global, [&](const gea::runtime::regex::MatchSlice &match) {
+    visit(*match.captures[0], match.captures, match.position, match.length);
+  });
+}
+
+// RegExp.prototype[@@replace] collects all matches before invoking user code.
+// A callback may run the same pattern recursively or change its lastIndex.
+template <typename Visit>
+inline void visitReplacementMatches(const std::string &input, const gea::runtime::regex::Pattern &pattern, Visit &&visit) {
+  if (!pattern.global) return visitMatches(input, pattern, false, visit);
+  std::vector<gea::runtime::regex::MatchSlice> matches;
+  visitMatchSlices(input, pattern, true, [&](gea::runtime::regex::MatchSlice &match) {
+    matches.push_back({true, match.position, match.length, std::move(match.captures)});
+  });
+  for (const auto &match : matches) visit(*match.captures[0], match.captures, match.position, match.length);
 }
 
 /**
@@ -42482,7 +43753,7 @@ inline std::string replaceByPattern(
   if (pattern.global) pattern.resetLastIndex();
   std::string out;
   std::size_t cursorUnits = 0;
-  visitMatches(input, pattern, pattern.global,
+  visitReplacementMatches(input, pattern,
     [&](const std::string &matched, const std::vector<gea::Optional<std::string>> &captures,
         std::size_t position, std::size_t lengthUnits) {
       out += gea::runtime::string::substringUtf16(input, cursorUnits, position);
@@ -42886,8 +44157,8 @@ gea::Ref<ArrayObject<E>> fromArray(const gea::Ref<ArrayObject<E>>& source) {
   return result;
 }
 
-template <typename E>
-gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
+template <typename E, typename TReturn, typename TNext>
+gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E, TReturn, TNext> source) {
   auto result = gea::makeRef<ArrayObject<E>>();
   while (true) {
     E value = source.arrayNext();
@@ -42897,8 +44168,13 @@ gea::Ref<ArrayObject<E>> fromIterator(gea::Iterator<E> source) {
   return result;
 }
 
-template <typename E, typename Callable>
-auto fromIterator(gea::Iterator<E> source, const Callable& fn) {
+// `closing` is the completion the close below hands `return()`: no argument,
+// so the channel's `undefined`. A default-constructed one is that `undefined`
+// for an empty, optional or dynamic channel; the emitter passes it for any
+// other channel and refuses one that has none.
+template <typename E, typename TReturn, typename TNext, typename Callable>
+auto fromIterator(gea::Iterator<E, TReturn, TNext> source, const Callable& fn,
+                  typename gea::Iterator<E, TReturn, TNext>::ReturnStorage closing = {}) {
   using Produced = decltype(fromCall(fn, std::declval<const E&>(), 0.0));
   using Mapped = stored_element_t<Produced>;
   auto result = gea::makeRef<ArrayObject<Mapped>>();
@@ -42915,7 +44191,7 @@ auto fromIterator(gea::Iterator<E> source, const Callable& fn) {
       else result->push(fromCall(fn, value, index));
     } GEA_EH_CATCH_ANY(gea_eh_failed) {
       if (source.isGeneratorFrame()) {
-        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn({}); } catch (...) {} GEA_EH_FENCE_CLOSE
+        GEA_EH_FENCE_OPEN try { GEA_EH_BODY_FENCE (void)source.resumeReturn(std::move(closing)); } catch (...) {} GEA_EH_FENCE_CLOSE
       }
       GEA_EH_RETHROW_ANY(gea_eh_failed);
     } GEA_EH_END
@@ -45737,25 +47013,51 @@ bool strictlyEqual(const Optional<T>& left, const Optional<T>& right) {
 using ::gea::sameValueZero;
 
 /**
- * ECMA-262 23.1.3.17 `indexOf(searchElement, fromIndex)`.
- *
- * `-1` on miss. A hole is SKIPPED (step 9.b's `HasProperty` test), never
- * compared -- `[, 1].indexOf(undefined)` is -1 in every engine.
+ * The strictly equal element nearest `index` in one direction, among `count`
+ * indices: the scan `indexOf` runs forward and `lastIndexOf` backward, one
+ * instantiation per element type for both. A hole never matches (the
+ * `HasProperty` test of 23.1.3.17 step 9.b and 23.1.3.20 step 8.a) --
+ * `[, 1].indexOf(undefined)` is -1 in every engine.
  */
-template <typename E, typename Search>
-double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search, double fromIndex) {
-  if (!array) return -1.0;
-  const std::size_t length = array->size();
-  const E comparable = search;
-  for (std::size_t index = relativeIndex(fromIndex, length); index < length; ++index) {
-    if (array->present(index) && strictlyEqual(array->readElement(index), comparable)) return static_cast<double>(index);
+template <typename E>
+double strictlyEqualIndex(const ArrayObject<E>& array, const E& search, std::size_t index, std::size_t count, bool backward) {
+  const std::ptrdiff_t delta = backward ? -1 : 1;
+  if (array.hasOrdinaryDenseStorage()) {
+    // Compare each element where it lies: reading one out copies it, and
+    // copying a string past the small-string size allocates. A hole's cell
+    // holds a default value, so only a match asks whether it is present.
+    const auto* const cells = array.cells.data();
+    const auto& holes = array.holes;
+    for (; count > 0; --count, index += delta) {
+      if (strictlyEqual(cells[index].value, search) && (index >= holes.size() || holes[index] == 0)) return static_cast<double>(index);
+    }
+    return -1.0;
+  }
+  for (; count > 0; --count, index += delta) {
+    if (array.present(index) && strictlyEqual(array.readElementThroughStorage(index), search)) return static_cast<double>(index);
   }
   return -1.0;
 }
 
+/** ECMA-262 23.1.3.17 `indexOf(searchElement, fromIndex)`. `-1` on miss. */
+template <typename E>
+double indexOfElement(const gea::Ref<ArrayObject<E>>& array, const E& search, double fromIndex) {
+  if (!array) return -1.0;
+  const std::size_t length = array->size();
+  const std::size_t index = relativeIndex(fromIndex, length);
+  return strictlyEqualIndex(*array, search, index, length - index, false);
+}
+
+template <typename E, typename Search>
+double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search, double fromIndex) {
+  // Any other search type converts to the element type here, once, so every
+  // search type shares one scan.
+  return indexOfElement<E>(array, search, fromIndex);
+}
+
 template <typename E, typename Search>
 double indexOf(const gea::Ref<ArrayObject<E>>& array, const Search& search) {
-  return indexOf(array, search, 0.0);
+  return indexOfElement<E>(array, search, 0.0);
 }
 
 /**
@@ -45772,11 +47074,8 @@ double lastIndexOf(const gea::Ref<ArrayObject<E>>& array, const std::type_identi
   const double relative = toIntegerOrInfinity(fromIndex);
   double start = relative >= 0.0 ? std::min(relative, static_cast<double>(length) - 1.0) : static_cast<double>(length) + relative;
   if (start < 0.0) return -1.0;
-  for (std::size_t step = static_cast<std::size_t>(start) + 1; step > 0; --step) {
-    const std::size_t index = step - 1;
-    if (array->present(index) && strictlyEqual(array->readElement(index), search)) return static_cast<double>(index);
-  }
-  return -1.0;
+  const std::size_t index = static_cast<std::size_t>(start);
+  return strictlyEqualIndex<E>(*array, search, index, index + 1, true);
 }
 
 template <typename E>
@@ -45801,8 +47100,28 @@ template <typename E>
 bool includes(const gea::Ref<ArrayObject<E>>& array, const std::type_identity_t<E>& search, double fromIndex) {
   if (!array) return false;
   const std::size_t length = array->size();
-  for (std::size_t index = relativeIndex(fromIndex, length); index < length; ++index) {
-    if (sameValueZero(elementOrRefuse(array, index, "includes"), search)) return true;
+  std::size_t index = relativeIndex(fromIndex, length);
+  if (array->hasOrdinaryDenseStorage() && array->holes.empty() && array->undefineds.empty()) {
+    // No hole and no `undefined`, so no element here can be the one that refuses.
+    const auto* const cells = array->cells.data();
+    for (; index < length; ++index) {
+      if (sameValueZero(cells[index].value, search)) return true;
+    }
+    return false;
+  }
+  // elementOrRefuse's rule, written out so the refusal test is inline rather than
+  // behind a call. readElement still returns each element by value; comparing in
+  // place through withElement measured faster but larger, so it is not done here.
+  for (; index < length; ++index) {
+    if (!array->present(index) || array->elementIsUndefined(index)) {
+      if constexpr (std::is_same_v<E, gea::Value> || std::is_same_v<E, gea::Undefined>) {
+        if (sameValueZero(E{}, search)) return true;
+        continue;
+      } else {
+        refuseHole("includes", index);
+      }
+    }
+    if (sameValueZero(array->readElement(index), search)) return true;
   }
   return false;
 }
@@ -45824,9 +47143,21 @@ template <typename T>
 bool includesPresent(const gea::Ref<ArrayObject<Optional<T>>>& array, const std::type_identity_t<T>& search) {
   if (!array) return false;
   const std::size_t gea_array_length = array->size();
+  if (array->hasOrdinaryDenseStorage()) {
+    // Compare in place, as strictlyEqualIndex does. Every hole writer leaves an
+    // empty Optional in the cell, which has_value() rejects; the hole test on a
+    // match keeps the answer right if one ever leaves a value behind.
+    const auto* const cells = array->cells.data();
+    const auto& holes = array->holes;
+    for (std::size_t index = 0; index < gea_array_length; ++index) {
+      const Optional<T>& element = cells[index].value;
+      if (element.has_value() && sameValueZero(*element, search) && (index >= holes.size() || holes[index] == 0)) return true;
+    }
+    return false;
+  }
   for (std::size_t index = 0; index < gea_array_length; ++index) {
     if (!array->present(index)) continue;
-    const Optional<T>& element = array->readElement(index);
+    const Optional<T> element = array->readElementThroughStorage(index);
     if (element.has_value() && sameValueZero(*element, search)) return true;
   }
   return false;
@@ -47345,6 +48676,7 @@ inline bool isInteger(double value) { return std::isfinite(value) && std::trunc(
 bool isInteger(bool) = delete;
 
 /** 21.1.2.2, the same shape. */
+inline bool isFinite(float value) { return std::isfinite(value); }
 inline bool isFinite(double value) { return std::isfinite(value); }
 bool isFinite(bool) = delete;
 
@@ -48290,7 +49622,7 @@ namespace PromiseConstructor {
 
 inline std::exception_ptr rejectionReason(const gea::Value& reason) {
   GEA_EH_TRY_ANY(gea_eh_failed) {
-    throw reason;
+    GEA_THROW_BOXED(reason);
   } GEA_EH_CATCH_ANY(gea_eh_failed) {
     return GEA_EH_CURRENT(gea_eh_failed);
   } GEA_EH_END
@@ -48411,7 +49743,7 @@ template <typename Reason, typename V>
 struct RejecterFactory<gea::CallableObject<void(Reason)>, V> {
   static void invoke(void* environment, Reason reason) {
     GEA_EH_TRY_ANY(gea_eh_failed) {
-      throw gea::detail::DynamicCarrier<Reason>::out(reason);
+      GEA_THROW_BOXED(gea::detail::DynamicCarrier<Reason>::out(reason));
     } GEA_EH_CATCH_ANY(gea_eh_failed) {
       static_cast<gea::Promise<V>*>(environment)->reject(GEA_EH_CURRENT(gea_eh_failed));
     } GEA_EH_END
@@ -49008,7 +50340,7 @@ inline bool boxedPromiseMethod(const gea::Value& self, const gea::PropertyKey& k
 
 inline std::exception_ptr boxedRejection(const gea::Value& reason) {
   GEA_EH_TRY_ANY(gea_eh_failed) {
-    throw reason;
+    GEA_THROW_BOXED(reason);
   } GEA_EH_CATCH_ANY(gea_eh_failed) {
     return GEA_EH_CURRENT(gea_eh_failed);
   } GEA_EH_END
@@ -50669,6 +52001,24 @@ void bindNodeListener(Node& node, const std::string& name, Invoke invoke) {
     gea::embedded::ui::Document::instance().addEventListener(name.c_str(), std::move(run));
     return;
   }
+  if (name == "blur" || name == "focus") {
+    // An element's `blur` and `focus` are the engine's `focusout` and `focusin`
+    // seen only by the element that lost or took focus: they do not bubble. The
+    // engine itself knows `blur` only as a window event, so handing it the name
+    // registered nothing and the handler never ran.
+    const char* native = name == "blur" ? "focusout" : "focusin";
+    const auto listenerId = target.addEventListener(
+      native, gea::framework::events::explicitEventCallback([](auto& target, auto& name, auto& run, gea::framework::events::PointerEvent& event) {
+        if (event.targetId != target.id()) return;
+        auto projected = std::exchange(event.subscriberTypeName, name);
+        run(event);
+        event.subscriberTypeName = std::move(projected);
+      }, target, name, std::move(run)));
+    recordNodeSubscription(target.id(), [target, native, listenerId]() {
+      target.removeEventListener(native, listenerId);
+    });
+    return;
+  }
   if (name == "keydown" || name == "keyup" || name == "scroll") {
     // The native root dispatcher now walks the real allocation-bound node
     // path. Document delegation bypassed that path and outlived raw removal.
@@ -51202,7 +52552,11 @@ std::string reactiveText(const T& value) {
   // The same two text rules `child` applies to a text child, in the same order
   // and with the same reason -- stated here so the first render and every
   // re-render cannot disagree about how one value is spelled.
-  if constexpr (std::is_convertible_v<T, std::string>) {
+  if constexpr (gea::is_optional_v<T>) {
+    // `child` appends nothing for an absent value; a slot that re-renders
+    // keeps its one text node, so absent is that node holding no characters.
+    return value.has_value() ? reactiveText(*value) : std::string();
+  } else if constexpr (std::is_convertible_v<T, std::string>) {
     return static_cast<std::string>(value);
   } else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
     // An integer carrier holds only what the integer census proved exact in a
@@ -52375,6 +53729,65 @@ std::function<void()> reactiveOptionalNodeApply(Node& node, Thunk thunk, const P
   };
 }
 
+template <typename Node, typename Arm>
+void appendChildUnionArm(Node& node, std::vector<Node>& rows, const Arm& arm, const Node& before) {
+  using Bare = std::decay_t<Arm>;
+  if constexpr (std::is_same_v<Bare, Node>) {
+    if (arm) appendListRow(node, rows, arm, before);
+  } else if constexpr (requires { arm->slots(); }) {
+    if (arm) {
+      for (const auto& slot : arm->slots()) {
+        if (slot.present) appendListRow(node, rows, slot.value, before);
+      }
+    }
+  }
+}
+
+template <typename Node, typename C, std::size_t... Indexes>
+void appendChildUnionLiveArm(Node& node, std::vector<Node>& rows, const C& value, const Node& before, std::index_sequence<Indexes...>) {
+  ((value.index() == Indexes ? (void)appendChildUnionArm(node, rows, value.template get<Indexes>(), before) : void()), ...);
+}
+
+template <typename Node, typename Thunk, typename Produced>
+std::function<void()> reactiveChildUnionApply(Node& node, Thunk thunk, const Produced& first) {
+  auto rows = gea::makeRef<std::vector<Node>>();
+  auto pending = gea::makeRef<Produced>(first);
+  auto hasPending = gea::makeRef<bool>(true);
+  auto anchor = gea::makeRef<Node>();
+  auto alive = detail::nodeLiveToken(node);
+  auto rebuild = [node, rows, thunk, pending, hasPending, anchor, alive]() mutable {
+    if (!*alive) return;
+    if (!*anchor) {
+      *anchor = detail::createSlotAnchor<Node>();
+      if (rows->empty()) detail::appendNode(node, *anchor);
+      else node.insertBefore(*anchor, rows->front());
+    }
+    for (auto& previous : *rows) {
+      detail::releaseSubtreeSubscriptions(previous);
+      previous.remove();
+    }
+    rows->clear();
+    const auto produced = *hasPending ? *pending : thunk.call();
+    *hasPending = false;
+    *pending = Produced();
+    appendChildUnionLiveArm(node, *rows, produced, *anchor, std::make_index_sequence<Produced::arity>{});
+    if (!rows->empty()) {
+      anchor->remove();
+      *anchor = Node();
+    }
+  };
+  rebuild();
+  auto scheduled = gea::makeRef<bool>(false);
+  return [rebuild, scheduled, alive]() mutable {
+    if (!*alive || *scheduled) return;
+    *scheduled = true;
+    detail::queueMicrotask([rebuild, scheduled]() mutable {
+      *scheduled = false;
+      rebuild();
+    });
+  };
+}
+
 /**
  * A COMPONENT invocation's position -- `reactiveOptionalNodeApply` under the
  * name the emitter writes for a child whose representation is a bare node
@@ -52447,6 +53860,16 @@ ViewUpdate reactiveStyleApply(Node& node, const std::string& key, const std::str
   return {[node, property, thunk, alive]() mutable {
     if (!*alive) return;
     styleProperty(node, "style", property, detail::callOwned(thunk));
+  }};
+}
+
+template <typename Node, typename Thunk, typename Applier>
+ViewUpdate reactiveStyleObjectApply(Node& node, Thunk thunk, Applier apply) {
+  apply(node, thunk.call());
+  auto alive = detail::nodeLiveToken(node);
+  return {[node, thunk, apply, alive]() mutable {
+    if (!*alive) return;
+    apply(node, detail::callOwned(thunk));
   }};
 }
 
@@ -53098,6 +54521,32 @@ inline std::vector<PropertyKey> ownKeys(const Value& receiver) { return receiver
  */
 namespace gea::host::ObjectConstructor {
 
+/** Object.create(null) is distinguishable from a literal even with no own properties. */
+inline gea::Value createNullPrototype() {
+  auto result = gea::Value::object();
+  result.asDynamicObject()->setPrototype({});
+  return result;
+}
+
+template <typename T>
+inline gea::Ref<T> createNullPrototype() {
+  auto result = gea::makeRef<T>();
+  gea::detail::expandoFor(result.template staticCast<void>(), true)->setPrototype({});
+  return result;
+}
+
+/** The direct prototype identity observation, captured before any later effects. */
+inline bool hasObjectPrototype(const gea::Value& target) {
+  if (target.tag() == gea::Value::Tag::Null || target.tag() == gea::Value::Tag::Undefined)
+    gea::host::throwRuntimeError("TypeError", "Cannot convert undefined or null to object");
+  if (target.tag() != gea::Value::Tag::Object) return false;
+  if (const auto ordinary = target.asDynamicObject())
+    return !ordinary->prototype() && !ordinary->hasExplicitNullPrototype();
+  if (const auto* native = gea::detail::findNativeExpando(target.identity()))
+    if (native->prototype() || native->hasExplicitNullPrototype()) return false;
+  return target.hasIntrinsicRecordPrototype();
+}
+
 /** The `Object.keys` of a statically known shape: the emitter already knows the field list, so this only wraps it in the array carrier the result's `array-object<string>` names. */
 inline gea::Ref<gea::ArrayObject<std::string>> staticKeys(std::vector<std::string> names) {
   return gea::detail::hostArrayResult(std::move(names));
@@ -53394,7 +54843,7 @@ inline gea::Value getPrototypeOf(const gea::Value& target) {
   const auto ordinary = target.asDynamicObject();
   const auto* native = !ordinary && target.tag() == gea::Value::Tag::Object
       ? gea::detail::findNativeExpando(target.identity()) : nullptr;
-  const auto& table = native && native->prototype() ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
+  const auto& table = native && (native->prototype() || native->hasExplicitNullPrototype()) ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
   const gea::Ref<gea::DynamicObject> proto = table.prototype();
   if (!proto) return gea::Value::box(gea::Value::Tag::Null, nullptr);
   return gea::DynamicObject::observePrototype(proto);
@@ -55093,9 +56542,16 @@ inline void gea_json_read(gea::json::Reader& reader, gea::Dictionary<gea::Value>
 }
 
 /** A shape mismatch here (the document holds a non-array where `T` declares an array field) leaves `out` a valid, empty `ArrayObject` -- `consumeIf('[')` fails without moving the cursor, `skipValue()` then consumes whatever *is* there so the enclosing object's key loop stays in sync, and the field keeps its safe default rather than reading past a cursor `expect` would have frozen mid-document on. */
-template <typename Element>
-inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<Element>>& out) {
-  out = gea::makeRef<gea::ArrayObject<Element>>();
+namespace gea::json {
+/**
+ * The array decode below, into `Storage`: `ArrayObject<Element>` itself, or
+ * the wrapper that closes a recursive type (`JsonValue[]` inside
+ * `JsonValue`), which is that array under its own name -- `emit-json.ts`
+ * renders a wrapper's overload as a call to this.
+ */
+template <typename Storage>
+inline void readArrayInto(Reader& reader, gea::Ref<Storage>& out) {
+  out = gea::makeRef<Storage>();
   if (!reader.consumeIf('[')) {
     reader.skipValue();
     return;
@@ -55136,6 +56592,12 @@ inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<E
     if (reader.advanceArray()) continue;
     return;
   }
+}
+}  // namespace gea::json
+
+template <typename Element>
+inline void gea_json_read(gea::json::Reader& reader, gea::Ref<gea::ArrayObject<Element>>& out) {
+  gea::json::readArrayInto(reader, out);
 }
 
 /** A `record`/`native-record-ref` held by `shared_ptr`: allocates the pointee -- default-constructed, so a field this document's own text never mentions stays zero-initialized rather than reading uninitialized memory -- then reads into it by reference. The one place any such pointer differs from a bare struct's own generated overload. */
@@ -56397,7 +57859,7 @@ inline std::string runtimeErrorString(const gea::Value& value) {
 #if defined(GEA_RUNTIME_THROW_ENDS_PROGRAM) && GEA_RUNTIME_THROW_ENDS_PROGRAM
   ::gea_runtime_uncaught(kind, message.c_str());
 #else
-  throw gea::Value::box(gea::Value::Tag::Object, createRuntimeError(kind, gea::Optional<std::string>(message)));
+  GEA_THROW_BOXED(gea::Value::box(gea::Value::Tag::Object, createRuntimeError(kind, gea::Optional<std::string>(message))));
 #endif
 }
 }

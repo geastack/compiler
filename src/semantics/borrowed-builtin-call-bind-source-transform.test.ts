@@ -18,6 +18,18 @@ test('Object tag calls retain the builtin and all argument evaluations', () => {
   assert.equal(transform({ fileName: 'tags.js', text }), null)
 })
 
+test('Function source borrows check the receiver, convert it, and keep their prototype requirements', () => {
+  const text = 'export const key = (value: unknown): string => Function.prototype.toString.call(value)'
+  const transformed = borrowedBuiltinCallBindSourceTransformWithProtocols({ fileName: 'key.ts', text })
+  assert.ok(transformed)
+  assert.match(transformed.text, /typeof gea_function_source !== 'function'\) throw new TypeError/)
+  assert.match(transformed.text, /return String\(gea_function_source\) \}\)\(value\)/)
+  assert.deepEqual(transformed.protocols, [{ intrinsic: 'Function', prototypeKeys: ['toString', 'call'] }])
+  const shadowed =
+    'const String = (value: unknown) => value\nexport const key = (value: unknown) => Function.prototype.toString.call(value)'
+  assert.equal(borrowedBuiltinCallBindSourceTransformWithProtocols({ fileName: 'shadow.ts', text: shadowed }), null)
+})
+
 test('a private factory checks copied prototype methods against the instance', () => {
   const source = `
     export {}

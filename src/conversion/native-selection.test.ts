@@ -36,14 +36,14 @@ const sum = (...values: Representation[]): Representation => ({
   }))
 })
 
-test('subset selection preserves null in a shared record handle and still rejects other tags', () => {
+test('subset selection preserves null and undefined in a shared record handle and still rejects other tags', () => {
   const record: Representation = { kind: 'record', shapeId: 'item', ownership: 'shared-refcount', fields: [], accessors: [] }
   const payload = sum({ kind: 'scalar', domain: 'boolean' }, record)
   for (const absence of ['null', 'undefined'] as const) {
     const source: Representation = { kind: 'optional', payload, absence }
     const recipe = nativeSubsetSelectionRecipeOf(source, record)
     assert.ok(recipe?.step.kind === 'optional')
-    assert.deepEqual(recipe.step.absent, absence === 'null' ? { kind: 'null' } : null)
+    assert.deepEqual(recipe.step.absent, { kind: absence })
     assert.deepEqual(recipe.step.present, { kind: 'dispatch', arms: [null, { kind: 'identity' }] })
     const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
     const { capability } = conversions.nodeFor(source, record)
@@ -52,6 +52,7 @@ test('subset selection preserves null in a shared record handle and still reject
     const body: string = nativeSelectionBody(recipe, source, record) ?? ''
     assert.match(body, /refusePayloadMismatch/)
     assert.equal(body.includes('return GeaSelectionTarget{};'), absence === 'null')
+    assert.equal(body.includes('::undefined();'), absence === 'undefined')
   }
 })
 
@@ -427,7 +428,7 @@ test('native reference sum transport keeps undefined distinct from null in every
   assert.equal(nativeSumPlan({ kind: 'undefined' }, target), null, 'preserving a native sentinel does not admit a new undefined atom home')
 })
 
-test('a live leaf alternative selects only total steps, including null into a shared handle', () => {
+test('a live leaf alternative selects only total steps, including null and undefined into a shared handle', () => {
   const child = { ...point, declaration: 'child' as never, shapeId: 'child-shape', ancestors: [point.declaration] }
   assert.equal(nativeTotalSelectionStepOf(point, point)?.kind, 'identity')
   assert.equal(nativeTotalSelectionStepOf({ kind: 'null' }, point)?.kind, 'null')
@@ -436,7 +437,8 @@ test('a live leaf alternative selects only total steps, including null into a sh
   assert.equal(upcast.down, false)
   assert.equal(nativeTotalSelectionStepOf(number, sum(number, text))?.kind, 'transfer')
   assert.equal(nativeTotalSelectionStepOf(point, child), null, 'a downcast is not total')
-  assert.equal(nativeTotalSelectionStepOf({ kind: 'undefined' }, point), null, 'undefined has no home in a bare handle')
+  assert.equal(nativeTotalSelectionStepOf({ kind: 'undefined' }, point)?.kind, 'undefined', 'a shared handle stores its own undefined')
+  assert.equal(nativeTotalSelectionStepOf({ kind: 'undefined' }, { ...point, ownership: 'owned' }), null)
   assert.equal(nativeTotalSelectionStepOf({ ...point, declaration: 'other' as never, shapeId: 'other-shape' }, point), null)
   assert.equal(nativeTotalSelectionStepOf({ kind: 'null' }, { ...point, ownership: 'owned' }), null)
   assert.equal(nativeTotalSelectionStepOf(array, number), null)

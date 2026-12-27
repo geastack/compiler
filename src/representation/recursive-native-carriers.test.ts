@@ -6,7 +6,7 @@ import type { DeclarationId, SemanticResultId, StructuralTypeId } from '../ident
 import { createStructuralTypeTable } from '../semantics/model/structural-type-table.js'
 import { cppRecursiveContainerDeclarations, cppRecursiveContainerTraceEdges } from '../targets/cpp/recursive-containers.js'
 import { cppRecursiveContainerName, cppTypeOf } from '../targets/cpp/types.js'
-import { createRepresentationDeriver } from './derive.js'
+import { createRepresentationDeriver, defaultOwnershipPolicy } from './derive.js'
 import type { SealedRepresentationPlan } from './plan.js'
 import { representationKey, walkRepresentation, type Representation } from './model.js'
 import { verifyRepresentationPlan } from './verify.js'
@@ -198,6 +198,51 @@ test('an optional function root closes an anonymous dictionary at a stable nativ
   assert.ok([...walkRepresentation(carrier)].every((nested) => nested.kind !== 'dynamic' && nested.kind !== 'unresolved'))
   assert.deepEqual(verifyRepresentationPlan(planOf(carrier)), [])
   syntaxCheckRecursiveContainers(emittedFor(planOf(carrier)), '')
+})
+
+const recursiveValueTable = () => {
+  const table = createStructuralTypeTable()
+  const string = table.intern({ kind: 'primitive', primitive: 'string' })
+  const value = table.anchor('recursive-value').id
+  const array = table.intern({ kind: 'array', element: value, readonly: false, extension: [] })
+  const object = table.intern({
+    kind: 'object',
+    members: [],
+    index: [{ key: 'string', value, readonly: false }],
+    membersDropped: false
+  })
+  const unionBody = table.intern({ kind: 'union', members: [string, array, object] })
+  table.complete(value, { kind: 'declared', declaration: declaration('Value'), typeArguments: [], body: unionBody })
+  return { types: table.seal(), value, unionBody, array, object }
+}
+
+test('a recursive union closes its array and dictionary together regardless of entry order', () => {
+  const { types, value, unionBody, array, object } = recursiveValueTable()
+  const keys = new Set<string>()
+  for (const first of [value, unionBody, array, object]) {
+    const deriver = createRepresentationDeriver(types)
+    deriver.derive(first)
+    const union = deriver.derive(value)
+    assert.equal(union.kind, 'tagged-union')
+    keys.add(representationKey(union))
+    for (const root of [union, deriver.derive(array), deriver.derive(object)]) {
+      assert.ok([...walkRepresentation(root)].every((nested) => nested.kind !== 'unresolved' && nested.kind !== 'dynamic'))
+      assert.deepEqual(verifyRepresentationPlan(planOf(root)), [])
+      const wrappers = cppRecursiveContainerDeclarations(planOf(root)).join('\n')
+      for (const identity of [array, object]) assert.ok(wrappers.includes(`struct ${cppRecursiveContainerName(identity)} final`))
+    }
+  }
+  assert.equal(keys.size, 1)
+})
+
+test('a recursive union still refuses an arm whose container has no shared indirection', () => {
+  const { types, value, object } = recursiveValueTable()
+  const deriver = createRepresentationDeriver(types, {
+    ...defaultOwnershipPolicy,
+    forShape: (_shape, id) => (id === object ? 'owned' : 'shared-refcount')
+  })
+  const nested = [...walkRepresentation(deriver.derive(value))]
+  assert.ok(nested.some((carrier) => carrier.kind === 'unresolved' && carrier.reason.includes('shared-refcount')))
 })
 
 test('a class constructor root replays through an anonymous map without boxing', () => {

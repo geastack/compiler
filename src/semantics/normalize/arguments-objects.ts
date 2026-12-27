@@ -60,7 +60,7 @@ export const censusArgumentsObjects = (checker: ts.TypeChecker, files: readonly 
         let ordinal = ownerOrdinals.get(owner)
         if (ordinal === undefined) {
           const signature = checker.getSignatureFromDeclaration(owner)
-          ordinal = signature ? (implicitArgumentsSlotOf(signature)?.ordinal ?? null) : null
+          ordinal = signature ? (implicitArgumentsSlotOf(signature, checker)?.ordinal ?? null) : null
           ownerOrdinals.set(owner, ordinal)
         }
         const uses = usesByOwner.get(owner) ?? []

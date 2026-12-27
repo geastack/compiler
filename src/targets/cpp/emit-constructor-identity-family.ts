@@ -6,7 +6,7 @@ import {
 } from '../../conversion/constructor-identity-family.js'
 import type { ConversionSite } from './emit-narrowing.js'
 import { cppConstructThunkName } from './emit-context.js'
-import { cppClassName, cppTypeOf } from './types.js'
+import { cppAbiParameterType, cppClassName, cppTypeOf } from './types.js'
 
 /** The materializer id `conversions.ts` installs `x.constructor` into a constructor family under, and `recipeText` renders. */
 export const CONSTRUCTOR_IDENTITY_FAMILY = 'gea::constructorIdentityFamily'
@@ -59,10 +59,14 @@ export const constructorDispatchFamilyText = (
 
 const familyByDeclarationTokenText = (plan: ConstructorIdentityFamilyPlan, stateStatement: string, refusal: string): string => {
   const familyType = cppTypeOf(plan.target)
-  const arms = plan.members.map(({ declaration, upcast }) => {
-    const thunk = upcast
-      ? `&gea::detail::ConstructorUpcast<${familyType}, &${cppConstructThunkName(declaration)}>::construct`
-      : `&${cppConstructThunkName(declaration)}`
+  const arms = plan.members.map(({ declaration, upcast, prefix }) => {
+    const parameters = plan.target.abi.parameters
+    const thunk = prefix
+      ? `+[](void* gea_env${parameters.map((slot, i) => `, ${cppAbiParameterType(slot)} gea_arg_${i}`).join('')}) -> ${cppTypeOf(plan.target.abi.result)} { ` +
+        `return gea::detail::ConstructPrefix<&${cppConstructThunkName(declaration)}>::construct(gea_env${parameters.map((_, i) => `, gea_arg_${i}`).join('')}); }`
+      : upcast
+        ? `&gea::detail::ConstructorUpcast<${familyType}, &${cppConstructThunkName(declaration)}>::construct`
+        : `&${cppConstructThunkName(declaration)}`
     return (
       `if (gea_class->declaration == &gea::nativeClassMethodDeclaration<${cppClassName(declaration)}>) ` +
       `return ${familyType}(${thunk}, gea::nativeClassMethodEnvironment(gea_class));`

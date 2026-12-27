@@ -12,6 +12,7 @@ import { resolveExpressionOperand } from './boundary.js'
 import type { ProducerContext } from '../producer-context.js'
 import {
   hasNativeIterationCursor,
+  isTypedArraySpreadSource,
   iterationPayloadArm,
   isGeneratorType,
   isNativeIterableSetType,
@@ -870,7 +871,9 @@ const contributeIterationSpread = (context: ProducerContext, candidate: CensusCa
     ts.isArrayLiteralExpression(node.parent) || ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent)
   if (
     consumedWithoutIterator &&
-    (hasNativeIterationCursor(context, source.type) || closedTupleElementTypesOf(context, source.type) !== null)
+    (hasNativeIterationCursor(context, source.type) ||
+      isTypedArraySpreadSource(context, source.type) ||
+      closedTupleElementTypesOf(context, source.type) !== null)
   ) {
     return { kind: 'operations', operations: [], edges: [] }
   }

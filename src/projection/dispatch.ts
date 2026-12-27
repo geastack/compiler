@@ -680,8 +680,9 @@ const classCopyFamiliesOf = (
   // One member per convention: the root copy's own body states it, else the
   // widest override (the rule `virtualDispatchVerdictOf` borrows by).
   const byConvention = new Map<string, VirtualMethodImplementor[]>()
+  const rootsByConvention = new Map<string, Map<DeclarationId, FunctionId>>()
   const statedBy = new Map<string, { readonly abi: CallableAbi; readonly borrowed: boolean }>()
-  for (const implementors of byCopy.values()) {
+  for (const [copy, implementors] of byCopy) {
     const own = implementors.find((implementor) => implementor.declaration === family.root)
     const stating =
       own ??
@@ -691,6 +692,11 @@ const classCopyFamiliesOf = (
     const abi = abiOf(stating.callable)
     if (abi === null) return null
     const convention = virtualCopyKeyOf(abi)
+    if (own) {
+      const roots = rootsByConvention.get(convention) ?? new Map<DeclarationId, FunctionId>()
+      roots.set(copy, own.callable)
+      rootsByConvention.set(convention, roots)
+    }
     const members = byConvention.get(convention) ?? []
     for (const implementor of implementors)
       if (!members.some((member) => member.declaration === implementor.declaration)) members.push(implementor)
@@ -734,6 +740,53 @@ const classCopyFamiliesOf = (
       if (!members.some((member) => member.declaration === implementor.declaration)) members.push(implementor)
     byConvention.delete(convention)
     statedBy.delete(convention)
+  }
+  // A concrete subclass that overrides Source<T>.read may also inhabit a
+  // Source<T | null> slot in this same physical hierarchy. Calling the wider
+  // slot must still reach its override. Only propagate a single body for a
+  // declaration, with identical parameter conventions and strictly wider
+  // absence handling. The ordinary verdict validates every adapter afterwards.
+  for (const [wide, target] of statedBy) {
+    if (target.borrowed) continue
+    const members = byConvention.get(wide)!
+    const arms = resultArmsOf(target.abi.result)
+    if (!arms.some((arm) => arm.kind === 'null' || arm.kind === 'undefined')) continue
+    const accepts = new Set(arms.map(representationKey))
+    for (const [narrow, source] of statedBy) {
+      if (narrow === wide || source.borrowed) continue
+      if (virtualCopyKeyOf({ ...source.abi, result: target.abi.result }) !== wide) continue
+      const produces = new Set(resultArmsOf(source.abi.result).map(representationKey))
+      if (produces.size >= accepts.size || ![...produces].every((arm) => accepts.has(arm))) continue
+      if (arms.some((arm) => arm.kind !== 'null' && arm.kind !== 'undefined' && !produces.has(representationKey(arm)))) continue
+      for (const candidate of byConvention.get(narrow)!) {
+        if (candidate.declaration === family.root || members.some((member) => member.declaration === candidate.declaration)) continue
+        if (family.implementors.filter((member) => member.declaration === candidate.declaration).length !== 1) continue
+        members.push(candidate)
+      }
+    }
+  }
+  // Equal conventions can hide distinct inherited bodies. A Ref<T> carries
+  // both T and T | null, yet a method returning that Ref can call a hook
+  // whose conventions distinguish T | undefined from T | null | undefined.
+  // Keep the shared virtual slot, but let a subclass inheriting the other
+  // root copy enter that copy's body through an ordinary checked adapter.
+  for (const [convention, roots] of rootsByConvention) {
+    if (roots.size < 2) continue
+    const members = byConvention.get(convention)!
+    const shared = members.find((member) => member.declaration === family.root)
+    for (const [declaration, layout] of classes) {
+      if (layout.base !== family.root || !layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
+      if (members.some((member) => member.declaration === declaration) || layout.methods.some((method) => method.key === family.key))
+        continue
+      const inherited = new Set<FunctionId>()
+      for (const copy of layout.baseCopies.values()) {
+        const body = roots.get(copy)
+        if (body !== undefined) inherited.add(body)
+      }
+      if (inherited.size !== 1) continue
+      const [callable] = inherited
+      if (callable !== undefined && callable !== shared?.callable) members.push({ declaration, callable })
+    }
   }
   return [...byConvention]
     .sort(([left], [right]) => (left < right ? -1 : 1))
@@ -913,7 +966,10 @@ export const virtualDispatchVerdictOf = (
   const families: VirtualFamilyVerdict[] = []
   const refused: VirtualFamilyRefusal[] = []
 
-  for (const family of virtualMethodFamiliesOf(classes).flatMap((whole) => virtualCopyFamiliesOf(classes, whole, abiOf))) {
+  const pending = virtualMethodFamiliesOf(classes).flatMap((whole) =>
+    virtualCopyFamiliesOf(classes, whole, abiOf).map((family) => ({ whole, family }))
+  )
+  for (const { whole, family } of pending) {
     const rootImplementor = family.implementors.find((implementor) => implementor.declaration === family.root)
     // An ABSTRACT root has no body, and therefore no ABI of its own to state
     // the slot's convention with. Every override is checked against the same
@@ -954,7 +1010,24 @@ export const virtualDispatchVerdictOf = (
       borrowed === null || rootInstance === null
         ? null
         : { ...borrowed, receiver: rootInstance, ...(borrowedResult ? { result: borrowedResult } : {}) }
-    const rootAbi = (rootImplementor ? abiOf(rootImplementor.callable) : null) ?? (family.abstractRoot ? inheritedAbi : null)
+    const rootOwnAbi = rootImplementor ? abiOf(rootImplementor.callable) : null
+    // A concrete root may declare fewer parameters than an override reads: the
+    // overload pattern `isGlobal(builder: NodeBuilder): boolean; isGlobal():
+    // boolean { ... }` gives the root body none, while every call passes the
+    // builder its overrides use. The slot keeps the root's own convention and
+    // takes the trailing parameters it lacks from the widest implementor; the
+    // root's adapter ignores them, as the language does. Without them the
+    // overrides' extra parameter had to be filled with an undefined it cannot
+    // hold, and the whole family was refused.
+    const rootSlotAbi =
+      rootOwnAbi !== null &&
+      borrowed !== null &&
+      borrowed.parameters.length > rootOwnAbi.parameters.length &&
+      rootOwnAbi.restFrom === null &&
+      borrowed.restFrom === null
+        ? { ...rootOwnAbi, parameters: [...rootOwnAbi.parameters, ...borrowed.parameters.slice(rootOwnAbi.parameters.length)] }
+        : rootOwnAbi
+    const rootAbi = rootSlotAbi ?? (family.abstractRoot ? inheritedAbi : null)
     if (family.copyAbsentFrom !== undefined) {
       refused.push({
         key: family.key,
@@ -997,6 +1070,26 @@ export const virtualDispatchVerdictOf = (
         break
       }
       if (rootAbi.restFrom !== actualAbi.restFrom || rootAbi.argumentsFrame !== actualAbi.argumentsFrame) {
+        // The root still cannot dispatch. A receiver below its first override
+        // cannot reach a sibling or the original rest convention, though.
+        // Recheck each disjoint subtree with every override still present.
+        if (family.role === 'call' && family.implementors.length >= 3) {
+          const descendants = family.implementors.filter((entry) => entry.declaration !== family.root)
+          for (const { declaration: root } of descendants) {
+            if (descendants.some((other) => extendsClass(classes, root, other.declaration))) continue
+            const implementors = descendants.filter((entry) => entry.declaration === root || extendsClass(classes, entry.declaration, root))
+            if (implementors.length < 2) continue
+            // A generic ancestor can separate copies. Only a complete branch
+            // with one concrete body per declaration has an unambiguous slot.
+            const complete = whole.implementors.filter(
+              (entry) => entry.declaration === root || extendsClass(classes, entry.declaration, root)
+            )
+            if (complete.length !== implementors.length || new Set(complete.map((entry) => entry.declaration)).size !== complete.length)
+              continue
+            const branch: VirtualMethodFamily = { key: family.key, role: family.role, root, implementors, abstractRoot: false }
+            pending.push({ whole: branch, family: branch })
+          }
+        }
         incompatible =
           `implementation ${implementor.declaration} uses rest slot ${String(actualAbi.restFrom)}, while the family root uses ` +
           `${String(rootAbi.restFrom)}; repartitioning an already-packed rest array is not installed`

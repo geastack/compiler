@@ -30,6 +30,9 @@ import { dynamicResultCarriersOf } from '../conversion/dynamic-result-carriers.j
 import { nativeMergePayloadTransportMatches } from './native-merge-transport.js'
 import { nativeArrayTransportOf } from './native-array-transport.js'
 import { nativeArrayInsertionOf, type NativeArrayInsertion } from './native-array-insertion.js'
+import { nativeCallableAwaitSourceOf } from './native-callable-await.js'
+import { nativeCallableMapAccessOf, nativeCallableMapValueOf, type NativeCallableMapAccess } from './native-callable-map.js'
+import { nativeHostConstructionOf } from './native-host-construction.js'
 import { nativeDictionaryTransportOf } from './native-dictionary-transport.js'
 import {
   nativeFieldViewIdentityTransportOf,
@@ -1270,6 +1273,7 @@ const solveNativeCallableFlow = (
   const recordHeaps = new Map<string, NativeHeap>()
   const arrayHeaps = new Map<string, NativeHeap>()
   const dictionaryHeaps = new Map<string, NativeHeap>()
+  const callableMapHeaps = new Map<string, NativeHeap>()
   const proxyHeaps = new Map<string, NativeHeap>()
   // Every compiled allocation of each proxy carrier, keyed by the carrier's summary heap.
   const proxyAllocations = new Map<NativeHeap, NativeHeap[]>()
@@ -1423,28 +1427,39 @@ const solveNativeCallableFlow = (
     }
   }
   const arrayInsertions = new Map<IrOperation, NativeArrayInsertion>()
-  const insertionReads = new Set<IrOperation>()
+  const callableMapAccesses = new Map<IrOperation, NativeCallableMapAccess>()
+  const fusedReads = new Set<IrOperation>()
   for (const operation of operations) {
     if (operation.kind !== 'call') continue
     const insertion = nativeArrayInsertionOf(operation, (id) => producers.get(id) ?? null, classes, conversions)
     if (insertion !== null) arrayInsertions.set(operation, insertion)
+    else {
+      const access = nativeCallableMapAccessOf(operation, (id) => producers.get(id) ?? null, classes)
+      if (access !== null) callableMapAccesses.set(operation, access)
+    }
   }
-  // Only the users of an insertion's extracted read are asked about: a table
+  const accesses = [...arrayInsertions.values(), ...callableMapAccesses.values()]
+  // Only the users of a collection's extracted read are asked about: a table
   // of every value's users was a `Set` per value of the program, held through
   // the whole solve.
   const uses = new Map<IrValueId, Set<IrOperation>>()
-  for (const insertion of arrayInsertions.values()) uses.set(insertion.read.result.id, new Set<IrOperation>())
+  for (const access of accesses) uses.set(access.read.result.id, new Set<IrOperation>())
   if (uses.size > 0)
     for (const operation of operations) for (const operand of operandsOfIrOperation(operation)) uses.get(operand.value)?.add(operation)
   // An extracted method can be published or rebound. Only the exact fused
   // uses above can keep its receiver's allocation closed.
-  for (const insertion of arrayInsertions.values()) {
-    const users = uses.get(insertion.read.result.id)!
+  for (const access of accesses) {
+    const users = uses.get(access.read.result.id)!
     if (
       users.size > 0 &&
-      [...users].every((user) => user.kind === 'call' && user.callee.value === insertion.read.result.id && arrayInsertions.has(user))
+      [...users].every(
+        (user) =>
+          user.kind === 'call' &&
+          user.callee.value === access.read.result.id &&
+          (arrayInsertions.has(user) || callableMapAccesses.has(user))
+      )
     )
-      insertionReads.add(insertion.read)
+      fusedReads.add(access.read)
   }
   const recordHeapOf = (representation: Representation): NativeHeap | null => {
     if (representation.kind !== 'record' && representation.kind !== 'record-with-index' && representation.kind !== 'native-record-ref')
@@ -1535,17 +1550,19 @@ const solveNativeCallableFlow = (
       const arms = representation.arms.map((arm) => nativeReferences(arm.value))
       return { heaps: arms.flatMap((arm) => arm.heaps), complete: arms.every((arm) => arm.complete) }
     }
-    if (representation.kind === 'dictionary') {
-      const key = representationKey(representation.value)
-      let heap = dictionaryHeaps.get(key)
+    const entry = representation.kind === 'dictionary' ? representation.value : nativeCallableMapValueOf(representation)
+    if (entry && (representation.kind === 'dictionary' || representation.kind === 'keyed-collection')) {
+      const heaps = representation.kind === 'dictionary' ? dictionaryHeaps : callableMapHeaps
+      const key = representationKey(entry)
+      let heap = heaps.get(key)
       if (!heap) {
         heap = {
           declaration: null,
-          fields: new Map([['', { cell: fresh(), representation: representation.value }]]),
+          fields: new Map([['', { cell: fresh(), representation: entry }]]),
           layoutKey: null,
           valid: representation.ownership === 'shared-refcount'
         }
-        dictionaryHeaps.set(key, heap)
+        heaps.set(key, heap)
       } else if (representation.ownership !== 'shared-refcount' && heap.valid) {
         heap.valid = false
         heap.stamp = ++heapEpoch
@@ -1726,7 +1743,34 @@ const solveNativeCallableFlow = (
   const seedHeaps = (cell: OriginCell, representation: Representation): void => {
     for (const heap of nativeReferences(representation).heaps) addHeap(cell, heap)
   }
+  // An allocated dictionary retains its all-entries cell for unknown reads.
+  // A constant string read can use just that key's stores until an unknown
+  // store, an external observer or a different storage protocol reaches it.
+  // Reconnect even earlier readers on loss of precision, since the solve is
+  // monotone and a newly discovered writer may run before those readers.
+  const keyedEntries = new WeakMap<OriginCell, Map<string, OriginCell>>()
+  const dictionaryEntryOf = (entries: OriginCell, key: string | null): OriginCell => {
+    if (key === null) return entries
+    const fields = keyedEntries.get(entries)
+    if (!fields) return entries
+    let field = fields.get(key)
+    if (!field) fields.set(key, (field = fresh()))
+    return field
+  }
+  const linkUnrestricted = (from: OriginCell, to: OriginCell): void => {
+    if (edgeGet(from, to) === null) return
+    edgeSet(from, to, null)
+    incomingAdd(to, from)
+    changed(from)
+  }
+  const mergeDictionaryEntries = (entries: OriginCell): void => {
+    const fields = keyedEntries.get(entries)
+    if (!fields) return
+    keyedEntries.delete(entries)
+    for (const field of fields.values()) linkUnrestricted(entries, field)
+  }
   const external = (cell: OriginCell, representation: Representation, reason = 'unattributed-input'): void => {
+    mergeDictionaryEntries(cell)
     markUnknown(cell, reason)
     seedHeaps(cell, representation)
   }
@@ -1734,12 +1778,16 @@ const solveNativeCallableFlow = (
     markEscaped(cell, reason, [operation ?? null])
   }
   const link = (from: OriginCell, to: OriginCell): void => {
-    if (edgeGet(from, to) === null) return
-    edgeSet(from, to, null)
-    incomingAdd(to, from)
-    changed(from)
+    mergeDictionaryEntries(to)
+    linkUnrestricted(from, to)
+  }
+  const storeDictionaryEntry = (entries: OriginCell, key: string | null, source: OriginCell): void => {
+    const field = dictionaryEntryOf(entries, key)
+    if (field !== entries) linkUnrestricted(source, entries)
+    link(source, field)
   }
   const linkPayload = (from: OriginCell, to: OriginCell, representations: readonly Representation[]): void => {
+    mergeDictionaryEntries(to)
     const references = representations.map(nativeReferences)
     // Only a sealed payload-preserving conversion calls this. Layouts bound
     // which input allocations can survive its native tag/identity selection;
@@ -1802,6 +1850,14 @@ const solveNativeCallableFlow = (
         template,
         fields,
         ...(template.proxy === true ? { proxy: true as const } : {})
+      }
+      if (
+        representation.kind === 'dictionary' &&
+        representation.key === 'string' &&
+        nativeFieldViewCarrierNeedsReceipt(representation.value, viewShapes)
+      ) {
+        const entries = fields.get('')?.cell
+        if (entries) keyedEntries.set(entries, new Map<string, OriginCell>())
       }
       // A fresh instance owns no override yet. Seed its prototype alternative
       // before stores add replacement bodies; otherwise a later assignment
@@ -2395,6 +2451,16 @@ const solveNativeCallableFlow = (
           for (const over of overs)
             if (!found.some((entry) => entry.node === child && entry.over === over)) found.push({ node: child, over })
       }
+    if (conversions && operation.kind === 'get' && operation.nativeCallableDataSlot) {
+      const slot = operation.nativeCallableDataSlot
+      const conversion = slot.optionalRead?.present ?? slot.presentRead?.conversion
+      const node = conversion && conversions.nodeById(conversion)
+      if (node) {
+        const source = slot.optionalRead ? slot.storage : slot.value.representation
+        for (const child of accessValueViewsOf(node, source, operation.result.representation, conversions.nodeById))
+          if (!found.some((entry) => entry.node === child && entry.over === 'result')) found.push({ node: child, over: 'result' })
+      }
+    }
     // A store through a live view converts the value into each slot carrier
     // it may land in: those views are stored, exactly as a recipe's.
     if (conversions && operation.kind === 'set')
@@ -2514,9 +2580,11 @@ const solveNativeCallableFlow = (
         const heap = seedAllocation(operation.result.id, operation.result.representation)[0]
         const entries = heap?.fields.get('')?.cell
         if (!entries) untrusted(operation)
-        else if (operation.kind === 'allocate-record') for (const field of operation.fields) link(value(field.value.value), entries)
+        else if (operation.kind === 'allocate-record')
+          for (const field of operation.fields) storeDictionaryEntry(entries, field.key, value(field.value.value))
       } else if (operation.kind === 'get' || operation.kind === 'set' || operation.kind === 'define-own-property') {
         if (operation.kind === 'get') fieldReads.push(operation)
+        const key = keyOf(operation.key)
         const progress: SlotLinkProgress = { done: 0, epoch: -1 }
         heapEffect(
           operation,
@@ -2528,8 +2596,8 @@ const solveNativeCallableFlow = (
               return true
             }
             for (let at = resumedLinkFrom(progress, slots.length); at < slots.length; at++)
-              if (operation.kind === 'get') link(slots[at]!, value(operation.result.id))
-              else link(value(operation.value.value), slots[at]!)
+              if (operation.kind === 'get') link(dictionaryEntryOf(slots[at]!, key), value(operation.result.id))
+              else storeDictionaryEntry(slots[at]!, key, value(operation.value.value))
             linkedThrough(progress, slots.length, startEpoch)
             return slots.length > 0
           },
@@ -2935,7 +3003,7 @@ const solveNativeCallableFlow = (
           link(value(privateSlot.value.value), value(operation.result.id))
           break
         }
-        if (insertionReads.has(operation)) break
+        if (fusedReads.has(operation)) break
         if (operation.logicalReceiver === 'ignored') {
           markIgnoredLogicalReceiver(value(operation.result.id))
           break
@@ -3299,6 +3367,14 @@ const solveNativeCallableFlow = (
         break
       }
       case 'construct': {
+        if (
+          operation.arguments.length === 0 &&
+          nativeCallableMapValueOf(operation.result.representation) &&
+          nativeHostConstructionOf(operation, conversions)
+        ) {
+          seedAllocation(operation.result.id, operation.result.representation)
+          break
+        }
         const branches = nativeClassConstructionOf(operation, classes, (id) => bodyById.get(id), conversions)
         if (branches !== null) {
           const heaps = seedAllocation(operation.result.id, operation.result.representation)
@@ -3354,6 +3430,18 @@ const solveNativeCallableFlow = (
         else for (const entry of entries) invoke(entry.functionId, entry.arguments, receiver, null)
         break
       }
+      case 'await':
+        if (
+          operation.result &&
+          nativeCallableAwaitSourceOf(
+            operation,
+            (value) => producers.get(value),
+            (id) => bodyById.get(id)
+          )
+        )
+          link(value(operation.operand.value), value(operation.result.id))
+        else untrusted(operation)
+        break
       case 'has-property':
       case 'own-property-keys':
       case 'get-iterator':
@@ -3394,7 +3482,29 @@ const solveNativeCallableFlow = (
             break
           }
         }
-        if (arrayInsertions.has(operation) && insertionReads.has(arrayInsertions.get(operation)!.read)) {
+        const mapAccess = callableMapAccesses.get(operation)
+        if (mapAccess && fusedReads.has(mapAccess.read)) {
+          if (mapAccess.stored || mapAccess.readsValue)
+            heapEffect(
+              operation,
+              () => {
+                const entries = slotsOf(mapAccess.read.receiver, '')
+                if (entries === null) {
+                  untrusted(operation)
+                  return true
+                }
+                for (const cell of entries) {
+                  if (mapAccess.stored) link(value(mapAccess.stored.value), cell)
+                  else if (operation.result) link(cell, value(operation.result.id))
+                }
+                return entries.length > 0
+              },
+              undefined,
+              mapAccess.read.receiver.value
+            )
+          break
+        }
+        if (arrayInsertions.has(operation) && fusedReads.has(arrayInsertions.get(operation)!.read)) {
           const insertion = arrayInsertions.get(operation)!
           if (insertion.conversion) transportsCallablePrefix(insertion.source, insertion.target, insertion.conversion)
           heapEffect(operation, () => {
@@ -4257,9 +4367,9 @@ const solveNativeCallableFlow = (
   if (openWritePlans.size > 0)
     for (const operation of operations) {
       if (operation.kind !== 'set') continue
-      const open = nativeFieldViewOpenWriteHomesOf(operation.receiver.representation, openWritePlans, deriver, sourcePlansOf)
-      if (open === null) continue
       const constant = keyOf(operation.key)
+      const open = nativeFieldViewOpenWriteHomesOf(operation.receiver.representation, openWritePlans, deriver, sourcePlansOf, constant)
+      if (open === null) continue
       const forwarded = forwardedAbsentKeysOf(operation.receiver.representation)
       const keys: (string | null)[] = []
       if (constant !== null) keys.push(constant)

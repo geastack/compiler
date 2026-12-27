@@ -18,6 +18,7 @@ import {
 } from '../conversion/algebra.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
 import { nativeSumLeavesOf } from '../conversion/native-sum.js'
+import { boxRetainsValue } from '../conversion/boxed-value.js'
 import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
 import { narrowingReachesTarget } from '../conversion/build.js'
 import { nativeCallableSourceOf } from './native-callable-argument.js'
@@ -1164,6 +1165,80 @@ const familyMembersNamedBy = (ctx: LoweringContext, type: StructuralTypeId): Fam
   return keys.size === 0 ? null : keys
 }
 
+/**
+ * What `JSON.parse(text) as T` may decode into each interface family layout
+ * `T` reaches, at any depth: the keys the members `T` names there declare.
+ *
+ * `familyMembersNamedBy` stops at a record's fields because a conversion reads
+ * each field through its own declared type; a decode fills the whole tree from
+ * one asserted type, so this walks into fields, elements and index values. A
+ * family layout also holds every family-mate's fields, and a sub-interface's
+ * open-JSON field would otherwise make a base interface undecodable although
+ * no document typed as the base carries it. Through a keyed member only that
+ * member's own fields are followed. A layout some name reaches without keys
+ * is left unrestricted, which keeps the refusal it had.
+ */
+export const jsonDecodeKeysOf = (ctx: LoweringContext, operation: SemanticOperation): FamilyMemberKeys | undefined => {
+  const asserted = resultOf(operation, 'value')
+  if (asserted === undefined) return undefined
+  const keys = new Map<string, Set<string>>()
+  const unkeyed = new Set<string>()
+  const seen = new Set<StructuralTypeId>()
+  const visit = (id: StructuralTypeId): void => {
+    if (seen.has(id)) return
+    seen.add(id)
+    const shape = ctx.graph.structuralTypes.get(id)?.shape
+    if (shape === undefined) return
+    switch (shape.kind) {
+      case 'union':
+      case 'intersection':
+        for (const member of shape.members) visit(member)
+        return
+      case 'array':
+        visit(shape.element)
+        for (const member of shape.extension) visit(member.type)
+        return
+      case 'tuple':
+        for (const element of shape.elements) visit(element.type)
+        return
+      case 'object':
+        for (const member of shape.members) visit(member.type)
+        for (const index of shape.index) visit(index.value)
+        return
+      case 'object-anchor':
+        visit(shape.body)
+        return
+      case 'declared': {
+        if (shape.body === null) return
+        const carrier = ctx.constantDeriver.derive(id)
+        const family = carrier.kind === 'native-record-ref' && carrier.native === null ? carrier.shapeId : null
+        if (family === null || shape.familyMemberKeys === undefined) {
+          if (family !== null) unkeyed.add(family)
+          visit(shape.body)
+          return
+        }
+        const declared = new Set(shape.familyMemberKeys.map(recordFieldKeyOf))
+        const held = keys.get(family) ?? new Set<string>()
+        for (const key of declared) held.add(key)
+        keys.set(family, held)
+        const body = ctx.graph.structuralTypes.get(shape.body)?.shape
+        if (body?.kind !== 'object') {
+          visit(shape.body)
+          return
+        }
+        for (const member of body.members) if (declared.has(recordFieldKeyOf(member.key))) visit(member.type)
+        for (const index of body.index) visit(index.value)
+        return
+      }
+      default:
+        return
+    }
+  }
+  visit(asserted.type)
+  for (const shapeId of unkeyed) keys.delete(shapeId)
+  return keys.size === 0 ? undefined : keys
+}
+
 const assertedArmEntry = (
   ctx: LoweringContext,
   block: IrBlockId,
@@ -1415,7 +1490,7 @@ const unsharedOperandArrayEntry = (
 
 const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {
   const capability = element.capability
-  if (capability.kind === 'identity') return true
+  if (capability.kind === 'identity' || boxRetainsValue(element)) return true
   if (capability.kind !== 'atom' && capability.kind !== 'static') return false
   return !capability.materializer.allocates && recipeIsMaterializableWithoutPriorSourceGuard(element, resolve)
 }
@@ -1691,6 +1766,8 @@ export type ArgumentSlot = {
   readonly from?: number
 }
 
+const typedArraySpreadElement: Representation = { kind: 'scalar', domain: 'number' }
+
 export const packRestArguments = (
   ctx: LoweringContext,
   block: IrBlockId,
@@ -1822,9 +1899,15 @@ export const packRestArguments = (
     // tail, whose array carries the union of every position -- converts per
     // element on the way in; the emitter installs the conversion from the
     // ordinary recipes and refuses by name where none exists.
-    const converts =
-      entry.value.representation.kind === 'array-object' &&
-      representationKey(entry.value.representation.element) !== representationKey(restArray.element)
+    // A typed array yields one Number per index (ECMA-262 23.2.3.37), so its
+    // range copy converts whenever the rest element is not that Number.
+    const sourceElement =
+      entry.value.representation.kind === 'array-object'
+        ? entry.value.representation.element
+        : entry.value.representation.kind === 'typed-array'
+          ? typedArraySpreadElement
+          : null
+    const converts = sourceElement !== null && representationKey(sourceElement) !== representationKey(restArray.element)
     return converts
       ? { kind: 'spread' as const, value: entry.value, from: entry.from ?? 0, element: restArray.element }
       : { kind: 'spread' as const, value: entry.value, from: entry.from ?? 0 }

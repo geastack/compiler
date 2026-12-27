@@ -1,8 +1,36 @@
-import type { RecordField } from '../representation/model.js'
+import type { RecordField, Representation } from '../representation/model.js'
+import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import { representationKey } from '../representation/model.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import { recordFieldsOfShape } from '../projection/fields.js'
 import type { CallOperation } from './model.js'
+
+/**
+ * A Function's ordinary property table holds the exact object that was
+ * installed. A structural result of Reflect.get can describe a wider record
+ * than that object. Its dynamic payload therefore needs the same live view
+ * as a dynamic call result, unless an authenticated native slot supplies it.
+ */
+export const reflectedCallableRecordOf = (operation: CallOperation): Representation | null => {
+  const receiver = operation.arguments[0]?.representation
+  const result = operation.result?.representation
+  if (
+    operation.intrinsicReflection !== 'get' ||
+    operation.nativeCallableDataSlot !== undefined ||
+    operation.argumentsAreSpread ||
+    receiver === undefined ||
+    !isNativeCallableCarrier(receiver.kind) ||
+    result === undefined
+  )
+    return null
+  const record = result.kind === 'optional' ? result.payload : result
+  return (record.kind === 'record' ||
+    record.kind === 'record-with-index' ||
+    (record.kind === 'native-record-ref' && record.native === null)) &&
+    record.ownership === 'shared-refcount'
+    ? result
+    : null
+}
 
 /** Exact native field transport shared by Reflect emission and protocol demand. */
 export const nativeReflectFieldTransportOf = (

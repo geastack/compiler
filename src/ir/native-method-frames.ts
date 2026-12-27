@@ -98,6 +98,13 @@ export const exactComputedPrototypeMethodsOf = (
   return methods
 }
 
+/** A selected prototype method is present. Adapt the function before injecting
+ * it into the optional property value, keeping absence and own shadows separate. */
+export const prototypeMethodCarrierOf = (published: Representation): Representation =>
+  published.kind === 'optional' && published.absence === 'undefined' && published.payload.kind === 'function-value-dispatch'
+    ? published.payload
+    : published
+
 /** The physical methods selected by the same allocation and copy rules as a native property read. */
 export const nativeMethodSourceInputsOf = (
   operation: GetOperation,
@@ -112,12 +119,13 @@ export const nativeMethodSourceInputsOf = (
   const held = abiOfCallee(target)
   const inputs = new Map<string, NativeMethodSourceInput>()
   const add = (key: string, callable: FunctionId | null, origin: 'prototype' | 'own', source: Representation): void => {
-    inputs.set(`${origin}:${key}:${callable ?? ''}:${representationKey(source)}->${representationKey(target)}`, {
+    const carrier = origin === 'prototype' ? prototypeMethodCarrierOf(target) : target
+    inputs.set(`${origin}:${key}:${callable ?? ''}:${representationKey(source)}->${representationKey(carrier)}`, {
       key,
       callable,
       origin,
       source,
-      target
+      target: carrier
     })
   }
   const definition =
@@ -206,7 +214,10 @@ export const nativeMethodFrameInputsOf = (
   definitionOf?: (value: IrValueId) => IrOperation | null
 ): readonly NativeMethodFrameInput[] => {
   const inputs = new Map<string, NativeMethodFrameInput>()
+  const published = operation.result.representation
   for (const { source, target } of nativeMethodSourceInputsOf(operation, keyText, classes, abis, body, definitionOf)) {
+    if (target !== published)
+      inputs.set(`${representationKey(target)}->${representationKey(published)}`, { source: target, target: published })
     if (nativeUnboundMethodContractOf(source, target) !== null || representationKey(source) === representationKey(target)) continue
     inputs.set(`${representationKey(source)}->${representationKey(target)}`, { source, target })
   }

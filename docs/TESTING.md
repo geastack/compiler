@@ -55,7 +55,8 @@ Pebble's SDK-dependent size check is documented in [PEBBLE-SIZE.md](PEBBLE-SIZE.
 ## The release gate
 
 Nothing is released until `npm run release:gate -- <repository>` passes. Run it from
-the Mac, in `compiler/`; it does the work on the build machine (WSL).
+the Mac, in `compiler/`; it does the work on the machine `GATE_HOST` names (an ssh host; `WSL_HOST`
+runs it in a Windows machine's WSL instead). One of the two must be set.
 
 ```bash
 npm run release:gate                 # releasing the compiler
@@ -84,24 +85,24 @@ other repository, and nothing else:
   lockfile changed since the last install), so siblings resolve the published
   `@geastack` packages their lockfiles name, never a stale `node_modules`.
 
-It runs in a workspace of its own on the build machine, `~/geastack-release-check`
+It runs in a workspace of its own on that machine, `~/geastack-release-check`
 (override with `GATE_ROOT`), that nobody edits in: the gate fetches every repository
 there, puts each at its ref (detached), cleans out untracked leftovers, copies the
 candidate over, runs `scripts/release-setup.mjs` with the builds the suite imports
 (compiler `dist/`, core's `geatsc-plugin-gea`, `@geastack/windows`) deleted so they are
 rebuilt, and then runs `npm run release:check` (checks, build, gate, release suite) with
 `GEASTACK_ROOT` set to the workspace, on every CPU (the release suite opens a quarter as
-many lanes beside the compiler suite), in a systemd unit capped at 16 GB, with the build
-checks run 4 at a time (`GEATSC_BUILD_CHECK_JOBS`; all at once they outgrow the cap) and
-the compiler suite on 8 workers (`TEST_JOBS`; it sizes itself from the machine's free
-memory, not the cap). It
+many lanes beside the compiler suite), in a systemd unit given all of the machine's
+memory but 2 GB, with the build checks (`GEATSC_BUILD_CHECK_JOBS`; all at once they
+outgrow the memory) and the compiler suite's workers (`TEST_JOBS`) sized from the
+machine's CPU count, since it runs nothing else during a gate. It
 waits, prints
 every failed step and the exit code, and exits non-zero unless the check passed. The full
-log is `~/geastack-release-check/release-gate.log` on the build machine; the setup log is
+log is `~/geastack-release-check/release-gate.log` on that machine; the setup log is
 `release-gate-setup.log` beside it. `--prepare-only` sets the workspace up without running
-the check. One gate runs at a time. The check runs detached on the build machine, but
-WSL powers the distro off about 15 seconds after its last `wsl.exe` session ends, units
-and all, so the Mac waits inside one open session for the whole run and reconnects within
+the check. One gate runs at a time. The check runs detached in its unit (lingering
+is turned on so it outlives the session). Under WSL the distro powers off about 15 seconds
+after its last `wsl.exe` session ends, units and all, so the Mac waits inside one open session for the whole run and reconnects within
 seconds when SSH drops. Do not replace that with periodic short polls. `npm run release:gate -- --wait <repos>`
 re-attaches to a gate that is already running.
 

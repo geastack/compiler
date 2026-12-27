@@ -7,6 +7,7 @@ import { emptyArraySentinelText } from './emit-narrowing.js'
 import { nativeEqualityText } from './emit-native-equality.js'
 import { typeofAnswersFor, typeofTextFor } from './emit-typeof.js'
 import { nativeRecordBaseTransportKind } from './class-ref-transport.js'
+import { typedArrayConstructedBy, typedArrayConstructorStateText } from './typed-array-constructor-value.js'
 
 export type EqualityConversionRenderer = (source: Representation, target: Representation, text: string) => string | null
 
@@ -244,6 +245,21 @@ const arrayCarrierWithin = (representation: Representation): Extract<Representat
 const constructorIdentityCarrier = (representation: Representation): boolean =>
   representation.kind === 'constructor-family' || representation.kind === 'constructor-value-dispatch'
 
+// A built-in TypedArray handle names its class by its protocol. Its adapter
+// into a construct signature retains that same class's per-realm state.
+const intrinsicConstructorState = (representation: Representation, text: string): string | null => {
+  const built = typedArrayConstructedBy(representation)
+  if (built) return typedArrayConstructorStateText(built.element)
+  if (representation.kind !== 'tagged-union' || !representation.arms.length) return null
+  let state = ''
+  for (const [index, arm] of representation.arms.entries()) {
+    const possible = typedArrayConstructedBy(arm.value)
+    if (!possible) return null
+    state += `(${text}).is<${index}>() ? ${typedArrayConstructorStateText(possible.element)} : `
+  }
+  return `(${state}nullptr)`
+}
+
 /**
  * Two CLASS CONSTRUCTORS compared by identity, or `null` when the pair is not
  * two constructor carriers.
@@ -273,6 +289,14 @@ const constructorIdentityEqualityText = (
   left: { readonly text: string; readonly representation: Representation },
   right: { readonly text: string; readonly representation: Representation }
 ): string | null => {
+  const leftIntrinsic = intrinsicConstructorState(left.representation, left.text)
+  const rightIntrinsic = intrinsicConstructorState(right.representation, right.text)
+  if (leftIntrinsic || rightIntrinsic) {
+    const l = leftIntrinsic ?? (constructorIdentityCarrier(left.representation) ? `(${left.text}).environment` : null)
+    const r = rightIntrinsic ?? (constructorIdentityCarrier(right.representation) ? `(${right.text}).environment` : null)
+    if (!l || !r) return null
+    return `(${l} ${operator === '!==' || operator === '!=' ? '!=' : '=='} ${r})`
+  }
   if (!constructorIdentityCarrier(left.representation) || !constructorIdentityCarrier(right.representation)) return null
   for (const side of [left.representation, right.representation])
     if (side.kind === 'constructor-family' && side.members.some((member) => member.includes('@'))) return null

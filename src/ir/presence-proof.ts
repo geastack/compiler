@@ -1,5 +1,5 @@
 import type { DeclarationId, IrValueId } from '../identity/ids.js'
-import type { Representation } from '../representation/model.js'
+import { carriesNativeUndefined, type Representation } from '../representation/model.js'
 import { controlFlowGraphOf, dominatorTreeOf } from './dominance.js'
 import { allOperationsOf, type IrBlock, type IrBlockId, type IrBody, type IrOperation } from './model.js'
 import { setValues } from '../collection-lists.js'
@@ -150,6 +150,10 @@ const excludedByValue = (
 ): number => {
   const own = excludedByCarrier(representation)
   const operation = definitions.get(value)?.operation
+  // A resumption without an argument sends `undefined` whatever the generator's
+  // TNext says (ECMA-262 27.5.3.3), and a handle that stores its own undefined
+  // receives it as that handle rather than as a present object.
+  if (operation?.kind === 'yield' && carriesNativeUndefined(representation)) return own & ~UNDEFINED
   if (own === BOTH || !operation || depth > 8) return own
   // A literal is exactly the value it spells, whatever carrier it was
   // materialized in: `x ??= 0` over a `number | null` cell writes a `0` minted
