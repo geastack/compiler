@@ -108,6 +108,75 @@ export const bodyReadsThis = (node: ts.Node, includeSuper = false): boolean => {
   return found
 }
 
+const outermostExpression = (node: ts.Node): ts.Node => {
+  let current = node
+  while (
+    ts.isParenthesizedExpression(current.parent) ||
+    ts.isAsExpression(current.parent) ||
+    ts.isTypeAssertionExpression(current.parent) ||
+    ts.isNonNullExpression(current.parent) ||
+    ts.isSatisfiesExpression(current.parent)
+  )
+    current = current.parent
+  return current
+}
+
+/**
+ * Whether `node`, evaluated in its enclosing scope, hands its `this` or `super`
+ * receiver to anything that could run code with it.
+ *
+ * A receiver passed, stored, returned, spread, called or used as the receiver
+ * of a call escapes: the callee or holder may do anything with it, including
+ * construct it. A receiver only read with `typeof`, or whose property is read
+ * or written without a call, runs nothing -- unless that property is an
+ * accessor, which `accessRunsCode` answers for each such access. Scoping
+ * follows the language: an arrow is walked through, an ordinary function or
+ * any method has its own `this`, and a nested class has its own `this` in its
+ * member bodies while its heritage, decorators and computed names evaluate in
+ * the enclosing scope.
+ */
+export const receiverMayEscape = (
+  node: ts.Node,
+  accessRunsCode: (access: ts.PropertyAccessExpression | ts.ElementAccessExpression, viaSuper: boolean) => boolean
+): boolean => {
+  const escapes = (keyword: ts.Node): boolean => {
+    const value = outermostExpression(keyword)
+    const parent = value.parent
+    if (ts.isTypeOfExpression(parent)) return false
+    if (!(ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) || parent.expression !== value) return true
+    const access = outermostExpression(parent)
+    const user = access.parent
+    if ((ts.isCallExpression(user) && user.expression === access) || (ts.isTaggedTemplateExpression(user) && user.tag === access))
+      return true
+    return accessRunsCode(parent, keyword.kind === ts.SyntaxKind.SuperKeyword)
+  }
+  let found = false
+  const visit = (n: ts.Node): void => {
+    if (found) return
+    if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
+      found = escapes(n)
+      return
+    }
+    if (ts.isClassLike(n)) {
+      ts.getDecorators(n)?.forEach(visit)
+      n.heritageClauses?.forEach(visit)
+      for (const member of n.members) {
+        if (ts.canHaveDecorators(member)) ts.getDecorators(member)?.forEach(visit)
+        if (member.name && ts.isComputedPropertyName(member.name)) visit(member.name.expression)
+      }
+      return
+    }
+    if (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) {
+      if (ts.isComputedPropertyName(n.name)) visit(n.name.expression)
+      return
+    }
+    if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) return
+    ts.forEachChild(n, visit)
+  }
+  visit(node)
+  return found
+}
+
 /**
  * The receiver a signature is invoked with, when the language supplies one
  * that the type system never spells.

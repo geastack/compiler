@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { forEachAppliedDecorator, forEachConstructionDecorator, forEachMethodBodyDecorator } from './applied-decorators.js'
 import { noDeadMethodCopies, type DeadMethodCopies } from './dead-method-copies.js'
 import { isAmbientDeclaration } from '../ambient.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
@@ -359,6 +360,9 @@ export const familyOf = (node: ts.Node, paths: NamespacePathCensus): OperationFa
     return isFunctionLikeWithoutBody(node) ? null : 'allocation'
   }
   if (ts.isClassDeclaration(node) || ts.isClassStaticBlockDeclaration(node) || ts.isConstructorDeclaration(node)) return 'class-lifecycle'
+  // A decorator is evaluated and applied by class definition, and what it
+  // returns can replace the class, member or initializer it decorates.
+  if (ts.isDecorator(node)) return 'class-lifecycle'
   if (
     ts.isMethodDeclaration(node) ||
     ts.isGetAccessorDeclaration(node) ||
@@ -682,6 +686,19 @@ export const censusProgram = (
       }
     }
 
+    // A layout-only class is never defined, so nothing lexically inside it runs
+    // and none of its decorators is applied: an `import type` of a decorated
+    // class keeps its layout and evaluates nothing of its module. The body of
+    // a function nothing calls never runs either, though the static block or
+    // function body that declares it does.
+    const recordDecorator = (decorator: ts.Decorator, path: SpecializationPath): void => {
+      for (let scope: ts.Node = decorator.parent; !ts.isSourceFile(scope); scope = scope.parent) {
+        if (ts.isClassDeclaration(scope) && reachable.classIsLayoutOnly(scope)) return
+        if (ts.isFunctionLike(scope) && reachable.functionIsUncalled?.(scope)) return
+      }
+      record(decorator, path, path)
+    }
+
     const visit = (node: ts.Node, path: SpecializationPath): void => {
       // Ambient module/global blocks describe host values; none of their children execute.
       if (ts.isModuleDeclaration(node) && isAmbientDeclaration(node)) return
@@ -689,6 +706,13 @@ export const censusProgram = (
       // one exception is a heritage clause, whose expression really is evaluated
       // at class definition time, so it is descended into rather than skipped.
       if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return
+      // A decorator is one class-lifecycle step that its producer refuses. Its
+      // expression is not censused: those operations would have no consumer
+      // and would ask producers about a call shape they do not model.
+      if (ts.isDecorator(node)) {
+        recordDecorator(node, path)
+        return
+      }
       // An overload signature -- a bodiless, non-abstract function or method
       // -- is not a runtime event (`familyOf` already answers `null` for the
       // node itself), and nothing UNDER it evaluates either: its parameters
@@ -709,8 +733,15 @@ export const censusProgram = (
       // `C.m` can reach, with no `C.m` anywhere, is dead exactly as an
       // unreferenced top-level function is. `reachability.ts` is the one
       // authority on that, asked here for the same reason `statementsOf` is
-      // asked below: so there is one answer and not two.
-      if (reachable.memberIsPruned(node)) return
+      // asked below: so there is one answer and not two. A pruned member's
+      // decorators are not part of its body: defining the class applies them,
+      // the parameter decorators of a constructor nothing calls included. A
+      // pruned field initializer is skipped whole, because a decorator inside
+      // it runs only when the initializer does.
+      if (reachable.memberIsPruned(node)) {
+        if (ts.isClassElement(node)) forEachAppliedDecorator(node, (decorator) => recordDecorator(decorator, path))
+        return
+      }
       // A copy of a method no dispatch lands on (`dead-method-copies.ts`):
       // its definition is still an event of the class copy's evaluation --
       // the key roots the dispatch family its overrides fill -- but its body
@@ -769,8 +800,22 @@ export const censusProgram = (
       // carrier *is* the open hole, which representation then refuses -- one
       // uncalled generic in a shared module denied a whole program its
       // certificate. There is no such function in this program, so nothing is
-      // recorded for it.
-      if (specializations.isGeneric(subject)) return
+      // recorded for it -- except its decorators: defining a class or method
+      // applies them even when no copy of it exists, and so does a static
+      // block, static initializer or computed key that defines a decorated
+      // class. Code that may construct the class, such as its own static
+      // block, runs its instance initializers and constructor too. That code
+      // and the static code can call any method or accessor through `this`,
+      // and nothing here follows those calls, so every method body counts.
+      if (specializations.isGeneric(subject)) {
+        forEachAppliedDecorator(node, (decorator) => recordDecorator(decorator, path))
+        if (ts.isClassLike(node)) {
+          forEachMethodBodyDecorator(node, (decorator) => recordDecorator(decorator, path))
+          if (!ts.isClassDeclaration(node) || reachable.classConstructionIsReachable?.(node) !== false)
+            forEachConstructionDecorator(node, (decorator) => recordDecorator(decorator, path))
+        }
+        return
+      }
       // The enum object exists before its first initializer runs. Members
       // remain post-order so each initializer finishes before its two stores.
       if (ts.isEnumDeclaration(node)) {

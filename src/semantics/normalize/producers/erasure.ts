@@ -176,3 +176,27 @@ export const enclosingCallIfCallee = (node: ts.Node): ts.CallExpression | ts.New
   if (ts.isTaggedTemplateExpression(parent) && parent.tag === current) return parent
   return null
 }
+
+const isAssignmentOperator = (kind: ts.SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+
+/** The access is written: an assignment target (directly or inside a destructuring pattern), `++`/`--`, or a loop head. */
+export const isWriteTarget = (positioned: ts.Node): boolean => {
+  let current = positioned
+  let parent = current.parent
+  while (
+    (ts.isPropertyAssignment(parent) && parent.initializer === current) ||
+    (ts.isShorthandPropertyAssignment(parent) && parent.name === current) ||
+    ts.isSpreadAssignment(parent) ||
+    ts.isSpreadElement(parent) ||
+    ts.isObjectLiteralExpression(parent) ||
+    ts.isArrayLiteralExpression(parent) ||
+    ts.isParenthesizedExpression(parent)
+  ) {
+    current = parent
+    parent = current.parent
+  }
+  if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === current)
+    return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken
+  if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === current) return true
+  return ts.isBinaryExpression(parent) && parent.left === current && isAssignmentOperator(parent.operatorToken.kind)
+}
