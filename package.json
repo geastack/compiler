@@ -1,6 +1,6 @@
 {
   "name": "@geastack/compiler",
-  "version": "1.0.102",
+  "version": "1.0.103",
   "description": "The geastack TypeScript-to-C++ compiler: one semantic spine, no source-shaped authority, no boxing of statically typed values.",
   "license": "Apache-2.0",
   "repository": {
@@ -62,7 +62,7 @@
     "architecture": "node scripts/architecture.mjs && node scripts/refusal-keys.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:commonjs": "node --test test/commonjs-module-record.mjs",
-    "test:global-host-mutations": "node --test dist/semantics/global-this-host-bindings.test.js && node --test dist/semantics/normalize/deferred-intrinsic-protocols.test.js",
+    "test:global-host-mutations": "node --test dist/semantics/global-this-host-bindings.test.js && node --test dist/semantics/host-namespace-ownership.test.js && node --test dist/semantics/normalize/deferred-intrinsic-protocols.test.js",
     "test:binding-composition": "node --test dist/semantics/normalize/binding-composition.test.js",
     "test:declared-integers": "node --test dist/conversion/native-selection.test.js && node test/declared-integer-contracts.mjs",
     "test:dynamic-value-metadata": "node test/dynamic-value-metadata.mjs",

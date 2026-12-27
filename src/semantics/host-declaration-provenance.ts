@@ -61,6 +61,12 @@ export const hasExactHostDeclaration = (symbol: ts.Symbol, configured: HostOwned
   )
 }
 
+/** Whether any declaration of this symbol has the claim's own provenance, compatible partners included. */
+export const hasSomeHostDeclaration = (symbol: ts.Symbol, configured: HostOwnedDeclaration): boolean =>
+  (symbol.declarations ?? []).some((declaration) =>
+    [configured, ...(configured.compatibleDeclarations ?? [])].some((candidate) => matchesDeclaration(symbol, declaration, candidate))
+  )
+
 const nativeGlobals = new WeakMap<ValueFlowIndex, ReadonlyMap<string, HostOwnedDeclaration>>()
 const nativeResultEventSetters = new WeakMap<ValueFlowIndex, ReadonlySet<string>>()
 const nativeResultMethods = new WeakMap<ValueFlowIndex, ReadonlySet<string>>()

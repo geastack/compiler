@@ -187,6 +187,7 @@ import type { DiagnosticSourcePreparationAudit } from './diagnostic-source-prepa
 // The ambient host-protocol census -- what this program's own declarations
 // say a host owns -- lives in its own module purely for the architecture
 // gate's 800-line ceiling; see that file's own header comment.
+import { firstReferenceOf, resolveHostNamespaceOwnership, type HostNamespaceClaim } from './host-namespace-ownership.js'
 import type { HostCensus, HostProtocolBinding, HostProtocolInput } from './host-protocols.js'
 import { deadMethodCopiesOf } from './normalize/dead-method-copies.js'
 import {
@@ -317,6 +318,13 @@ export interface FrontendInput {
   readonly hostNamespaceRoots?: ReadonlySet<string>
   /** Exact declaration-owned namespace roots; configured names mask name-only admission. */
   readonly hostNamespaceRootDeclarations?: readonly HostOwnedDeclaration[]
+  /**
+   * The same three namespace root tables, one entry per installed host in the
+   * order they were merged. Where two hosts claim one global, the declaration
+   * this program resolves it to decides which host's rows apply -- see
+   * `host-namespace-ownership.ts`.
+   */
+  readonly hostNamespaceClaims?: readonly HostNamespaceClaim[]
   readonly hostEffectDeclarations?: readonly HostOwnedDeclaration[]
   /**
    * Every dotted path an installed host states a member under
@@ -673,6 +681,8 @@ export interface FrontendResult {
    * `representation/policies.ts`'s `HostNamespaceRootPolicy` for what reads it.
    */
   readonly hostNamespaceRoots: ReadonlyMap<StructuralTypeId, string>
+  /** The namespace roots each `hostNamespaceClaims` entry gave up to another host in this program. */
+  readonly disownedHostNamespaceRoots: readonly ReadonlySet<string>[]
   /** Errors TypeScript itself reports, translated out of the checker's vocabulary. */
   readonly checkerDiagnostics: readonly DiagnosticEvidence[]
   /** Conditional inference requirements rejected by the final shared host census. */
@@ -1543,11 +1553,12 @@ type FrontendRetry =
   | { readonly retry: 'intrinsics'; readonly accepts: IntrinsicReplayAcceptance }
 
 const runFrontendAttempt = (
-  input: FrontendInput,
+  stated: FrontendInput,
   retainedCommonJsFiles: ReadonlySet<string>,
   acceptsIntrinsic?: IntrinsicReplayAcceptance
 ): FrontendResult | FrontendRetry => {
   const timing = createFrontendTiming('phases')
+  let input = stated
   const compiled = createProgram({
     ...(input.packageSources ? { packageSources: input.packageSources } : {}),
     ...(input.declarationModules ? { declarationModules: input.declarationModules } : {}),
@@ -1581,6 +1592,45 @@ const runFrontendAttempt = (
         }
       : {})
   })
+  const hostNamespaceOwnership = resolveHostNamespaceOwnership(compiled.checker, stated.hostNamespaceClaims ?? [])
+  const disownedHostNamespaceRoots = hostNamespaceOwnership.disowned
+  // Reported only where the program reads the name: two hosts' declaration
+  // files merging a global nothing reads decides nothing.
+  const hostNamespaceConflictDiagnostics = hostNamespaceOwnership.conflicts.flatMap((conflict): DiagnosticEvidence[] => {
+    const reference = firstReferenceOf(compiled.checker, compiled.sourceFiles, conflict.symbol)
+    if (!reference) return []
+    const file = reference.getSourceFile()
+    const position = file.getLineAndCharacterOfPosition(reference.getStart(file))
+    return [
+      {
+        id: `host-namespace-ownership/${conflict.name}`,
+        component: checkerComponent,
+        operation: null,
+        missingPrimitive: null,
+        message: `The global ${conflict.name} merges declarations from more than one installed host (${conflict.hosts.join(', ')}), so no single host owns it. Keep one host's declaration of ${conflict.name} in this program.`,
+        location: { file: file.fileName, line: position.line + 1, column: position.character + 1 }
+      }
+    ]
+  })
+  if (disownedHostNamespaceRoots.some((names) => names.size > 0)) {
+    const claims = stated.hostNamespaceClaims ?? []
+    const dropped = new Set(
+      claims.flatMap((claim, index) => claim.rootDeclarations.filter((row) => disownedHostNamespaceRoots[index]?.has(row.declarationName)))
+    )
+    const rootTypes = new Map(stated.hostNamespaceRootTypes)
+    for (const name of new Set(disownedHostNamespaceRoots.flatMap((names) => [...names]))) {
+      rootTypes.delete(name)
+      claims.forEach((claim, index) => {
+        const native = claim.rootTypes.get(name)
+        if (native !== undefined && !disownedHostNamespaceRoots[index]?.has(name)) rootTypes.set(name, native)
+      })
+    }
+    input = {
+      ...stated,
+      hostNamespaceRootDeclarations: (stated.hostNamespaceRootDeclarations ?? []).filter((row) => !dropped.has(row)),
+      hostNamespaceRootTypes: rootTypes
+    }
+  }
   timing.mark('program-and-diagnostics')
   const hostMethodBindings = input.hostMethodBindings ?? new Map<string, ReadonlyMap<string, HostMethodBinding>>()
   const hostProvidedNames = input.hostProvidedNames ?? noHostProvidedNames
@@ -6852,6 +6902,7 @@ const runFrontendAttempt = (
     regexpDeclarations,
     standardBuffers,
     hostNamespaceRoots: hosts.namespaceRoots,
+    disownedHostNamespaceRoots,
     checkerDiagnostics: ((): readonly DiagnosticEvidence[] => {
       const compiledFiles = new Set(compiled.sourceFiles)
       const syntactic = new Set<ts.Diagnostic>(compiled.program.getSyntacticDiagnostics())
@@ -6905,7 +6956,7 @@ const runFrontendAttempt = (
         .filter((diagnostic) => !admittedJavaScriptDiagnostics.has(diagnostic))
         .map(translateDiagnostic)
     })(),
-    intrinsicProtocolDiagnostics,
+    intrinsicProtocolDiagnostics: [...hostNamespaceConflictDiagnostics, ...intrinsicProtocolDiagnostics],
     uninstalledFamilies: normalized.uninstalledFamilies,
     // `parameters` is the COMPOSED census: `composeReturnBindings`,
     // `withLocalBindings`, `withFieldBindings` and `withJsDocTypeNames` each

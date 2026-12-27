@@ -84,6 +84,7 @@ import { reusedPostfixBindingSourceTransform } from './semantics/reused-postfix-
 import { reusedNumericLoopBindingSourceTransform } from './semantics/reused-numeric-loop-binding-source-transform.js'
 import { privateAccessorOwnerSourceTransform } from './semantics/private-accessor-owner-source-transform.js'
 import { runFrontend, type CensusAccounting } from './semantics/frontend.js'
+import { underHostNamespaceRoot } from './semantics/host-namespace-ownership.js'
 import type { CellFactsSummary } from './semantics/normalize/cells/index.js'
 import type { DiagnosticSourcePreparationAudit } from './semantics/diagnostic-source-preparation.js'
 import type { SemanticGraph } from './semantics/model/graph.js'
@@ -569,9 +570,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     }
     if (stopAfterStage === name) process.exit(0)
   }
-  const plugins = (request.plugins ?? installedPlugins).map((plugin) =>
-    plugin.instantiate(request.pluginOptions ?? new Map<string, string>())
-  )
+  const statedPlugins = request.plugins ?? installedPlugins
+  const plugins = statedPlugins.map((plugin) => plugin.instantiate(request.pluginOptions ?? new Map<string, string>()))
   // Which declared type names the installed hosts own, unioned once. It reaches
   // the frontend because only the frontend can turn a name into a declaration
   // identity, and it reaches the manifest below because only the manifest can
@@ -714,6 +714,12 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     hostProvidedNames,
     hostNamespaceRoots: new Set(['Reflect', ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.roots])]),
     hostNamespaceRootDeclarations,
+    hostNamespaceClaims: plugins.map((plugin, index) => ({
+      host: statedPlugins[index]?.name ?? `plugin ${index + 1}`,
+      roots: plugin.capabilities.hostNamespaces.roots,
+      rootTypes: plugin.capabilities.hostNamespaceRootTypes,
+      rootDeclarations: plugin.capabilities.hostNamespaceRootDeclarations ?? []
+    })),
     hostEffectDeclarations: plugins.flatMap((plugin) => plugin.capabilities.hostEffectDeclarations ?? []),
     // Every leaf path a plugin's own namespace tables publish -- see
     // `FrontendInput.hostNamespacePaths` for what the frontend does with it.
@@ -1094,6 +1100,15 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   const reactiveClassFields = new Map<DeclarationId, ReadonlySet<string>>(
     plugins.flatMap((plugin) => [...plugin.capabilities.reactiveClassFields])
   )
+  // A host that lost a global to another host in this program states nothing
+  // under it: its member paths would otherwise win the name-keyed union below
+  // by plugin order alone. See `semantics/host-namespace-ownership.ts`.
+  const ownedNamespaceEntries = <Value>(table: (plugin: (typeof plugins)[number]) => Iterable<readonly [string, Value]>) =>
+    plugins.flatMap((plugin, index) => {
+      const disowned = frontend.disownedHostNamespaceRoots[index]
+      const entries = [...table(plugin)]
+      return disowned?.size ? entries.filter(([path]) => !underHostNamespaceRoot(path, disowned)) : entries
+    })
   const hosts: HostSpellings = {
     members: hostMembers,
     nativeSingletonFieldReaders: new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeSingletonFieldReaders ?? [])])),
@@ -1131,7 +1146,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // later row wins, exactly as it does for every other table here.
     namespaces: {
       roots: new Set(['Reflect', ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.roots])]),
-      typeofs: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.typeofs])),
+      typeofs: new Map(ownedNamespaceEntries((plugin) => plugin.capabilities.hostNamespaces.typeofs)),
       methods: new Map([
         ['Reflect.get', { kind: 'path', text: 'gea::reflectGet', arguments: 'dynamic', result: 'dynamic' }],
         ['Reflect.set', { kind: 'path', text: 'gea::reflectSet', arguments: 'dynamic' }],
@@ -1145,10 +1160,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         // is no single runtime function ABI to materialize for this template.
         ['Reflect.ownKeys', { kind: 'template', emit: 'gea::reflectOwnKeys({arg0})' }],
         ['Reflect.construct', { kind: 'path', text: 'gea::reflectConstruct', arguments: 'dynamic', result: 'dynamic' }],
-        ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.methods])
+        ...ownedNamespaceEntries((plugin) => plugin.capabilities.hostNamespaces.methods)
       ]),
-      properties: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.properties])),
-      propertySetters: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.propertySetters]))
+      properties: new Map(ownedNamespaceEntries((plugin) => plugin.capabilities.hostNamespaces.properties)),
+      propertySetters: new Map(ownedNamespaceEntries((plugin) => plugin.capabilities.hostNamespaces.propertySetters))
     },
     singletons: new Set(plugins.flatMap((plugin) => [...plugin.capabilities.hostSingletons])),
     preambles: new Map(plugins.flatMap((plugin) => [...plugin.capabilities.hostPreambles])),
@@ -1238,7 +1253,13 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaceRootsByDeclaration])
     ),
     hostNamespaceBindings: frontend.hostNamespaceBindings,
-    exactHostNamespaceNames: new Set(hostNamespaceRootDeclarations.map((row) => row.declarationName)),
+    exactHostNamespaceNames: new Set(
+      plugins.flatMap((plugin, index) =>
+        (plugin.capabilities.hostNamespaceRootDeclarations ?? [])
+          .map((row) => row.declarationName)
+          .filter((name) => !frontend.disownedHostNamespaceRoots[index]?.has(name))
+      )
+    ),
     hostSingletons: hosts.singletons,
     hostSingletonsByDeclaration: hostDeclarationFileTable(
       plugins.flatMap((plugin) => [...plugin.capabilities.hostSingletonsByDeclaration])
