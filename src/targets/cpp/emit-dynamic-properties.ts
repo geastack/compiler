@@ -1,5 +1,9 @@
 import { derivedRecordFieldsOf } from '../../projection/fields.js'
-import { nativeConstructorPropertyClassesOf, nativeConstructorPropertyMissing } from '../../ir/native-constructor-reads.js'
+import {
+  erasedConstructorClassesOf,
+  nativeConstructorPropertyClassesOf,
+  nativeConstructorPropertyMissing
+} from '../../ir/native-constructor-reads.js'
 import { nativePrototypeMethodOf } from '../../ir/native-prototype-calls.js'
 import type { Ownership, Representation } from '../../representation/model.js'
 import { representationKey } from '../../representation/model.js'
@@ -51,7 +55,11 @@ import {
 } from './records.js'
 import { classStaticFieldStorageKeysOf, classMemberOf } from './class-layout.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
-import { classConstructorStaticMemberTextFor, computedClassPrototypeMethodText } from './class-properties/emit-class-properties.js'
+import {
+  classConstructorStaticFieldStorage,
+  classConstructorStaticMemberTextFor,
+  computedClassPrototypeMethodText
+} from './class-properties/emit-class-properties.js'
 import { hostMemberOf } from './host/host-members.js'
 import { typedArrayConstructorProtocol, typedArrayConstructorStateText } from './typed-array-constructor-value.js'
 import { cppRegExpNativeTypes } from './regexp-types.js'
@@ -210,7 +218,7 @@ export const dynamicGetText = (ctx: EmitContext, operation: GetOperation): strin
   // value it walks for members its record types never declare.
   const read =
     staticKey !== undefined && !staticKey.includes('\u0000')
-      ? `gea::literalPropertyGet<${cppStringLiteral(staticKey)}>(${receiver})`
+      ? dynamicLiteralRead(ctx, staticKey, receiver)
       : `${receiver}.getProperty(${propertyKeyText(ctx, operation.key, 'a "get" on a dynamic receiver')})`
   const produced = operation.result.representation
   if (produced.kind === 'dynamic') return read
@@ -1090,6 +1098,37 @@ const finiteRecordUnionGetText = (ctx: EmitContext, operation: GetOperation, rec
     `([&]() -> ${resultType} { const std::string& __gea_key = ${operandText(ctx, operation.key)}; ` +
     `${arms.join(' ')} return gea::host::unreachableValue<${resultType}>(); })()`
   )
+}
+
+/**
+ * A constructor passed to an any parameter retains its native payload.
+ * Its function table holds expando properties, while declared static
+ * fields live in the evaluation's typed views. Recover the exact ABI
+ * before consulting the same live slots used by a direct Class.key read.
+ * A declaration check distinguishes classes sharing a construct ABI.
+ */
+const dynamicLiteralRead = (ctx: EmitContext, key: string, receiver: string): string => {
+  const fallback = (value: string) => `gea::literalPropertyGet<${cppStringLiteral(key)}>(${value})`
+  const arms: string[] = []
+  const result: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  for (const layout of erasedConstructorClassesOf(ctx.classes, key)) {
+    if (!layout.construct) continue
+    const family: Representation = { kind: 'constructor-family', members: [layout.declaration], abi: layout.construct }
+    const intrinsic = (key === 'name' || key === 'length') && layout.name !== null
+    if (!classConstructorStaticFieldStorage(ctx, family, key) && !intrinsic) continue
+    const text = classConstructorStaticMemberTextFor(ctx, family, key, result, () => 'gea_ctor')
+    if (text === null) continue
+    const type = cppTypeOf(family)
+    arms.push(
+      `if(gea_value.payloadType() == gea::detail::payloadTypeTagFor<${type}>()) { ` +
+        `const auto& gea_ctor = gea_value.as<${type}>(); ` +
+        `if(gea_ctor.environment && gea::constructorClassDeclaration(gea_ctor) == &gea::nativeClassMethodDeclaration<${cppClassName(layout.declaration)}>) { ` +
+        `gea::Value gea_own; if(gea::constructorOwnProperty(gea_ctor, ${literalPropertyKeyText(key)}, gea_own)) return gea_own; ` +
+        `return ${text}; } } `
+    )
+  }
+  if (!arms.length) return fallback(receiver)
+  return `[](const gea::Value& gea_value) -> gea::Value { if(gea_value.tag() == gea::Value::Tag::Function) { ${arms.join('')} } return ${fallback('gea_value')}; }(${receiver})`
 }
 
 /**

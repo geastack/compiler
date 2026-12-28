@@ -1,3 +1,4 @@
+import { dynamicCallValue } from '../representation/callable-object.js'
 import type { DeclarationId, FunctionId, ResultRole, SemanticResultId } from '../identity/ids.js'
 import type { HostMemberTable } from '../targets/cpp/host/host-members.js'
 import { withoutSpecialization } from '../identity/ids.js'
@@ -213,7 +214,7 @@ const absentOrNumber = (carrier: Representation): boolean =>
 /** The formal a physical argument position fills, with the rest tail unpacked to its element or tuple field. */
 export const callArgumentSlotOf = (abi: CallableAbi | null, callee: Representation | null, position: number): SlotAnswer => {
   if (!abi) {
-    if (callee?.kind === 'dynamic') return slot(callee, 'dynamic')
+    if (callee?.kind === 'dynamic') return slot(dynamicCallValue(callee), 'dynamic')
     return unclassified(`callee carried as "${callee?.kind ?? 'nothing'}" declares no convention for argument ${position}`)
   }
   if (abi.restFrom !== null && position >= abi.restFrom) {
@@ -572,11 +573,19 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
     if (role === 'new-target') return raw('provenance')
     if (role === 'specifier') return raw('constant-text')
     if (operation.commonJsRequire) return raw('provenance')
+    // A branded Lua operator consumes the original operands, including
+    // table and object keys whose identity an ambient {} slot could erase.
+    if (role === 'argument' && operation.luaOperator) return raw('host-overload')
     if (role === 'argument' && operation.nativeStringArgument === operand.ordinal) return coerce('ToString')
     if (role === 'argument' && operation.checkedNativeArguments?.carriers.some(({ ordinal }) => ordinal === operand.ordinal))
       return raw('host-overload')
     const calleeOperand = operandOf(operation, 'callee')
-    const held = calleeOperand ? carrierOf(operation, calleeOperand) : null
+    const held =
+      calleeOperand?.source.kind === 'absent' && operation.resultDivergence.kind === 'super-constructor-initialization'
+        ? input.deriver.derive(calleeOperand.type)
+        : calleeOperand
+          ? carrierOf(operation, calleeOperand)
+          : null
     const callee = held ? calleeCarrierOf(held) : null
     const deferred = deferredCalleeOf(input, operation)
     if (deferred) {
@@ -593,10 +602,11 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
       // the callee's own receiver carrier, which for a record is a COPY and
       // loses the object the mutation was supposed to reach.
       if (deferred.frame === 'boxed' && deferred.member !== 'bind') {
-        if (operand.ordinal === 0) return deferred.abi.receiver ? slot(deferred.receiverCarrier, 'dynamic') : raw('discarded')
+        if (operand.ordinal === 0)
+          return deferred.abi.receiver ? slot(dynamicCallValue(deferred.receiverCarrier), 'dynamic') : raw('discarded')
         if (deferred.member === 'apply')
           return operand.ordinal === 1 ? raw('spread-range') : unclassified('apply takes exactly two arguments')
-        return slot(deferred.receiverCarrier, 'dynamic')
+        return slot(dynamicCallValue(deferred.receiverCarrier), 'dynamic')
       }
       if (operand.ordinal === 0) return deferred.abi.receiver ? slot(deferred.abi.receiver, 'receiver') : raw('discarded')
       if (deferred.member === 'apply')
@@ -632,7 +642,7 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
           return raw('receiver')
         return slot(abi.receiver, 'receiver')
       }
-      if (callee?.kind === 'dynamic') return slot(callee, 'dynamic')
+      if (callee?.kind === 'dynamic') return slot(dynamicCallValue(callee), 'dynamic')
       return raw('discarded')
     }
     if (role === 'spread-argument') return raw('spread-range')

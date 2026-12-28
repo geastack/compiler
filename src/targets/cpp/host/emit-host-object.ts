@@ -1,5 +1,7 @@
+import { assignedArrayFrameOf, descriptorMapFrameOf } from '../../../ir/call-entry.js'
 import type { AbiParameter, CallableAbi, Ownership, RecordField, Representation } from '../../../representation/model.js'
 import { absenceCarrier, passingOf, representationKey } from '../../../representation/model.js'
+import { abiOfCallee } from '../../../projection/callee.js'
 import { hostMemberTemplateOf } from '../../../representation/host-templates.js'
 import type { FixedDataDefinitionRecipe } from '../../../ir/fixed-data-definition.js'
 import type { CallOperation, IrOperand } from '../../../ir/model.js'
@@ -11,6 +13,7 @@ import { callableIdentityEqualityText } from '../emit-equality.js'
 import { classMemberOf, lazyArrowFieldPlanOf } from '../class-layout.js'
 import { alignedValueText, dynamicCarrierBoxText, emptyArraySentinelText, namedConversionText, recipeText } from '../emit-narrowing.js'
 import { nativeAccessorDefinitionText, nativeAccessorObservedFunctionText } from '../emit-native-accessor-definition.js'
+import { assignSourceHasNoKeys } from '../../../ir/native-own-assignment.js'
 import { nativeOwnAssignmentText } from '../emit-native-own-assignment.js'
 import { nativeArrayDescriptorSnapshotText, nativeDescriptorSnapshotDefinitionLines } from '../emit-descriptor-snapshot.js'
 import { nativeCallablePrototypeObservationText } from '../emit-native-callable-data.js'
@@ -1160,10 +1163,10 @@ const arrayHasOwnText = (
  *
  * With a literal key against a known shape the answer is a compile-time
  * constant, except for an optional field, where it is exactly the presence
- * test primitive 1 already uses to decide whether that key is in the list. A
- * key this program does not spell as a constant refuses: the answer would be
- * a search over the struct's key set, which is what the emitted struct's own
- * `gea_readOwnField` is for, and reaching it needs the receiver boxed.
+ * test primitive 1 already uses to decide whether that key is in the list.
+ * For a computed key, use the generated presence table and own sidecar.
+ * Presence-only records have no descriptor reader, and a membership test
+ * must not require reading the stored value or walking the prototype.
  */
 const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
   const target = targetOf(ctx, 'hasOwn', operation)
@@ -1238,7 +1241,7 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
         return (
           `([&]() { const auto gea_own_key = ${converted}; const auto& gea_own_receiver = ${receiver}; ` +
           'if (!gea_own_receiver) return gea::host::throwGetPropertyOfNullish<bool>(gea_own_receiver.isUndefined() ? "undefined" : "null"); ' +
-          'return gea::nativeOwnPropertyDescriptor(gea_own_receiver, gea_own_key).has_value(); })()'
+          'return gea::nativeDynamicHas(gea_own_receiver, gea_own_key, /* includeExpandoPrototype */ false); })()'
         )
       }
     }
@@ -1308,7 +1311,8 @@ const hasOwnText = (ctx: EmitContext, operation: CallOperation): string => {
   // Generated receivers can own extra properties outside their fixed layout.
   // Query that same native table instead of concluding absence from the type.
   const receiver = generatedNativeSidecarReceiver(ctx, target, 'Object.hasOwn')
-  if (receiver !== null) return `gea::nativeOwnPropertyDescriptor(${receiver}, ${propertyKeyText(ctx, 'hasOwn', key)}).has_value()`
+  if (receiver !== null)
+    return `gea::nativeDynamicHas(${receiver}, ${propertyKeyText(ctx, 'hasOwn', key)}, /* includeExpandoPrototype */ false)`
   if (spelled === undefined)
     return runtimeOwnKeyText(ctx, 'Object.hasOwn', key, view.fields, (field) => ownKeyPresenceText('hasOwn', view, field) ?? 'true')
   // An absent fixed key still observes ToObject. The false fold cannot
@@ -2282,6 +2286,32 @@ const indexedRecordDescriptorText = (
   return nativeDescriptorConversionText(ctx, member, indexedReceiver, key, operation)
 }
 
+const descriptorMapText = (ctx: EmitContext, operation: CallOperation): string => {
+  const member = 'getOwnPropertyDescriptors'
+  const frame = descriptorMapFrameOf(operation)
+  const view = objectViewOf(ctx, member, targetOf(ctx, member, operation), 'object')
+  if (!frame || view.kind !== 'known')
+    throw createCppEmitBlockedError(
+      'host-member-call:Object.getOwnPropertyDescriptors',
+      'a descriptor map needs a closed set of required own data fields'
+    )
+  const entries: Record<string, string> = Object.create(null)
+  for (const { field, descriptor } of frame.pairs) {
+    const { text } = getOwnValue(ctx, view, field)
+    const attributes = `${view.receiver}${view.accessor}${cppRecordFieldAttributesName(field.key)}`
+    entries[field.key] = descriptorAggregateBuilder(ctx, descriptor, member).aggregateOf(
+      {
+        value: text,
+        writable: `${attributes}.writable`,
+        enumerable: `${attributes}.enumerable`,
+        configurable: `${attributes}.configurable`
+      },
+      Object.create(null)
+    )
+  }
+  return descriptorAggregateBuilder(ctx, frame.result, member).aggregateOf(entries, Object.create(null))
+}
+
 /** `Object.getOwnPropertyDescriptor` -- primitive 2 plus a descriptor this arm does not synthesize. */
 export const getOwnPropertyDescriptorText = (ctx: EmitContext, operation: CallOperation): string => {
   const member = 'getOwnPropertyDescriptor'
@@ -2882,14 +2912,6 @@ const nativeErrorSourceText = (targetView: ObjectView, source: Representation, r
   )
 }
 
-/** Object.assign skips nullish sources. The other non-string primitives
- * would produce wrapper objects with no own enumerable keys. */
-const assignSourceHasNoKeys = (value: Representation): boolean => {
-  if (value.kind === 'optional') return assignSourceHasNoKeys(value.payload)
-  if (value.kind === 'tagged-union') return value.arms.every((arm) => assignSourceHasNoKeys(arm.value))
-  return value.kind === 'null' || value.kind === 'undefined' || value.kind === 'scalar' || value.kind === 'symbol'
-}
-
 /** Copy one source using the live arm of a union. Arguments have been evaluated before copying begins. */
 const assignOperandText = (ctx: EmitContext, targetView: ObjectView, source: IrOperand): string => {
   const representation = source.representation
@@ -3050,6 +3072,17 @@ const assignText = (ctx: EmitContext, operation: CallOperation): string => {
     throw createCppEmitBlockedError('host-member-call:Object.assign', '"Object.assign" takes a source object, and this call passes none')
   if (isNativeCallableCarrier(target.representation.kind)) return assignIntoCallableText(ctx, operation, target)
   if (isNativeError(target.representation)) return assignIntoNativeErrorText(ctx, operation, target)
+  const array = assignedArrayFrameOf(operation)
+  if (array) {
+    const donor = objectViewOf(ctx, 'assign', array.donor, 'source')
+    if (donor.kind !== 'known')
+      throw createCppEmitBlockedError('host-member-call:Object.assign', 'the fresh array donor needs closed own fields')
+    const struct = cppArrayExtensionStructName(array.extension)
+    const stores = array.fields
+      .map((field) => `gea_fields.${cppRecordFieldName(field.key)} = ${getOwnValue(ctx, donor, field).text};`)
+      .join(' ')
+    return `([&]() { auto& gea_fields = ${targetText}->template extensionFieldsMut<${struct}>(); ${stores} return ${targetText}; })()`
+  }
   const targetView = objectViewOf(ctx, 'assign', target, 'target')
   if (targetView.kind === 'known') {
     const result = operation.result?.representation
@@ -3628,6 +3661,45 @@ const definePropertyText = (ctx: EmitContext, operation: CallOperation): string 
       '"Object.defineProperty" takes a target, a key and a descriptor; this call passes fewer'
     )
   }
+  if (operation.nativeAccessorDefinition?.invalidMixed) {
+    const targetCheck =
+      target.representation.kind === 'dynamic'
+        ? 'if (__gea_target.tag() != gea::Value::Tag::Object && __gea_target.tag() != gea::Value::Tag::Function) ' +
+          'gea::host::throwRuntimeError("TypeError", "Object.defineProperty called on non-object"); '
+        : ''
+    return (
+      `([&]() { const auto& __gea_target = ${operandText(ctx, target)}; (void)(${operandText(ctx, descriptor)}); ${targetCheck}` +
+      'gea::host::throwRuntimeError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"); ' +
+      'return __gea_target; })()'
+    )
+  }
+  // Changing only an index's attributes does not introduce a new data
+  // carrier. ArrayObject::defineIndex retains the current native element in
+  // its descriptor and Delete consults that descriptor's configurable bit.
+  // A copied snapshot or a new value/get/set still needs its own receipt.
+  if (
+    !operation.nativeArrayDescriptorReinstallation &&
+    target.representation.kind === 'array-object' &&
+    target.representation.ownership === 'shared-refcount' &&
+    target.representation.extension === null &&
+    canonicalIndexLiteral(ctx.staticKeyTexts.get(key.value) ?? '') !== null &&
+    descriptor.representation.kind === 'record' &&
+    !descriptor.representation.accessors?.length &&
+    descriptor.representation.fields.every(
+      (field) =>
+        field.required &&
+        field.value.kind === 'scalar' &&
+        field.value.domain === 'boolean' &&
+        (field.key === 'configurable' || field.key === 'writable' || field.key === 'enumerable')
+    )
+  ) {
+    return (
+      `([&]() { const auto& __gea_target = ${operandText(ctx, target)}; ` +
+      `${defineDescriptorLines(ctx, operation, descriptor, '__gea_descriptor')} ` +
+      `if (!gea::nativeDynamicDefineProperty(__gea_target, ${propertyKeyOperandText(ctx, key, '"Object.defineProperty" of an array index')}, __gea_descriptor)) ` +
+      'gea::host::throwRuntimeError("TypeError", "Cannot redefine array index"); return __gea_target; })()'
+    )
+  }
   if (operation.nativeArrayDescriptorReinstallation) {
     const receipt = operation.nativeArrayDescriptorReinstallation
     if (
@@ -3909,7 +3981,7 @@ const pairWalkFromEntriesText = (ctx: EmitContext, operation: CallOperation, sou
     )
   }
   if (carrier.kind === 'array-object' && carrier.ownership !== 'shared-refcount') refuse('the source Array is not shared-refcount')
-  const result = operation.result?.representation
+  const result = operation.result?.representation ?? abiOfCallee(operation.callee.representation)?.result
   if (result === undefined || result.kind !== 'dictionary' || result.key !== 'string' || result.ownership !== 'shared-refcount') {
     return refuse(
       `the result carries "${result === undefined ? 'nothing' : representationKey(result)}", and only a fresh shared string-keyed ` +
@@ -4138,6 +4210,7 @@ export const objectMemberText = (ctx: EmitContext, member: string, operation: Ca
   if (member === 'getPrototypeOf') return getPrototypeOfText(ctx, operation)
   if (member === 'setPrototypeOf') return setPrototypeOfText(ctx, operation)
   if (member === 'is') return isText(ctx, operation)
+  if (member === 'getOwnPropertyDescriptors') return descriptorMapText(ctx, operation)
   if (member === 'getOwnPropertyDescriptor') return getOwnPropertyDescriptorText(ctx, operation)
   if (hostMemberTemplateOf('ObjectConstructor', member) === 'object-assign') return assignText(ctx, operation)
   if (member === 'fromEntries') return fromEntriesText(ctx, operation)

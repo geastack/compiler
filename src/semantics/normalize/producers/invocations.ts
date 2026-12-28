@@ -1,4 +1,6 @@
+import { forwardedArgument } from '../forwarded-argument.js'
 import ts from '#typescript'
+import { bodyReadsThis } from '../structural-receiver.js'
 import { typedArrayInstanceInterfaceNames } from '../../host-protocols.js'
 import { containsArrayOperandArm, projectTextOperand } from './text-operand-view.js'
 import { staticRequireOutcomeOf } from '../commonjs-require.js'
@@ -22,7 +24,12 @@ import { contributeObjectTag } from './object-tag.js'
 import { isIntrinsicAccessorGetterPart } from '../intrinsic-accessor-getter.js'
 import { bagShapeTypeAt } from '../object-bag-bindings.js'
 import { isFabricatedSignatureShape, structuralCallCompletionResult, structuralCallSignatures } from '../structural-callable.js'
-import { contextualArrayConstructTypeAt, contextualCollectionTypeAt, statedCollectionTypeAt } from '../structural-array-element.js'
+import {
+  contextualArrayConstructTypeAt,
+  contextualCollectionTypeAt,
+  statedCollectionTypeAt,
+  weakSeedLayoutAt
+} from '../structural-array-element.js'
 import { implementationSignatureOf } from '../structural-declarations.js'
 import { physicalGeneratorOverloadResultAt, physicalInheritedCallableReturnAt } from '../physical-overload-result.js'
 import {
@@ -62,6 +69,8 @@ import {
 } from './shared.js'
 import type { CitedBranch } from './references.js'
 import { isShortCircuitingCall, optionalChainGuardOf, optionalCallGuardOf, presentReturnTypeOf } from './optional-chain.js'
+import { excludesNullish } from './nullish.js'
+import { widenedWithUndefined } from './tuple-spread.js'
 import { buildArgumentOperands } from './spread-arguments.js'
 import { contributeTaggedTemplate } from './tagged-template.js'
 import {
@@ -390,7 +399,14 @@ const buildSelectedSignature = (
       )
     : null
 
-  const parameters = signature.getParameters().map((parameter) => parameterShapeOf(context, parameter, declaration))
+  const memberFrame =
+    ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'concat'
+      ? context.types.evolvingArrayMemberTypeAt(node.expression)
+      : null
+  const member = memberFrame && context.table.get(memberFrame).shape
+  const parameters =
+    (member && member.kind === 'signature' ? member.call[0]?.parameters : null) ??
+    signature.getParameters().map((parameter) => parameterShapeOf(context, parameter, declaration))
 
   const writtenTypeArguments = node.typeArguments
   const typeParameters = typeParametersOf(declaration)
@@ -986,6 +1002,7 @@ const enclosingConstructorOf = (node: ts.Node): ts.ConstructorDeclaration | null
 /** The reference+binding-read pair minted for `super(...)`'s callee, and the operand source that cites the read. */
 interface SuperConstructorRead {
   readonly source: OperandSource
+  readonly heritageType?: StructuralTypeId
   readonly operations: readonly (ReferenceOperation | BindingOperation)[]
   readonly edges: readonly SemanticEdge[]
 }
@@ -1019,9 +1036,9 @@ interface SuperConstructorRead {
  * candidate and caller, exactly as `references.ts`'s own identifier handling
  * would if `Base` were written again at the `super` keyword's position --
  * restricted to a bare name, which is the one shape a fresh read is honestly
- * equivalent to the original evaluation for. A computed or call-expression
- * heritage stays refused: this compiler has no home-object primitive to
- * answer it another way.
+ * equivalent to the original evaluation for. When a factory produces one
+ * exact class, super-initialize uses its already evaluated heritage and
+ * needs only the base constructor signature for argument packing.
  */
 const superConstructorRead = (
   context: ProducerContext,
@@ -1036,6 +1053,11 @@ const superConstructorRead = (
   if (!heritageExpression) return null
 
   const heritageValue = evaluatedClassHeritage(context.checker, heritageExpression)
+  if (ts.isCallExpression(heritageValue)) {
+    const heritageType = context.types.typeAt(heritageValue)
+    if (context.table.get(heritageType).shape.kind === 'class-constructor')
+      return { source: { kind: 'absent' }, heritageType, operations: [], edges: [] }
+  }
   if (!ts.isIdentifier(heritageValue)) return null
 
   const symbol = context.checker.getSymbolAtLocation(heritageValue)
@@ -1455,6 +1477,10 @@ const objectAssignTargetOverride = (
   )
   if (targetType === null) return null
   const target = node.arguments[0]
+  if (target && ts.isArrayLiteralExpression(target) && intrinsicMutation === 'object-assign') {
+    const storage = context.types.assignedArrayAt(node)
+    if (storage) return storage
+  }
   if (
     target &&
     ts.isObjectLiteralExpression(target) &&
@@ -1570,7 +1596,16 @@ const errorConstructResultOverride = (
 const collectionConstructResultOverride = (context: ProducerContext, node: ts.NewExpression): StructuralTypeId | null => {
   // The second gate is the position's own statement, asked by `typeAt` after
   // the census -- `contextualCollectionTypeAt`'s header says when it answers.
-  if (!context.collections.typeArgumentsAt(node) && !contextualCollectionTypeAt(context.checker, node)) return null
+  if (!context.collections.typeArgumentsAt(node) && !contextualCollectionTypeAt(context.checker, node)) {
+    if (!ts.isNewExpression(node.parent)) return null
+    return weakSeedLayoutAt(
+      context.checker,
+      context.table,
+      (type) => context.types.typeOf(type),
+      (value) => context.types.typeAt(value),
+      node
+    )
+  }
   return context.types.typeAt(node)
 }
 
@@ -2216,7 +2251,11 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     // after this call has already run. See `CitedBranch` in `references.ts`.
     const calleeBranch: CitedBranch = isOptionalChain && node.questionDotToken === undefined ? 'present' : 'expression'
     const calleeSource = superRead ? superRead.source : sourceForValue(context, node.expression, calleeBranch)
-    operands.push(operand('callee', 0, calleeSource, calleeType))
+    operands.push(
+      superRead?.heritageType !== undefined
+        ? operand('callee', 0, calleeSource, superRead.heritageType, { kind: 'provenance' })
+        : operand('callee', 0, calleeSource, calleeType)
+    )
     // The guard is stated as an operand rather than left for a consumer to
     // re-derive from the callee's syntax. It duplicates a value another operand
     // already evaluates -- the callee for `f?.()`, the receiver for `a?.b()` --
@@ -2234,11 +2273,18 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     }
 
     const calleeUnwrapped = unwrapErased(node.expression)
-    // A namespace-qualified callee has no receiver: `Debug.assert(x)` calls a
-    // binding, and `this` inside it is `undefined` exactly as for a bare
-    // `assert(x)` (`namespace-paths.ts`). The namespace is a path, not an
-    // object, so there is no value to pass.
-    const qualified = ts.isPropertyAccessExpression(calleeUnwrapped) && context.namespacePaths.memberSymbolOf(calleeUnwrapped) !== null
+    // Namespace paths resolve straight to the exported cell. This is safe
+    // only when the function does not require the namespace object as this.
+    // A private method proved to have only qualified calls already reads
+    // its data cells directly (closed-namespace-values.ts).
+    const qualified = ts.isPropertyAccessExpression(calleeUnwrapped) ? context.namespacePaths.memberSymbolOf(calleeUnwrapped) : null
+    const member = qualified?.valueDeclaration
+    if (member && ts.isFunctionDeclaration(member) && member.body && bodyReadsThis(member.body) && ts.isCallExpression(node)) {
+      return {
+        kind: 'blocked',
+        blocker: blocked(candidate.id, 'invocation', 'a qualified namespace call requires its original namespace receiver', 'P0')
+      }
+    }
     if (!qualified && (ts.isPropertyAccessExpression(calleeUnwrapped) || ts.isElementAccessExpression(calleeUnwrapped))) {
       // A second ?. starts after the previous chain's merge. Its receiver is
       // that merged value, while suffixes inside the same guard still cite the
@@ -2280,6 +2326,27 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     const expansions = argumentList.operations
     const expansionEdges = argumentList.edges
     for (const argument of readOnlyArrayArgumentsOf(context, node, args, argumentList.operands)) {
+      // The ambient splice overload states a numeric deleteCount. A caller
+      // can assert a literal through any, but the erased assertion leaves a
+      // primitive for ToIntegerOrInfinity. Keep that exact source and its
+      // argument position, including an explicit undefined.
+      if (
+        argument.role === 'argument' &&
+        argument.ordinal === 1 &&
+        argument.source.kind === 'constant' &&
+        (argument.source.literal === 'null' || argument.source.literal === 'undefined') &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(calleeUnwrapped) &&
+        calleeUnwrapped.name.text === 'splice' &&
+        resolvedSignature?.declaration &&
+        ts.isMethodSignature(resolvedSignature.declaration) &&
+        resolvedSignature.declaration.getSourceFile().hasNoDefaultLib &&
+        ts.isInterfaceDeclaration(resolvedSignature.declaration.parent) &&
+        resolvedSignature.declaration.parent.name.text === 'Array'
+      ) {
+        operands.push({ ...argument, type: context.table.intern({ kind: 'primitive', primitive: argument.source.literal }) })
+        continue
+      }
       const guarded =
         argument.role === 'argument' &&
         argument.ordinal === 0 &&
@@ -2641,6 +2708,10 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
         ? ordinaryCallableBuiltinDataWriteOf(reflectedKey.source.text, node, context)
         : null
     const checkedNativeArguments = ts.isCallExpression(node) ? checkedNativeHostArgumentsOf(context, node, operands) : null
+    const luaOperator = ts.isCallExpression(node) ? context.luaOperatorAt?.(node) : undefined
+    const luaMultiResult = !luaOperator && ts.isCallExpression(node) ? context.luaMultiAt?.(node) : undefined
+    const projectedArgument =
+      !context.implicitLuaReceivers && ts.isCallExpression(node) ? forwardedArgument(context.checker, node) : undefined
     const nativeStringArgument = ts.isCallExpression(node) ? nativeStringArgumentOf(context, node, operands) : undefined
     const finiteAppliedBindReceiver = ts.isCallExpression(node) ? context.types.finiteAppliedBindReceiverAt(node) : null
     // The receiver's physical class can erase the type arguments used by
@@ -2655,6 +2726,9 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
         ? { methodOwnerCopy: context.identities.declarationIdOf(method.parent, receiverCopy) }
         : {}),
       ...(checkedNativeArguments ? { checkedNativeArguments } : {}),
+      ...(ts.isNewExpression(node) && context.luaTableNewAt?.(node) ? { luaTableNew: true as const } : {}),
+      ...(luaOperator ? { luaOperator } : luaMultiResult ? { luaMultiResult } : {}),
+      ...(projectedArgument === undefined ? {} : { projectedArgument }),
       ...(nativeStringArgument === undefined ? {} : { nativeStringArgument }),
       ...(reflectedKey?.source.kind === 'result' && descriptorKeys?.length
         ? { intrinsicDescriptorKeys: { key: reflectedKey.source.result, names: descriptorKeys } }
@@ -2689,6 +2763,12 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       target: buildTarget(context, node, signature),
       ...(builtinModuleLookup?.kind === 'lookup' ? { builtinModuleLookup: builtinModuleLookup.value } : {}),
       ...(intrinsicMutation ? { intrinsicMutation } : {}),
+      ...(intrinsicMutation === 'object-assign' &&
+      objectAssignTargetType &&
+      ts.isCallExpression(node) &&
+      context.types.assignedArrayAt(node) === objectAssignTargetType
+        ? { arrayOwnAssignment: true as const }
+        : {}),
       ...(nativeOwnAssignment === null ? {} : { nativeOwnAssignment }),
       ...(freshOrdinaryObjectOf(context, node) ? { freshOrdinaryObject: true as const } : {}),
       ...intrinsicObjectReturnIdentityOf(
@@ -2757,7 +2837,14 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
             // both results use `resultType`; omitting the second result leaves
             // every consumer citing a value no producer publishes.
             mintResult(operationIdentity, 'value', selectedSignature?.returnType ?? resultType),
-            mintResult(operationIdentity, 'short-circuit', resultType)
+            // A statically present guard can make the checker omit the
+            // chain's undefined arm. Like an optional property read, the
+            // emitted branch still needs a carrier for the absent result.
+            mintResult(
+              operationIdentity,
+              'short-circuit',
+              !publishesDynamic && excludesNullish(context.types.rawTypeAt(node)) ? widenedWithUndefined(context, resultType) : resultType
+            )
           ]
         : [mintResult(operationIdentity, 'value', resultType)],
       completion: throwingCompletion,

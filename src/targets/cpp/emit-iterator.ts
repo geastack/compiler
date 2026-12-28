@@ -37,6 +37,7 @@ import {
   defaultsToUndefined
 } from './types.js'
 import { alignedValueText } from './emit-narrowing.js'
+import { iteratorResultFieldText } from './emit-protocol-iterator.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
 import { recordAccessorsOfShape, recordFieldsOfShape } from './records.js'
 import { renderTryRegion, type RegionRendering } from './emit-exceptions.js'
@@ -978,13 +979,7 @@ const emitUnionResultIteratorNext = (
       if (arm.kind !== 'record' && arm.kind !== 'native-record-ref') return null
       const field = iteratorRecordFieldsOf(ctx, arm)?.find((candidate) => candidate.key === key)
       if (field === undefined) return null
-      return alignedValueText(
-        ctx,
-        'emit-iterator.ts:671',
-        field.value,
-        target,
-        `${leaf.text}${memberAccessOperator(arm.ownership)}${cppRecordFieldName(key)}`
-      )
+      return alignedValueText(ctx, 'emit-iterator.ts:671', field.value, target, iteratorResultFieldText(leaf.text, arm, key, field.value))
     })
     const dispatched = texts.every((text): text is string => text !== null) ? dispatchedLeafExpression(leaves, texts) : null
     if (dispatched === null) {

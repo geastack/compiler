@@ -5,7 +5,7 @@ import type { StructuralShape } from '../model/structural-types.js'
 import type { StructuralTypeTable } from '../model/structural-type-table.js'
 import type { CollectionBindingCensus, CollectionTypeArguments } from './collection-bindings.js'
 import { bagShapeTypeAt, type ObjectBagCensus } from './object-bag-bindings.js'
-import { isStandardInterfaceType } from './derived-expression-type.js'
+import { isGlobalObjectConstructor, isStandardGlobalValue, isStandardInterfaceType } from './derived-expression-type.js'
 
 /** Transport an inferred mutable array's existing storage through a source result. */
 export const inferredArrayResultTypeAt = (
@@ -351,6 +351,22 @@ export const unstatedNeverArray = (
     const [element] = checker.getTypeArguments(nonNull as ts.TypeReference)
     return element !== undefined && (element.flags & ts.TypeFlags.Never) !== 0
   }
+  // The context of a callback may itself supply never[] (for example
+  // the element of [[]]). Match both the signature parameter and its reads
+  // to that declared slot unless the collection census found other writes.
+  const contextualEmptyParameter = (parameter: ts.ParameterDeclaration): boolean => {
+    const fn = parameter.parent
+    if (
+      !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) ||
+      !neverElement(layoutTypeAt(parameter)) ||
+      collections.arrayRefusalForOwner(parameter) !== null
+    )
+      return false
+    const context = checker.getContextualType(fn)
+    const calls = context?.getCallSignatures()
+    const slot = calls?.length === 1 ? calls[0]?.parameters[fn.parameters.indexOf(parameter)] : undefined
+    return !!slot && neverElement(checker.getTypeOfSymbolAtLocation(slot, parameter))
+  }
   if (ts.isArrayLiteralExpression(node)) {
     if (mergeStatesElement(checker, layoutTypeAt, node)) return false
     // `const empty: never[] = []`, `[] as never[]`: the literal's element IS
@@ -377,6 +393,30 @@ export const unstatedNeverArray = (
     // `undefined` element would refuse the first of them.
     let arm: ts.Node = node
     while (arm.parent && ts.isParenthesizedExpression(arm.parent)) arm = arm.parent
+    // A literal consumed immediately by the standard slice method has
+    // no writable alias. Its copy retains the receiver's never[] element
+    // contract, even when the destination later widens the result.
+    const member = arm.parent
+    if (
+      node.elements.length === 0 &&
+      (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) &&
+      member.expression === arm &&
+      (ts.isPropertyAccessExpression(member)
+        ? member.name.text === 'slice'
+        : ts.isStringLiteralLike(member.argumentExpression) && member.argumentExpression.text === 'slice') &&
+      ts.isCallExpression(member.parent) &&
+      member.parent.expression === member &&
+      neverElement(layoutTypeAt(member.parent)) &&
+      checker.getResolvedSignature(member.parent)?.declaration?.getSourceFile().hasNoDefaultLib
+    )
+      return false
+    // The enclosing literal stores this child directly in its element
+    // slot. When that slot itself states never[], allocating the child as
+    // any[] would require changing the element storage of a live array.
+    if (!node.elements.length && ts.isArrayLiteralExpression(arm.parent)) {
+      const element = checker.getIndexTypeOfType(layoutTypeAt(arm.parent), ts.IndexKind.Number)
+      if (element && neverElement(element)) return false
+    }
     if (
       arm.parent &&
       ts.isPropertyAssignment(arm.parent) &&
@@ -408,7 +448,8 @@ export const unstatedNeverArray = (
       ((collections.arrayRefusalForOwner(node) !== null && checker.isArrayType(checker.getNonNullableType(layoutTypeAt(node)))) ||
         (collections.arrayParameterElementAt(node) === null &&
           collections.arrayElementForOwner(node) === null &&
-          neverElement(layoutTypeAt(node))))
+          neverElement(layoutTypeAt(node)) &&
+          !contextualEmptyParameter(node)))
     )
   if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
     if (statesItsOwnType(checker, node)) return false
@@ -427,7 +468,9 @@ export const unstatedNeverArray = (
     // all, and boxing it as one gives `_effects.length` an `any` member type
     // over an `ArrayObject` receiver -- two authorities again, the other way.
     if (collections.arrayRefusalForRead(node) !== null && checker.isArrayType(layoutTypeAt(node))) return true
-    return collections.arrayElementForRead(node) === null && neverElement(layoutTypeAt(node))
+    if (collections.arrayElementForRead(node) !== null || !neverElement(layoutTypeAt(node))) return false
+    const owner = ts.isIdentifier(node) ? checker.getSymbolAtLocation(node)?.valueDeclaration : undefined
+    return !owner || !ts.isParameter(owner) || !contextualEmptyParameter(owner)
   }
   return false
 }
@@ -846,6 +889,109 @@ const isLibKeyedCollection = (type: ts.Type): boolean => {
     declarations.length > 0 &&
     declarations.every((declaration) => declaration.getSourceFile().hasNoDefaultLib)
   )
+}
+
+/** The contextual [PropertyKey,T] of a fresh Object.fromEntries argument
+ * admits symbols and numbers even when the only keys actually written are
+ * strings. Both levels of the literal can use the narrower, exact storage.
+ * Shared arrays, computed spreads and non-string keys retain their layouts. */
+export const stringEntryLayoutAt = (
+  checker: ts.TypeChecker,
+  table: StructuralTypeTable,
+  typeOf: (type: ts.Type) => StructuralTypeId,
+  node: ts.Node
+): StructuralTypeId | null => {
+  if (!ts.isArrayLiteralExpression(node)) return null
+  const entries = ts.isArrayLiteralExpression(node.parent) ? node.parent : node
+  const call = entries.parent
+  if (!ts.isCallExpression(call) || call.arguments.length !== 1 || call.arguments[0] !== entries) return null
+  const callee = call.expression
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.name.text !== 'fromEntries' ||
+    !isStandardGlobalValue(checker, callee.expression, 'Object') ||
+    !isGlobalObjectConstructor(checker, callee.expression, checker.getTypeAtLocation(callee.expression)) ||
+    !checker.getResolvedSignature(call)?.declaration?.getSourceFile().hasNoDefaultLib
+  )
+    return null
+  const payload = checker.getIndexTypeOfType(checker.getTypeAtLocation(call), ts.IndexKind.String)
+  if (!payload) return null
+  for (const pair of entries.elements) {
+    if (!ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return null
+    const [key, value] = pair.elements
+    if (!key || !ts.isStringLiteralLike(key) || !value || ts.isSpreadElement(value) || ts.isOmittedExpression(value)) return null
+    if (
+      payload.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) &&
+      !(checker.getTypeAtLocation(value).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))
+    )
+      return null
+  }
+  const element = table.intern({
+    kind: 'tuple',
+    readonly: false,
+    elements: [typeOf(checker.getStringType()), typeOf(payload)].map((type) => ({ type, optional: false, rest: false, variadic: false }))
+  })
+  return node === entries ? table.intern({ kind: 'array', element, readonly: false, extension: [] }) : element
+}
+
+/** A fresh array consumed solely by a weak constructor can hold both
+ * functions and plain records. TypeScript's best common type can reduce
+ * that combination to {}, which would discard the functions' identities.
+ * Keep the actual alternatives in the array, each map pair and an optional
+ * intermediate strong collection until the weak constructor reads them. */
+export const weakSeedLayoutAt = (
+  checker: ts.TypeChecker,
+  table: StructuralTypeTable,
+  typeOf: (type: ts.Type) => StructuralTypeId,
+  typeAt: (node: ts.Node) => StructuralTypeId,
+  node: ts.Node
+): StructuralTypeId | null => {
+  const literal = ts.isNewExpression(node) ? node.arguments?.[0] : node
+  if (!literal || !ts.isArrayLiteralExpression(literal)) return null
+  const seed = ts.isArrayLiteralExpression(literal.parent) ? literal.parent : literal
+  const inner = seed.parent
+  if (!ts.isNewExpression(inner) || inner.arguments?.length !== 1 || inner.typeArguments) return null
+  const outer = ts.isNewExpression(inner.parent) && inner.parent.arguments?.[0] === inner ? inner.parent : inner
+  if (outer.typeArguments || outer.arguments?.length !== 1) return null
+  const family = (call: ts.NewExpression): string | undefined => {
+    const symbol = checker.getSymbolAtLocation(call.expression)
+    if (!symbol?.valueDeclaration?.getSourceFile().hasNoDefaultLib) return undefined
+    const type = checker.getTypeAtLocation(call)
+    return isLibKeyedCollection(type) ? type.symbol?.name : undefined
+  }
+  const weak = family(outer)
+  if (weak !== 'WeakMap' && weak !== 'WeakSet') return null
+  const map = weak === 'WeakMap'
+  if (inner !== outer && family(inner) !== (map ? 'Map' : 'Set')) return null
+  if (node !== seed && node !== inner && !map) return null
+  if (node === inner && inner === outer) return null
+  const storage = table.get(typeOf(checker.getTypeAtLocation(inner))).shape
+  if (storage.kind !== 'declared' || !storage.typeArguments[0]) return null
+  const key = table.get(storage.typeArguments[0]).shape
+  if (key.kind !== 'object' || key.members.length || key.index.length || key.membersDropped) return null
+  const arms = new Set<StructuralTypeId>()
+  let callable = false
+  for (const item of seed.elements) {
+    const value = map ? (ts.isArrayLiteralExpression(item) && item.elements.length === 2 ? item.elements[0] : null) : item
+    if (!value || !ts.isIdentifier(value)) return null
+    const arm = typeAt(value)
+    const shape = table.get(arm).shape
+    if (shape.kind === 'signature') callable = true
+    else if (shape.kind !== 'object') return null
+    arms.add(arm)
+  }
+  if (!callable || arms.size < 2) return null
+  const held = table.intern({ kind: 'union', members: [...arms] })
+  if (node === inner) return table.intern({ ...storage, typeArguments: [held, ...storage.typeArguments.slice(1)] })
+  if (map && !storage.typeArguments[1]) return null
+  const element = map
+    ? table.intern({
+        kind: 'tuple',
+        readonly: false,
+        elements: [held, storage.typeArguments[1]!].map((type) => ({ type, optional: false, rest: false, variadic: false }))
+      })
+    : held
+  return node === seed ? table.intern({ kind: 'array', element, readonly: false, extension: [] }) : element
 }
 
 /**

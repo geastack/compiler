@@ -1,11 +1,11 @@
-import type { FunctionId, IrValueId, OperationId } from '../identity/ids.js'
+import type { FunctionId, OperationId } from '../identity/ids.js'
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import { representationKey } from '../representation/model.js'
 import { callableOwnPrototypeOf } from '../semantics/callable-origins.js'
 import { authenticatedNativeHostMethodReadOf, intrinsicCallArgumentMatches, type NativeHostMethodRead } from './intrinsic-call-facts.js'
-import { allOperationsOf, type IrOperand, type IrOperation } from './model.js'
+import type { IrOperand, IrOperation } from './model.js'
 import type { NativeCallableDataSlotInput } from './native-callable-data-slots.js'
-import { resultOfIrOperation } from './queries.js'
+import { localDefinitionsOf } from './body-operation-index.js'
 import {
   nativeCallablePrototypeMatches,
   nativeCallablePrototypeSourceAuthorityOf,
@@ -35,52 +35,48 @@ export const nativeCallableIntegrityAuthorityOf = (
   const receipts = new Map<IrOperation, NativeCallableIntegrity>()
   const prototypeOf = nativeCallablePrototypeSourceAuthorityOf(input)
   for (const body of input.bodies.values()) {
-    const operations = [...body.blocks.values()].flatMap(allOperationsOf)
-    const definitions = new Map<IrValueId, IrOperation>()
-    for (const operation of operations) {
-      const result = resultOfIrOperation(operation)
-      if (result !== null) definitions.set(result.id, operation)
-    }
-    for (const operation of operations) {
-      if (operation.kind !== 'call') continue
-      const receiver = operation.arguments[0]
-      if (receiver === undefined || !isNativeCallableCarrier(receiver.representation.kind)) continue
-      const semanticId = input.graph.results.get(operation.lineage)
-      const semantic = semanticId === undefined ? null : (input.graph.operations.get(semanticId) ?? null)
-      const entry = authenticatedNativeHostMethodReadOf(
-        operation,
-        semantic,
-        input.calleeRendering,
-        (value) => definitions.get(value) ?? null
-      )
-      const integrity = semantic?.family === 'invocation' && semantic.intrinsicIntegrity !== undefined
-      if (entry === null) {
-        if (integrity) required.add(operation)
-        continue
+    for (const block of body.blocks.values())
+      for (const operation of block.operations) {
+        if (operation.kind !== 'call') continue
+        const receiver = operation.arguments[0]
+        if (receiver === undefined || !isNativeCallableCarrier(receiver.representation.kind)) continue
+        const semanticId = input.graph.results.get(operation.lineage)
+        const semantic = semanticId === undefined ? null : (input.graph.operations.get(semanticId) ?? null)
+        const definitions = localDefinitionsOf(body)
+        const entry = authenticatedNativeHostMethodReadOf(
+          operation,
+          semantic,
+          input.calleeRendering,
+          (value) => definitions.get(value) ?? null
+        )
+        const integrity = semantic?.family === 'invocation' && semantic.intrinsicIntegrity !== undefined
+        if (entry === null) {
+          if (integrity) required.add(operation)
+          continue
+        }
+        if (entry.receipt.protocol !== 'ObjectConstructor' || !members.has(entry.receipt.member)) continue
+        required.add(operation)
+        if (
+          semantic?.family !== 'invocation' ||
+          operation.arguments.length !== 1 ||
+          operation.argumentsAreSpread ||
+          !intrinsicCallArgumentMatches(operation, semantic, 0, (value) => definitions.get(value) ?? null)
+        )
+          continue
+        const owners = input.callableFlow.callableIdentityOrigins.get(receiver.value)
+        if (owners === undefined || owners.length === 0) continue
+        const absent = owners.every((source) => callableOwnPrototypeOf(input.graph, source) === false)
+        const prototype = absent ? null : prototypeOf(operation, receiver, semantic, 'argument')
+        if (!absent && prototype === null) continue
+        receipts.set(operation, {
+          invocation: semantic.id,
+          receiver,
+          owners,
+          ownPrototype: !absent,
+          ...(prototype === null ? {} : { prototype }),
+          entry: entry.receipt
+        })
       }
-      if (entry.receipt.protocol !== 'ObjectConstructor' || !members.has(entry.receipt.member)) continue
-      required.add(operation)
-      if (
-        semantic?.family !== 'invocation' ||
-        operation.arguments.length !== 1 ||
-        operation.argumentsAreSpread ||
-        !intrinsicCallArgumentMatches(operation, semantic, 0, (value) => definitions.get(value) ?? null)
-      )
-        continue
-      const owners = input.callableFlow.callableIdentityOrigins.get(receiver.value)
-      if (owners === undefined || owners.length === 0) continue
-      const absent = owners.every((source) => callableOwnPrototypeOf(input.graph, source) === false)
-      const prototype = absent ? null : prototypeOf(operation, receiver, semantic, 'argument')
-      if (!absent && prototype === null) continue
-      receipts.set(operation, {
-        invocation: semantic.id,
-        receiver,
-        owners,
-        ownPrototype: !absent,
-        ...(prototype === null ? {} : { prototype }),
-        entry: entry.receipt
-      })
-    }
   }
   return { required, receipts }
 }

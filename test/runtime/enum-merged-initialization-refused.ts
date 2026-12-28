@@ -3,7 +3,7 @@
 enum State {
   First = 1
 }
-enum State {
-  Last = 2
+namespace State {
+  export const Last = 2
 }
 console.log(State.First, State.Last)

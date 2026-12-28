@@ -80,10 +80,29 @@ export const alwaysAbrupt = (statement: ts.Statement | undefined): boolean => {
 }
 
 /**
- * A later expression statement cannot execute if a preceding sibling has no
- * normal completion. Leave declarations in the program since their bindings
- * can matter even when execution never reaches their source position.
+ * An unreachable lexical initializer cannot run, but its binding can still
+ * shadow an outer name, including in another clause of the same switch.
+ * Prune only when no other syntax in that lexical scope mentions the name.
+ * Any possible direct eval or destructured binding keeps its declaration.
  */
+const unusedLexicalDeclaration = (statement: ts.VariableStatement): boolean => {
+  const list = statement.declarationList
+  if (!(list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) || list.flags & ts.NodeFlags.Using) return false
+  const names = new Set<string>()
+  for (const declaration of list.declarations) {
+    if (!ts.isIdentifier(declaration.name)) return false
+    names.add(declaration.name.text)
+  }
+  const scope = ts.isBlock(statement.parent) ? statement.parent : statement.parent.parent
+  const referenced = (node: ts.Node): boolean => {
+    if (node === statement) return false
+    if (ts.isIdentifier(node) && (names.has(node.text) || node.text === 'eval')) return true
+    return ts.forEachChild(node, (child) => referenced(child) || undefined) === true
+  }
+  return !referenced(scope)
+}
+
+/** A later statement cannot execute if a preceding sibling has no normal completion. */
 export const unreachableExpressionStatementsOf = (files: readonly ts.SourceFile[]): ReadonlySet<ts.Node> => {
   const dead = new Set<ts.Node>()
   const visit = (node: ts.Node): void => {
@@ -91,7 +110,8 @@ export const unreachableExpressionStatementsOf = (files: readonly ts.SourceFile[
       if (ts.isCaseClause(node)) visit(node.expression)
       let abrupt = false
       for (const statement of node.statements) {
-        if (abrupt && ts.isExpressionStatement(statement)) dead.add(statement)
+        if (abrupt && (ts.isExpressionStatement(statement) || (ts.isVariableStatement(statement) && unusedLexicalDeclaration(statement))))
+          dead.add(statement)
         else visit(statement)
         if (!abrupt) abrupt = alwaysAbrupt(statement)
       }

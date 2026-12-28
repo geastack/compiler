@@ -12,7 +12,13 @@ const binary = resolve(root, `dist/compact-runtime-test${executableSuffix}`)
 const peer =
   '#include "gea_runtime.h"\nextern "C" const void* floorIdentityFromPeer() { return gea::host::Math::floor.identified().functionObjectIdentity().get(); }\n'
 for (const compact of [false, true]) {
-  for (const name of ['host-builtin-constants', 'callable-identity-lazy', 'native-expando-reclaim', 'allocation-cycle-safepoint']) {
+  for (const name of [
+    'host-builtin-constants',
+    'callable-identity-lazy',
+    'native-expando-reclaim',
+    'allocation-cycle-safepoint',
+    'owned-upcast'
+  ]) {
     execFileSync(
       cxx,
       [

@@ -111,67 +111,92 @@ type FieldFlow = Pick<NativeCallableFlow, 'nativeFieldStorageValues' | 'nativeAc
   >
 
 /** Reachability follows exact published receipts, including recipes created by an earlier publication pass. */
-export const nativeFieldViewCitationsOf = (operation: import('./model.js').IrOperation): readonly ConversionNodeId[] => [
-  ...(operation.kind === 'call' && operation.nativeArrayDescriptorSnapshot ? [operation.nativeArrayDescriptorSnapshot.conversion] : []),
-  ...((operation.kind === 'get' || operation.kind === 'set') && operation.nativeDocumentEntry
-    ? [
-        ...operation.nativeDocumentEntry.views,
-        ...(operation.nativeDocumentEntry.arrayEntry?.readers.map((reader) => reader.array) ?? []),
-        operation.nativeDocumentEntry.conversion
-      ]
-    : []),
-  ...((operation.kind === 'get' || operation.kind === 'set') && operation.nativeObjectDataSlot
-    ? [
-        ...operation.nativeObjectDataSlot.read.map((entry) => entry.conversion),
-        ...(operation.nativeObjectDataSlot.writesByKey ?? []).flatMap((entry) =>
-          entry.materialization === undefined ? [entry.conversion] : [entry.conversion, entry.materialization]
-        ),
-        ...(operation.nativeObjectDataSlot.write ? [operation.nativeObjectDataSlot.write.conversion] : []),
-        ...(operation.nativeObjectDataSlot.materialization === undefined ? [] : [operation.nativeObjectDataSlot.materialization])
-      ]
-    : []),
-  // A Function property read can adapt its stored record into a live view
-  // inside the read itself, without a separate convert operation.
-  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.optionalRead
-    ? [operation.nativeCallableDataSlot.optionalRead.present]
-    : []),
-  ...(operation.kind === 'get' && operation.nativeCallableDataSlot?.presentRead
-    ? [operation.nativeCallableDataSlot.presentRead.conversion]
-    : []),
-  ...(operation.kind === 'convert' ? [operation.conversionUse] : []),
-  // CopyDataProperties installs a live view when a narrow record is
-  // copied into a wider slot or dictionary entry. Its conversion lives
-  // in the copy plan instead of a separate convert operation. Include
-  // those same certified leaves for subsequent field reads and writes.
-  ...(operation.kind === 'spread-copy' && operation.spreadConversionPlan
-    ? [...operation.spreadConversionPlan.leaves.values()].map((leaf) => leaf.id)
-    : []),
-  ...(operation.conversionRecipes ?? []).map((recipe) => recipe.conversion),
-  ...(operation.kind === 'get' ? (operation.methodValueRecipes ?? []).map((recipe) => recipe.conversion) : []),
-  ...(operation.kind === 'call' ? (operation.objectValueConversions ?? []).map((recipe) => recipe.conversion) : []),
-  ...(operation.kind === 'call' && operation.nativeDataDefinition
-    ? [
-        operation.nativeDataDefinition.conversion,
-        ...(operation.nativeDataDefinition.materialization === undefined ? [] : [operation.nativeDataDefinition.materialization])
-      ]
-    : []),
-  ...(operation.kind === 'get' && operation.nativeFieldViewRead ? nativeFieldViewReadConversionIds(operation.nativeFieldViewRead) : []),
-  ...(operation.kind === 'get-iterator' ? (operation.nativeNextMethodRead?.read.sources ?? []).map((recipe) => recipe.conversion) : []),
-  ...(operation.kind === 'construct' && operation.nativeEntryFieldReads
-    ? [...operation.nativeEntryFieldReads.key.sources, ...operation.nativeEntryFieldReads.value.sources].map((recipe) => recipe.conversion)
-    : []),
-  ...(operation.kind === 'iterator-next' || operation.kind === 'iterator-close'
-    ? (operation.nativeMethodRead?.read.sources ?? []).map((recipe) => recipe.conversion)
-    : []),
-  ...(operation.kind === 'set'
-    ? (operation.nativeFieldViewWrite?.targets ?? []).flatMap((recipe) => (recipe.conversion === null ? [] : [recipe.conversion]))
-    : [])
-]
+const appendFieldViewCitations = (ids: ConversionNodeId[], operation: IrOperation): void => {
+  if (operation.kind === 'call' && operation.nativeArrayDescriptorSnapshot) ids.push(operation.nativeArrayDescriptorSnapshot.conversion)
+  if (operation.kind === 'get' || operation.kind === 'set') {
+    const document = operation.nativeDocumentEntry
+    if (document) {
+      for (const view of document.views) ids.push(view)
+      if (document.arrayEntry) for (const reader of document.arrayEntry.readers) ids.push(reader.array)
+      ids.push(document.conversion)
+    }
+    const slot = operation.nativeObjectDataSlot
+    if (slot) {
+      for (const entry of slot.read) ids.push(entry.conversion)
+      for (const entry of slot.writesByKey ?? []) {
+        ids.push(entry.conversion)
+        if (entry.materialization !== undefined) ids.push(entry.materialization)
+      }
+      if (slot.write) ids.push(slot.write.conversion)
+      if (slot.materialization !== undefined) ids.push(slot.materialization)
+    }
+    // A Function property read can adapt a stored record without a separate convert.
+    if (operation.kind === 'get') {
+      const data = operation.nativeCallableDataSlot
+      if (data?.optionalRead) ids.push(data.optionalRead.present)
+      if (data?.presentRead) ids.push(data.presentRead.conversion)
+    }
+  }
+  if (operation.kind === 'convert') ids.push(operation.conversionUse)
+  // CopyDataProperties installs a live view through its copy plan's leaves.
+  if (operation.kind === 'spread-copy' && operation.spreadConversionPlan)
+    for (const leaf of operation.spreadConversionPlan.leaves.values()) ids.push(leaf.id)
+  if (operation.conversionRecipes) for (const recipe of operation.conversionRecipes) ids.push(recipe.conversion)
+  switch (operation.kind) {
+    case 'get':
+      for (const recipe of operation.methodValueRecipes ?? []) ids.push(recipe.conversion)
+      if (operation.nativeFieldViewRead) for (const id of nativeFieldViewReadConversionIds(operation.nativeFieldViewRead)) ids.push(id)
+      break
+    case 'call':
+      for (const recipe of operation.objectValueConversions ?? []) ids.push(recipe.conversion)
+      if (operation.nativeDataDefinition) {
+        ids.push(operation.nativeDataDefinition.conversion)
+        if (operation.nativeDataDefinition.materialization !== undefined) ids.push(operation.nativeDataDefinition.materialization)
+      }
+      break
+    case 'get-iterator':
+      for (const recipe of operation.nativeNextMethodRead?.read.sources ?? []) ids.push(recipe.conversion)
+      break
+    case 'construct':
+      if (operation.nativeEntryFieldReads) {
+        for (const recipe of operation.nativeEntryFieldReads.key.sources) ids.push(recipe.conversion)
+        for (const recipe of operation.nativeEntryFieldReads.value.sources) ids.push(recipe.conversion)
+      }
+      break
+    case 'iterator-next':
+    case 'iterator-close':
+      for (const recipe of operation.nativeMethodRead?.read.sources ?? []) ids.push(recipe.conversion)
+      break
+    case 'set':
+      for (const recipe of operation.nativeFieldViewWrite?.targets ?? []) if (recipe.conversion !== null) ids.push(recipe.conversion)
+      break
+  }
+}
 
-export const nativeFieldViewBodyCitationsOf = (body: IrBody): readonly ConversionNodeId[] => [
-  ...[...body.blocks.values()].flatMap((block) => [...allOperationsOf(block)].flatMap(nativeFieldViewCitationsOf)),
-  ...(body.iteratorCloseRegions ?? []).flatMap((region) => (region.nativeMethodRead?.read.sources ?? []).map((entry) => entry.conversion))
-]
+export const nativeFieldViewCitationsOf = (operation: IrOperation): readonly ConversionNodeId[] => {
+  const ids: ConversionNodeId[] = []
+  appendFieldViewCitations(ids, operation)
+  return ids
+}
+
+// Publication preserves unchanged bodies across dispatch and reflection rounds.
+// Only the ordered IDs belong to the body. Resolve them against the caller's
+// current conversion census each time, including after a rewrite.
+const bodyCitations = new WeakMap<IrBody, readonly ConversionNodeId[]>()
+
+export const nativeFieldViewBodyCitationsOf = (body: IrBody): readonly ConversionNodeId[] => {
+  const known = bodyCitations.get(body)
+  if (known !== undefined) return known
+  const ids: ConversionNodeId[] = []
+  for (const block of body.blocks.values()) {
+    for (const operation of block.operations) appendFieldViewCitations(ids, operation)
+    appendFieldViewCitations(ids, block.terminator)
+  }
+  for (const region of body.iteratorCloseRegions ?? [])
+    for (const entry of region.nativeMethodRead?.read.sources ?? []) ids.push(entry.conversion)
+  bodyCitations.set(body, ids)
+  return ids
+}
 
 /** Only exact cited live recipes can require a field-view protocol on a carrier. */
 export const nativeFieldViewTargetsOf = (

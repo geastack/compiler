@@ -1,7 +1,7 @@
 import type { StructuralTypeId } from '../identity/ids.js'
 import type { StructuralShape } from '../semantics/model/structural-types.js'
-import type { Representation } from './model.js'
-import { representationKey } from './model.js'
+import type { CallableAbi, Representation } from './model.js'
+import { passingOf, representationKey } from './model.js'
 import { unresolved } from './primitives.js'
 import type { KeyedCollectionFamily, OwnershipPolicy } from './policies.js'
 
@@ -79,6 +79,64 @@ export const hasReferenceIdentity = (representation: Representation): boolean =>
   }
 }
 
+/** Set and Map weak-key operations retain object identity and, where the
+ * backend provides it, the identity of an unregistered symbol. */
+export const hasWeakKeyIdentity = (value: Representation, symbols = true): boolean =>
+  value.kind === 'tagged-union'
+    ? value.arms.every((arm) => hasWeakKeyIdentity(arm.value, symbols))
+    : (symbols && value.kind === 'symbol') || hasReferenceIdentity(value)
+
+/** A native Map construction walks an Array of entry tuples in its own
+ * storage. The ambient Iterable parameter describes the language protocol,
+ * but no iterable wrapper crosses this frame. Specialize only a selected
+ * constructor with two direct reads and no payload conversion. WeakMap
+ * accepts the original key by identity, including a union of weak keys. */
+export const nativeMapSeedFrameOf = (
+  callee: Representation,
+  frame: CallableAbi | null,
+  source: Representation | undefined
+): CallableAbi | null => {
+  if (
+    !frame ||
+    frame.receiver !== null ||
+    frame.restFrom !== null ||
+    frame.parameters.length !== 1 ||
+    callee.kind !== 'native-handle' ||
+    callee.version !== 1 ||
+    callee.native !== null ||
+    source?.kind !== 'array-object' ||
+    source.ownership !== 'shared-refcount' ||
+    source.extension !== null ||
+    source.recursive
+  )
+    return frame
+  const { result } = frame
+  if (
+    result.kind !== 'keyed-collection' ||
+    result.ownership !== 'shared-refcount' ||
+    result.recursive ||
+    result.value === null ||
+    !(
+      (result.family === 'map' && callee.protocol === 'MapConstructor') ||
+      (result.family === 'weak-map' && callee.protocol === 'WeakMapConstructor')
+    )
+  )
+    return frame
+  const pair = source.element
+  if (pair.kind !== 'record' || pair.fields.length !== 2 || pair.accessors.length !== 0) return frame
+  const [key, value] = pair.fields
+  if (
+    key?.key !== '0' ||
+    !key.required ||
+    value?.key !== '1' ||
+    !value.required ||
+    representationKey(value.value) !== representationKey(result.value) ||
+    !(result.family === 'weak-map' ? hasWeakKeyIdentity(key.value) : representationKey(key.value) === representationKey(result.key))
+  )
+    return frame
+  return { ...frame, parameters: [{ value: source, ownership: source.ownership, passing: passingOf(source, source.ownership) }] }
+}
+
 /**
  * `Map<K, V>` / `Set<T>` / `WeakMap<K, V>` / `WeakSet<T>` over the concrete
  * key and value carriers, or a NAMED refusal.
@@ -129,7 +187,8 @@ export const deriveKeyedCollection = (
   deriveStored: (id: StructuralTypeId) => Representation,
   ownership: OwnershipPolicy,
   /** `ReadonlyMap`: the family's own storage, marked so only a view -- never a copy -- fills it from a narrower collection. */
-  readOnlyView = false
+  readOnlyView = false,
+  symbolReferenceIdentity = false
 ): Representation => {
   const pair = family === 'map' || family === 'weak-map'
   const expected = pair ? 2 : 1
@@ -152,10 +211,10 @@ export const deriveKeyedCollection = (
   // key carried by value (a `double`, a `std::string`) has no pointer to
   // compare and would silently become an ordinary equality map wearing the
   // weak name. See `gea::WeakMap` in `runtime/gea_runtime.h`.
-  if ((family === 'weak-map' || family === 'weak-set' || family === 'weak-ref') && !hasReferenceIdentity(key)) {
+  if ((family === 'weak-map' || family === 'weak-set' || family === 'weak-ref') && !hasWeakKeyIdentity(key, symbolReferenceIdentity)) {
     return unresolved(
-      `a ${family} key carried as "${representationKey(key)}" has no reference identity; ECMA-262 24.3/24.4 admit only ` +
-        'objects as weak keys, and this runtime compares a weak key by pointer'
+      `a ${family} key carried as "${representationKey(key)}" has no reference identity; ` +
+        'weak keys require objects or unregistered symbols with a supported identity carrier'
     )
   }
   // Each return is its own literal of the carrier arm: a conditional between

@@ -289,6 +289,8 @@ export const defaultDateDeclarationPolicy: DateDeclarationPolicy = {
  * would be exactly the silent wrong answer this policy exists to prevent.
  */
 export interface GeneratorDeclarationPolicy {
+  /** Native collection cursors walk storage without resuming a generator. */
+  readonly isSequence?: (declaration: DeclarationId) => boolean
   readonly forDeclaration: (declaration: DeclarationId) => boolean
   /**
    * Whether a declaration `forDeclaration` claims is `AsyncGenerator<T,
@@ -326,6 +328,9 @@ export type KeyedCollectionFamily = 'map' | 'set' | 'weak-map' | 'weak-set' | 'w
  * -- exactly the untyped answer this policy exists to displace.
  */
 export interface KeyedCollectionPolicy {
+  /** Symbols have distinct object identity only on targets providing
+   * a reference representation and a registered-symbol insertion check. */
+  readonly symbolReferenceIdentity?: boolean | 'collection-keys'
   /** The collection family a declared type names, or `null` for an ordinary declared type. */
   readonly forDeclaration: (declaration: DeclarationId) => KeyedCollectionFamily | null
   /**

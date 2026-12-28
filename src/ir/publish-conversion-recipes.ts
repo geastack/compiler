@@ -18,7 +18,13 @@ import { operationConversionInputsOf, operationConversionsOf } from './operation
 import { deferredMethodValuesOf, nativeMethodSourceInputsOf, prototypeMethodCarrierOf } from './native-method-frames.js'
 import { spreadCopyConversionPlanOf } from './spread-conversions.js'
 import { settledVirtualCallFramesOf } from './virtual-call-frames.js'
-import { hostObjectWalkPlanOf, typedArrayFromLengthOnly } from './host-template-conversions.js'
+import {
+  hostObjectWalkPlanOf,
+  emptyPromiseInput,
+  flatEmptyChildren,
+  typedArrayFromLengthOnly,
+  arrayLikeInputOf
+} from './host-template-conversions.js'
 import { buildHostMethodAliasIndex } from './host-method-aliases.js'
 import { createReadOnlyDictionaryAuthority } from './read-only-dictionary.js'
 import { mergeConversionPlanOf } from './merge-conversions.js'
@@ -261,6 +267,7 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
                 semantic: graph?.operations.get(operationOfResult(operation.lineage)) ?? null,
                 semanticOperationOf: (lineage) => graph?.operations.get(operationOfResult(lineage)) ?? null
               })
+        const arrayLikeInput = arrayLikeInputOf(operation, (value) => definitions.get(value) ?? null, body)
         const hostObjectWalkPlan = hostObjectWalkPlanOf(
           operation,
           (value) => definitions.get(value) ?? null,
@@ -272,6 +279,9 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         return {
           ...operation,
           conversionRecipes,
+          ...(arrayLikeInput === undefined ? {} : { arrayLikeInput }),
+          ...(emptyPromiseInput(operation, (value) => definitions.get(value) ?? null, body) ? { emptyPromiseInput: true as const } : {}),
+          ...(flatEmptyChildren(operation, (value) => definitions.get(value) ?? null, body) ? { flatEmptyChildren: true as const } : {}),
           ...(typedArrayFromLengthOnly(operation, (value) => definitions.get(value) ?? null, body, hostMethodAliases)
             ? { typedArrayFromLengthOnly: true as const }
             : {}),

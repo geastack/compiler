@@ -659,3 +659,27 @@ export const callableBuiltinIsUnshadowed = (
   functionId: FunctionId | null,
   member: 'call' | 'apply' | 'bind'
 ): boolean => callableBuiltinResolution(facts, functionId, member) === 'builtin'
+
+// f?.call(x) and f?.apply(x,args) read the intrinsic and invoke it
+// inside the same presence guard on f. A guard on the method itself
+// (f.call?.(x)) or an earlier link cannot establish this fact.
+export function guardedCallableInvocation(
+  plan: SealedRepresentationPlan,
+  producer: SemanticOperation,
+  operation: SemanticOperation,
+  member: 'call' | 'apply' | 'bind'
+) {
+  const receiver = operandOf(producer, 'receiver')?.source
+  if (member === 'bind' || receiver?.kind !== 'result') return false
+  const held = plan.selected.get(receiver.result)
+  const readGuard = operandOf(producer, 'short-circuit-guard')?.source
+  const callGuard = operandOf(operation, 'short-circuit-guard')?.source
+  return (
+    held?.kind === 'optional' &&
+    held.payload.kind === 'function-value-dispatch' &&
+    readGuard?.kind === 'result' &&
+    readGuard.result === receiver.result &&
+    callGuard?.kind === 'result' &&
+    callGuard.result === receiver.result
+  )
+}

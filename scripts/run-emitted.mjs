@@ -42,7 +42,7 @@ import { nativeHostIncludes } from './native-host-includes.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { buildNative, nativeProgramName } from './native-build-cache.mjs'
+import { buildNative, nativeProgramName, runtimePchExcluded } from './native-build-cache.mjs'
 import { nativePch } from './native-optimization.mjs'
 import { lockNativeOutput } from './native-output-lock.mjs'
 
@@ -141,25 +141,7 @@ const shapeProblems = [
 for (const problem of shapeProblems) console.error(`EMITTED SHAPE: ${problem}`)
 
 const includes = [`-I${out}`, ...nativeHostIncludes]
-// A forced runtime include is safe only when the unit reaches it through a
-// prefix of standard-library includes. Host programs declare native types and
-// macros BEFORE the runtime; hoisting it across that prelude changes its ABI.
-// Indirect includes (including per-file application headers) retain their
-// original order and still benefit from object caching.
-const pchExcludedUnits = [
-  ...units.filter((unit) => {
-    const source = readFileSync(unit, 'utf8')
-    const runtimeInclude = source.indexOf('#include "gea_runtime.h"')
-    return (
-      runtimeInclude < 0 ||
-      source
-        .slice(0, runtimeInclude)
-        .split('\n')
-        .some((line) => line.trim() !== '' && !/^#include <[^>]+>$/.test(line.trim()))
-    )
-  }),
-  join(out, 'main_shim.cpp')
-]
+const pchExcludedUnits = [...units.filter((unit) => runtimePchExcluded(readFileSync(unit, 'utf8'))), join(out, 'main_shim.cpp')]
 // The prebuilt runtime object is the runtime as the PCH sees it. A unit built
 // without the PCH may see it through a prelude that changes its ABI, and its
 // copies would then be merged with the object's by the linker, so such a

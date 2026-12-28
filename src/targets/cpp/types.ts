@@ -792,6 +792,13 @@ export const cppConstantLiteral = (text: string, literal: ConstantLiteral, repre
     const arm = representation.arms[index]
     if (arm) return `${cppTypeOf(representation)}::ofArm<${index}>(${cppConstantLiteral(text, literal, arm.value)})`
   }
+  // The TS scanner canonicalizes an overflowing numeric token (1e309)
+  // to Infinity. C++ would parse that spelling as an identifier. Keep
+  // the carrier's precision and leave a separate unary minus to its IR op.
+  if (literal === 'number' && (text === 'Infinity' || text === '-Infinity')) {
+    const type = representation.kind === 'scalar' && representation.floatWidth === 'float32' ? 'float' : 'double'
+    text = `${text === '-Infinity' ? '-' : ''}std::numeric_limits<${type}>::infinity()`
+  }
   // A constant materialized DIRECTLY in a boxed carrier, which is what an
   // operand whose declared type is `any` gets: `f(x: any = 1)`'s default is a
   // `1` the merge holds in a `gea::Value`, and there is no conversion step to

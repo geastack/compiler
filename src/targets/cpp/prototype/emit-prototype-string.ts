@@ -78,24 +78,15 @@ const isOptionalNumber = (representation: IrOperand['representation']): boolean 
   representation.payload.kind === 'scalar' &&
   representation.payload.domain === 'number'
 
-/**
- * The C++ text for a `number`-shaped argument, materializing an absent
- * `optional` into the ECMA-262 default ToIntegerOrInfinity(undefined) already
- * gives its position -- 0 for a leading index (22.1.3.22 step 4, 22.1.3.24
- * step 4) and `+Infinity` for a trailing one (22.1.3.22 step 3: "If end is
- * undefined, let relativeEnd be len"). `+Infinity` is not a guess: it is the
- * exact sentinel the runtime's own single-argument `slice` overload
- * (gea_runtime.h) already passes for a genuinely OMITTED end, so a present-
- * but-undefined end renders through the identical downstream clamp to `len`
- * rather than a second, possibly-disagreeing spelling of the same default.
- */
+// A second argument can be a starting position (forward searches), an
+// end position (backward searches and slices), or a split limit. An
+// absent optional must select the same default as the omitted overload.
 const numericArgumentText = (ctx: EmitContext, operand: IrOperand, position: number, member: string): string => {
+  const startsAtZero = position === 0 || member === 'indexOf' || member === 'includes' || member === 'startsWith'
+  const fallback = startsAtZero ? '0.0' : member === 'split' ? '4294967295.0' : 'std::numeric_limits<double>::infinity()'
+  if (operand.representation.kind === 'undefined') return fallback
   const text = operandText(ctx, operand)
   if (!isOptionalNumber(operand.representation)) return text
-  // `split`'s limit is the one trailing number whose undefined is NOT
-  // +Infinity: 22.1.3.21 step 4 states 2^32 - 1 outright, and ToUint32 would
-  // map +Infinity to 0.
-  const fallback = position === 0 ? '0.0' : member === 'split' ? '4294967295.0' : 'std::numeric_limits<double>::infinity()'
   return `(${text}.has_value() ? *${text} : ${fallback})`
 }
 
@@ -155,10 +146,15 @@ const shapedStringMethodText =
         `"String.prototype.${member}" is spelled for ${shape.arities.join(' or ')} argument(s) (ECMA-262 ${shape.clause}); this call passes ${args.length}`
       )
     }
+    if (member === 'slice' && !args.length) return receiverText
     const rendered: string[] = []
     for (let index = 0; index < args.length; index += 1) {
       const argument = args[index]
       const wanted = shape.carriers[index]
+      if (wanted === 'number' && argument?.representation.kind === 'undefined') {
+        rendered.push(numericArgumentText(ctx, argument, index, member))
+        continue
+      }
       // ReplaceValue is specified as `callable ? callback : ToString(value)`.
       // The checker overload describes its common string case, while the
       // operand still records the concrete non-callable value this call uses.

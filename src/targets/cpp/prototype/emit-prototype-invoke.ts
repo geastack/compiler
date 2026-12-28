@@ -1,4 +1,8 @@
-import { keyedCollectionForEachArguments, keyedCollectionPrototypeMethods } from '../../../representation/prototype-domains.js'
+import {
+  keyedCollectionForEachArguments,
+  keyedCollectionPrototypeMethods,
+  setAlgebraMethods
+} from '../../../representation/prototype-domains.js'
 export {
   keyedCollectionPrototypeMethods,
   promisePrototypeMethods,
@@ -9,14 +13,14 @@ export type { KeyedCollectionFamilyTag } from '../../../representation/prototype
 import type { CallOperation, IrOperand, IrResult } from '../../../ir/model.js'
 import type { CallableAbi, Representation } from '../../../representation/model.js'
 import { dictionaryKeyDomainOf, representationKey } from '../../../representation/model.js'
-import { hasReferenceIdentity } from '../../../representation/collections.js'
+import { hasReferenceIdentity, hasWeakKeyIdentity, isMapEntryPairCarrier } from '../../../representation/collections.js'
 import { unionSliceResultOf } from '../../../ir/host-template-conversions.js'
 import { promiseThenResultOf } from '../../../ir/promise-reaction-conversions.js'
 import { thrownValueCarrier } from '../../../ir/lower-exceptions.js'
 import { alignedValueText, callableObjectAbi, readOnlyMapViewText } from '../emit-narrowing.js'
 import { operationConversionText } from '../emit-certified-conversion.js'
 import { declaredFieldRepresentationOf } from '../../../projection/fields.js'
-import { cppConstantLiteral, cppStringLiteral, cppTypeOf, cppUndefinedValue } from '../types.js'
+import { cppBodyName, cppClassName, cppConstantLiteral, cppStringLiteral, cppTypeOf, cppUndefinedValue } from '../types.js'
 import {
   createCppEmitBlockedError,
   operandText,
@@ -94,18 +98,17 @@ import {
  * NaN/Infinity arms included -- so what is added here is only the fusion of
  * the deferred `[[Get]]` with its call, exactly as `substring` is.
  *
- * The zero-argument forms are refused rather than defaulted. ECMA-262 gives
- * `toFixed()` an implied `fractionDigits` of 0 and `toPrecision()` a
- * ToString-of-the-number result that is a *different* operation, and an
- * omitted trailing optional argument never reaches `operation.arguments` at
- * all (`substringText`'s own note) -- so synthesizing a digit count here
- * would render one of those two forms as the other for `toPrecision`, which
- * is a wrong answer rather than a missing one.
+ * Omission and explicit undefined both select the default. Precision
+ * without digits uses Number::toString, not a zero digit precision.
  */
 const numberFormatText =
   (member: 'toFixed' | 'toExponential' | 'toPrecision', clause: string) =>
   (ctx: EmitContext, receiverText: string, args: readonly IrOperand[]): string => {
     const digits = args[0]
+    if (args.length === 0 || (args.length === 1 && digits?.representation.kind === 'undefined')) {
+      if (member === 'toFixed') return `gea::host::detail::toFixed(${receiverText},0.0)`
+      if (member === 'toPrecision') return `gea::host::detail::toString(static_cast<double>(${receiverText}))`
+    }
     if (args.length !== 1 || !digits) {
       throw createCppEmitBlockedError(
         `host-invocation:Number.prototype.${member}`,
@@ -132,7 +135,8 @@ const numberFormatText =
  * separate digit-layout the following steps describe.
  */
 const numberToStringText = (ctx: EmitContext, receiverText: string, args: readonly IrOperand[]): string => {
-  if (args.length === 0) return `gea::host::detail::toString(${receiverText})`
+  if (args.length === 0 || (args.length === 1 && args[0]?.representation.kind === 'undefined'))
+    return `gea::host::detail::toString(static_cast<double>(${receiverText}))`
   const radix = args[0]
   if (args.length !== 1 || !radix) {
     throw createCppEmitBlockedError(
@@ -147,7 +151,7 @@ const numberToStringText = (ctx: EmitContext, receiverText: string, args: readon
     radix.representation.payload.domain === 'number'
   ) {
     const text = operandText(ctx, radix)
-    return `(${text}.has_value() ? gea::host::detail::toStringRadix(${receiverText}, *${text}) : gea::host::detail::toString(${receiverText}))`
+    return `(${text}.has_value() ? gea::host::detail::toStringRadix(${receiverText}, *${text}) : gea::host::detail::toString(static_cast<double>(${receiverText})))`
   }
   if (radix.representation.kind !== 'scalar' || radix.representation.domain !== 'number') {
     throw createCppEmitBlockedError(
@@ -287,6 +291,18 @@ const trailingParametersTakeUndefined = (abi: CallableAbi): boolean =>
         parameter.value.kind === 'dynamic'
     )
 
+// PerformPromiseThen still creates a fresh promise and enqueues a reaction
+// when both handlers are absent. The native then forwards rejection unchanged.
+const passThroughReaction = (
+  receiverText: string,
+  receiver: Extract<Representation, { kind: 'promise' }> | undefined,
+  result: IrResult | null
+): string => {
+  if (!receiver || (result && representationKey(result.representation) !== representationKey(receiver)))
+    throw createCppEmitBlockedError('host-invocation:Promise.prototype.then', 'pass-through requires the original settlement carrier')
+  return receiver.value.kind === 'void' ? `${receiverText}.then([]() {})` : `${receiverText}.then([](const auto& value) { return value; })`
+}
+
 const promiseThenText = (
   ctx: EmitContext,
   receiverText: string,
@@ -296,7 +312,7 @@ const promiseThenText = (
   operation: CallOperation
 ): string => {
   const onFulfilled = args[0]
-  if (args.length > 2 || !onFulfilled) {
+  if (args.length > 2) {
     throw createCppEmitBlockedError(
       'host-invocation:Promise.prototype.then',
       `"Promise.prototype.then" takes a fulfillment handler and an optional rejection handler (ECMA-262 27.2.5.4); this call passes ${args.length}`
@@ -312,13 +328,10 @@ const promiseThenText = (
   const statedAbsent = (operand: IrOperand | undefined): boolean =>
     operand !== undefined && (operand.representation.kind === 'undefined' || operand.representation.kind === 'null')
   const onRejected = statedAbsent(args[1]) ? undefined : args[1]
-  if (statedAbsent(onFulfilled)) {
+  if (!onFulfilled || statedAbsent(onFulfilled)) {
     if (onRejected !== undefined)
       return promiseReactionText(ctx, 'then', receiverText, undefined, onRejected, result, receiverCarrier, operation)
-    throw createCppEmitBlockedError(
-      'host-invocation:Promise.prototype.then',
-      '"Promise.prototype.then" with no callable handler at all is a pass-through this backend does not render (27.2.5.4)'
-    )
+    return passThroughReaction(receiverText, receiverCarrier, result)
   }
   if (onRejected !== undefined) {
     return promiseReactionText(ctx, 'then', receiverText, onFulfilled, onRejected, result, receiverCarrier, operation)
@@ -666,6 +679,8 @@ const promiseCatchText = (
   operation: CallOperation
 ): string => {
   const onRejected = args[0]
+  if (args.length <= 1 && (!onRejected || onRejected.representation.kind === 'null' || onRejected.representation.kind === 'undefined'))
+    return passThroughReaction(receiverText, receiverCarrier, result)
   if (args.length !== 1 || !onRejected) {
     throw createCppEmitBlockedError(
       'host-invocation:Promise.prototype.catch',
@@ -705,11 +720,12 @@ const promiseFinallyText = (
   operation: CallOperation
 ): string => {
   const onFinally = args[0]
+  if (args.length <= 1 && (!onFinally || onFinally.representation.kind === 'null' || onFinally.representation.kind === 'undefined'))
+    return passThroughReaction(receiverText, receiverCarrier, result)
   if (args.length !== 1 || !onFinally) {
     throw createCppEmitBlockedError(
       'host-invocation:Promise.prototype.finally',
-      `"Promise.prototype.finally" takes one handler (ECMA-262 27.2.5.3); this call passes ${args.length}` +
-        (args.length === 0 ? ', and the handler-less form settles nothing this rendering could observe' : '')
+      `"Promise.prototype.finally" takes one handler (ECMA-262 27.2.5.3); this call passes ${args.length}`
     )
   }
   const published = result === null ? null : result.representation
@@ -736,13 +752,6 @@ const promiseFinallyText = (
     )
   }
   const handlerResult = abi.result
-  if (handlerResult.kind === 'promise') {
-    throw createCppEmitBlockedError(
-      'host-invocation:Promise.prototype.finally',
-      `a "Promise.prototype.finally" handler returns "${representationKey(handlerResult)}"; 27.2.5.3 step 5 resolves that thenable and waits ` +
-        'for it before passing the settlement on, and running the continuation without that wait would be a different program'
-    )
-  }
   const voidPayload = receiverCarrier.value.kind === 'void'
   // The value travels through unchanged, exactly as it does across `catch`'s
   // fulfilled arm -- unless nobody reads the result, in which case there is no
@@ -763,15 +772,28 @@ const promiseFinallyText = (
   const fulfilledParameter = voidPayload
     ? ''
     : `const ${cppTypeOf(receiverCarrier.value)}&${passThrough === '' ? '' : ` ${caughtValueName}`}`
+  // The cleanup's own settlement takes precedence over the incoming
+  // one on rejection. Capture the old value/reason by value across the wait.
+  const resume = (fulfilled: boolean) => {
+    const restore = fulfilled ? `${catchResultName}.resolve(${passThrough});` : `${catchResultName}.reject(gea_finally_rejection);`
+    const invoke = `${finallyHandlerName}.call()`
+    if (handlerResult.kind !== 'promise' && handlerResult.kind !== 'dynamic') return `${invoke}; ${restore}`
+    const cleanup = handlerResult.kind === 'promise' ? invoke : `gea::detail::promiseResolveDynamic(${invoke})`
+    const capture = !fulfilled ? ', gea_finally_rejection' : passThrough ? `, ${caughtValueName}` : ''
+    return (
+      `${cleanup}.observe([${catchResultName}${capture}](const auto&...) mutable { ${restore} }, ` +
+      `[${catchResultName}](const std::exception_ptr& reason) mutable { ${catchResultName}.reject(reason); });`
+    )
+  }
   return (
     `([&]() -> ${resultType} { const auto ${caughtSettledName} = ${receiverText}; ${resultType} ${catchResultName}; ` +
     `const auto ${finallyHandlerName} = ${operandText(ctx, onFinally)}; ` +
     `${caughtSettledName}.observe(` +
     `[${catchResultName}, ${finallyHandlerName}](${fulfilledParameter}) mutable { ` +
-    `GEA_EH_TRY_ANY(gea_eh_failed) { ${finallyHandlerName}.call(); ${catchResultName}.resolve(${passThrough}); } ` +
+    `GEA_EH_TRY_ANY(gea_eh_failed) { ${resume(true)} } ` +
     `GEA_EH_CATCH_ANY(gea_eh_failed) { ${catchResultName}.reject(GEA_EH_CURRENT(gea_eh_failed)); } GEA_EH_END }, ` +
     `[${catchResultName}, ${finallyHandlerName}](const std::exception_ptr& gea_finally_rejection) mutable { ` +
-    `GEA_EH_TRY_ANY(gea_eh_failed) { ${finallyHandlerName}.call(); ${catchResultName}.reject(gea_finally_rejection); } ` +
+    `GEA_EH_TRY_ANY(gea_eh_failed) { ${resume(false)} } ` +
     `GEA_EH_CATCH_ANY(gea_eh_failed) { ${catchResultName}.reject(GEA_EH_CURRENT(gea_eh_failed)); } GEA_EH_END }); return ${catchResultName}; }())`
   )
 }
@@ -834,10 +856,7 @@ const promiseMethods: ReadonlyMap<string, PromiseCallRenderer> = new Map([
  * Deliberately absent from every family, each still refused BY NAME at its
  * access (`keyedCollectionMemberText`):
  *
- * - `getOrInsert` / `getOrInsertComputed` (ES2026), the ES2025
- *   `union`/`intersection`/`difference`/`isSubsetOf` family, and `Map.groupBy`
- *   / `Set.prototype.symmetricDifference` -- unbuilt, not refused on
- *   principle.
+ * - `getOrInsert` / `getOrInsertComputed` (ES2026) (the static `Map.groupBy` belongs to the constructor renderer).
  */
 
 /**
@@ -1010,6 +1029,70 @@ const keyedCollectionCallText = (
       `"${family}.prototype.${member}" takes ${expected} argument(s); this call passes ${args.length}`
     )
   }
+  if (family === 'set' && setAlgebraMethods.has(member)) {
+    const other = args[0]!
+    const right = other.representation
+    const refuse = (): never => {
+      throw createCppEmitBlockedError(
+        `host-invocation:set.prototype.${member}`,
+        'Set algebra requires two native Sets with matching key storage'
+      )
+    }
+    if (right.kind !== 'keyed-collection' || right.family !== 'set' || right.recursive || carrier.recursive) return refuse()
+    // Actual Set arguments have no observable size, keys or has callbacks.
+    // Preserve insertion order, including the smaller-set rule for intersection.
+    const wrap = (body: string) => `([&]() { auto a = ${receiverText}; auto b = ${operandText(ctx, other)}; ${body} }())`
+    if (representationKey(right.key) !== representationKey(carrier.key)) {
+      // Set<never> and Set<undefined> both use Undefined storage. Against a
+      // concrete primitive the domains are disjoint, even if the undefined
+      // side is nonempty. Only a union returning the other domain needs the
+      // stronger empty-set fact, checked before copying any keys.
+      const absent = carrier.key.kind === 'undefined' ? 'a' : right.key.kind === 'undefined' ? 'b' : null
+      const concrete = absent === 'a' ? right.key : carrier.key
+      if (!absent || !(concrete.kind === 'scalar' || concrete.kind === 'string')) return refuse()
+      if (member === 'isSubsetOf') return wrap('return a->size() == 0;')
+      if (member === 'isSupersetOf') return wrap('return b->size() == 0;')
+      if (member === 'isDisjointFrom') return wrap('return true;')
+      if (result?.representation.kind !== 'keyed-collection' || result.representation.family !== 'set') return refuse()
+      const key = result.representation.key
+      const out = `auto out = gea::makeRef<gea::Set<${cppTypeOf(key)}>>(); `
+      if (member === 'intersection') return wrap(out + 'return out;')
+      if (member === 'difference' && representationKey(key) === representationKey(carrier.key))
+        return wrap(out + 'for (const auto& k : a->items()) out->add(k); return out;')
+      if ((member === 'union' || member === 'symmetricDifference') && representationKey(key) === representationKey(concrete)) {
+        const present = absent === 'a' ? 'b' : 'a'
+        return wrap(
+          out +
+            `if (${absent}->size() != 0) gea::host::throwRuntimeError("TypeError", "Set key outside its declared domain"); ` +
+            `for (const auto& k : ${present}->items()) out->add(k); return out;`
+        )
+      }
+      return refuse()
+    }
+    if (member === 'isSubsetOf') return wrap('for (const auto& k : a->items()) if (!b->has(k)) return false; return true;')
+    if (member === 'isSupersetOf') return wrap('for (const auto& k : b->items()) if (!a->has(k)) return false; return true;')
+    if (member === 'isDisjointFrom') return wrap('for (const auto& k : a->items()) if (b->has(k)) return false; return true;')
+    if (
+      result &&
+      (result.representation.kind !== 'keyed-collection' ||
+        result.representation.family !== 'set' ||
+        representationKey(result.representation.key) !== representationKey(carrier.key))
+    )
+      return refuse()
+    const out = `auto out = gea::makeRef<gea::Set<${cppTypeOf(carrier.key)}>>(); `
+    if (member === 'intersection')
+      return wrap(
+        out +
+          'if (a->size() <= b->size()) { for (const auto& k : a->items()) if (b->has(k)) out->add(k); } ' +
+          'else { for (const auto& k : b->items()) if (a->has(k)) out->add(k); } return out;'
+      )
+    const left = member === 'union' ? 'out->add(k);' : 'if (!b->has(k)) out->add(k);'
+    const append =
+      member === 'difference'
+        ? ''
+        : 'for (const auto& k : b->items()) ' + (member === 'union' ? 'out->add(k);' : 'if (!a->has(k)) out->add(k);')
+    return wrap(out + `for (const auto& k : a->items()) ${left} ${append} return out;`)
+  }
   // Every argument is converted into the SLOT it fills -- position 0 is a key
   // and position 1 (`set` only) is the value -- rather than passed as the
   // expression happened to carry it.
@@ -1045,7 +1128,7 @@ const keyedCollectionCallText = (
   const argumentTexts = args.map((argument, index) => {
     const slot = slotOf(index)
     const text = operandText(ctx, argument)
-    if (index === 0 && (family === 'weak-map' || family === 'weak-set') && hasReferenceIdentity(argument.representation)) {
+    if (index === 0 && (family === 'weak-map' || family === 'weak-set') && hasWeakKeyIdentity(argument.representation)) {
       // A weak collection compares its key by object identity. Its generic K
       // is only the checker's admissibility boundary; rebuilding a
       // structurally compatible class instance as K would create a different
@@ -1096,6 +1179,28 @@ const keyedCollectionCallText = (
     const helper = family === 'weak-set' ? 'gea::weakSetAdd' : 'gea::setAdd'
     return returnedReceiverText(carrier, result, `${helper}(${receiverText}, ${argumentTexts[0]})`)
   }
+  if (family === 'set' && (member === 'entries' || member === 'keys' || member === 'values')) {
+    if (
+      result?.representation.kind !== 'iterator' ||
+      (member === 'entries'
+        ? !isMapEntryPairCarrier(result.representation.element, carrier.key, carrier.key)
+        : representationKey(result.representation.element) !== representationKey(carrier.key))
+    )
+      throw createCppEmitBlockedError(
+        `host-invocation:set.prototype.${member}`,
+        'a Set iterator requires its native key storage or an exact pair of those keys'
+      )
+    const element = cppTypeOf(result.representation.element)
+    const read = member === 'entries' ? `gea::makeMapEntry<${element}>(*key, *key)` : '*key'
+    // All copies of an iterator share an insertion serial. Exhaustion is
+    // permanent even when the owner subsequently acquires another key.
+    return (
+      `gea::Iterator<${element}>(std::function<bool(std::size_t, ${element}&)>(` +
+      `[set = ${receiverText}, cursor = gea::makeRef<std::optional<std::uint64_t>>(0)](std::size_t, ${element}& out) { ` +
+      'if (!cursor->has_value()) return false; const auto* key = set->itemAfter(**cursor); ' +
+      `if (!key) { cursor->reset(); return false; } out = ${read}; return true; }))`
+    )
+  }
   if (member === 'entries') {
     if (family !== 'map' || result?.representation.kind !== 'iterator') {
       throw createCppEmitBlockedError(
@@ -1122,9 +1227,6 @@ const keyedCollectionCallText = (
       )
     }
     const element = cppTypeOf(result.representation.element)
-    // A Set's `keys` IS its `values` (24.2.3.8): one storage, and the element
-    // is the collection's key either way.
-    if (family === 'set') return `gea::Iterator<${element}>(${receiverText})`
     // Walked by insertion serial, not position (`Map::entryAfter`): a
     // position walk skipped the entry that slid into each deleted slot.
     return `gea::mapHalfIterator<${element}, ${member === 'keys' ? 'true' : 'false'}>(${receiverText})`
@@ -1333,6 +1435,7 @@ const renderPrototypeMethodCall = (
   operation: CallOperation,
   mixedArm = false
 ): string | NativeScalarCall | null => {
+  if (read.receiverKind === 'symbol') return read.member === 'valueOf' ? receiverText : `gea::symbolToString(${receiverText})`
   if (read.receiverKind === 'bigint') {
     if (read.member === 'valueOf') return receiverText
     const radix = operation.arguments[0]
@@ -1341,6 +1444,14 @@ const renderPrototypeMethodCall = (
       : `gea::host::BigIntConstructor::toStringRadix(${receiverText}, ${operandText(ctx, radix)})`
   }
   if (read.receiverKind === 'string') {
+    // Lua's string library applies C locale casing to unsigned bytes.
+    // JS toUpperCase/toLowerCase instead decode and map code points.
+    if (ctx.hosts.tstlTables && (read.member === 'upper' || read.member === 'lower') && !operation.arguments.length) {
+      return `([](std::string value) {
+        for (auto& ch : value) ch = static_cast<char>(std::to${read.member}(static_cast<unsigned char>(ch)));
+        return value;
+      })(${receiverText})`
+    }
     const render = stringMethods.get(read.member)
     if (!render) {
       throw createCppEmitBlockedError(
@@ -1391,6 +1502,17 @@ const renderPrototypeMethodCall = (
     return dictionaryCallText(ctx, read.member, receiverText, read.dictionaryTable, operation.arguments)
   }
   if (read.receiverKind === 'object-shape') {
+    if (read.classStringMethods !== undefined) {
+      const arms = read.classStringMethods.map(({ allocation, callable }) => {
+        const type = cppClassName(allocation)
+        return `if (gea::host::hasNativeClassLayoutRef<${type}>(obj)) return ${cppBodyName(callable)}(gea::host::downcastClassRef<${type}>(obj));`
+      })
+      return `([&](const auto& obj) -> std::string {
+        if (!obj) return gea::host::throwGetPropertyOfNullish<std::string>("null");
+        ${arms.join(' ')}
+        return "[object Object]";
+      })(${receiverText})`
+    }
     if (read.nativeOwnMembership === true) return nativeOwnMembershipCallText(ctx, receiverText, operation.arguments[0])
     if (read.objectShapeFields === undefined || read.objectShapeAccessor === undefined) {
       throw createCppEmitBlockedError(

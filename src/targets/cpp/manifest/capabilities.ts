@@ -302,6 +302,10 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     'array-object:get:true',
     'array-object:set:false',
     'array-object:set:true',
+    // nativeDynamicDelete delegates Array indices to removeElement, keeps
+    // length non-configurable and routes ordinary keys to the sidecar.
+    'array-object:delete:false',
+    'array-object:delete:true',
     // A typed array's element get/set (constant canonical index, computed
     // scalar index, and `length`) -- the same computed/constant/`length`
     // shape `array-object` claims above. Its ordinary-property half is
@@ -372,7 +376,7 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // `keyedCollectionMemberText` (emit-carrier-members.ts) and
     // `keyedCollectionPrototypeMethods` (emit-prototype-invoke.ts), which is
     // the one authority for which members exist per family. Everything else on
-    // these four interfaces, including the ES2025 set-algebra family and
+    // these four interfaces, including
     // `getOrInsert`, is still refused by name at
     // the access, and `size`/`clear` are refused on the two WEAK families
     // specifically, because ECMA-262 gives them neither.
@@ -485,6 +489,7 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // answers its declared members, and the expando answers the rest, neither
     // of which needs an index signature to exist.
     'native-record-ref(no-index-sidecar):get:true',
+    'native-record-ref(dynamic-string):get:true',
     // A `[[DefineOwnProperty]]` with a COMPUTED key on a `native-record-ref`
     // receiver -- `Object.defineProperty(shape, key, {value, ...})` or a
     // dynamic class-field-like install where the key is not a source
@@ -1128,11 +1133,11 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // `lowerTupleLiteral` (above) wrote it under -- never the iterator
     // protocol: a statically-typed tuple's shape is closed and known at
     // compile time, so there is nothing for GetIterator/next() to resolve
-    // that a plain field read does not already answer. `rest-element` over a
-    // tuple source is deliberately NOT claimed alongside this: a tuple's
-    // remaining positions have no common carrier to range-copy into the way
-    // a plain Array's do, and `destructuring:rest-element:record` stays
-    // correctly unclaimed for that reason.
+    // that a plain field read does not already answer. A tuple rest
+    // element makes the same positional reads only for fully required
+    // tuples. Lowering checks each destination carrier before allocation.
+    'destructuring:rest-element:record',
+    'destructuring:rest-element:native-record-ref',
     //
     // Unlike the allocation claim above, this one is genuinely narrower than
     // "every `record` source": a destructuring source's type is the value's
@@ -1215,6 +1220,7 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // shape nothing can lower.
     'destructuring:array-pattern:iterator',
     'destructuring:rest-element:array-object',
+    'destructuring:rest-element:empty-tuple',
     // `const { strict, ...rest } = options` over a `record`/`native-record-ref`
     // source: the "object-pattern" segment in the obligation key
     // (`preflight/runtime-helper-key.ts`'s 'rest-element' case) keeps this
@@ -1236,6 +1242,9 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // fresh dictionary, uses the existing CopyDataProperties walk, and deletes
     // the pattern's excluded keys from that result; the source is unchanged.
     'destructuring:rest-element:object-pattern:dictionary',
+    // Both endpoints are declared dynamic. Keep a typed record source
+    // separate, since a dynamic walk must never box the source for access.
+    'destructuring:rest-element:object-pattern:dynamic',
     // A class's constructor object is a pointer to the construct function
     // `translation-unit.ts` emits for that class, with no environment: a class
     // declaration captures nothing. A class *expression* inside a closure would,

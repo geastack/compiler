@@ -31,7 +31,8 @@ import { boundElementType, citeBoundElementValue } from './destructuring.js'
 import { assertsType } from './erasure.js'
 import { citeExpressionResult } from './references.js'
 import { citedValueTypeAt } from './cited-value-type.js'
-import { resultEdge } from './shared.js'
+import { resultEdge, valueEdgesInto } from './shared.js'
+import { namespaceValueInstall } from './allocations.js'
 
 /**
  * The binding a destructuring element introduces.
@@ -766,6 +767,8 @@ const contributeVariableDeclaration = (
     evaluationOrdinal: candidate.evaluationOrdinal,
     ...(external ? { external } : {})
   }
+  const install = initializer && !ambient && namespaceValueInstall(node, operands[0]!, candidate, context)
+  if (install) return { kind: 'operations', operations: [operation, ...install], edges: valueEdgesInto(install[1].id, install[1].operands) }
   return { kind: 'operations', operations: [operation], edges: [] }
 }
 

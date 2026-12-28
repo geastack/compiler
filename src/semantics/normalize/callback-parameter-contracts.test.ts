@@ -131,14 +131,18 @@ test('parameter census cannot discard an unresolved direct argument beside a typ
   assert.equal(census.unionArmsAt(parameter), null)
 })
 
-const intrinsicCallbacks = (source: string, accepts?: Parameters<typeof createDeferredIntrinsicProtocolLedger>[0]) => {
-  const entry = resolve('test/fixtures/intrinsic-callback-contracts.js')
+const intrinsicCallbacks = (
+  source: string,
+  accepts?: Parameters<typeof createDeferredIntrinsicProtocolLedger>[0],
+  kind = ts.ScriptKind.JS
+) => {
+  const entry = resolve('test/fixtures/intrinsic-callback-contracts.' + (kind === ts.ScriptKind.TS ? 'ts' : 'js'))
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, allowJs: true, checkJs: true, strict: true, types: [] }
   const host = ts.createCompilerHost(options)
   const original = host.getSourceFile.bind(host)
   host.getSourceFile = (name, version, ...rest) =>
     resolve(name) === resolve(entry)
-      ? ts.createSourceFile(name, `export {};\n${source}`, version, true, ts.ScriptKind.JS)
+      ? ts.createSourceFile(name, `export {};\n${source}`, version, true, kind)
       : original(name, version, ...rest)
   const program = ts.createProgram([entry], options, host)
   const checker = program.getTypeChecker()
@@ -161,7 +165,7 @@ const intrinsicCallbacks = (source: string, accepts?: Parameters<typeof createDe
     const type = census.typeAt(functionNamed(name).parameters[position]!)
     return type && checker.typeToString(type)
   }
-  return { checker, flow: index.valueFlow, ledger, functionNamed, typeOf }
+  return { checker, flow: index.valueFlow, ledger, functionNamed, typeOf, census }
 }
 
 const lightSource = `
@@ -294,3 +298,27 @@ for (const reassigned of [false, true])
     if (reassigned) assert.ok(type === null || checker.typeToString(type) !== 'NativeInput')
     else assert.equal(type && checker.typeToString(type), 'NativeInput')
   })
+
+test('fresh arrays asserted as any[] retain their element for a closed map callback only', () => {
+  const infer = (extra: string, params = 'x', reject = false) => {
+    const checked = intrinsicCallbacks(
+      `function run() {
+      const values=[1,2,3] as any[]|undefined
+      ${extra}
+      return values?.map((${params})=>x+1)
+    }`,
+      (r) => !reject || !r.prototypeKeys?.names?.includes('map'),
+      ts.ScriptKind.TS
+    )
+    const call = checked.flow.calls.find((site) => site.call.arguments?.[0] && ts.isArrowFunction(site.call.arguments[0]))!.call
+    const callback = call.arguments![0]!
+    assert.ok(ts.isArrowFunction(callback))
+    const type = checked.census.typeAt(callback.parameters[0]!)
+    return type && checked.checker.typeToString(type)
+  }
+  assert.equal(infer(''), 'number')
+  assert.notEqual(infer('const alias=values'), 'number')
+  assert.notEqual(infer('values![0]="bad"'), 'number')
+  assert.notEqual(infer('', 'x,i,source'), 'number')
+  assert.notEqual(infer('', 'x', true), 'number')
+})

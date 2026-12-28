@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { namespaceMemberDeclarationOf, resolveFlowSymbolAlias } from './flow/targets.js'
 import { checkerUnionOf } from '../checker-union.js'
 import {
   sourceNativeGlobalOf,
@@ -22,7 +23,7 @@ import {
   literalMemberNameOf,
   memberTypeOf,
   normalizedArrayConditionalType,
-  objectAssignCellTargetType,
+  intrinsicCopyCellType,
   objectAssignTargetType,
   isEmptyObjectType,
   synthesizedUnionArmsAt,
@@ -34,11 +35,12 @@ import { emptyParameterBindingCensus, type ParameterBindingCensus } from './para
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { iteratorYieldTypesOf } from './producers/iteration-yield.js'
-import { testsItsOperand } from './producers/nullish.js'
+import { holdsUndefined, stringIndexPresence, testsItsOperand } from './producers/nullish.js'
 import { outermostErasureOf, unwrapErasedExpression } from './producers/erasure.js'
 import {
   arrayAssignmentPatternSourceExpression,
   arrayAssignmentTargetOf,
+  objectAssignmentDefault,
   objectAssignmentElementOfTarget,
   objectAssignmentSource
 } from './assignment-patterns.js'
@@ -120,8 +122,8 @@ import {
  *   this module's to type, either because the program already stated
  *   something or because `parameter-bindings.ts`'s own `writeSetTypeOf`
  *   already covers it (an initializer is present).
- * - a symbol with no assignment anywhere: a cell nothing ever writes stays
- *   exactly the checker's own answer.
+ * - a symbol with no assignment anywhere, except a closed TypeScript local whose every
+ *   read is statically undefined.
  * - any write whose own type is unusable evidence (`any`/`void`/`never`) or
  *   otherwise unresolved, the identical rule every other census in this
  *   compiler applies, and a `return`/`as`/`<T>` cast is honoured at face
@@ -358,10 +360,9 @@ const isCandidate = (checker: ts.TypeChecker, declaration: ts.VariableDeclaratio
  * one element of `const [a,b] = t`, the loop variable of `for (const x of
  * xs)` when it is itself a pattern -- is this module's to type: a plain
  * identifier name (a nested pattern is not itself a leaf; ITS OWN elements
- * are the leaves, reached by the same walk one level deeper), not a rest
- * element (`{...rest}`/`[...rest]` names a NEW shape -- an object/array of
- * the remaining keys -- not a projection of one member), not ambient, and a
- * cell TypeScript itself could not already type. The identical "ask the
+ * are the leaves, reached by the same walk one level deeper), non-ambient,
+ * and either an object rest (whose new key set needs a storage proof) or
+ * a non-rest cell TypeScript itself could not already type. The identical "ask the
  * checker's own answer, not the syntax" rule `isCandidate` applies to a
  * `VariableDeclaration`'s own name, applied here to a pattern's leaf instead
  * -- rows 14 (object destructuring), 15 (array destructuring), 16
@@ -620,6 +621,23 @@ export const censusLocalBindings = (
         if (evidence) {
           writes.push({ node: evidence })
           continue
+        }
+        // A default is only one possible write. When the iterator itself
+        // is declared any, its present values include null and need not
+        // have the fallback's type. Keep that evidence in the cell join.
+        const arrayTarget = arrayAssignmentTargetOf(write.naming)
+        const property = objectAssignmentElementOfTarget(write.naming)
+        const source = arrayTarget?.defaulted
+          ? arrayAssignmentPatternSourceExpression(arrayTarget.pattern)
+          : property && ts.isObjectLiteralExpression(property.parent) && objectAssignmentDefault(property)
+            ? objectAssignmentSource(property.parent)
+            : null
+        if (source) {
+          const type = known(source) ?? checker.getTypeAtLocation(source)
+          if (type.flags & ts.TypeFlags.Any) {
+            writes.push({ node: source, resolvedType: type })
+            continue
+          }
         }
         // A for-of/for-in LOOP-HEAD pattern (`for ([a, b] of pairs)`) has no
         // literal source `destructuringAssignmentEvidenceExpressionAt` could
@@ -1625,6 +1643,7 @@ export const censusLocalBindings = (
    * element type, as do indexed reads whose absence is not observed.
    */
   const observedIndexedAbsence = new Map<ts.Node, ts.Type>()
+  const exportedStringIndices = new Map<ts.Declaration, ts.Type>()
   /**
    * The same observation over a read the checker types `any` (`const lit = []`
    * in a JavaScript file). `any` names no element, but this census may still
@@ -1662,18 +1681,28 @@ export const censusLocalBindings = (
     if (!ts.isElementAccessExpression(initializer) && !ts.isPropertyAccessExpression(initializer)) return
     const key = ts.isElementAccessExpression(initializer) ? checker.getTypeAtLocation(initializer.argumentExpression) : null
     const receiver = checker.getTypeAtLocation(initializer.expression)
+    const stringIndex = key && stringIndexPresence(receiver, key)
+    if (stringIndex === 'present') return
     const constituents = receiver.isUnion() ? receiver.types : [receiver]
     const arrayRead =
       key !== null &&
       (key.flags & ts.TypeFlags.NumberLike) !== 0 &&
       constituents.every((member) => checker.isArrayType(member) && !checker.isTupleType(member))
     const indexKind = key !== null && (key.flags & ts.TypeFlags.NumberLike) !== 0 ? ts.IndexKind.Number : ts.IndexKind.String
+    // A literal element access names the same declared member as a dot
+    // access. In particular, a tuple's numeric index signature does not
+    // make its required positions into potentially missing dictionary keys.
+    const memberName = ts.isPropertyAccessExpression(initializer)
+      ? initializer.name.text
+      : key?.isNumberLiteral() || key?.isStringLiteral()
+        ? String(key.value)
+        : undefined
     const dictionaryRead = constituents.every(
       (member) =>
         checker.getIndexTypeOfType(checker.getNonNullableType(member), indexKind) !== undefined &&
         // A declared field has its own presence contract. Only a name resolved
         // through the index signature shares a computed lookup's missing key.
-        (!ts.isPropertyAccessExpression(initializer) || checker.getPropertyOfType(member, initializer.name.text) === undefined)
+        (memberName === undefined || checker.getPropertyOfType(member, memberName) === undefined)
     )
     // The same gap for a named read through an `as` whose value's real arms
     // may lack the member (`asserted-arm-absence.ts`): the checker types the
@@ -1681,26 +1710,46 @@ export const censusLocalBindings = (
     const assertedRead =
       ts.isPropertyAccessExpression(initializer) &&
       assertedReceiverArmMayLackMember(checker, initializer, (receiver) => checker.getTypeAtLocation(receiver))
-    if (!arrayRead && !dictionaryRead && !assertedRead) return
+    if (!arrayRead && !dictionaryRead && !assertedRead && !stringIndex) return
     const value = checker.getTypeAtLocation(initializer)
     const untyped = isAnyType(value)
     if (!untyped && (isUnusableEvidence(value) || (value.flags & ts.TypeFlags.Unknown) !== 0)) return
     const symbol = checker.getSymbolAtLocation(declaration.name)
     if (!symbol) return
-    const observing = flow
-      .referencesToSymbol(symbol)
-      .filter((reference) => directUndefinedComparison(reference) || testsItsOperand(reference))
-    if (observing.length === 0) return
+    const references = flow.referencesToSymbol(symbol)
+    // Exported immutable cells are themselves observable. A namespace
+    // consumer in another module need not reference this symbol directly.
+    const exportedIndex =
+      stringIndex === 'unchecked' &&
+      ts.isVariableDeclarationList(declaration.parent) &&
+      (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
+      (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export) !== 0
+    const observing = references.filter((reference) => {
+      if (exportedIndex || directUndefinedComparison(reference) || testsItsOperand(reference)) return true
+      if (!stringIndex || !ts.isCallExpression(reference.parent)) return false
+      const expected = checker.getContextualType(reference)
+      return expected !== undefined && holdsUndefined(expected)
+    })
+    if (!exportedIndex && observing.length === 0) return
     if (untyped) {
       untypedObservedAbsence.push({ declaration, nodes: [declaration, declaration.name, ...observing] })
       return
     }
     const optional = checker.getNullableType(value, ts.TypeFlags.Undefined)
+    if (exportedIndex) exportedStringIndices.set(declaration, optional)
     observedIndexedAbsence.set(declaration, optional)
     observedIndexedAbsence.set(declaration.name, optional)
     observedIndexedAbsence.set(declaration.initializer, optional)
     observedIndexedAbsence.set(initializer, optional)
     for (const reference of observing) observedIndexedAbsence.set(reference, optional)
+    // With unchecked indexing the checker assumes a number[] lookup is
+    // always a number. The other branch of a typeof test then narrows to
+    // never even when it runs on an out-of-range lookup. An immutable
+    // binding still holds the same possibly absent value there.
+    if (ts.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & ts.NodeFlags.Const) {
+      for (const reference of references)
+        if (checker.getTypeAtLocation(reference).flags & ts.TypeFlags.Never) observedIndexedAbsence.set(reference, optional)
+    }
   }
 
   /** The identical lookup as `declarationOf`, for an identifier whose sole declaration is a binding-pattern LEAF rather than a plain `VariableDeclaration`. */
@@ -1793,14 +1842,35 @@ export const censusLocalBindings = (
           ? wholeWrites.filter((write) => !isCapturedCellRestore(declaration, write.node))
           : wholeWrites
       if (writes.length === 0) {
-        // No assignment anywhere -- the ordinary "nothing ever writes it"
-        // refusal, UNLESS this declaration is itself a `for (const x of xs)`
-        // or `for (const x in obj)` loop's own binding, in which case the
-        // loop head (never an assignment syntactically, but the value the
-        // cell holds every iteration) is the one remaining source (row 22).
-        // See `forOfElementType`/`forInElementType`.
+        // A loop's own binding receives the next item at the loop head.
+        // For a bare lexical declaration the initial undefined is its only
+        // value if the complete write set is empty and every read agrees.
+        // The checker's evolving any at the declaration itself would invent
+        // dynamic storage that no write ever initializes.
         const viaForOf = forOfElementType(declaration) ?? forInElementType(declaration)
         if (viaForOf) result = viaForOf
+        else if (
+          (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0 &&
+          !declaration.initializer &&
+          !declaration.type &&
+          !ts.getJSDocType(declaration) &&
+          ts.isVariableDeclarationList(declaration.parent) &&
+          (declaration.parent.flags & ts.NodeFlags.Let) !== 0 &&
+          ts.isVariableStatement(declaration.parent.parent) &&
+          flow.writesToSymbol(symbol).length === 0 &&
+          functionLocalBindingWritesAreComplete(flow, declaration) &&
+          flow.referencesToDeclaration(declaration).some((read) => read !== declaration.name) &&
+          flow
+            .referencesToDeclaration(declaration)
+            .every(
+              (read) =>
+                read === declaration.name ||
+                (ts.isIdentifier(read) &&
+                  (checker.getTypeAtLocation(read).flags & ts.TypeFlags.Undefined) !== 0 &&
+                  variableInitializationPrecedesRead(checker, flow, declaration, read))
+            )
+        )
+          result = checker.getUndefinedType()
         else attribute(declaration, noEvidenceReason(symbol, declaration))
       } else {
         // A synthesized union from the prior composed round is a proved
@@ -2387,6 +2457,27 @@ export const censusLocalBindings = (
     return null
   }
 
+  // A closed record keeps the checker's residual type only if its keys
+  // account for every remaining source cell. In particular a narrowed view
+  // of a dictionary must never be accepted as proof of a closed result.
+  const closedRestType = (pattern: ts.ObjectBindingPattern, element: ts.BindingElement, source: ts.Type): ts.Type | null => {
+    if (!(source.flags & ts.TypeFlags.Object) || checker.getIndexInfosOfType(source).length) return null
+    const projected = checker.getTypeAtLocation(element.name)
+    if (!(projected.flags & ts.TypeFlags.Object) || checker.getIndexInfosOfType(projected).length) return null
+    const excluded = new Set<string>()
+    for (const binding of pattern.elements) {
+      if (binding === element) continue
+      const key = binding.propertyName ?? binding.name
+      if (!ts.isIdentifier(key) && !ts.isStringLiteral(key) && !ts.isNumericLiteral(key)) return null
+      excluded.add(key.text)
+    }
+    const remaining = checker.getPropertiesOfType(source).filter((field) => !excluded.has(field.getName()))
+    const fields = checker.getPropertiesOfType(projected)
+    if (remaining.length !== fields.length) return null
+    const names = new Set(fields.map((field) => field.getName()))
+    return remaining.every((field) => names.has(field.getName())) ? projected : null
+  }
+
   /**
    * `element`'s own resolved type -- the ONE recursive function answering
    * every binding-pattern leaf, object or array, nested or not, defaulted or
@@ -2420,7 +2511,12 @@ export const censusLocalBindings = (
       const sourceType = ts.isObjectBindingPattern(pattern) ? storageSourceTypeOfPattern(pattern) : null
       const nonNull = sourceType ? checker.getNonNullableType(sourceType) : null
       const stringIndex = nonNull ? checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) : undefined
-      const result = sourceType && stringIndex && checker.getPropertiesOfType(nonNull as ts.Type).length === 0 ? sourceType : null
+      const result =
+        nonNull && stringIndex && checker.getPropertiesOfType(nonNull).length === 0
+          ? sourceType
+          : nonNull && ts.isObjectBindingPattern(pattern)
+            ? closedRestType(pattern, element, nonNull)
+            : null
       resolvingElements.delete(element)
       if (result) boundElements.set(element, result)
       else elementRefusalOf.set(element, sourceType ? 'rest-source-not-open-dictionary' : 'source-unresolved')
@@ -2888,8 +2984,32 @@ export const censusLocalBindings = (
       // conversion of one object into another carrier (a `toJSON` that
       // returns such an assignment), which no backend can spell without a copy that would
       // sever the returned object from the one assigned into.
-      const assigned = objectAssignCellTargetType(checker, declaration ?? undefined, capturedStaticMemberAt)
+      const assigned = intrinsicCopyCellType(checker, declaration ?? undefined, capturedStaticMemberAt)
       if (assigned) return assigned
+      // A namespace Get reads that same exported cell. Preserve the target
+      // identity in both the read and an unannotated immutable alias of it.
+      // In particular, assign({}, false) has checker type false.
+      const source =
+        declaration?.initializer &&
+        !declaration.type &&
+        ts.isVariableDeclarationList(declaration.parent) &&
+        (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+          ? declaration.initializer
+          : node
+      if (exportedStringIndices.size && source !== node && ts.isIdentifier(source)) {
+        // A named import and a local identifier both name the original
+        // exported cell. Do not unwrap its absence into the inferred copy.
+        const origin = resolveFlowSymbolAlias(checker, checker.getSymbolAtLocation(source))?.valueDeclaration
+        const indexed = origin && exportedStringIndices.get(origin)
+        if (indexed) return indexed
+      }
+      if (ts.isPropertyAccessExpression(source) || ts.isElementAccessExpression(source)) {
+        const exported = namespaceMemberDeclarationOf(checker, source)
+        const indexed = exported && exportedStringIndices.get(exported)
+        if (indexed) return indexed
+        const target = exported && intrinsicCopyCellType(checker, exported, capturedStaticMemberAt)
+        if (target) return target
+      }
       // One call removed -- `const json = ref.toJSON()` -- is not answered
       // here: the cell holds the call's stated-narrowed result, which
       // `field-bindings.ts`'s `withFieldBindings` answers for every such call

@@ -19,6 +19,100 @@ import type { NativeDataDefinitionInput } from './native-data-definition.js'
 import { nativeFieldViewCarrierNeedsReceipt, nativeFieldViewTargetsOf } from './native-field-view-facts.js'
 import { resultOfIrOperation } from './queries.js'
 
+/** Replay the straight-line initializer of a private record before the
+ * attribute call. A later delete, branch or catch cannot affect its current
+ * presence. Stop at any intervening call, publication, read with user code,
+ * conversion of an object, or unmatched store. Each successful interval
+ * starts after the preceding call, without another whole-program flow. */
+const localLiteralAttributeAllocation = (
+  block: IrBlock,
+  index: number,
+  operation: CallOperation,
+  planned: FixedDataDefinitionRecipe,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  writes: ReadonlyMap<string, readonly Extract<IrOperation, { kind: 'binding-write' }>[]>,
+  input: NativeDataDefinitionInput
+): IrValueId | null => {
+  const target = operation.arguments[0]!
+  if (target.representation.kind !== 'record' || target.representation.accessors.length) return null
+  const read = definitionOf(target.value)
+  if (read?.kind !== 'binding-read' || read.reactive || input.calleeRendering?.placements.get(read.declaration)?.storage.kind !== 'local')
+    return null
+  const stores = writes.get(read.declaration)
+  const store = stores?.length === 1 ? stores[0] : null
+  if (!store || representationKey(store.value.representation) !== planned.target) return null
+  let receiver = store.value.value
+  let descriptor: IrValueId | null = operation.arguments[2]!.value
+  let sawRead = false
+  let sawStore = false
+  let initialized = false
+  const held = representationKey(planned.held)
+  for (let at = index - 1; at >= 0; --at) {
+    const current = block.operations[at]!
+    if (current === read) {
+      sawRead = true
+      continue
+    }
+    if (current === store) {
+      if (!sawRead) return null
+      sawStore = true
+      continue
+    }
+    if (current.kind === 'constant') continue
+    if (
+      current.kind === 'binding-read' &&
+      !current.reactive &&
+      (current.result.representation.kind === 'native-handle' ||
+        (current.result.representation.kind === 'scalar' &&
+          input.calleeRendering?.placements.get(current.declaration)?.storage.kind === 'local'))
+    )
+      continue
+    if (current.kind === 'get' && current.result.id === operation.callee.value && current.receiver.representation.kind === 'native-handle')
+      continue
+    if (
+      current.kind === 'convert' &&
+      current.source.representation.kind === 'scalar' &&
+      current.result.representation.kind === 'optional' &&
+      representationKey(current.source.representation) === representationKey(current.result.representation.payload)
+    )
+      continue
+    if (current.kind === 'define-own-property' && current.result) {
+      if (current.result.id === descriptor) {
+        descriptor = current.receiver.value
+        continue
+      }
+      if (!sawStore || current.result.id !== receiver || representationKey(current.receiver.representation) !== planned.target) return null
+      const key = definitionOf(current.key.value)
+      if (key?.kind !== 'constant' || key.literal !== 'string' || key.text === '__proto__') return null
+      if (key.text === planned.field.key) {
+        if (representationKey(current.value.representation) !== held) return null
+        initialized = true
+      }
+      receiver = current.receiver.value
+      continue
+    }
+    if (current.kind !== 'allocate-record' || !current.ordinaryObjectPrototype || current.accessorImplementations?.length) return null
+    if (current.result.id === descriptor) {
+      descriptor = null
+      continue
+    }
+    if (
+      !sawStore ||
+      descriptor !== null ||
+      current.result.id !== receiver ||
+      representationKey(current.result.representation) !== planned.target
+    )
+      return null
+    if (
+      initialized ||
+      current.fields.some((field) => field.key === planned.field.key && representationKey(field.value.representation) === held)
+    )
+      return receiver
+    return null
+  }
+  return null
+}
+
 /** Attribute-only definitions cannot use a public required field as proof of
  * own presence. A bounded pre-call source snapshot retains every preceding
  * effect and the canonical construction topology; the queried call contributes
@@ -117,7 +211,15 @@ export const fixedDataDefinitionAttributesOf = (
             absence: null
           }
         )
-        if (!planned || deletesUnknownKey || deletedKeys.has(planned.field.key)) continue
+        if (!planned) continue
+        if (body.abi && block.id === body.entry) {
+          const allocation = localLiteralAttributeAllocation(block, index, operation, planned, definitionOf, writes, input)
+          if (allocation !== null) {
+            recipes.set(operation, { ...planned, attributesOnly: { ...planned.attributesOnly!, allocation, initialized: allocation } })
+            continue
+          }
+        }
+        if (deletesUnknownKey || deletedKeys.has(planned.field.key)) continue
         let initialized: IrValueId | null = null
         let absence = null
         if (!planned.field.required && carriesUndefined(planned.held)) {

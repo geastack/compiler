@@ -1,7 +1,9 @@
 import ts from '#typescript'
+import { emptySpreadOperand } from '../empty-spread-operand.js'
 import type { SpecializationPath } from '../identities.js'
 import type { StructuralMapper } from '../structural.js'
 import { genericFunctionSetMembersOf, runtimeSymbolMemberIndexOf } from '../../model/structural-types.js'
+import { objectAssignTargetType } from '../derived-expression-type.js'
 import { isFabricatedSignatureShape } from '../structural-callable.js'
 import type { OperationId, StructuralTypeId } from '../../../identity/ids.js'
 import type { SemanticEdge, ValueEdge } from '../../model/edges.js'
@@ -16,7 +18,7 @@ import { isShortCircuitingCall, presentReturnTypeOf } from './optional-chain.js'
 import { enclosingCallIfCallee } from './erasure.js'
 import { producerTypeAt } from './producer-type-at.js'
 import { implementationSignatureOf, physicalOverloadTypeAt } from '../structural-declarations.js'
-import { inheritedImplementationOf } from '../merged-declaration.js'
+import { inheritedImplementationOf, mergedMethodBodyOf } from '../merged-declaration.js'
 export { unwrapErasedExpression as unwrapErased } from './erasure.js'
 import { unwrapErasedExpression } from './erasure.js'
 import { heritageCopyOf, substitutedReceiverMemberOf } from '../structural-generics.js'
@@ -441,9 +443,11 @@ const arityResolvedOverload = (context: ProducerContext, plain: StructuralTypeId
  */
 export const inheritedImplementationFrameOfMember = (checker: ts.TypeChecker, member: ts.Symbol): ts.Signature | null => {
   const implementation = inheritedImplementationOf(checker, member)
-  const body = implementation?.declarations?.find(
-    (declaration): declaration is ts.MethodDeclaration => ts.isMethodDeclaration(declaration) && declaration.body !== undefined
-  )
+  const body =
+    mergedMethodBodyOf(member) ??
+    implementation?.declarations?.find(
+      (declaration): declaration is ts.MethodDeclaration => ts.isMethodDeclaration(declaration) && declaration.body !== undefined
+    )
   if (!body) return null
   const frame = implementationSignatureOf(checker, body) ?? checker.getSignatureFromDeclaration(body) ?? null
   return frame && (frame.getTypeParameters()?.length ?? 0) === 0 ? frame : null
@@ -919,6 +923,48 @@ const resolveCalleeFrame = (context: ProducerContext, node: ts.Expression): Stru
   // the checker's answer exactly as before.
   const substitutedMember = substitutedReceiverMemberType(context, node)
   if (substitutedMember !== null) return calleeTypes.typeOf(substitutedMember)
+  // In f<T extends (s: string) => string>(fn: T), fn(s) resolves on
+  // the constraint even when this copy stores a method. The bare call
+  // supplies undefined to the method's own receiver slot. Keep overload,
+  // argument and result adaptations on the ordinary signature path.
+  if (ts.isIdentifier(node) && ts.isCallExpression(call) && call.expression === node) {
+    const parameter = calleeValueDeclarationAt(context, node)
+    if (parameter && ts.isParameter(parameter)) {
+      const declared = context.checker.getTypeAtLocation(parameter)
+      const read = context.checker.getTypeAtLocation(node)
+      if (
+        (declared.flags & ts.TypeFlags.TypeParameter) !== 0 &&
+        (read === declared || read === context.checker.getBaseConstraintOfType(declared))
+      ) {
+        const bound = context.types.substituteTypeParameter(declared)
+        const frames = bound === declared ? [] : bound.getCallSignatures()
+        const frame = frames.length === 1 ? frames[0] : undefined
+        if (
+          frame &&
+          (frame.thisParameter || (frame.declaration && ts.isMethodDeclaration(frame.declaration))) &&
+          !frame.typeParameters?.length &&
+          frame.getReturnType() === signature.getReturnType() &&
+          frame.parameters.length === signature.parameters.length &&
+          frame.parameters.every((slot, ordinal) => {
+            const selected = signature.parameters[ordinal]!
+            const source = slot.valueDeclaration
+            const target = selected.valueDeclaration
+            return (
+              source &&
+              ts.isParameter(source) &&
+              !source.dotDotDotToken &&
+              target &&
+              ts.isParameter(target) &&
+              !target.dotDotDotToken &&
+              context.checker.isOptionalParameter(source) === context.checker.isOptionalParameter(target) &&
+              context.checker.getTypeOfSymbol(slot) === context.checker.getTypeOfSymbol(selected)
+            )
+          })
+        )
+          return context.types.typeAt(parameter)
+      }
+    }
+  }
   // A callee the program left `any` (or `unknown`) is the one case where the
   // checker committed to NOTHING and still answers. `getResolvedSignature`
   // returns TypeScript's own `anySignature` there -- a fabricated
@@ -984,7 +1030,12 @@ const resolveCalleeFrame = (context: ProducerContext, node: ts.Expression): Stru
   // this callee: the method returns what it declares, and does not run at all
   // on the other branch. Believing the augmented return here would build a
   // callee carrier the real method has no store into.
-  const presentReturn = isShortCircuitingCall(call) ? presentReturnTypeOf(context.checker, signature) : undefined
+  // Object.assign returns the target. An overload intersecting a primitive
+  // source into that return can claim the callee returns false or T & false.
+  // Both the callee and the invocation must cite the original object.
+  const presentReturn = isShortCircuitingCall(call)
+    ? presentReturnTypeOf(context.checker, signature)
+    : (objectAssignTargetType(context.checker, call) ?? undefined)
   // A copy that refilled an `any` inferred from an erased `x as any` argument
   // (`specialization.ts`'s `erasedAnyFillingsOf`): the checker's resolved
   // signature still states `any` at the refilled parameters, so the frame is
@@ -1248,6 +1299,37 @@ export const dynamicSpreadSourceTypeOf = (context: ProducerContext, expression: 
 export const spreadSourceTypeOf = (context: ProducerContext, expression: ts.Expression): StructuralTypeId =>
   dynamicSpreadSourceTypeOf(context, expression) ?? context.types.typeAt(expression)
 
+/** A fresh array literal without iteration has an exact set of enumerable
+ * own keys. It has not escaped, so no accessor or expando can change them.
+ * A hole contributes no key, whereas an explicit undefined does. Match
+ * each read to the dictionary slot the object literal actually allocates. */
+export const literalArraySpreadFieldsOf = (
+  context: ProducerContext,
+  node: ts.SpreadAssignment
+): { readonly members: readonly StructuralMember[]; readonly destination: StructuralTypeId } | null => {
+  const array = ts.isIdentifier(node.expression) ? context.types.privateSpreadArray(node.expression) : node.expression
+  if (
+    !array ||
+    !ts.isArrayLiteralExpression(array) ||
+    array.elements.some(ts.isSpreadElement) ||
+    !ts.isObjectLiteralExpression(node.parent)
+  )
+    return null
+  const source = context.table.get(context.types.typeAt(array)).shape
+  if (source.kind !== 'array' || source.extension.length) return null
+  const outer = context.table.get(context.types.typeAt(node.parent)).shape
+  const target = outer.kind === 'declared' && outer.body !== null ? context.table.get(outer.body).shape : outer
+  if (target.kind !== 'object' || target.membersDropped || target.members.length || target.index.length !== 1) return null
+  const index = target.index[0]
+  if (!index || (index.key !== 'string' && index.key !== 'number') || index.finite || index.runtimeMembers !== undefined) return null
+  const members: StructuralMember[] = []
+  for (const [position, element] of array.elements.entries()) {
+    if (ts.isOmittedExpression(element)) continue
+    members.push({ key: { kind: 'number', value: position }, type: source.element, optional: false, readonly: false, accessor: null })
+  }
+  return { members, destination: index.value }
+}
+
 /**
  * Whether `{ ...source }` copies at RUNTIME (`CopyDataProperties` as one
  * `protocol: 'spread'` operation) rather than field by field. Either side can
@@ -1259,6 +1341,7 @@ export const spreadSourceTypeOf = (context: ProducerContext, expression: ts.Expr
  * `allocations.ts` (which defers) and `protocol.ts` (which mints) both ask.
  */
 export const objectSpreadCopiesAtRuntime = (context: ProducerContext, node: ts.SpreadAssignment): boolean => {
+  if (emptySpreadOperand(context.checker, node.expression) || literalArraySpreadFieldsOf(context, node)) return false
   const source = staticSpreadMembersOf(context, spreadSourceTypeOf(context, node.expression))
   const target = ts.isObjectLiteralExpression(node.parent) ? staticSpreadMembersOf(context, context.types.typeAt(node.parent)) : null
   // An OPTIONAL source member is copied only when the source has it
@@ -1348,12 +1431,21 @@ export const isNativeIterableMapType = (context: ProducerContext, type: Structur
   return shape.kind === 'declared' && context.keyedCollections.get(shape.declaration) === 'map'
 }
 
-/** A `Map.prototype.entries()` or `Array.prototype.entries()`/`keys()`/`values()` result is already a native cursor. */
-const isNativeMapIteratorType = (context: ProducerContext, type: StructuralTypeId): boolean => {
+/** Supported collection and array iterators already have a native cursor. */
+// Standard ArrayIterator<T> states the precise physical value yielded on
+// each step, including an entry pair refined past a contextual any element.
+export const arrayIteratorElementOf = (context: ProducerContext, type: StructuralTypeId): StructuralTypeId | null => {
+  const shape = context.table.get(type).shape
+  return shape.kind === 'declared' && shape.declaration === context.arrayIteratorDeclaration ? (shape.typeArguments[0] ?? null) : null
+}
+
+const isNativeCollectionIteratorType = (context: ProducerContext, type: StructuralTypeId): boolean => {
   const shape = context.table.get(type).shape
   return (
     shape.kind === 'declared' &&
-    (shape.declaration === context.mapIteratorDeclaration || shape.declaration === context.arrayIteratorDeclaration)
+    (shape.declaration === context.mapIteratorDeclaration ||
+      shape.declaration === context.setIteratorDeclaration ||
+      shape.declaration === context.arrayIteratorDeclaration)
   )
 }
 
@@ -1491,7 +1583,7 @@ export const hasNativeIterationCursor = (context: ProducerContext, type: Structu
     isNativeIterableStringType(context, type) ||
     isTypedArraySpreadSource(context, type) ||
     isGeneratorType(context, type) ||
-    isNativeMapIteratorType(context, type) ||
+    isNativeCollectionIteratorType(context, type) ||
     isFixedArityTupleType(context, type) ||
     isOpenTupleType(context, type)
   ) {
@@ -2131,4 +2223,35 @@ export const ownPrototypePropertyOf = (node: ts.Node): boolean | null => {
   if (hasAsteriskToken(node)) return null
   if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node)) return false
   return node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) !== true
+}
+
+/** Side-effect-free class key, shared by definition and access. A literal
+ * annotation alone is insufficient: a parameter, an assertion, or a call
+ * may still produce a different value. Require an earlier const initializer
+ * in this lexical scope and do not cross a function boundary (TDZ). */
+export function constantClassKey(context: ProducerContext, expression: ts.Expression): string | null {
+  if (ts.isStringLiteralLike(expression) || ts.isNumericLiteral(expression)) return expression.text
+  if (!ts.isIdentifier(expression)) return null
+  const decl = context.checker.getSymbolAtLocation(expression)?.valueDeclaration
+  if (
+    !decl ||
+    !ts.isVariableDeclaration(decl) ||
+    !ts.isIdentifier(decl.name) ||
+    !decl.initializer ||
+    !(ts.isStringLiteralLike(decl.initializer) || ts.isNumericLiteral(decl.initializer)) ||
+    !ts.isVariableDeclarationList(decl.parent) ||
+    !(decl.parent.flags & ts.NodeFlags.Const) ||
+    !ts.isVariableStatement(decl.parent.parent)
+  )
+    return null
+  const statement = decl.parent.parent
+  const scope = statement.parent
+  if (!ts.isSourceFile(scope) && !ts.isBlock(scope)) return null
+  let current: ts.Node = expression
+  while (current.parent && current.parent !== scope) {
+    if (ts.isFunctionLike(current) && !ts.isMethodDeclaration(current)) return null
+    if (ts.isMethodDeclaration(current) && current.name !== expression.parent) return null
+    current = current.parent
+  }
+  return current.parent === scope && current.pos >= statement.end ? decl.initializer.text : null
 }

@@ -25,11 +25,18 @@ import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import type { CensusCandidate } from '../census.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
 import { optionalChainGuardOf, publishesShortCircuit } from './optional-chain.js'
-import { excludesNullish, holdsUndefined, includesUndefined, testsItsOperand } from './nullish.js'
+import { excludesNullish, holdsUndefined, includesUndefined, stringIndexPresence, testsItsOperand } from './nullish.js'
 import { guardedReceiverTypeOf } from './logical-merge-type.js'
-import { calleeAwareTypeAt, isStrictContext, logicalAssignmentOperators, sourceForValue, symbolMemberKeyOf } from './shared.js'
+import {
+  calleeAwareTypeAt,
+  isStrictContext,
+  logicalAssignmentOperators,
+  sourceForValue,
+  constantClassKey,
+  symbolMemberKeyOf
+} from './shared.js'
 import type { ProducerContext } from '../producer-context.js'
-import { citeExpressionResult } from './references.js'
+import { citeExpressionResult, intrinsicGlobalThisType } from './references.js'
 import { plainAssignmentValueTypeAt } from './cited-value-type.js'
 import { moduleNamespaceOf, namespaceMembersUnderClosedKeyOf } from '../flow/targets.js'
 import { isSameNamedDataInitializer, linkedNamedPropertyStoreOf } from '../flow/source-property-key.js'
@@ -42,7 +49,7 @@ import {
 } from '../derived-expression-type.js'
 import { assertsType, enclosingCallIfCallee, outermostErasureOf, unwrapErasedExpression } from './erasure.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
-import { primitivePropertyIsAbsent } from '../primitive-property-absence.js'
+import { freshWeakCollectionMemberIsAbsent, primitivePropertyIsAbsent } from '../primitive-property-absence.js'
 import { nativeOwnSlotOf, nativePairedStoreOf } from './native-own-assignment.js'
 import { sameKeyComputedStoreDonorOf } from '../flow/source-value-session.js'
 import { isUnsharedFreshTableStore } from '../fresh-table-last-use.js'
@@ -260,6 +267,12 @@ export const keyOf = (node: AccessNode, context: ProducerContext): KeyResolution
     // reach the same property, and giving one a numeric carrier would make two
     // spellings of one key look like two different keys.
     return { kind: 'key', computed: false, source: { kind: 'constant', text: argument.text, literal: 'string' }, type: staticKeyType }
+  }
+  const fixed = constantClassKey(context, argument)
+  if (fixed !== null) {
+    const field = context.checker.getPropertyOfType(context.checker.getTypeAtLocation(node.expression), fixed)
+    if (field?.declarations?.some((d) => ts.isClassLike(d.parent)))
+      return { kind: 'key', computed: false, source: { kind: 'constant', text: fixed, literal: 'string' }, type: staticKeyType }
   }
   const argumentType = context.types.typeAt(argument)
   // A `unique symbol` key that names a DECLARED member is compile-time-known:
@@ -539,7 +552,8 @@ const inertMemberReadIsAbsent = (context: ProducerContext, node: AccessNode): bo
   (ts.isPropertyAccessExpression(node) &&
     intentOf(node).kind === 'get' &&
     (context.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) !== 0 &&
-    (context.absentNativeMemberAt?.(node) === true ||
+    (freshWeakCollectionMemberIsAbsent(unwrapErasedExpression(node.expression), node.name.text, context) ||
+      context.absentNativeMemberAt?.(node) === true ||
       (logicalConditionMemberRead(node) && context.callableOrPrimitiveMemberAbsenceAt?.(node) === true)))
 
 const normalReadIsAbsent = (context: ProducerContext, node: AccessNode): boolean =>
@@ -1289,7 +1303,7 @@ const observablyAbsentElementTypeOf = (context: ProducerContext, node: AccessNod
       (includesUndefined(contextual) || (holdsUndefined(contextual) && !assignsAnUntypedLocal(context, node)))) ||
       comparesWithUndefined(context, node) ||
       directlyTestsItsOperand(node)) &&
-    indexedObject &&
+    (indexedObject || (key !== null && stringIndexPresence(context.types.rawTypeAt(node.expression), key) === 'unchecked')) &&
     excludesNullish(context.types.rawTypeAt(node))
   ) {
     return context.table.intern({
@@ -1949,14 +1963,17 @@ const buildOperations = (
     }
   }
   const guardsReceiver = node.questionDotToken !== undefined
-  const originalReceiverType = guardsReceiver
-    ? guardedReceiverTypeOf(context, receiverExpression)
-    : (nativeDomExtensionRead?.receiverProjection ??
-      sidecarWriteReceiver ??
-      ordinaryDataWriteReceiver ??
-      ordinaryDataRead?.receiverProjection ??
-      (ts.isIdentifier(receiverExpression) ? inferredPropertyLocalTypeAt(context, receiverExpression) : null) ??
-      context.types.typeAt(receiverExpression))
+  const originalReceiverType =
+    resolvedGlobalBinding && intent.kind === 'set'
+      ? intrinsicGlobalThisType(context)
+      : guardsReceiver
+        ? guardedReceiverTypeOf(context, receiverExpression)
+        : (nativeDomExtensionRead?.receiverProjection ??
+          sidecarWriteReceiver ??
+          ordinaryDataWriteReceiver ??
+          ordinaryDataRead?.receiverProjection ??
+          (ts.isIdentifier(receiverExpression) ? inferredPropertyLocalTypeAt(context, receiverExpression) : null) ??
+          context.types.typeAt(receiverExpression))
   const reflectedReceiverType = (() => {
     if (!reflectedStringReadProof?.excludedReceiverTypes?.length) return null
     const excluded = new Set(reflectedStringReadProof.excludedReceiverTypes.map((type) => context.types.typeOf(type)))
@@ -2149,6 +2166,29 @@ const buildOperations = (
     const id = mintOperationId(context.ordinals, candidate.id, 'property')
     // A local, so each kind test narrows the reads that follow it.
     const keySource = key.source
+    // A fresh array cannot have an own method override before this Get. Check
+    // the exact inherited member too, since its declared signature alone says
+    // nothing about replacement or deletion on Array.prototype.
+    const stockArrayMethodDeclarations =
+      !shortCircuits &&
+      intent.kind === 'get' &&
+      keySource.kind === 'constant' &&
+      keySource.literal === 'string' &&
+      ((ts.isArrayLiteralExpression(node.expression) &&
+        ts.isCallExpression(node.parent) &&
+        node.parent.questionDotToken !== undefined &&
+        node.parent.expression === node) ||
+        (keySource.text === 'forEach' &&
+          !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
+          (ts.isArrayLiteralExpression(node.expression) ||
+            (ts.isCallExpression(node.expression) && context.types.returnsArrayLiteralAt(node.expression))))) &&
+      intactIntrinsicPrototypeKeysType(context, 'Array', { names: [keySource.text] }, node)?.getProperty(keySource.text)?.declarations
+    const stockArrayMethodPresent =
+      stockArrayMethodDeclarations &&
+      stockArrayMethodDeclarations.length > 0 &&
+      stockArrayMethodDeclarations.every(
+        (declaration) => ts.isMethodSignature(declaration) && context.isStandardLibraryDeclaration?.(declaration) === true
+      )
     const stored = internalMethod === 'set' ? storedValue() : null
     const hostMethod = internalMethod === 'get' && !nativeReflectedStringRead ? context.hostMethodOf?.(node) : null
     const hostReadType = internalMethod === 'get' && !nativeReflectedStringRead ? hostReadTypeOf(context, node) : null
@@ -2258,6 +2298,7 @@ const buildOperations = (
     return {
       ...(abruptGetReceiver === null ? {} : { abruptGetReceiver }),
       ...(internalMethod === 'get' && (assertedAnyRead || assignedAnyRead) ? { sourceAnyRead: true as const } : {}),
+      ...(stockArrayMethodPresent ? { stockArrayMethodPresent: true as const } : {}),
       ...(readonlyCallableSet === null ? {} : { nativeCallableReadonlySet: readonlyCallableSet }),
       ...(nativeOwnSlot === null ? {} : { nativeOwnSlot }),
       ...(nativePairedStore === null ? {} : { nativePairedStore }),
@@ -2333,7 +2374,9 @@ const buildOperations = (
       ...((internalMethod === 'get' || internalMethod === 'set') && resolvedBinding !== null ? { resolvedBinding } : {}),
       ...(internalMethod === 'get' && resolvedBindingsByKey !== null ? { resolvedBindingsByKey } : {}),
       ...((internalMethod === 'get' || internalMethod === 'set') && resolvedGlobalBinding ? { resolvedGlobalBinding: true as const } : {}),
-      ...(internalMethod === 'get' && shortCircuitAlwaysPresent ? { shortCircuitAlwaysPresent: true as const } : {}),
+      ...((internalMethod === 'get' || internalMethod === 'delete') && shortCircuitAlwaysPresent
+        ? { shortCircuitAlwaysPresent: true as const }
+        : {}),
       ...(intrinsicValue ? { intrinsicValue } : {}),
       ...(internalMethod === 'set' &&
       keySource.kind === 'constant' &&
@@ -2421,19 +2464,21 @@ const buildOperations = (
       // `any`-typed property meant a boxed carrier where the operator's answer
       // is a `bool`.
       results:
-        internalMethod === 'get' && shortCircuits
-          ? [mintResult(id, 'value', presentValueType), mintResult(id, 'short-circuit', expressionValueType)]
-          : [
-              mintResult(
-                id,
-                'value',
-                internalMethod === 'set'
-                  ? receiverType
-                  : internalMethod === 'delete' || internalMethod === 'has-property'
-                    ? booleanResultType
-                    : valueType
-              )
-            ],
+        internalMethod === 'delete' && shortCircuits
+          ? [mintResult(id, 'value', booleanResultType), mintResult(id, 'short-circuit', booleanResultType)]
+          : internalMethod === 'get' && shortCircuits
+            ? [mintResult(id, 'value', presentValueType), mintResult(id, 'short-circuit', expressionValueType)]
+            : [
+                mintResult(
+                  id,
+                  'value',
+                  internalMethod === 'set'
+                    ? receiverType
+                    : internalMethod === 'delete' || internalMethod === 'has-property'
+                      ? booleanResultType
+                      : valueType
+                )
+              ],
       completion,
       effects,
       evaluationOrdinal: candidate.evaluationOrdinal
@@ -2441,17 +2486,18 @@ const buildOperations = (
   }
 
   switch (intent.kind) {
+    case 'delete':
     case 'get': {
-      const get = makeOperation('get', runtime, runtime, reads)
-      // The `[[Get]]` runs only where the receiver is present. Stating that as a
+      const access = makeOperation(intent.kind, runtime, runtime, intent.kind === 'get' ? reads : writes)
+      // The access runs only where the receiver is present. Stating that as a
       // conditional edge rather than as a flag on the operation is what lets one
       // machinery serve `if (a)`, `a && b` and `a?.b`: all three are a guard, a
       // gated region, and a join, and only the question asked of the guard
       // differs.
-      if (!shortCircuits || shortCircuitAlwaysPresent || guardSource?.kind !== 'result') return { operations: [get], edges: [] }
+      if (!shortCircuits || shortCircuitAlwaysPresent || guardSource?.kind !== 'result') return { operations: [access], edges: [] }
       return {
-        operations: [get],
-        edges: [{ kind: 'conditional', guard: guardSource.result, to: get.id, takenWhen: 'present' }]
+        operations: [access],
+        edges: [{ kind: 'conditional', guard: guardSource.result, to: access.id, takenWhen: 'present' }]
       }
     }
     case 'set':
@@ -2461,8 +2507,6 @@ const buildOperations = (
         ],
         edges: []
       }
-    case 'delete':
-      return { operations: [makeOperation('delete', runtime, runtime, writes)], edges: [] }
     case 'logical-set': {
       // The get is the guard, so it is not gated; the set is, on the get's own
       // published value. Stated as a `conditional` edge because an edge is what

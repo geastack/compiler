@@ -384,7 +384,9 @@ const frameIdentitiesOf = (
 export const buildCaptureIndex = (
   bodies: readonly IrBody[],
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
-  capturingAccessors: ReadonlySet<FunctionId> = new Set<FunctionId>()
+  capturingAccessors: ReadonlySet<FunctionId> = new Set<FunctionId>(),
+  classReceiverBodies: ReadonlyMap<FunctionId, DeclarationId> = new Map(),
+  classMethods: ReadonlyMap<FunctionId, DeclarationId> = new Map()
 ): CaptureIndex => {
   const boxedDeclarations = new Set<DeclarationId>()
   const requiresEarlyBoxDeclarations = new Set<DeclarationId>()
@@ -467,8 +469,12 @@ export const buildCaptureIndex = (
     const facts = body.facts
     if (!facts) continue
     const accessorCarriesEnvironment =
-      !facts.allocatedAsValue && capturingAccessors.has(body.sourceOwner as FunctionId) && facts.capturedDeclarations.length > 0
-    if (!facts.allocatedAsValue && !accessorCarriesEnvironment) continue
+      !facts.allocatedAsValue &&
+      (capturingAccessors.has(body.sourceOwner as FunctionId) || classReceiverBodies.has(body.sourceOwner as FunctionId)) &&
+      facts.capturedDeclarations.length > 0
+    const methodCarriesEnvironment =
+      !facts.allocatedAsValue && classMethods.has(body.sourceOwner as FunctionId) && facts.capturedDeclarations.length > 0
+    if (!facts.allocatedAsValue && !accessorCarriesEnvironment && !methodCarriesEnvironment) continue
     if (accessorCarriesEnvironment) accessorEnvironmentOwners.add(body.sourceOwner)
     admissions.set(
       body.sourceOwner,
@@ -506,6 +512,12 @@ export const buildCaptureIndex = (
     isSettledBox: (declaration) => settledBoxes.has(declaration),
     readsReceiver: (owner) => bodyBySourceOwner.get(owner)?.facts?.readsReceiver ?? false,
     groupOf: (owner) => (dissolvedGroupMembers.has(owner) ? null : (bodyBySourceOwner.get(owner)?.facts?.captureGroup ?? null)),
+    classMethodOwner: (owner) =>
+      admissions.has(owner) && !bodyBySourceOwner.get(owner)?.facts?.allocatedAsValue
+        ? (classMethods.get(owner as FunctionId) ?? null)
+        : null,
+    classReceiverBodyOwner: (owner) =>
+      accessorEnvironmentOwners.has(owner) ? (classReceiverBodies.get(owner as FunctionId) ?? null) : null,
     isAccessorEnvironment: (owner) => accessorEnvironmentOwners.has(owner),
     borrowedExecutorEnvironment: (value) => borrowedExecutorEnvironments.has(value),
     frameOf: (owner) => frames.get(owner) ?? null,

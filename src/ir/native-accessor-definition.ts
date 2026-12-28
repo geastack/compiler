@@ -53,6 +53,9 @@ export interface NativeAccessorHalfRecipe {
  * @semanticCategory generic-primitive
  */
 export interface NativeAccessorDefinitionRecipe {
+  /** A proven mixed literal throws in ToPropertyDescriptor. Its fields
+   * are evaluated but there is no installation or future access frame. */
+  readonly invalidMixed?: true
   readonly receiver: IrValueId
   readonly descriptor: IrValueId
   readonly key: IrValueId
@@ -234,13 +237,17 @@ export const nativeAccessorDefinitionOf = (
     intrinsicCallArgumentMatches(operation, semantic, 1, definitionOf)
   if (descriptorSource?.source.kind !== 'result' || (!literalKey && !dictionaryKey)) return null
   const fields = descriptorLayout.fields
+  const mixed = fields.some((field) => field.key === 'value' || field.key === 'writable')
   if (
     !fields.some((field) => field.key === 'get' || field.key === 'set') ||
     fields.some(
       (field) =>
         !field.required ||
-        (!['get', 'set'].includes(field.key) &&
-          (!['enumerable', 'configurable'].includes(field.key) || field.value.kind !== 'scalar' || field.value.domain !== 'boolean'))
+        (field.key !== 'value' &&
+          !['get', 'set'].includes(field.key) &&
+          (!['enumerable', 'configurable', 'writable'].includes(field.key) ||
+            field.value.kind !== 'scalar' ||
+            field.value.domain !== 'boolean'))
     )
   )
     return null
@@ -382,6 +389,25 @@ export const nativeAccessorDefinitionOf = (
   }
   if (initial.size !== fields.length || fields.some((field) => !initial.has(field.key))) return null
   if (!descriptorOwnProtocolMatches(operation, semantic, input.graph, definitionOf, [...initial.keys()])) return null
+  if (mixed) {
+    // All reads above are plain own fields. A primitive key cannot run
+    // user code before this throw. A non-callable half would instead throw
+    // earlier, so retain the ordinary refusal for those carriers.
+    if (
+      !literalKey ||
+      !['record', 'native-record-ref', 'dictionary', 'dynamic', 'class-ref', 'array-object'].includes(receiver.representation.kind) ||
+      fields.some((field) => (field.key === 'get' || field.key === 'set') && abiOfCallee(field.value) === null)
+    )
+      return null
+    return {
+      receiver: receiver.value,
+      descriptor: descriptor.value,
+      key: key.value,
+      keyText: keySource.text,
+      invalidMixed: true,
+      halves: []
+    }
+  }
   const origins = callableOriginsOf(input.graph)
   const halves: NativeAccessorHalfRecipe[] = []
   for (const field of fields.filter((field) => field.key === 'get' || field.key === 'set')) {
@@ -423,6 +449,7 @@ export const nativeAccessorDefinitionMatches = (
   actual: NativeAccessorDefinitionRecipe
 ): boolean =>
   expected !== null &&
+  expected.invalidMixed === actual.invalidMixed &&
   expected.receiver === actual.receiver &&
   expected.descriptor === actual.descriptor &&
   expected.key === actual.key &&
@@ -518,7 +545,7 @@ export const nativeAccessorObservationNeedsReceipt = (
   return [...input.bodies.values()]
     .flatMap((body) => [...body.blocks.values()].flatMap((block) => block.operations))
     .some((candidate) => {
-      if (candidate.kind !== 'call' || !candidate.nativeAccessorDefinition) return false
+      if (candidate.kind !== 'call' || !candidate.nativeAccessorDefinition || candidate.nativeAccessorDefinition.invalidMixed) return false
       // An SSA-key installation might have installed this literal key too; do
       // not misclassify it as absent. Only a known, different key is excluded.
       if (
@@ -610,7 +637,7 @@ export const nativeAccessorObservationOf = (
   if (!block) return null
   const index = block.operations.indexOf(operation)
   const candidates = block.operations.slice(0, index).filter((candidate): candidate is CallOperation => {
-    if (candidate.kind !== 'call' || !candidate.nativeAccessorDefinition) return false
+    if (candidate.kind !== 'call' || !candidate.nativeAccessorDefinition || candidate.nativeAccessorDefinition.invalidMixed) return false
     const source = semanticOf(input.graph, candidate)
     const held = source?.family === 'invocation' ? operandOf(source, 'argument', 0) : undefined
     return (
@@ -863,7 +890,7 @@ export const publishNativeAccessorDefinitions = (input: NativeAccessorDefinition
                         (value) =>
                           value.role !== 'descriptor-value' ||
                           value.argument !== 2 ||
-                          !recipe.halves.some((half) => half.half === value.field)
+                          (!recipe.invalidMixed && !recipe.halves.some((half) => half.half === value.field))
                       )
                     }
               })

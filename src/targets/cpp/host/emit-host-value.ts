@@ -5,7 +5,7 @@ import { cppAbiParameterType, cppResultTypeOf, cppStringLiteral, cppTypeOf } fro
 import { toStringTextOver } from '../emit-tostring.js'
 import { booleanTestText } from '../emit-presence.js'
 import { typedArrayConstructorValueText } from '../typed-array-constructor-value.js'
-import { hostArgumentText } from './emit-host-arity.js'
+import { hostArgumentText, numberPredicateText } from './emit-host-arity.js'
 import type { HostCallSpelling, HostMember } from './host-members.js'
 import { fillHostTemplate } from './host-members.js'
 import { dateGetters, dateSetters, dateStringForms } from '../prototype/emit-prototype-date.js'
@@ -165,6 +165,10 @@ export const hostMemberValueText = (representation: Representation, host: HostMe
       return fillHostTemplate(host.emit, null, [], joined)
     }
     if (crossed.length < host.arity) return null
+    if (host.numberPredicate) {
+      const parameter = abi.parameters[0]
+      return parameter && names[0] !== undefined ? numberPredicateText(host.emit, parameter.value, names[0]) : null
+    }
     return fillHostTemplate(host.emit, null, crossed.slice(0, host.arity))
   })
 }

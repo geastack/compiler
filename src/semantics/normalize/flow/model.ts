@@ -489,6 +489,8 @@ export interface ValueFlowIndex {
   readonly referencesToDeclaration: (declaration: ts.Node) => readonly ts.Expression[]
   /** Every write this index holds, in source order -- for a consumer that must consider the whole edge set rather than one cell's. */
   readonly allWrites: readonly ValueWrite[]
+  /** Only delete sites can introduce a hole in a previously dense array. */
+  readonly deletionWrites: readonly ValueWrite[]
   /** How many writes of each edge kind this index holds, for measurement. */
   readonly edgeCounts: ReadonlyMap<FlowEdgeKind, number>
   /** Total writes indexed. */
@@ -524,6 +526,7 @@ export const emptyValueFlowIndex: ValueFlowIndex = {
   referencesToSymbol: () => NO_REFERENCES,
   referencesToDeclaration: () => NO_REFERENCES,
   allWrites: NO_WRITES,
+  deletionWrites: NO_WRITES,
   edgeCounts: new Map<FlowEdgeKind, number>(),
   writeCount: 0
 }

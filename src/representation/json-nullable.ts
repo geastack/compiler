@@ -28,3 +28,11 @@ export const nullableUnionArmsOf = (representation: Representation): NullableUni
   if (representation.arms.length !== absenceCount + 1) return null
   return { nullIndex, presentIndex, undefinedIndex, payload }
 }
+
+/** A runtime tag selects the writer even when every arm is an object.
+ * JSON input has no such tag, so this never grants a decoder. */
+export const taggedRecordWriter = (value: Extract<Representation, { kind: 'tagged-union' }>): boolean =>
+  value.arms.length > 1 &&
+  value.arms.every(
+    ({ value: arm }) => arm.kind === 'record' && !arm.accessors.length && !arm.fields.some((field) => field.key === 'toJSON')
+  )

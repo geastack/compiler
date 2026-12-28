@@ -8,6 +8,8 @@ import type { GetOperation, IrOperand } from '../../../ir/model.js'
 import { createCppEmitBlockedError, operandText, type EmitContext, type PrototypeMethodRead } from '../emit-context.js'
 import type { IrValueId } from '../../../identity/ids.js'
 import { classMemberOf, lazyArrowFieldPlanOf, lazyMaterializedFieldText } from '../class-layout.js'
+import { classMethodOverrideOf } from '../../../projection/fields.js'
+import { chainDeclaresWellKnown } from '../emit-tonumber.js'
 import { alignedValueText } from '../emit-narrowing.js'
 import { evaluatedOnceText } from '../evaluated-once.js'
 import { presenceTestText } from '../emit-presence.js'
@@ -629,6 +631,64 @@ export const setOwnText = (
 export const deferredObjectShapeMethodClaim = (ctx: EmitContext, operation: GetOperation): PrototypeMethodRead | null => {
   const staticKey = ctx.staticKeyTexts.get(operation.key.value)
   const representation = operation.receiver.representation
+  if (staticKey === 'toString' && representation.kind === 'class-ref') {
+    const result = operation.result.representation
+    if (
+      representation.ownership !== 'shared-refcount' ||
+      representation.nativeBase !== undefined ||
+      ctx.classes.get(representation.declaration)?.objectStringMayChange ||
+      representation.ancestors.some((ancestor) => ctx.classes.get(ancestor)?.objectStringMayChange) ||
+      !ctx.calleeOnlyValues.has(operation.result.id) ||
+      result.kind !== 'function-value-dispatch' ||
+      result.abi?.result.kind !== 'string' ||
+      result.abi.parameters.length ||
+      result.abi.restFrom !== null ||
+      classMemberOf(ctx.classes, representation.declaration, staticKey) !== null
+    )
+      return null
+    // The base can inherit Object.toString while a derived instance adds
+    // its own method. Resolve every concrete allocation before claiming
+    // the read. The call tests exact layouts, including inherited methods.
+    const family = ctx.layouts.classSubtreeOf?.(representation.declaration)
+    if (!family?.length) return null
+    const methods = []
+    for (const { declaration, instance } of family) {
+      const layout = ctx.classes.get(declaration)
+      if (
+        !layout ||
+        instance?.kind !== 'class-ref' ||
+        instance.nativeBase !== undefined ||
+        layout.dynamicMethodShadows?.includes(staticKey) ||
+        layout.prototypeMethodMutations?.includes(staticKey) ||
+        layout.prototypeUnsupportedUses?.length ||
+        layout.nativeStorage?.expandoWrites?.includes(staticKey) ||
+        classMethodOverrideOf(ctx.classes, declaration, staticKey) !== null ||
+        chainDeclaresWellKnown(ctx, declaration, 'toStringTag') !== false
+      )
+        return null
+      const site = classMemberOf(ctx.classes, declaration, staticKey)
+      if (!site) continue
+      if (site.kind !== 'method' || !site.method.callable) return null
+      const abi = ctx.abiOfCallable(site.method.callable)
+      if (
+        !abi ||
+        abi.result.kind !== 'string' ||
+        abi.parameters.length ||
+        abi.restFrom !== null ||
+        abi.receiver?.kind !== 'class-ref' ||
+        abi.receiver.declaration !== site.owner
+      )
+        return null
+      methods.push({ allocation: declaration, callable: site.method.callable })
+    }
+    return {
+      receiverKind: 'object-shape',
+      member: staticKey,
+      receiver: { kind: 'operand', operand: operation.receiver },
+      receiverElement: null,
+      classStringMethods: methods
+    }
+  }
   if (staticKey === 'hasOwnProperty' && operation.nativeInheritedOwnMembership === true) {
     return {
       receiverKind: 'object-shape',

@@ -1,9 +1,26 @@
+import type { LuaSyntaxDiagnostic } from './semantics/lua-syntax-diagnostics.js'
+import type { LuaExtensionDiagnostic } from './semantics/normalize/lua-operators.js'
+import type { LuaReceiverDiagnostic } from './semantics/lua-receiver-diagnostics.js'
+import { languageSourceTransform } from './semantics/language-source-transform.js'
+import { numericGlobalSlot } from './projection/numeric-global-slot.js'
+import { numericUpdateSlot } from './targets/lua/math.js'
+import { createLuaTargetManifest } from './targets/lua/manifest.js'
+import { planLuaModule } from './targets/lua/module.js'
+import type { LuaMapping } from './targets/lua/source-map.js'
+import { createLuaConversions } from './targets/lua/conversions.js'
 import { mergeNativeIterableProviders } from './plugins/native-iterable-providers.js'
 import { programLiteralCellsOf } from './ir/literal-cells.js'
 import { keepUnchangedBodies } from './ir/body-identity.js'
 import type { NativeDebugInfo } from './targets/cpp/native-debug-source.js'
 import { progress } from './semantics/frontend-timing.js'
-import { nodeOfOperation, operationOfResult } from './identity/ids.js'
+import {
+  declarationOfFunction,
+  fileIdentityOf,
+  isRegionId,
+  nodeOfOperation,
+  operationOfResult,
+  withoutSpecialization
+} from './identity/ids.js'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { writeHeapSnapshot } from 'v8'
@@ -83,7 +100,7 @@ import { reusedSwitchCallbackSourceTransform } from './semantics/reused-switch-c
 import { reusedPostfixBindingSourceTransform } from './semantics/reused-postfix-binding-source-transform.js'
 import { reusedNumericLoopBindingSourceTransform } from './semantics/reused-numeric-loop-binding-source-transform.js'
 import { privateAccessorOwnerSourceTransform } from './semantics/private-accessor-owner-source-transform.js'
-import { runFrontend, type CensusAccounting } from './semantics/frontend.js'
+import { runFrontend, type CensusAccounting, type FrontendInput } from './semantics/frontend.js'
 import { underHostNamespaceRoot } from './semantics/host-namespace-ownership.js'
 import type { CellFactsSummary } from './semantics/normalize/cells/index.js'
 import type { DiagnosticSourcePreparationAudit } from './semantics/diagnostic-source-preparation.js'
@@ -102,7 +119,7 @@ import { rewriteLiteralSetMembership } from './ir/literal-set-membership.js'
 import { shareReadOnlyEmptyRecords } from './ir/shared-empty-records.js'
 import { elideReadOnlySpreadCopies, plainRecordFieldsOf } from './ir/spread-copy-elision.js'
 import { capturesNothing, publishCaptureFacts } from './ir/captures.js'
-import { recordAccessorBodiesOf, recordLayoutOfShapeId } from './projection/fields.js'
+import { instanceReceiverBodyOwnersOf, instanceMethodOwnersOf, recordAccessorBodiesOf, recordLayoutOfShapeId } from './projection/fields.js'
 import { fillCallDispatchTargets } from './ir/call-dispatch.js'
 import type { IrBlockId, IrBody } from './ir/model.js'
 import { virtualDispatchVerdictOf } from './projection/dispatch.js'
@@ -179,6 +196,66 @@ const censusRefusalsOf = (refusals: readonly CensusRefusal[]): readonly Refusal[
 }
 
 export interface CompilationRequest {
+  /** Classic factory options for virtual projects without a tsconfig. */
+  readonly classicJsx?: FrontendInput['classicJsx']
+  readonly experimentalDecorators?: boolean
+  /** Limit automatically visible @types packages for virtual projects. */
+  readonly ambientTypePackages?: readonly string[]
+  /** Override implicit strict mode for scripts in a virtual project without a tsconfig. */
+  readonly alwaysStrict?: boolean
+  readonly strictNullChecks?: boolean
+  readonly resolveJsonModule?: boolean
+  /** Report an empty JSON file at module evaluation time, as a loader would. */
+  readonly throwOnEmptyJson?: boolean
+  /** Hosts whose JSON loader binds a namespace import to the document itself. */
+  readonly jsonNamespaceAsDefault?: boolean
+  readonly commonJs?: boolean
+  readonly verbatimModuleSyntax?: boolean
+  readonly useDefineForClassFields?: boolean
+  readonly target?: 'cpp' | 'lua'
+  /** Host names for the realm object, declared in source as typeof globalThis. */
+  readonly globalThisAliases?: readonly string[]
+  /** Use TSTL table conventions for sequence operations and string conversion. */
+  readonly luaTstlTables?: boolean
+  /** A closed Lua host shares script enum tables with importing modules. */
+  readonly luaMergeScriptEnums?: boolean
+  /** A TSTL script host explicitly owns named entry declarations as Lua globals. */
+  readonly luaScriptGlobals?: boolean
+  readonly luaLanguageVersion?: string
+  /** TSTL hosts with yieldable protected calls can opt into async try on Lua 5.0/5.1. */
+  readonly lua51AllowTryCatchInAsyncAwait?: boolean
+  readonly luaExtensions?: true
+  /** Native Lua extensions can specialize module varargs when the host
+   * supplies the complete string argument list and names the entry module. */
+  readonly luaModuleArguments?: FrontendInput['luaModuleArguments']
+  /** TSTL gives an anonymous subclass returned by a class decorator the
+   * original declaration's name. Native JS may observe an empty name. */
+  readonly luaDecoratorClassNames?: boolean
+  /** The host provides Lua's unmodified global setmetatable. */
+  readonly luaSetmetatable?: true
+  readonly luaTstlSyntax?: boolean
+  /** TSTL bundle modules enter the require cache after successful evaluation. */
+  readonly luaBundle?: boolean
+  /** Apply a host file wrapper to each certified initializer before bundle assembly. */
+  readonly luaBundlePrinter?: (file: string, code: string) => string
+  /** Emit source positions for the final Lua text without changing its contents. */
+  readonly luaSourceMap?: boolean
+  /** Link shareable array methods from a host-provided lualib_bundle. */
+  readonly luaSharedArrays?: boolean
+  /** A Lua host supplies its adjusted line table in __TS__sourcemap. */
+  readonly luaHostSourceMap?: boolean
+  /** Preserve source-level local function names where the Lua scope permits it. */
+  readonly luaDebugNames?: boolean
+  /** Keep private entry declarations observable for debugging without exporting them. */
+  readonly luaPreserveLocals?: boolean
+  /** Preserve declaration JSDoc in mapped TSTL output, including pruned declarations. */
+  readonly luaPreserveComments?: boolean
+  /** Bare modules the embedding TSTL host resolves through Lua's require. */
+  readonly luaExternalModules?: ReadonlySet<string>
+  readonly luaAllowedConstantDiagnostics?: FrontendInput['luaAllowedConstantDiagnostics']
+  readonly luaReceiverCheck?: { readonly noImplicitSelf?: boolean }
+  /** TSTL exposes synchronous reactions and numeric PromiseState values. */
+  readonly luaPromiseMode?: 'queued' | 'tstl'
   /** Package checkouts prepared by the project loader; the compiler discovers their implementation entries. */
   readonly packageSources?: readonly PackageSource[]
   /** Opt in to boxed C++ carriers where static specialization cannot select storage. */
@@ -231,6 +308,9 @@ export interface CompilationRequest {
   readonly statedModuleSet?: boolean
   /** Caller-stated classic-script lexical realm boundary; see `ProgramInput.closedScriptScope`. */
   readonly closedScriptScope?: boolean
+  /** Script declarations for which this host explicitly supplies no global binding.
+   * Direct reads throw ReferenceError and typeof reports undefined. */
+  readonly unboundScriptGlobals?: ReadonlySet<string>
   /** Whether the emitted unit is one of several a single binary links -- see `TranslationUnitInput.isolateSymbols`. */
   readonly isolateSymbols?: boolean
   /** Give module cells and class statics one native instance per execution realm. */
@@ -246,6 +326,8 @@ export interface CompilationRequest {
   readonly stopWhenUnemittable?: boolean
   /** Publish native DWARF-to-original-source display mappings. */
   readonly debugSource?: boolean
+  /** Emit source frames for a native host built with GEA_TSTL_NATIVE_OBSERVER. */
+  readonly luaNativeTrace?: boolean
   /**
    * How many C++ files the program becomes -- see `CppTranslationUnitLayout`.
    * `single` (the default) is one unit; `per-file` is one unit per source file
@@ -263,6 +345,12 @@ export interface CompilationRequest {
 }
 
 export interface CompilationResult {
+  readonly luaExtensionDiagnostics?: readonly LuaExtensionDiagnostic[]
+  readonly luaSyntaxDiagnostics?: readonly LuaSyntaxDiagnostic[]
+  readonly luaReceiverDiagnostics?: readonly LuaReceiverDiagnostic[]
+  readonly luaSource?: string
+  readonly luaArrayHelpers?: ReadonlyMap<string, string>
+  readonly luaMappings?: readonly LuaMapping[]
   readonly dynamicFallback: { readonly enabled: boolean; readonly valueCount: number }
   /**
    * Where a node identity is, for display -- the frontend's own identity walk
@@ -632,6 +720,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   }
   const hostStringPropertyPresence = new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostStringPropertyPresence ?? [])]))
   const hostProvidedNames = new Set([
+    ...(request.globalThisAliases ?? []),
     ...coreHostFunctions.keys(),
     ...coreHostConstants.keys(),
     ...plugins.flatMap((plugin) => [
@@ -670,6 +759,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   const registryOwners = registries.filter((registry) => registry?.role === 'owner')
   const registry = registryOwners.length === 1 ? registryOwners[0] : undefined
   const closedSourceEventRegistry = registry && registries.every((peer) => peer?.domain === registry.domain) ? registry.domain : undefined
+  const languageIssues = new Set<string>()
   const frontend = runFrontend({
     hostGlobalFunctionDeclarations,
     nativeFunctionDeclarations: plugins.flatMap((plugin) => plugin.capabilities.nativeFunctionDeclarations ?? []),
@@ -677,6 +767,17 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     declarationModules: new Set(
       plugins.flatMap((plugin) => [...(plugin.capabilities.declarationModules == null ? [] : [...plugin.capabilities.declarationModules])])
     ),
+    ...(request.experimentalDecorators === undefined ? {} : { experimentalDecorators: request.experimentalDecorators }),
+    ...(request.ambientTypePackages ? { ambientTypePackages: request.ambientTypePackages } : {}),
+    ...(request.alwaysStrict === undefined ? {} : { alwaysStrict: request.alwaysStrict }),
+    ...(request.strictNullChecks === undefined ? {} : { strictNullChecks: request.strictNullChecks }),
+    ...(request.jsonNamespaceAsDefault ? { jsonNamespaceAsDefault: true } : {}),
+    ...(request.resolveJsonModule ? { resolveJsonModule: true } : {}),
+    ...(request.throwOnEmptyJson ? { throwOnEmptyJson: true } : {}),
+    ...(request.commonJs ? { commonJs: true } : {}),
+    ...(request.verbatimModuleSyntax === undefined ? {} : { verbatimModuleSyntax: request.verbatimModuleSyntax }),
+    ...(request.useDefineForClassFields === undefined ? {} : { useDefineForClassFields: request.useDefineForClassFields }),
+    ...(request.classicJsx ? { classicJsx: request.classicJsx } : {}),
     rootFileNames: request.rootFileNames,
     projectFileName: request.projectFileName ?? null,
     javaScriptSources: request.javaScriptSources ?? false,
@@ -687,6 +788,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     ...(request.requireModuleResolution ? { requireModuleResolution: request.requireModuleResolution } : {}),
     ...(request.typesOnlyPackages ? { typesOnlyPackages: request.typesOnlyPackages } : {}),
     ...(request.statedModuleSet ? { statedModuleSet: true } : {}),
+    ...(request.unboundScriptGlobals?.size ? { unboundScriptGlobals: request.unboundScriptGlobals } : {}),
     ...(request.closedScriptScope ? { closedScriptScope: true } : {}),
     ...(closedSourceEventRegistry === undefined ? {} : { closedSourceEventRegistry }),
     producers: installedProducers((context) => plugins.flatMap((plugin) => plugin.producers(context))),
@@ -710,6 +812,37 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // method only when live code names it, and a name only a lowering
     // synthesizes is one no walk over the source can see.
     reactiveReceiver: (context, type) => plugins.some((plugin) => plugin.capabilities.reactiveReceiver?.(context, type)),
+    exposeInstanceMembers: request.target === 'lua',
+    luaAllowedConstantDiagnostics: request.target === 'lua' ? (request.luaAllowedConstantDiagnostics ?? []) : [],
+    ...(request.target === 'lua' && request.luaLanguageVersion ? { luaLanguageVersion: request.luaLanguageVersion } : {}),
+    ...(request.target === 'lua' && request.lua51AllowTryCatchInAsyncAwait ? { lua51AllowTryCatchInAsyncAwait: true } : {}),
+    ...(request.luaExtensions ? { luaExtensions: true as const } : {}),
+    ...(request.luaPromiseMode === 'tstl' ? { immediateImports: true } : {}),
+    ...(request.luaDecoratorClassNames ? { luaDecoratorClassNames: true } : {}),
+    ...(request.luaSetmetatable ? { luaSetmetatable: true } : {}),
+    ...(request.luaModuleArguments ? { luaModuleArguments: request.luaModuleArguments } : {}),
+    luaTstlSyntax: request.target === 'lua' && !!request.luaTstlSyntax,
+    ...(request.luaMergeScriptEnums ? { luaMergeScriptEnums: true } : {}),
+    ...(request.luaBundle ? { luaBundle: true } : {}),
+    ...(request.target === 'lua' && request.luaTstlSyntax && request.luaSourceMap && request.luaHostSourceMap
+      ? { luaHostSourceMap: true }
+      : {}),
+    ...(request.target === 'lua' && request.luaTstlSyntax && request.luaScriptGlobals
+      ? { preserveEntryDeclarations: true, luaScriptGlobals: true }
+      : request.target === 'lua' && request.luaSourceMap && request.luaPreserveLocals
+        ? { preserveEntryDeclarations: true }
+        : {}),
+    ...(request.target === 'lua' && request.luaSourceMap && request.luaDebugNames && request.luaTstlSyntax ? { luaCustomNames: true } : {}),
+    ...(request.target === 'lua' && request.luaSourceMap && request.luaPreserveComments && request.luaTstlSyntax
+      ? { luaPreserveComments: true }
+      : {}),
+    ...(request.target === 'lua' && request.luaTstlSyntax && request.luaExternalModules?.size
+      ? { luaExternalModules: request.luaExternalModules }
+      : {}),
+    ...(request.target === 'lua' && request.luaReceiverCheck
+      ? { luaReceiverCheck: { noImplicitSelf: request.luaReceiverCheck.noImplicitSelf ?? false } }
+      : {}),
+    ...(request.target === 'lua' ? { luaOperatorIssues: languageIssues } : {}),
     hostReachedMemberKeys: new Set(plugins.flatMap((plugin) => [...plugin.capabilities.reachedMemberKeys])),
     hostProvidedNames,
     hostNamespaceRoots: new Set(['Reflect', ...plugins.flatMap((plugin) => [...plugin.capabilities.hostNamespaces.roots])]),
@@ -782,8 +915,13 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     hostPropertySetters,
     hostHandleGetterResults,
     hostNullableHandleGetterBackings,
-    sourceTransforms: sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback, request.projectFileName)
+    sourceTransforms: [
+      ...(request.target === 'lua' ? [languageSourceTransform(languageIssues, request.experimentalDecorators === undefined)] : []),
+      ...sourceTransformsFor(plugins, request.rootFileNames, request.dynamicFallback, request.projectFileName)
+    ]
   })
+  const extensionDiagnostics = frontend.luaExtensionDiagnostics ?? []
+  const receiverDiagnostics = frontend.luaReceiverDiagnostics ?? []
   // The frontend's host-protocol census reaches the deriver as a policy rather
   // than as a table the deriver reads: `derive.ts` may not know what a JSX
   // element is, and the frontend may not know what a carrier is. The policy is
@@ -865,6 +1003,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // not know what a carrier is.
     {
       forDeclaration: (declaration) => frontend.keyedCollections.get(declaration) ?? null,
+      symbolReferenceIdentity: request.target === 'lua' ? true : 'collection-keys',
       isReadOnlyView: (declaration) => frontend.readOnlyKeyedCollections.has(declaration)
     },
     // `ArrayBuffer`/`DataView`, resolved by the frontend the same way and for
@@ -904,6 +1043,11 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       forDeclaration: (declaration: DeclarationId) =>
         declaration === frontend.generatorDeclaration ||
         declaration === frontend.asyncGeneratorDeclaration ||
+        declaration === frontend.mapIteratorDeclaration ||
+        declaration === frontend.setIteratorDeclaration ||
+        declaration === frontend.arrayIteratorDeclaration,
+      isSequence: (declaration: DeclarationId) =>
+        declaration === frontend.setIteratorDeclaration ||
         declaration === frontend.mapIteratorDeclaration ||
         declaration === frontend.arrayIteratorDeclaration,
       isAsync: (declaration: DeclarationId) => declaration === frontend.asyncGeneratorDeclaration
@@ -1020,53 +1164,58 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     const representation = typeofOperandRepresentationOf(operation, representations.plan, representations.deriver)
     if (representation !== undefined) objectTagOperands.push(representation)
   }
-  const backend = createCppTargetManifest(
-    representations.plan,
-    undefined,
-    typeofOperands,
-    coreHostMembers,
-    objectTagOperands,
-    new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostInstanceTests ?? new Map<string, string>())])),
-    hostPropertyPresence,
-    hostStringPropertyPresence,
-    hostNamedPropertyPresence
-  )
+  const lua = request.target === 'lua'
+  const backend = lua
+    ? createLuaTargetManifest(representations.plan, frontend.graph)
+    : createCppTargetManifest(
+        representations.plan,
+        undefined,
+        typeofOperands,
+        coreHostMembers,
+        objectTagOperands,
+        new Map(plugins.flatMap((plugin) => [...(plugin.capabilities.hostInstanceTests ?? new Map<string, string>())])),
+        hostPropertyPresence,
+        hostStringPropertyPresence,
+        hostNamedPropertyPresence
+      )
   // A plugin's capabilities are unioned in, never allowed to remove a row. A
   // plugin installs a runtime of its own -- helpers the backend alone does not
   // carry -- but it cannot make the backend able to do less than it can, and a
   // merge that let it would turn preflight's answer into a negotiation.
-  const manifest: TargetRuntimeManifest = {
-    ...backend,
-    supportsExternalBindings: true,
-    runtimeHelpers: union(
-      backend.runtimeHelpers,
-      plugins.flatMap((plugin) => [...plugin.capabilities.runtimeHelpers])
-    ),
-    propertyRecipes: union(
-      backend.propertyRecipes,
-      plugins.flatMap((plugin) => [...plugin.capabilities.propertyRecipes])
-    ),
-    // Claimed by CARRIER, not by declared name: the runtime type is the thing a
-    // target either has or does not, and thirty-nine names resolving to
-    // twenty-six carriers means twenty-six claims. A per-name claim set would
-    // let two names for one runtime type be admitted separately and then
-    // disagree, which is the whole failure the join key exists to prevent.
-    nativeProtocols: union(backend.nativeProtocols, [
-      ...plugins.flatMap((plugin) => [...plugin.capabilities.nativeProtocols]),
-      ...(request.dynamicFallback ? ['FunctionConstructor@1'] : []),
-      ...[...new Set([...nativeTypes.values(), ...[...nativeTypesByDeclaration.values()].map((row) => row.native)])].map(
-        (carrier) => `${carrier}@1`
-      )
-    ]),
-    hostInvocations: new Set(
-      plugins.flatMap((plugin) => [...(plugin.capabilities.hostInvocations ?? new Map<string, HostConstructor>()).keys()])
-    ),
-    hostConstructors: union(
-      backend.hostConstructors ?? new Set(),
-      plugins.flatMap((plugin) => [...plugin.capabilities.hostConstructors.keys()])
-    ),
-    hostMembers: new Set(hostMembers.keys())
-  }
+  const manifest: TargetRuntimeManifest = lua
+    ? backend
+    : {
+        ...backend,
+        supportsExternalBindings: true,
+        runtimeHelpers: union(
+          backend.runtimeHelpers,
+          plugins.flatMap((plugin) => [...plugin.capabilities.runtimeHelpers])
+        ),
+        propertyRecipes: union(
+          backend.propertyRecipes,
+          plugins.flatMap((plugin) => [...plugin.capabilities.propertyRecipes])
+        ),
+        // Claimed by CARRIER, not by declared name: the runtime type is the thing a
+        // target either has or does not, and thirty-nine names resolving to
+        // twenty-six carriers means twenty-six claims. A per-name claim set would
+        // let two names for one runtime type be admitted separately and then
+        // disagree, which is the whole failure the join key exists to prevent.
+        nativeProtocols: union(backend.nativeProtocols, [
+          ...plugins.flatMap((plugin) => [...plugin.capabilities.nativeProtocols]),
+          ...(request.dynamicFallback ? ['FunctionConstructor@1'] : []),
+          ...[...new Set([...nativeTypes.values(), ...[...nativeTypesByDeclaration.values()].map((row) => row.native)])].map(
+            (carrier) => `${carrier}@1`
+          )
+        ]),
+        hostInvocations: new Set(
+          plugins.flatMap((plugin) => [...(plugin.capabilities.hostInvocations ?? new Map<string, HostConstructor>()).keys()])
+        ),
+        hostConstructors: union(
+          backend.hostConstructors ?? new Set(),
+          plugins.flatMap((plugin) => [...plugin.capabilities.hostConstructors.keys()])
+        ),
+        hostMembers: new Set(hostMembers.keys())
+      }
   // The reflectable member list per protocol NAME, collected out of this
   // program's own host-protocol census (`frontend.hostProtocols`, keyed by
   // DECLARATION) rather than a table this file states -- see
@@ -1110,6 +1259,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       return disowned?.size ? entries.filter(([path]) => !underHostNamespaceRoot(path, disowned)) : entries
     })
   const hosts: HostSpellings = {
+    tstlPromiseFields: request.luaPromiseMode === 'tstl',
+    tstlTables: request.luaTstlTables === true,
     members: hostMembers,
     nativeSingletonFieldReaders: new Set(plugins.flatMap((plugin) => [...(plugin.capabilities.nativeSingletonFieldReaders ?? [])])),
     propertyPresence: hostPropertyPresence,
@@ -1267,6 +1418,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     hostSingletonBindings: frontend.hostSingletonBindings
   })
   stage('diagnostics+abi')
+  const slotHooks = plugins.flatMap((plugin) => (plugin.slotOf ? [plugin.slotOf] : []))
+  slotHooks.push(numericGlobalSlot(frontend.standardLibraryBindings))
+  if (lua) slotHooks.push(numericUpdateSlot)
   const slotsForClasses = (classes: ReadonlyMap<DeclarationId, ClassLayout>) =>
     createSlotCensus({
       graph: frontend.graph,
@@ -1280,7 +1434,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       hostMembers,
       hostIntrinsicProtocols: new Set(hosts.intrinsicMembers.keys()),
       hostMethodAliasDeclarations: hostMethodAliasDeclarations(frontend.graph, representations.plan, representations.deriver, hostMembers),
-      slotHooks: plugins.flatMap((plugin) => (plugin.slotOf ? [plugin.slotOf] : [])),
+      slotHooks,
       nativeCallableData: representations.nativeCallableData
     })
   const nativeClassStorage = projectNativeClassStorage(
@@ -1294,14 +1448,21 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       return [declaration, nativeStorage === undefined ? layout : { ...layout, nativeStorage }]
     })
   )
-  const conversionRegistry =
-    request.conversionRegistry ??
-    // No heritage policy: a `class-ref` carrier now STATES its own ancestors
-    // (`representation/model.ts`), so the upcast/downcast admissions read the
-    // fact off the carrier instead of asking a second authority for it.
-    createCppConversionRegistry(
-      recordLayoutPolicyOf(representations.deriver, classes, frontend.wellKnownSymbols, (callable) => abis.abis.get(callable) ?? null)
-    )
+  const conversionRegistry = lua
+    ? createLuaConversions(
+        frontend.graph,
+        frontend.wellKnownSymbols,
+        representations.deriver,
+        representations.plan.selected.values(),
+        classes
+      )
+    : (request.conversionRegistry ??
+      // No heritage policy: a `class-ref` carrier now STATES its own ancestors
+      // (`representation/model.ts`), so the upcast/downcast admissions read the
+      // fact off the carrier instead of asking a second authority for it.
+      createCppConversionRegistry(
+        recordLayoutPolicyOf(representations.deriver, classes, frontend.wellKnownSymbols, (callable) => abis.abis.get(callable) ?? null)
+      ))
   // Inline constants have no published result in the plan, but lowering
   // still converts them when they enter a merge or another typed slot. Listed
   // rather than generated, like the manifest's operands: the graph reads them
@@ -1338,6 +1499,9 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       manifest,
       preflight,
       certificate: null,
+      ...(extensionDiagnostics.length ? { luaExtensionDiagnostics: extensionDiagnostics } : {}),
+      ...(frontend.luaSyntaxDiagnostics?.length ? { luaSyntaxDiagnostics: frontend.luaSyntaxDiagnostics } : {}),
+      ...(receiverDiagnostics.length ? { luaReceiverDiagnostics: receiverDiagnostics } : {}),
       diagnostics,
       uninstalledFamilies: frontend.uninstalledFamilies,
       censusAccounting: frontend.censusAccounting,
@@ -1361,7 +1525,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         callableOrigins: abis.callableOrigins,
         classes,
         placements,
-        slotHooks: plugins.flatMap((plugin) => (plugin.slotOf ? [plugin.slotOf] : []))
+        slotHooks
       },
       emissionRepresentations: null,
       reflection: null,
@@ -1389,6 +1553,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   let loweredProgram = diagnostics.planClean
     ? lowerToIr({
         graph: frontend.graph,
+        ...(frontend.cyclicEsm ? { cyclicModuleOrder: frontend.moduleOrder } : {}),
         plan: representations.plan,
         deriver: representations.deriver,
         abis: abis.abis,
@@ -1503,6 +1668,18 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     complete && lowered
       ? inFrame(() =>
           shakeProgram({
+            exposeInstanceMembers: lua,
+            preserveReceiverReads: lua && request.luaSourceMap === true && request.luaPreserveLocals === true,
+            ...(frontend.entryExports
+              ? {
+                  entryExportCells: [
+                    ...frontend.entryExports.values(),
+                    ...(frontend.debugCells ?? []),
+                    ...(frontend.entryExportAssignment ? [frontend.entryExportAssignment] : []),
+                    ...[...(frontend.entryNamespaces?.values() ?? [])].flatMap((members) => [...members.values()])
+                  ]
+                }
+              : {}),
             bodies: prunedBodies!,
             placements: splitPlacements,
             classes,
@@ -1596,7 +1773,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     publishCaptureFacts(
       shakenBodies!,
       splitPlacements,
-      recordAccessorBodiesOf([...representations.plan.selected.values()], representations.deriver)
+      recordAccessorBodiesOf([...representations.plan.selected.values()], representations.deriver),
+      new Map([...instanceReceiverBodyOwnersOf(shaken!.classes), ...instanceMethodOwnersOf(shaken!.classes)])
     )
   let captureFacts = shakenBodies ? captureFactsOf() : null
   shakenBodies = null
@@ -2108,8 +2286,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       ...(plugin.capabilities.parallelRegionEntries == null ? [] : [...plugin.capabilities.parallelRegionEntries])
     ])
   )
-  const certificationManifest = certifiedBodies ? withCppIrOperandHelpers(manifest, certifiedBodies.values()) : manifest
-  const certification: IrCertification | null =
+  const certificationManifest = !lua && certifiedBodies ? withCppIrOperandHelpers(manifest, certifiedBodies.values()) : manifest
+  const irCertification: IrCertification | null =
     lowered && certifiedBodies
       ? certifyIr({
           wellKnownSymbols: frontend.wellKnownSymbols,
@@ -2146,6 +2324,112 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
           nativeCallableData: representations.nativeCallableData
         })
       : null
+  for (const d of extensionDiagnostics) languageIssues.add(d.kind + ' at ' + d.fileName + '@' + d.start)
+  for (const d of frontend.luaSyntaxDiagnostics ?? []) languageIssues.add(d.kind + ' at ' + d.fileName + '@' + d.start)
+  for (const d of receiverDiagnostics) languageIssues.add(d.kind + ' at ' + d.fileName + '@' + d.start)
+  const luaPlan =
+    lua && irCertification?.certified && certifiedBodies && complete && shaken
+      ? planLuaModule(
+          irCertification,
+          executableClasses,
+          [...certifiedBodies.values()],
+          splitPlacements,
+          frontend.moduleOrder,
+          frontend.entryExports ?? new Map(),
+          conversionRegistry,
+          conversionCensus,
+          languageIssues,
+          request.luaPromiseMode === 'tstl',
+          request.luaTstlTables === true,
+          frontend.luaAmbientBindings,
+          frontend.uninitializedExports,
+          frontend.realmBindings,
+          frontend.luaModuleVarargs,
+          frontend.entryNamespaces,
+          frontend.entryExportAssignment,
+          frontend.wellKnownSymbols,
+          request.luaTstlTables
+            ? (lineage) => {
+                const producer = frontend.graph.operations.get(operationOfResult(lineage))
+                return producer?.family === 'allocation' && producer.allocated === 'array-literal'
+              }
+            : undefined,
+          request.luaSourceMap
+            ? {
+                hostSourceMap: request.luaHostSourceMap === true,
+                operation: (op) => {
+                  if (op.lineage === null) return null
+                  const node = nodeOfOperation(operationOfResult(op.lineage))
+                  if (op.kind === 'constant') {
+                    const initializer = frontend.debugInitializers?.get(node)
+                    if (initializer) return frontend.locationOfNode(initializer)
+                  }
+                  if (op.kind === 'binding-write' || op.kind === 'parameter') {
+                    const named = frontend.namedLocationOfNode(node)
+                    if (named) return named
+                  }
+                  const location = frontend.locationOfNode(node)
+                  if (location && (op.kind === 'binding-read' || op.kind === 'receiver')) {
+                    // A transformed import can read a synthetic loader or
+                    // temporary. Its use has an origin, its declaration does
+                    // not. Publish only names with a source declaration.
+                    const name = op.kind === 'receiver' ? 'this' : frontend.namedLocationOfDeclaration(op.declaration)?.name
+                    if (name && name === frontend.textOfNode(node)) return { ...location, name }
+                  }
+                  return location
+                },
+                declaration: (id, named) => (named ? frontend.namedLocationOfDeclaration(id) : null) ?? frontend.locationOfDeclaration(id),
+                ...(frontend.debugHeritage
+                  ? {
+                      heritage: (id: DeclarationId) => {
+                        const clause = frontend.debugHeritage!.get(withoutSpecialization(id))
+                        return clause ? frontend.locationOfNode(clause) : null
+                      }
+                    }
+                  : {}),
+                ...(frontend.luaDocumentation ? { documentation: frontend.luaDocumentation } : {}),
+                ...(frontend.debugInitializers && request.luaDebugNames
+                  ? {
+                      debugVariable: (op) =>
+                        op.lineage !== null && frontend.debugInitializers!.has(nodeOfOperation(operationOfResult(op.lineage)))
+                    }
+                  : {}),
+                ...(request.luaDebugNames
+                  ? {
+                      debugName: (id: DeclarationId) =>
+                        frontend.luaCustomNames?.get(withoutSpecialization(id)) ?? frontend.nameOfDeclaration(id)
+                    }
+                  : {})
+              }
+            : undefined,
+          frontend.luaReceiverFrames
+            ? (site) =>
+                frontend.luaReceiverFrames?.get(
+                  withoutSpecialization(typeof site === 'string' ? nodeOfOperation(operationOfResult(site)) : site.method)
+                )
+            : undefined,
+          frontend.luaBundle,
+          frontend.luaConstructors,
+          request.luaLanguageVersion,
+          request.luaLanguageVersion
+            ? (lineage) => {
+                const op = frontend.graph.operations.get(operationOfResult(lineage))
+                return op?.family === 'control' && op.form === 'continue'
+              }
+            : undefined,
+          request.luaSharedArrays,
+          request.luaBundle && request.luaBundlePrinter
+            ? (region, code) => {
+                const file = frontend.sourceFileNames.get(fileIdentityOf(region))
+                if (!file) throw Error('Missing source file for Lua bundle region ' + region)
+                return request.luaBundlePrinter!(file, code)
+              }
+            : undefined,
+          frontend.luaScriptBindings,
+          frontend.luaEnumExports
+        )
+      : null
+  const certification = luaPlan?.certification ?? irCertification
   stage('certify')
   // Certification requires a clean sweep as well as a clean IR walk, and the
   // difference is not academic. The walk reads the bodies lowering built, so a
@@ -2166,9 +2450,20 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         })
       : null
   const rendered =
-    complete && certificate && shaken
+    !lua && complete && certificate && shaken
       ? renderTranslationUnit({
           plan: representations.plan,
+          ...(request.luaNativeTrace
+            ? {
+                nativeFrameName: (owner: FunctionId | RegionId) => {
+                  if (isRegionId(owner)) return frontend.sourceFileNames.get(fileIdentityOf(owner)) ?? owner
+                  const id = withoutSpecialization(declarationOfFunction(owner))
+                  const name = frontend.nameOfDeclaration(id) ?? '<anonymous>'
+                  const location = frontend.locationOfDeclaration(id)
+                  return location ? `${location.file}:${location.line}: in ${name}` : name
+                }
+              }
+            : {}),
           structuralTypes: frontend.graph.structuralTypes,
           bodies: [...certifiedBodies!.values()],
           programConversionRecipes,
@@ -2186,6 +2481,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
             ...frontend.nativeFunctionSignatures.assertions.map((text) => ({ text, requires: null }))
           ],
           moduleOrder: frontend.moduleOrder,
+          ...(frontend.luaBundle ? { luaBundle: frontend.luaBundle } : {}),
           entrySymbol: request.entrySymbol === undefined ? defaultEntrySymbol : request.entrySymbol,
           releaseGlobalsSymbol: request.releaseGlobalsSymbol ?? null,
           // `'preferred'` rather than `false`: a unit that is the whole program
@@ -2248,6 +2544,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     cellFacts: frontend.cellFacts,
     conversionNodes: conversions.nodes,
     conversionCensus,
+    ...(extensionDiagnostics.length ? { luaExtensionDiagnostics: extensionDiagnostics } : {}),
+    ...(frontend.luaSyntaxDiagnostics?.length ? { luaSyntaxDiagnostics: frontend.luaSyntaxDiagnostics } : {}),
+    ...(receiverDiagnostics.length ? { luaReceiverDiagnostics: receiverDiagnostics } : {}),
+    ...(certificate && luaPlan?.render ? luaPlan.render(certificate) : {}),
     source: rendered?.source ?? null,
     units: rendered?.units ?? [],
     ...(rendered?.debugInfo === undefined ? {} : { debugInfo: rendered.debugInfo }),
@@ -2277,7 +2577,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         })
       ),
       placements: splitPlacements,
-      slotHooks: plugins.flatMap((plugin) => (plugin.slotOf ? [plugin.slotOf] : []))
+      slotHooks
     },
     emissionRepresentations: emissionRepresentations ?? null,
     reflection: reflection ?? null,

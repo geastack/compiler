@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import type { ValueFlowIndex } from './flow/model.js'
 
 // Whether a function-like body reads `this` anywhere in its OWN scope -- an
 // arrow function is walked through (lexical `this`, so an arrow nested
@@ -135,8 +136,110 @@ import { emptyDeclaredMemberCensus, type DeclaredMemberCensus } from './structur
 export const createReceiverResolver = (
   checker: ts.TypeChecker,
   layoutTypeAt: (node: ts.Node) => ts.Type,
-  declaredMembers: DeclaredMemberCensus = emptyDeclaredMemberCensus
+  declaredMembers: DeclaredMemberCensus = emptyDeclaredMemberCensus,
+  flow?: ValueFlowIndex
 ) => {
+  // An extracted method can be called bare or installed on an unrelated
+  // object. Demanding the declaring instance in either frame can throw
+  // before a receiver-independent implementation even starts. Establish
+  // this at the signature so all reads share the original prototype value.
+  const constructedOnly = (owner: ts.ClassLikeDeclaration): boolean => {
+    if (!flow) return false
+    let name: ts.Identifier
+    let namespace: ts.ModuleDeclaration | undefined
+    if (ts.isClassExpression(owner)) {
+      const binding = owner.parent
+      if (
+        owner.name ||
+        !ts.isVariableDeclaration(binding) ||
+        !ts.isIdentifier(binding.name) ||
+        !ts.isVariableDeclarationList(binding.parent) ||
+        !(binding.parent.flags & ts.NodeFlags.Const) ||
+        ts.getCombinedModifierFlags(binding) & ts.ModifierFlags.Export
+      )
+        return false
+      name = binding.name
+    } else {
+      if (!owner.name) return false
+      name = owner.name
+      if (ts.getCombinedModifierFlags(owner) & ts.ModifierFlags.Export) {
+        if (!ts.isModuleBlock(owner.parent)) return false
+        namespace = owner.parent.parent
+        if (!ts.isIdentifier(namespace.name) || ts.getCombinedModifierFlags(namespace) & ts.ModifierFlags.Export) return false
+        const container = checker.getSymbolAtLocation(namespace.name)
+        if (
+          !container ||
+          !flow
+            .memberReferencesToSymbol(container)
+            .every((use) => use === namespace?.name || (ts.isPropertyAccessExpression(use.parent) && use.parent.expression === use))
+        )
+          return false
+      }
+    }
+    const ctor = checker.getSymbolAtLocation(name)
+    if (!ctor) return false
+    let constructed = false
+    for (const use of flow.memberReferencesToSymbol(ctor)) {
+      if (use === name || ts.isTypeReferenceNode(use.parent) || (ts.isModuleDeclaration(use.parent) && use.parent.name === use)) continue
+      const expr = namespace && ts.isPropertyAccessExpression(use.parent) && use.parent.name === use ? use.parent : use
+      if (!ts.isNewExpression(expr.parent) || expr.parent.expression !== expr) return false
+      constructed = true
+    }
+    return constructed
+  }
+  const proveDetachedWithoutReceiver = (method: ts.MethodDeclaration, owner: ts.ClassLikeDeclaration): boolean => {
+    const first = method.parameters[0]?.name
+    if (
+      !flow ||
+      owner.heritageClauses ||
+      owner.typeParameters ||
+      (first && ts.isIdentifier(first) && first.text === 'this') ||
+      ts.getDecorators(owner)?.length ||
+      ts.getDecorators(method)?.length ||
+      !ts.isIdentifier(method.name) ||
+      !method.body ||
+      !flow.callableBodyIsIndexed(method) ||
+      flow.receiverReferencesToDeclaration(method).length
+    )
+      return false
+    const member = checker.getSymbolAtLocation(method.name)
+    if (!member || member.declarations?.length !== 1 || flow.writesToSymbol(member).length) return false
+    const detached = (name: ts.MemberName) => {
+      const read = name.parent
+      return (
+        ts.isPropertyAccessExpression(read) && read.name === name && !(ts.isCallExpression(read.parent) && read.parent.expression === read)
+      )
+    }
+    if (!flow.memberReferencesToSymbol(member).some(detached)) {
+      // An inferred return may cause TypeScript to instantiate the method
+      // with its polymorphic this type even on the declaring instance.
+      if (method.type) return false
+      const symbol = checker.getTypeAtLocation(owner).getSymbol()
+      const projected = symbol && checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(symbol), method.name.text)
+      if (
+        !projected ||
+        projected === member ||
+        projected.valueDeclaration !== method ||
+        flow.writesToSymbol(projected).length ||
+        !flow.memberReferencesToSymbol(projected).some(detached)
+      )
+        return false
+    }
+    // Keep virtual and escaped constructor families on their shared ABI.
+    // Recheck computed names and nested class heritage conservatively.
+    return constructedOnly(owner) && !bodyReadsThis(method, true)
+  }
+  // The signature can be requested once per invocation. Inspect each
+  // member's use list at most once in this structural view.
+  let detachedMethods: WeakMap<ts.MethodDeclaration, boolean> | undefined
+  const detachedWithoutReceiver = (method: ts.MethodDeclaration, owner: ts.ClassLikeDeclaration): boolean => {
+    const known = detachedMethods?.get(method)
+    if (known !== undefined) return known
+    const result = proveDetachedWithoutReceiver(method, owner)
+    detachedMethods ??= new WeakMap()
+    detachedMethods.set(method, result)
+    return result
+  }
   /**
    * The member declaration this literal method IMPLEMENTS -- the one the
    * record field's own carrier is built from.
@@ -322,6 +425,28 @@ export const createReceiverResolver = (
         ? declaration.parent.parent
         : null
     if (owner && ts.isObjectLiteralExpression(owner)) return overriddenLiteralReceiverOf(declaration, owner) ?? layoutTypeAt(owner)
+    // A replacement for a literal's own method can have the same contextual
+    // this as the original body. Reuse its anchored frame only when the
+    // checker identifies both the assignment base and the receiver as that
+    // exact literal. The call still supplies the actual receiver at runtime.
+    const assignment = declaration.parent
+    if (
+      ts.isBinaryExpression(assignment) &&
+      assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      assignment.right === declaration
+    ) {
+      const target = assignment.left
+      if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+        const keyword = firstOwnThisKeyword(declaration.body)
+        const receiver = keyword && checker.getTypeAtLocation(keyword)
+        const literal = receiver?.getSymbol()?.valueDeclaration
+        if (literal && ts.isObjectLiteralExpression(literal) && receiver === checker.getTypeAtLocation(target.expression)) {
+          const key = ts.isPropertyAccessExpression(target) ? target.name : target.argumentExpression
+          const member = checker.getSymbolAtLocation(key)?.valueDeclaration
+          if (member && ts.isMethodDeclaration(member) && member.parent === literal) return implicitReceiverOf(member)
+        }
+      }
+    }
     const prototypeConstructor = prototypeMethodConstructorOf(declaration)
     if (prototypeConstructor !== null) {
       const construct = prototypeConstructor.getConstructSignatures()
@@ -399,6 +524,9 @@ export const createReceiverResolver = (
    */
   const declaredCallableMemberReceiverOf = (declaration: ts.FunctionTypeNode): ts.Type | null => {
     const holder = declaration.parent
+    // TypeScript synthesizes parentless function types for decorator
+    // signatures. They have no containing property or accessor declaration.
+    if (!holder) return null
     if (ts.isPropertySignature(holder)) {
       const member = checker.getSymbolAtLocation(holder.name)
       return member ? declaredMemberCallableReceiverOf(member) : null
@@ -540,6 +668,7 @@ export const createReceiverResolver = (
       return null
     }
     if (!ts.isClassLike(parent)) return null
+    if (ts.isMethodDeclaration(declaration) && detachedWithoutReceiver(declaration, parent)) return null
     if (ts.isClassExpression(parent) && !parent.name) {
       // Same anonymous-expression gap as the static branch above: the instance
       // type is what the expression's constructor type constructs.

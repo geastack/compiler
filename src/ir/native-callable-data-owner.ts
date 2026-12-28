@@ -1,3 +1,4 @@
+import { bodyOperationIndexOf } from './body-operation-index.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
 import { nativeCallableIdentityTransportMatches } from '../conversion/native-callable-adapter.js'
@@ -100,8 +101,7 @@ const createOwnerAuthority = (
   observedOperations?: ReadonlySet<OperationId>
 ): NativeCallableDataOwnerAuthority => {
   const flow = input.callableFlow
-  const operations = [...input.bodies.values()].flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
-  const producers = new Map<IrValueId, IrOperation>()
+  const { operations, definitions: producers } = bodyOperationIndexOf(input.bodies)
   const abis = new Map<FunctionId, CallableAbi>()
   const asyncBodies = new Map<FunctionId, IrBody | null>()
   const ambiguousAbis = new Set<FunctionId>()
@@ -114,10 +114,6 @@ const createOwnerAuthority = (
     abis.set(id, body.abi)
   }
   for (const id of ambiguousAbis) abis.delete(id)
-  for (const operation of operations) {
-    const result = resultOfIrOperation(operation)
-    if (result) producers.set(result.id, operation)
-  }
   const semanticOf = (operation: IrOperation): SemanticOperation | undefined => {
     if (operation.lineage === null) return undefined
     const id = input.graph.results.get(operation.lineage)

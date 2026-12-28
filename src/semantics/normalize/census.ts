@@ -7,6 +7,7 @@ import {
   isArrayAssignmentPatternElement,
   isAssignmentPattern,
   isObjectAssignmentElement,
+  isObjectAssignmentRest,
   objectAssignmentElementOfTarget
 } from './assignment-patterns.js'
 import type { NodeId, OperationFamily } from '../../identity/ids.js'
@@ -267,7 +268,11 @@ const isAbstractClassMember = (node: ts.Node): boolean =>
   (ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.AbstractKeyword) ?? false)
 
 export const familyOf = (node: ts.Node, paths: NamespacePathCensus): OperationFamily | null => {
-  if (isObjectAssignmentElement(node)) return 'destructuring'
+  if (isObjectAssignmentElement(node) || isObjectAssignmentRest(node)) return 'destructuring'
+  if (node.parent && isObjectAssignmentRest(node.parent) && node.parent.expression === node) return null
+  if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
+    return isAssignmentPattern(node) ? 'destructuring' : 'allocation'
+  }
   if (objectAssignmentElementOfTarget(node)) return null
   // A simple array-assignment target (`[a, o.p, arr[0]] = ...`) is a WRITE,
   // never the ordinary read `reference`/`property` would census it as -- the
@@ -335,9 +340,6 @@ export const familyOf = (node: ts.Node, paths: NamespacePathCensus): OperationFa
   // which is invisible to every later layer -- the precise failure the census
   // exists to make measurable.
   if (ts.isVariableDeclaration(node) || ts.isBindingElement(node) || ts.isParameter(node)) return 'binding'
-  if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
-    return isAssignmentPattern(node) ? 'destructuring' : 'allocation'
-  }
   if (
     ts.isFunctionExpression(node) ||
     ts.isArrowFunction(node) ||
@@ -628,7 +630,8 @@ export const censusProgram = (
   reachable: ProgramReachability,
   specializations: SpecializationCensus,
   namespacePaths: NamespacePathCensus,
-  deadMethodCopies: DeadMethodCopies = noDeadMethodCopies
+  deadMethodCopies: DeadMethodCopies = noDeadMethodCopies,
+  realmDeclarations: ReadonlySet<ts.VariableDeclaration> = new Set()
 ): ProgramCensus => {
   const candidates: CensusCandidate[] = []
   const regions = new Map<string, SemanticRegion>()
@@ -683,8 +686,18 @@ export const censusProgram = (
     }
 
     const visit = (node: ts.Node, path: SpecializationPath): void => {
+      if (namespacePaths.ambientEnumValue?.(node) !== undefined) return
       // Ambient module/global blocks describe host values; none of their children execute.
-      if (ts.isModuleDeclaration(node) && isAmbientDeclaration(node)) return
+      if (ts.isModuleDeclaration(node) && isAmbientDeclaration(node)) {
+        // A source-installed property of the realm still needs a declaration
+        // for its typed storage. Nothing in the augmentation executes.
+        if (realmDeclarations.size && node.body && ts.isModuleBlock(node.body))
+          for (const member of node.body.statements)
+            if (ts.isVariableStatement(member))
+              for (const declaration of member.declarationList.declarations)
+                if (realmDeclarations.has(declaration)) record(declaration, path, path)
+        return
+      }
       // A type annotation contains no operations: nothing in it evaluates. The
       // one exception is a heritage clause, whose expression really is evaluated
       // at class definition time, so it is descended into rather than skipped.

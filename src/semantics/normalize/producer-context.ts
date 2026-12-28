@@ -118,6 +118,14 @@ export interface ProducerContext {
   /** Declaration provenance from the one ts.Program; callers must not infer library ownership from names or paths. */
   readonly isStandardLibraryDeclaration?: (declaration: ts.Declaration) => boolean
   readonly hostMethodOf?: (node: ts.PropertyAccessExpression | ts.ElementAccessExpression) => HostMethodBinding | null
+  readonly assignClassFields?: boolean
+  readonly luaIterationAt?: (source: ts.Expression) => import('../model/lua-operators.js').LuaIteration | undefined
+  readonly globalReceiverAt?: (reference: ts.Node) => boolean
+  readonly luaGuardedReceiverAt?: (node: ts.Node) => ts.Type | undefined
+  readonly implicitLuaReceivers?: boolean
+  readonly luaTableNewAt?: (node: ts.NewExpression) => boolean
+  readonly luaMultiAt?: (call: ts.CallExpression) => import('../model/lua-operators.js').LuaMultiResult | undefined
+  readonly luaOperatorAt?: (call: ts.CallExpression) => import('../model/lua-operators.js').LuaOperator | undefined
   readonly nativeStringArgumentAt?: (call: ts.CallExpression) => boolean
   readonly nativeStringPrototypeResultAt?: (call: ts.CallExpression) => ts.Type | null
   readonly stockArrayPushApplyAt?: (call: ts.CallExpression) => boolean
@@ -153,6 +161,7 @@ export interface ProducerContext {
   readonly conditionTruthAt?: (expression: ts.Expression) => boolean | null
   /** Settled truth of the evaluated left operand of an ordinary && or ||. */
   readonly logicalGuardTruthAt?: (expression: ts.Expression) => boolean | null
+  readonly undefinedPromiseInputAt?: (read: ts.Identifier) => boolean
   readonly closedArrayLengthComparisonIsFalse?: (expression: ts.BinaryExpression) => boolean
   readonly capturedStaticMemberAt?: (expression: ts.Expression) => ts.PropertyAccessExpression | null
   readonly capturedReadAliasOf?: (read: ts.Identifier) => ts.VariableDeclaration | null
@@ -482,6 +491,7 @@ export interface ProducerContext {
   readonly asyncGeneratorDeclaration: DeclarationId | null
   /** The standard `MapIterator<T>` declaration returned by `Map.prototype.entries()`. */
   readonly mapIteratorDeclaration: DeclarationId | null
+  readonly setIteratorDeclaration: DeclarationId | null
   /** The standard `ArrayIterator<T>` declaration returned by `Array.prototype.entries()`/`keys()`/`values()`. */
   readonly arrayIteratorDeclaration: DeclarationId | null
   /**

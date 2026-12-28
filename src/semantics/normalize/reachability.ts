@@ -1,7 +1,9 @@
 import ts from '#typescript'
 import { typeOnlyModuleUse } from '../module-resolution.js'
+import { valueSymbolAt } from './unresolvable-names.js'
 import { uncachedJsDocTags } from '../uncached-jsdoc-tags.js'
 import { namespaceMembersUnderClosedKeyOf } from './flow/targets.js'
+import { isValueInstantiation } from './producers/erasure.js'
 
 /**
  * What a program reaches from the files it was asked to compile.
@@ -216,12 +218,20 @@ export interface ReachabilityInput {
    * would be gea behaviour living in the generic compiler.
    */
   readonly hostReachedMemberKeys?: ReadonlySet<string>
+  /** Library entry points can be invoked externally, without a source call site. */
+  readonly exposeInstanceMembers?: boolean
+  /** Keep otherwise pure entry declarations as observable debugger bindings. */
+  readonly preserveEntryDeclarations?: boolean
+  /** Public script bindings can be used as constructors by the host. */
+  readonly exposedScripts?: { readonly files: ReadonlySet<ts.SourceFile>; readonly hostProvidedNames: ReadonlySet<string> }
+  readonly assignClassFields?: boolean
   /**
    * The program's `verbatimModuleSyntax`. Without it TypeScript erases an
    * import whose every binding is a type (`import { type A } from 'x'`), so
    * `x` never evaluates through it; with it the declaration is kept as
    * `import {} from 'x'` and does. `typeOnlyModuleUse` is the one answer.
    */
+  readonly sideEffectScriptOf?: (node: ts.ImportDeclaration) => ts.SourceFile | null
   readonly verbatimModuleSyntax?: boolean
   /** Canonical runtime export binding; only proven absence may drop an export. */
   readonly runtimeExportOf?: (
@@ -623,6 +633,12 @@ const closureFactoryCallIsInert = (checker: ts.TypeChecker, node: ts.CallExpress
   return imported && ts.isExternalModule(file) && !transitiveModuleTargetsOf(checker, file).has(here)
 }
 
+// A generic function has no concrete body to inspect until a reachable
+// use supplies its type arguments. Keeping it as a debug root alone cannot
+// select a specialization. Ordinary references still mark it as reachable.
+export const hasDebugBinding = (statement: ts.Statement): boolean =>
+  !ts.isFunctionDeclaration(statement) || !statement.typeParameters?.length
+
 /** Whether this top-level statement may be dropped when nothing reaches what it declares. */
 const isPrunableDeclaration = (checker: ts.TypeChecker, statement: ts.Statement): boolean => {
   // `export default x` in a module that is NOT an entry declares a name and
@@ -666,7 +682,9 @@ const isPrunableDeclaration = (checker: ts.TypeChecker, statement: ts.Statement)
 const moduleTargetsOf = (
   checker: ts.TypeChecker,
   file: ts.SourceFile,
-  erasure: { readonly verbatim: boolean } | null
+  erasure: { readonly verbatim: boolean } | null,
+  scriptOf?: ReachabilityInput['sideEffectScriptOf'],
+  staticImport?: (dependency: ts.SourceFile) => void
 ): readonly ts.SourceFile[] => {
   const targets: ts.SourceFile[] = []
   const add = (specifier: ts.Expression | undefined): void => {
@@ -676,7 +694,10 @@ const moduleTargetsOf = (
     // specifier is a checker error, and a program the checker rejects is one
     // this compiler already refuses before anything here matters.
     for (const declaration of checker.getSymbolAtLocation(specifier)?.declarations ?? []) {
-      if (ts.isSourceFile(declaration)) targets.push(declaration)
+      if (ts.isSourceFile(declaration)) {
+        targets.push(declaration)
+        if (staticImport && !ts.isCallExpression(specifier.parent)) staticImport(declaration)
+      }
     }
   }
   const visit = (node: ts.Node): void => {
@@ -689,7 +710,11 @@ const moduleTargetsOf = (
     // else is still reached by that edge; this drops only the edge that
     // carries no evaluation.
     if (ts.isImportDeclaration(node)) {
-      if (node.importClause?.isTypeOnly !== true) add(node.moduleSpecifier)
+      const script = !node.importClause && !checker.getSymbolAtLocation(node.moduleSpecifier) ? scriptOf?.(node) : null
+      if (script) {
+        targets.push(script)
+        staticImport?.(script)
+      } else if (node.importClause?.isTypeOnly !== true) add(node.moduleSpecifier)
     } else if (ts.isExportDeclaration(node)) {
       if (!node.isTypeOnly) add(node.moduleSpecifier)
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference))
@@ -750,6 +775,24 @@ const declarationsOf = (checker: ts.TypeChecker, symbol: ts.Symbol): readonly ts
  * objects were left value-initialized -- a library's `new Request(...)`
  * jumped through a null constructor thunk on its first call.
  */
+// A namespace containing only erased declarations contributes no
+// initialization. A merged namespace with a runtime statement still
+// schedules its own file, independently of any type-only fragments.
+const typeOnlyNamespace = (node: ts.ModuleDeclaration): boolean => {
+  const body = node.body
+  if (!body) return false
+  if (ts.isModuleDeclaration(body)) return typeOnlyNamespace(body)
+  return (
+    ts.isModuleBlock(body) &&
+    body.statements.every(
+      (member) =>
+        ts.isInterfaceDeclaration(member) ||
+        ts.isTypeAliasDeclaration(member) ||
+        (ts.isModuleDeclaration(member) && typeOnlyNamespace(member))
+    )
+  )
+}
+
 /**
  * Whether a source file evaluates anything at all.
  *
@@ -770,6 +813,7 @@ const declarationsOf = (checker: ts.TypeChecker, symbol: ts.Symbol): readonly ts
 const evaluatesNothing = (file: ts.SourceFile): boolean =>
   file.statements.every((statement) => {
     if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) return true
+    if (ts.isModuleDeclaration(statement) && typeOnlyNamespace(statement)) return true
     if (ts.isImportDeclaration(statement)) return statement.importClause?.isTypeOnly === true
     if (ts.isExportDeclaration(statement)) {
       if (statement.isTypeOnly) return true
@@ -802,11 +846,15 @@ const evaluatesNothing = (file: ts.SourceFile): boolean =>
 export const fileEvaluates = (reachable: ProgramReachability, file: ts.SourceFile): boolean =>
   reachable.statementsOf(file).some((statement) => {
     if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) return false
+    if (ts.isModuleDeclaration(statement) && typeOnlyNamespace(statement)) return false
     // `export { a }` names bindings for importers and runs nothing, and
     // `export {}` only marks the file a module. One that names a specifier is a
     // module edge, which the evaluation order already accounts for, so none of
     // them makes this file's own body run.
     if (ts.isExportDeclaration(statement)) return false
+    // A bare import starts the dependency, whose region is scheduled
+    // separately. It creates neither a local binding nor a local call.
+    if (ts.isImportDeclaration(statement) && !statement.importClause) return false
     if (ts.isClassDeclaration(statement) && reachable.classIsLayoutOnly(statement)) return false
     return !(
       ts.canHaveModifiers(statement) &&
@@ -856,17 +904,41 @@ const scriptDependenciesOf = (checker: ts.TypeChecker, script: ts.SourceFile, sc
   return [...found]
 }
 
-export const moduleEvaluationOrder = (input: ReachabilityInput): readonly ts.SourceFile[] => {
+export const moduleEvaluationOrder = (
+  input: ReachabilityInput,
+  linked?: (file: ts.SourceFile) => boolean,
+  staticImport?: (file: ts.SourceFile, dependency: ts.SourceFile) => void,
+  onModuleCycle?: () => void
+): readonly ts.SourceFile[] => {
   const compiled = new Set(input.files)
   const order: ts.SourceFile[] = []
-  const started = new Set<ts.SourceFile>()
+  const started = new Map<ts.SourceFile, 'evaluating' | 'done'>()
   const scripts = new Set(input.files.filter((file) => !ts.isExternalModule(file) && !file.isDeclarationFile))
   const visit = (file: ts.SourceFile): void => {
-    if (!compiled.has(file) || started.has(file)) return
-    started.add(file)
+    if (!compiled.has(file)) return
+    const state = started.get(file)
+    if (state) {
+      if (state === 'evaluating' && !scripts.has(file)) onModuleCycle?.()
+      return
+    }
+    started.set(file, 'evaluating')
     if (scripts.has(file)) for (const dependency of scriptDependenciesOf(input.checker, file, scripts)) visit(dependency)
-    for (const target of moduleTargetsOf(input.checker, file, { verbatim: input.verbatimModuleSyntax === true })) visit(target)
-    if (evaluatesNothing(file)) return
+    const record = staticImport
+      ? (target: ts.SourceFile) => {
+          if (compiled.has(target)) staticImport(file, target)
+        }
+      : undefined
+    for (const target of moduleTargetsOf(
+      input.checker,
+      file,
+      { verbatim: input.verbatimModuleSyntax === true },
+      input.sideEffectScriptOf,
+      record
+    ))
+      visit(target)
+    started.set(file, 'done')
+    // A linked module still owns its evaluation marker even for export {}.
+    if (evaluatesNothing(file) && !linked?.(file)) return
     order.push(file)
   }
   for (const file of scripts) visit(file)
@@ -928,6 +1000,15 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
 
   const openStatement = (statement: ts.Statement, layoutOnly = false): void => {
     if (input.excludedStatements?.has(statement)) return
+    // An erased edge has neither a link operation nor a module body.
+    // Keep this decision identical to the module traversal above.
+    const specifier =
+      ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)
+        ? statement.moduleSpecifier
+        : ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+          ? statement.moduleReference.expression
+          : undefined
+    if (specifier && ts.isStringLiteralLike(specifier) && typeOnlyModuleUse(specifier, input.checker, input.verbatimModuleSyntax)) return
     if (liveStatements.has(statement)) {
       if (!layoutOnly && ts.isClassDeclaration(statement) && layoutClasses.delete(statement)) statementQueue.push(statement)
       return
@@ -958,9 +1039,14 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     // never-called helpers with their refusals.
     const entryModule = entries.has(file) && ts.isExternalModule(file) ? input.checker.getSymbolAtLocation(file) : undefined
     const exports = entryModule ? input.checker.getExportsOfModule(entryModule) : []
-    const whole = exports.length > 0
-    for (const statement of file.statements) if (whole || !isPrunableDeclaration(input.checker, statement)) openStatement(statement)
-    for (const target of moduleTargetsOf(input.checker, file, { verbatim: input.verbatimModuleSyntax === true })) fileQueue.push(target)
+    // A CommonJS export assignment can expose a primitive. Its checker
+    // namespace has no named exports, but the assignment is itself a root.
+    const whole = exports.length > 0 || (entries.has(file) && file.statements.some((s) => ts.isExportAssignment(s) && s.isExportEquals))
+    const debugEntry = input.preserveEntryDeclarations && entries.has(file)
+    for (const statement of file.statements)
+      if (whole || (debugEntry && hasDebugBinding(statement)) || !isPrunableDeclaration(input.checker, statement)) openStatement(statement)
+    for (const target of moduleTargetsOf(input.checker, file, { verbatim: input.verbatimModuleSyntax === true }, input.sideEffectScriptOf))
+      fileQueue.push(target)
     for (const exported of exports) {
       const value = input.runtimeExportOf?.(file, exported.getName())
       if (value?.kind !== 'missing') markSymbol(value?.kind === 'binding' ? value.symbol : exported)
@@ -1031,7 +1117,20 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     if (named && named.flags & ts.SymbolFlags.Alias) named = input.checker.getAliasedSymbol(named)
     if (named && named.flags & ts.SymbolFlags.Class) return
     const type = input.checker.getNonNullableType(input.checker.getTypeAtLocation(receiver))
+    // A const can expose a constructor through a non-constructible interface.
+    // Its declared type loses the static symbol, but its initializer still
+    // identifies the class that may own the accessor.
+    const declaration = named?.valueDeclaration
+    const initializer =
+      declaration &&
+      ts.isVariableDeclaration(declaration) &&
+      ts.isVariableDeclarationList(declaration.parent) &&
+      declaration.parent.flags & ts.NodeFlags.Const
+        ? declaration.initializer
+        : undefined
+    const origin = initializer && ts.isIdentifier(initializer) ? input.checker.getTypeAtLocation(initializer) : null
     const arms = (type.isUnion() ? type.types : [type]).filter((arm) => arm.getConstructSignatures().length > 0)
+    if (!arms.length && origin?.getConstructSignatures().length) arms.push(origin)
     if (arms.length === 0) return
     const known = constructorReads.get(text) ?? []
     const fresh = arms.filter((arm) => !known.includes(arm))
@@ -1285,6 +1384,23 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
 
   const markReferences = (node: ts.Node): void => {
     markJsDocNamedClasses(node)
+    if (input.exposedScripts && ts.isClassDeclaration(node) && !(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient)) {
+      // Only a chain of exported namespace members exposes a nested
+      // declaration. A private implementation class remains deferrable.
+      let declaration: ts.ClassDeclaration | ts.ModuleDeclaration = node
+      while (ts.isModuleBlock(declaration.parent) && ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export) {
+        declaration = declaration.parent.parent
+        while (ts.isModuleDeclaration(declaration.parent)) declaration = declaration.parent
+      }
+      if (ts.isSourceFile(declaration.parent) && input.exposedScripts.files.has(declaration.parent)) {
+        // GetValue of an unbound superclass throws before the class can
+        // become a host binding. Keep evaluating the declaration and its
+        // heritage, but don't add an external constructor call as a root.
+        const base = node.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression
+        if (!base || !ts.isIdentifier(base) || valueSymbolAt(input.checker, base, input.exposedScripts.hostProvidedNames))
+          markConstructed(node)
+      }
+    }
     if (ts.isClassDeclaration(node) && layoutClasses.has(node)) {
       for (const heritage of node.heritageClauses ?? []) {
         if (heritage.token !== ts.SyntaxKind.ExtendsKeyword) continue
@@ -1336,15 +1452,16 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isImportEqualsDeclaration(node)) return
     if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return
     if (ts.isTypeNode(node)) {
-      // `extends Base<T>` evaluates Base for a class; every other type node
-      // is erased. Following an annotation through an import-type alias must
+      // Both a value instantiation and a class's `extends Base<T>` evaluate
+      // the underlying expression. Following an annotation through an import-type alias must
       // not schedule that module's top-level effects. Layout derivation still
       // reads all checker types independently of this runtime reachability walk.
       if (
         ts.isExpressionWithTypeArguments(node) &&
-        ts.isHeritageClause(node.parent) &&
-        node.parent.token === ts.SyntaxKind.ExtendsKeyword &&
-        (ts.isClassDeclaration(node.parent.parent) || ts.isClassExpression(node.parent.parent))
+        ((ts.isHeritageClause(node.parent) &&
+          node.parent.token === ts.SyntaxKind.ExtendsKeyword &&
+          (ts.isClassDeclaration(node.parent.parent) || ts.isClassExpression(node.parent.parent))) ||
+          isValueInstantiation(node))
       )
         markReferences(node.expression)
       else markTypeNamedClasses(node)
@@ -1377,6 +1494,16 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     // an invocation of undefined. `getProperties()` includes inherited
     // statics, while the class-symbol/construct-signature guard keeps ordinary
     // object element accesses on the existing key-directed path.
+    if (
+      input.assignClassFields &&
+      ts.isPropertyDeclaration(node) &&
+      node.initializer &&
+      memberIsStatic(node) &&
+      ts.isIdentifier(node.name)
+    ) {
+      const base = node.parent.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression
+      if (base) markSymbol(input.checker.getPropertyOfType(input.checker.getTypeAtLocation(base), node.name.text))
+    }
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) readConstructorKey(node.name.text, node.expression)
     if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))
       readConstructorKey(node.argumentExpression.text, node.expression)
@@ -1411,13 +1538,19 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
     // sound here for the reason `ir/shake.ts`'s own `MemberReach` states: this
     // backend can address a method or accessor only through a key spelled at
     // compile time.
-    if (ts.isStringLiteralLike(node)) spellKey(node.text)
+    // Numeric literals also spell property keys. TypeScript normalizes their
+    // text (e.g. 0x10 to "16") just as it does for memberKeyOf. Include
+    // literals held in a const, leaving receiver precision to the IR shake.
+    if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) spellKey(node.text)
     // A method's body is held back until something names it, exactly as a
     // top-level function declaration's is. Its own name and its parameter list
     // still walk -- the signature is part of the class's shape, and a
     // parameter's default runs at call time -- so only the body waits.
     if (memberIsDeferrable(node)) {
       deferredMembers.add(node)
+      // Exposing the class also exposes its constructor through aliases and
+      // interfaces. Those reads have no concrete constructor at the use site.
+      if (input.exposeInstanceMembers) liveMembers.add(node)
       if (memberIsStatic(node) && !liveMembers.has(node)) {
         const key = memberKeyOf(node)
         if (key !== null && (constructorReads.get(key) ?? []).some((receiver) => readReachesStatic(receiver, node))) liveMembers.add(node)
@@ -1428,7 +1561,7 @@ export const censusReachability = (input: ReachabilityInput): ProgramReachabilit
         // Opened straight into `liveMembers` rather than through `openMember`:
         // this node is being walked right now, and queueing it as well would
         // walk the same body twice. A member with no readable key is kept.
-        if (key === null || spelledKeys.has(key)) liveMembers.add(node)
+        if (input.exposeInstanceMembers || key === null || spelledKeys.has(key)) liveMembers.add(node)
         else pendingByKey.set(key, [...(pendingByKey.get(key) ?? []), node])
       }
       if (!liveMembers.has(node)) {

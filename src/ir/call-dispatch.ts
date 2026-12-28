@@ -632,6 +632,8 @@ interface CallableBindingFacts {
   readonly direct: ReadonlyMap<DeclarationId, FunctionId>
   /** Bindings whose unique write names a compiler-owned callable, regardless of captures. */
   readonly closed: ReadonlyMap<DeclarationId, FunctionId>
+  /** Single-write native callable cells that may carry a later-resolved member identity. */
+  readonly stored: ReadonlyMap<DeclarationId, IrValueId>
 }
 
 const callableBindingsOf = (
@@ -645,6 +647,7 @@ const callableBindingsOf = (
   const writtenCallable = new Map<DeclarationId, FunctionId>()
   const writtenCallableValue = new Map<DeclarationId, IrValueId>()
   const writtenCarriers = new Map<DeclarationId, Representation>()
+  const stored = new Map<DeclarationId, IrValueId>()
   for (const body of bodies) {
     for (const blockId of body.blockOrder) {
       const block = body.blocks.get(blockId)
@@ -656,6 +659,16 @@ const callableBindingsOf = (
         } else if (operation.kind === 'binding-write') {
           writeCounts.set(operation.declaration, (writeCounts.get(operation.declaration) ?? 0) + 1)
           const functionId = allocated.get(operation.value.value)
+          if (writeCounts.get(operation.declaration) !== 1) stored.delete(operation.declaration)
+          else if (functionId === undefined && operation.value.representation.kind === 'function-value-dispatch') {
+            const placement = placements.get(operation.declaration)
+            if (
+              placement?.storage.kind === 'local' &&
+              placement.representation &&
+              representationKey(placement.representation) === representationKey(operation.value.representation)
+            )
+              stored.set(operation.declaration, operation.value.value)
+          }
           if (functionId !== undefined) {
             writtenCallable.set(operation.declaration, functionId)
             writtenCallableValue.set(operation.declaration, operation.value.value)
@@ -689,7 +702,7 @@ const callableBindingsOf = (
     direct.set(declaration, functionId)
     closed.set(declaration, functionId)
   }
-  return { direct, closed }
+  return { direct, closed, stored }
 }
 
 /**
@@ -1052,11 +1065,15 @@ const resolveCall = (
   if (producer.kind !== 'get') return unresolvedCall
   const memberCallable = callableMembers.get(producer.result.id)
   if (memberCallable !== undefined) {
-    // A closed static method is a statically resolved function: when its body
-    // takes no receiver and captures nothing, the call names it instead of
-    // building a callable object per call.
+    // Exact identity also covers a receiverless arrow stored in a method
+    // slot with a physical receiver. In that case the stored adapter consumes
+    // the receiver. Bypassing it would shift every argument by one.
     const functionId = memberCallable.kind === 'exact' ? memberCallable.functionId : null
-    const direct = functionId !== null && capturesNothing(functionId) && abiOf(functionId)?.receiver === null
+    const direct =
+      functionId !== null &&
+      capturesNothing(functionId) &&
+      abiOf(functionId)?.receiver === null &&
+      abiOfCallee(operation.callee.representation)?.receiver === null
     return { target: direct ? { kind: 'direct', functionId } : unresolvedTarget, closedCallee: memberCallable }
   }
   const key = constantStringKeyOf(producer.key.value, producers)
@@ -1149,9 +1166,16 @@ const rewriteBody = (
       if (operation.kind === 'compute' && operation.form === 'instanceof') {
         const [selected, right] = operation.operands
         const tested = selected && right ? instanceSourceOf(selected) : null
+        const rhs = right && producers.get(right.value)
         const testOf = (left: IrOperand) =>
           right
             ? classInstanceTestOf(left.representation, right.representation, classes, {
+                leftLiteral: producers.get(left.value)?.kind === 'constant',
+                ...(rhs?.kind === 'constant' ? { rightLiteral: rhs.literal } : {}),
+                ordinaryLiteral:
+                  right.representation.kind === 'native-handle' &&
+                  right.representation.protocol === 'ObjectConstructor' &&
+                  isFreshObjectLiteral(left.value, producers),
                 prototypeOf: classPrototypeOf(left.value, producers, classes),
                 materialized: prototypes,
                 viewed,
@@ -1187,7 +1211,15 @@ const rewriteBody = (
       }
       if (operation.kind === 'binding-read') {
         const functionId = callableBindings.closed.get(operation.declaration)
-        if (functionId === undefined) return operation
+        if (functionId === undefined) {
+          // A destructured local retains its selected member's identity.
+          // Do not turn that identity into direct physical dispatch.
+          const value = callableBindings.stored.get(operation.declaration)
+          const member = value === undefined ? undefined : callableMembers.get(value)
+          if (member?.kind !== 'exact') return operation
+          blockChanged = true
+          return { ...operation, closedCallable: member }
+        }
         blockChanged = true
         return { ...operation, closedCallable: { kind: 'exact' as const, functionId } }
       }

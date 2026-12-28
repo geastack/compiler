@@ -1,3 +1,4 @@
+import { bodyOperationIndexOf } from './body-operation-index.js'
 import type { ConversionNodeId } from '../conversion/algebra.js'
 import { nativeCallableIdentityTransportMatches } from '../conversion/native-callable-adapter.js'
 import {
@@ -11,7 +12,7 @@ import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import { hostReceiverProtocolOf } from '../representation/host-templates.js'
 import { abiKey, representationKey, type CallableAbi } from '../representation/model.js'
 import { operandOf, resultOf, type OperandSource } from '../semantics/model/operands.js'
-import { allOperationsOf, type IrOperand, type IrOperation, type SetOperation } from './model.js'
+import type { IrOperand, IrOperation, SetOperation } from './model.js'
 import type { NativeCallableDataSlotInput } from './native-callable-data-slots.js'
 import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
 import { callableOriginsOf } from '../semantics/callable-origins.js'
@@ -60,8 +61,7 @@ export const nativeCallableReadonlySetsOf = (input: NativeCallableDataSlotInput)
   const receipts = new Map<SetOperation, NativeCallableReadonlySet>()
   if (![...input.graph.operations.values()].some((one) => one.family === 'property' && one.nativeCallableReadonlySet !== undefined))
     return receipts
-  const operations = [...input.bodies.values()].flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
-  const definitions = new Map<IrValueId, IrOperation>()
+  const { operations, definitions } = bodyOperationIndexOf(input.bodies)
   const reads = new Map<SemanticResultId, Extract<IrOperation, { kind: 'get' }> | null>()
   const calls = new Map<SemanticResultId, Extract<IrOperation, { kind: 'call' }> | null>()
   const abis = new Map<FunctionId, CallableAbi>()
@@ -75,8 +75,6 @@ export const nativeCallableReadonlySetsOf = (input: NativeCallableDataSlotInput)
   }
   for (const id of ambiguousAbis) abis.delete(id)
   for (const operation of operations) {
-    const result = resultOfIrOperation(operation)
-    if (result) definitions.set(result.id, operation)
     if (operation.lineage === null) continue
     if (operation.kind === 'get') reads.set(operation.lineage, reads.has(operation.lineage) ? null : operation)
     if (operation.kind === 'call') calls.set(operation.lineage, calls.has(operation.lineage) ? null : operation)

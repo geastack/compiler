@@ -9,7 +9,7 @@ import { censusProgram } from './census.js'
 import { wholeProgram } from './reachability.js'
 import { emptySpecializationCensus } from './specialization.js'
 import { emptyNamespacePathCensus } from './namespace-paths.js'
-import { installedGlobalPropertiesOf } from './installed-global-properties.js'
+import { installedAugmentationsOf, installedGlobalPropertiesOf, realmBindingsOf } from './installed-global-properties.js'
 
 const declarations = 'class Native { value = 1 }\ndeclare var Installed: typeof Native;\n'
 
@@ -27,6 +27,8 @@ const proofOf = (source: string, closed = true, mutationClosed = true, provided:
   const checker = program.getTypeChecker()
   const identities = createIdentityTable(program, checker)
   const names = censusUnresolvableNames(checker, [file], provided)
+  const { realmBindings } = realmBindingsOf(checker, identities, [file])
+  if (realmBindings.size) return installedAugmentationsOf(checker, identities, [file], names, realmBindings)
   const census = censusProgram([file], identities, wholeProgram, emptySpecializationCensus, emptyNamespacePathCensus)
   return installedGlobalPropertiesOf(checker, identities, [file], names, closed, mutationClosed, census.candidates)
 }
@@ -78,4 +80,36 @@ test('the installed nominal constructor is stored and read natively before dead 
   assert.ok(result.source)
   assert.equal(result.source.includes('gea::Value::box'), false)
   assert.equal(result.source.includes('globalThis()->'), false)
+})
+
+test('global augmentation installation requires a dominating store and a closed set of observers', () => {
+  const given = (body: string) => proofOf(`declare global {var published:string} export function run(){${body}}`)
+  for (const body of [
+    'globalThis.published="ok";return published',
+    'published="ok";return globalThis.published',
+    'globalThis.published="ok";const read=()=>published;return read()'
+  ]) {
+    const proof = given(body)
+    assert.equal(proof.declarations.size, 1, body)
+    assert.equal(proof.accesses.size, 1, body)
+  }
+  for (const body of [
+    'const read=published;globalThis.published="ok";return read',
+    'if(Math.random()) published="ok";return globalThis.published',
+    'published="ok";const root=globalThis;return root.published',
+    'published="ok";return globalThis["published"]',
+    'const early=read();published="ok";function read(){return globalThis.published}return early',
+    'const published="local";return globalThis.published'
+  ])
+    assert.equal(given(body).declarations.size, 0, body)
+})
+
+test('the property call proof only covers an installed lexical receiver with no arguments', () => {
+  const calls = (body: string) => {
+    const proof = proofOf(`declare global {var action:(x?:string)=>string} export function run(){${body}}`)
+    return 'lexicalReceiverCalls' in proof && proof.lexicalReceiverCalls instanceof Set ? proof.lexicalReceiverCalls.size : 0
+  }
+  assert.equal(calls('action=()=>"ok";return globalThis.action()'), 1)
+  assert.equal(calls('action=function(){return "ok"};return globalThis.action()'), 0)
+  assert.equal(calls('action=()=>"ok";return globalThis.action("arg")'), 0)
 })

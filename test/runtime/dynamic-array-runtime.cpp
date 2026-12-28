@@ -54,6 +54,26 @@ int main() {
   assert(gathered->present(1) && gathered->at(1).tag() == Value::Tag::Undefined);
   assert(gathered->at(4).as<double>() == 9 && gathered->at(5).as<double>() == 11);
 
+  // Neither [[Set]] nor [[DefineOwnProperty]] may truncate on a bad length.
+  for (bool define : {false, true}) {
+    try {
+      if (define) {
+        gea::PropertyDescriptor descriptor;
+        descriptor.hasValue = true;
+        descriptor.value = number(1.5);
+        alias.defineProperty(PropertyKey::string("length"), descriptor);
+      } else {
+        alias.setProperty(PropertyKey::string("length"), number(1.5));
+      }
+      assert(false && "bad array length must throw");
+    } catch (const Value& thrown) {
+      const auto error = gea::host::runtimeErrorOf(thrown);
+      assert(error && error->name == "RangeError" && error->message == "Invalid array length");
+      assert(native->size() == 6 && native->at(5).as<double>() == 11);
+      assert(!native->present(0));
+    }
+  }
+
   // Length truncation is visible through every alias and removes tail slots.
   alias.setProperty(PropertyKey::string("length"), number(1));
   assert(array.dynamicArrayLength("dynamic array test") == 1);

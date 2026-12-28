@@ -158,6 +158,14 @@ const declaredDynamicDictionary = (value: Representation): value is Extract<Repr
   value.value.kind === 'dynamic' &&
   value.value.reason === 'declared-any-never-narrowed'
 
+/** Object.assign skips nullish sources. The other non-string primitives
+ * would produce wrapper objects with no own enumerable keys. */
+export const assignSourceHasNoKeys = (value: Representation): boolean => {
+  if (value.kind === 'optional') return assignSourceHasNoKeys(value.payload)
+  if (value.kind === 'tagged-union') return value.arms.every((arm) => assignSourceHasNoKeys(arm.value))
+  return value.kind === 'null' || value.kind === 'undefined' || value.kind === 'scalar' || value.kind === 'symbol'
+}
+
 const surfacesOf = (value: Representation): readonly Representation[] =>
   value.kind === 'optional'
     ? surfacesOf(value.payload)
@@ -418,6 +426,7 @@ const describedSourceFieldsOf = (
   schemas: ReadonlyMap<string, NativeObjectDataSlotSchema> | undefined,
   input: NativeOwnAssignmentInputs
 ): Pick<NativeOwnAssignmentRecipe['sources'][number], 'fields' | 'dynamicKeys'> | null => {
+  if (keys.length === 0 && assignSourceHasNoKeys(receiver)) return { fields: [] }
   const surfaces = surfacesOf(receiver)
   if (surfaces.length === 0 || !surfaces.every(sharedRecord)) return null
   const layouts = surfaces.map((surface) => nativeOwnAssignmentLayoutOf(surface, input.deriver))

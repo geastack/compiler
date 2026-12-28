@@ -257,6 +257,19 @@ const armRuntimeFieldText = (
     return alignedValueText(ctx, 'emit-union-properties.ts:120', arm, published, `${armExprText}.getProperty(${propertyKey})`)
   const index = canonicalIndexLiteral(key)
   if (arm.kind === 'string') {
+    const optional = published.kind === 'optional' && published.absence === 'undefined'
+    const present = optional ? published.payload : published
+    if (index !== null && present.kind === 'tagged-union' && present.arms.some((entry) => entry.value.kind === 'string')) {
+      // Read the string's physical code unit before widening it into
+      // the result shared with the other receivers. No present unit is
+      // empty, so the sentinel also proves absence on unchecked reads.
+      const unit = stringIndexText(armExprText, index, null, key)
+      const absent = cppUndefinedIn(published)
+      const widened = operationConversionText(ctx, operation, 'index-read', arm, present, absent === null ? unit : 'gea_unit')
+      if (widened === null || absent === null) return widened
+      const value = optional ? `${cppTypeOf(published)}(${widened})` : widened
+      return `([&]() { auto gea_unit = ${unit}; return gea_unit.empty() ? ${absent} : ${value}; })()`
+    }
     if (index !== null) return stringIndexText(armExprText, index, operation.result, key)
     if (objectPrototypeMemberNames.has(key) || isDeclaredStringPrototypeKey(key)) return null
     return absentArmText(published, key, 'string')
@@ -911,6 +924,14 @@ const arrayArmReadText = (
   if (element.kind === 'dynamic' && published.kind === 'dynamic') {
     const has = reader === 'elementAtIndex' || reader === 'readElementAtIndex' ? 'hasElementAtIndex' : 'hasElement'
     return `(${armText}->${has}(${keyText}) ? ${rawRead} : gea::Value())`
+  }
+  if (published.kind === 'tagged-union') {
+    const absent = cppUndefinedIn(published)
+    if (absent !== null) {
+      const widened = operationConversionText(ctx, operation, 'index-read', element, published, rawRead)
+      const has = reader === 'elementAtIndex' || reader === 'readElementAtIndex' ? 'hasElementAtIndex' : 'hasElement'
+      if (widened !== null) return `(${armText}->${has}(${keyText}) ? ${widened} : ${absent})`
+    }
   }
   if (published.kind !== 'optional') {
     if (representationKey(element) === representationKey(published)) return rawRead

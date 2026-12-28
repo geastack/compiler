@@ -201,3 +201,49 @@ test('attribute-only presence cannot be borrowed from an annotation, prior delet
     assert.equal(result.source, null, change)
   }
 })
+
+test('a later catch cannot invalidate fresh local presence, but prior publication or deletion can', () => {
+  const entry = resolve('test/runtime/local-record-definition-attributes.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `
+      function publish(obj: { amount?:number }){ delete obj.amount }
+      export function before() {
+        const item:{amount?:number}={amount:1}
+        Object.defineProperty(item,'amount',{configurable:true})
+        try { delete item.amount } catch {}
+        return item.amount
+      }
+      export function afterDelete() {
+        const item:{amount?:number}={amount:1}
+        delete item.amount
+        Object.defineProperty(item,'amount',{configurable:true})
+        return item.amount
+      }
+      export function afterPublication() {
+        const item:{amount?:number}={amount:1}
+        publish(item)
+        Object.defineProperty(item,'amount',{configurable:true})
+        return item.amount
+      }
+      console.log(before(),afterDelete(),afterPublication())`
+      ]
+    ])
+  })
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  const bodies = (result.irBodies ?? []).filter((body) => body.abi)
+  const definitions = bodies.flatMap((body) =>
+    [...body.blocks.values()]
+      .flatMap(allOperationsOf)
+      .filter((op) => op.kind === 'call' && op.intrinsicDataDefinition)
+      .map((op) => ({ body, op }))
+  )
+  assert.equal(definitions.length, 3)
+  for (const { body, op } of definitions)
+    assert.equal(op.kind === 'call' && !!op.fixedDataDefinition?.attributesOnly, body.tryRegions.length === 1)
+})

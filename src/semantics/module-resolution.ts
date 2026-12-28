@@ -242,12 +242,25 @@ export const typeOnlyModuleUse = (literal: ts.StringLiteralLike, checker?: ts.Ty
     if (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol)
     return symbol !== undefined && (symbol.flags & ts.SymbolFlags.Value) === 0
   }
+  // A value alias can still be erased when its only use is a type query.
+  // Ask the checker that bound the file, including its JSX and decorator
+  // references. JavaScript imports and verbatim imports retain their effects.
+  const unusedAlias = (alias: ts.Node): boolean => {
+    if (!checker || verbatim || (alias.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) !== 0) return false
+    const resolver = (
+      checker as ts.TypeChecker & {
+        getEmitResolver(file: ts.SourceFile): { isReferencedAliasDeclaration(node: ts.Node, checkChildren: boolean): boolean }
+      }
+    ).getEmitResolver(alias.getSourceFile())
+    return !resolver.isReferencedAliasDeclaration(alias, true)
+  }
   let node: ts.Node | undefined = literal.parent
   while (node) {
     if (ts.isImportTypeNode(node) || ts.isJSDocImportTag(node)) return true
     if (ts.isImportDeclaration(node)) {
       const clause = node.importClause
-      if (clause?.isTypeOnly) return true
+      if (clause?.isTypeOnly || (clause && unusedAlias(clause))) return true
+      if (verbatim) return false
       const bindings = clause?.namedBindings
       return (
         (!clause?.name || erasedBinding(clause.name)) &&
@@ -260,13 +273,14 @@ export const typeOnlyModuleUse = (literal: ts.StringLiteralLike, checker?: ts.Ty
     if (ts.isExportDeclaration(node)) {
       return (
         node.isTypeOnly ||
-        (node.exportClause !== undefined &&
+        (!verbatim &&
+          node.exportClause !== undefined &&
           ts.isNamedExports(node.exportClause) &&
           node.exportClause.elements.length > 0 &&
           node.exportClause.elements.every((item) => item.isTypeOnly || erasedBinding(item.name)))
       )
     }
-    if (ts.isImportEqualsDeclaration(node)) return node.isTypeOnly
+    if (ts.isImportEqualsDeclaration(node)) return node.isTypeOnly || unusedAlias(node)
     node = node.parent
   }
   return false
@@ -291,4 +305,19 @@ export const mappedTypeScriptSource = (file: string, host: ts.ModuleResolutionHo
   } catch {
     return undefined
   }
+}
+
+// Side-effect imports can name a script with no module symbol. The program
+// host is the authority for virtual as well as file-backed targets.
+export function sideEffectScriptOf(
+  node: ts.ImportDeclaration,
+  host: {
+    runtimeModuleTargetOf: (specifier: string, containingFile: string, mode: 'import' | 'require') => string | null
+    sourceFileOf: (fileName: string) => ts.SourceFile | null
+  }
+) {
+  if (node.importClause || !ts.isStringLiteralLike(node.moduleSpecifier)) return null
+  const path = host.runtimeModuleTargetOf(node.moduleSpecifier.text, node.getSourceFile().fileName, 'import')
+  const file = path === null ? null : host.sourceFileOf(path)
+  return file && !file.isDeclarationFile && !ts.isExternalModule(file) ? file : null
 }

@@ -116,7 +116,10 @@ const representedDataKeysOf = (context: ProducerContext, expression: ts.Expressi
     const shape = context.table.get(id).shape
     switch (shape.kind) {
       case 'primitive':
-        return shape.primitive === 'null' || shape.primitive === 'undefined' || shape.primitive === 'void'
+        // The wrapper objects for non-string scalars have no enumerable own keys.
+        return ['null', 'undefined', 'void', 'number', 'boolean', 'bigint', 'symbol'].includes(shape.primitive)
+      case 'literal':
+        return shape.primitive !== 'string'
       case 'union':
         return shape.members.every((member) => visit(member, depth + 1))
       case 'declared':

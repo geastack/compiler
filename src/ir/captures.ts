@@ -55,7 +55,11 @@ interface BodyCaptureFacts {
   readonly ownReceiverUse: Representation | null
 }
 
-const captureFactsOf = (body: IrBody, placements: ReadonlyMap<DeclarationId, BindingPlacement>): BodyCaptureFacts => {
+const captureFactsOf = (
+  body: IrBody,
+  placements: ReadonlyMap<DeclarationId, BindingPlacement>,
+  classMembers: ReadonlyMap<DeclarationId, readonly FunctionId[]>
+): BodyCaptureFacts => {
   const direct: DeclarationId[] = []
   const allocates: FunctionId[] = []
   let ownReceiverUse: Representation | null = null
@@ -66,6 +70,10 @@ const captureFactsOf = (body: IrBody, placements: ReadonlyMap<DeclarationId, Bin
     for (const operation of block.operations) {
       if (operation.kind === 'allocate-callable') {
         allocates.push(operation.functionId)
+        continue
+      }
+      if (operation.kind === 'allocate-constructor') {
+        allocates.push(...(classMembers.get(operation.declaration) ?? []))
         continue
       }
       if (operation.kind === 'receiver') {
@@ -331,7 +339,8 @@ interface CaptureFacts {
 const computeCaptureFacts = (
   bodies: readonly IrBody[],
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
-  capturingAccessors: ReadonlySet<FunctionId>
+  capturingAccessors: ReadonlySet<FunctionId>,
+  classMembers: ReadonlyMap<DeclarationId, readonly FunctionId[]>
 ): CaptureFacts => {
   const allocatedFunctionIds = new Set<FunctionId | RegionId>()
   // `binding-write` fires once for a `const`/`let` declaration's own
@@ -392,7 +401,7 @@ const computeCaptureFacts = (
   // allocated as a callable still contributes, because a method's body may
   // allocate a closure whose captures the enclosing frames have to carry.
   const facts = new Map<FunctionId | RegionId, BodyCaptureFacts>()
-  for (const body of bodies) facts.set(body.sourceOwner, captureFactsOf(body, placements))
+  for (const body of bodies) facts.set(body.sourceOwner, captureFactsOf(body, placements, classMembers))
   const { needs: transitive, receiverNeeds: transitiveReceivers } = transitiveCaptures(facts, placements)
 
   // A recursion group's members are entered with one shared environment: the
@@ -457,6 +466,8 @@ const computeCaptureFacts = (
           writes.set(operation.declaration, sites)
         } else if (operation.kind === 'allocate-callable') {
           allocations.push({ functionId: operation.functionId, block: blockId, position })
+        } else if (operation.kind === 'allocate-constructor') {
+          for (const functionId of classMembers.get(operation.declaration) ?? []) allocations.push({ functionId, block: blockId, position })
         }
       })
     }
@@ -605,15 +616,23 @@ export const publishCaptureFacts = (
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
   /**
    * The accessor bodies a reachable record shape names
-   * (`projection/fields.ts`'s `recordAccessorBodiesOf`). An accessor is the one
-   * body kind that receives an environment without ever being allocated as a
-   * value, so it is the one kind this walk cannot recognise from the
-   * operations alone -- the shape names it, nothing allocates it.
+   * (`projection/fields.ts`'s `recordAccessorBodiesOf`). Like a prototype
+   * method, an accessor gets its environment at the owner's allocation
+   * without a separate allocate-callable instruction.
    */
-  capturingAccessors: ReadonlySet<FunctionId> = new Set<FunctionId>()
+  capturingAccessors: ReadonlySet<FunctionId> = new Set<FunctionId>(),
+  classOwners: ReadonlyMap<FunctionId, DeclarationId> = new Map()
 ): ReadonlyMap<PhysicalBodyId, IrBody> => {
   const bodyList = [...bodies.values()]
-  const facts = computeCaptureFacts(bodyList, placements, capturingAccessors)
+  // Class evaluation creates instance member environments. Treat that
+  // instruction as their allocation both for relay and early-cell checks.
+  const classMembers = new Map<DeclarationId, FunctionId[]>()
+  for (const [member, owner] of classOwners) {
+    const members = classMembers.get(owner) ?? []
+    members.push(member)
+    classMembers.set(owner, members)
+  }
+  const facts = computeCaptureFacts(bodyList, placements, new Set([...capturingAccessors, ...classOwners.keys()]), classMembers)
 
   // `boxed`/`earlyBox` are whole-program, declaration-keyed sets; regrouping
   // them by the declaration's OWNING frame here, once, is what lets

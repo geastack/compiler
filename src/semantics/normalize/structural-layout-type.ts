@@ -1307,6 +1307,18 @@ export const createLayoutTypeResolver = (
     // the literal out by it made every field of the default dynamic where the
     // literal itself wrote a number. The literal's own type is the value.
     if (impliedPatternTargetOf(checker, node)) return own
+    // The same implied context reaches nested literals through properties
+    // and array elements. In `const { y: [z = true] } = { y: [false] }`
+    // the field holds a one-element tuple, even though its pattern accepts
+    // an omitted position. Stop at any intervening expression or annotation.
+    let enclosing = node.parent
+    while (ts.isArrayLiteralExpression(enclosing) || ts.isPropertyAssignment(enclosing)) {
+      const literal = ts.isPropertyAssignment(enclosing) ? enclosing.parent : enclosing
+      if (!ts.isObjectLiteralExpression(literal) && !ts.isArrayLiteralExpression(literal)) break
+      const target = impliedPatternTargetOf(checker, literal)
+      if (target && !target.parameter && !target.element) return own
+      enclosing = literal.parent
+    }
     // A Proxy handler is a PROTOCOL, not a layout: ECMA-262 10.5 looks each
     // trap up by name on every internal method (`GetMethod(handler, "get")`),
     // so `ProxyHandler<T>` states which names a handler may answer to and no
@@ -1635,7 +1647,17 @@ export const createLayoutTypeResolver = (
    * declared a `record-with-index`, and there is no conversion between them.
    */
   const annotationDeferringToInitializer = (declaration: ts.VariableDeclaration): ts.Type | null => {
-    if (!declaration.type || !declaration.initializer || !ts.isObjectLiteralExpression(declaration.initializer)) return null
+    if (!declaration.type || !declaration.initializer) return null
+    // The literal rule above gives an array filling Iterable<E> the
+    // storage E[]. A const cell can never switch to a different iterable
+    // implementation, so its declaration and its reads retain that layout.
+    if (ts.isArrayLiteralExpression(declaration.initializer)) {
+      if (!(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) || !ts.isIdentifier(declaration.name)) return null
+      if (!libIterableElementOf(checker.getTypeAtLocation(declaration))) return null
+      const literal = layoutTypeOf(declaration.initializer)
+      return checker.isArrayType(literal) ? literal : null
+    }
+    if (!ts.isObjectLiteralExpression(declaration.initializer)) return null
     const stated = layoutTypeOf(declaration.initializer)
     const annotation = checker.getTypeAtLocation(declaration)
     if (statesNoStorageBeyondTheLiteral(declaration.initializer, annotation, stated)) return stated

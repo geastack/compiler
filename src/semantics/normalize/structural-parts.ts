@@ -20,10 +20,10 @@ import {
   parameterSlotTypeOf,
   isOverloadOmissibleParameter,
   restParameterArrayTypeOf,
-  restParameterUnionOfTuplesElementTypeOf,
+  restStorageElementTypeOf,
   impliedPatternArrayElementAt
 } from './parameter-slot.js'
-import { annotationStatesNothing, isUnusableEvidence } from './derived-expression-type.js'
+import { annotationStatesNothing, isUnusableEvidence, intrinsicCopyCellType } from './derived-expression-type.js'
 import { inferredArrayElementAt, inferredCollectionTypeArgumentsAt } from './structural-array-element.js'
 import type { IdentityTable } from './identities.js'
 import { withAbsences, type SloppyAbsenceCensus } from './sloppy-absence.js'
@@ -174,6 +174,7 @@ export interface StructuralPartsInput {
   readonly foreignArmsOfMember?: (symbol: ts.Symbol, type: StructuralTypeId) => StructuralTypeId
   readonly mutableFieldStorageTypeOf?: (symbol: ts.Symbol, stated: StructuralTypeId) => StructuralTypeId | null
   readonly inferredLocalInitializerTypeAt?: (expression: ts.Expression) => StructuralTypeId | null
+  readonly returnedRestValueAt?: (read: ts.Identifier) => StructuralTypeId | null
   readonly initializedRecordValueTypeAt?: (read: ts.Identifier) => StructuralTypeId | null
   readonly recordFamilyInitializersOf?: (member: ts.Symbol) => readonly ts.Identifier[]
 }
@@ -400,38 +401,9 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // this declaration, that answer is shared with the body and is never the
     // bare tuple-derived element `restParameterArrayTypeOf` produces.
     //
-    // A THIRD rest-parameter shape neither of the two branches above covers:
-    // `...args: any`, an EXPLICIT annotation, so `restParameterArrayTypeOf`
-    // (gated to `declaration.type === undefined`) never runs, and `bound`
-    // has nothing published for a declaration this census does not bind.
-    // `declared` is then the checker's own answer at the parameter symbol --
-    // and for a rest parameter TypeScript lets the program spell `any`
-    // instead of `any[]`, the checker reports the symbol's type back exactly
-    // as written: bare `any`, never wrapped in an array. `abi.ts`'s
-    // `derive.ts` (`abiOf`) has one primitive for a rest slot, `array`, so a
-    // bare `any` reaching it derives to plain `dynamic` and every call that
-    // spreads a real array into it refuses to pack -- a method that forwards
-    // `...getOptions(c)`, a genuine `unknown[]`, into
-    // `handler: (request, ...args: any) => ...` reaches it this exact way. A rest parameter is ALWAYS the array ECMAScript's own
-    // `FunctionDeclarationInstantiation` binds it to (see this file's
-    // `parameterSlotTypeOf` sibling comment for the identical fact about the
-    // UNANNOTATED case) -- an explicit `any` describes the ELEMENT the
-    // program declined to narrow, never the container, so it is wrapped
-    // rather than left bare: `array<dynamic>` is what the value physically
-    // is, and boxing the whole parameter to avoid saying so is the same
-    // shortcut CLAUDE.md's carve-out never licenses for a container.
-    // A THIRD form an EXPLICITLY ANNOTATED rest parameter takes, alongside the
-    // bare-`any` fallback below: a union of tuples -- `...args: [] | [TNext]`,
-    // `lib.es2015.generator.d.ts`'s own spelling of `Generator.next`'s "zero or
-    // one argument". `restArray` above never fires here (it is gated to the
-    // UNANNOTATED case), and neither `checker.isArrayType` nor
-    // `checker.isTupleType` is true of the union itself, so without this the
-    // program falls straight into `restNotArrayShaped` and wraps the WHOLE
-    // union as if it were one element -- see
-    // `parameter-slot.ts`'s `restParameterUnionOfTuplesElementTypeOf` for the
-    // emission refusal that produces.
-    const restUnionOfTuples =
-      isParameter && flags.rest && bound === null ? restParameterUnionOfTuplesElementTypeOf(checker, declared) : null
+    // A bare any and a union of argument lists both require a physical
+    // array. Use the same element as the body binding, including aliases.
+    const restStorageElement = isParameter && flags.rest && bound === null ? restStorageElementTypeOf(checker, declared) : null
     // A constrained type parameter already denotes its container. `typeOf`
     // follows that constraint for the body's binding too; wrapping T again
     // here would publish Array<Array<number>> for T extends [number, number].
@@ -451,7 +423,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       flags.rest &&
       bound === null &&
       restArray === null &&
-      restUnionOfTuples === null &&
+      restStorageElement === null &&
       !checker.isArrayType(restContainer) &&
       !checker.isTupleType(restContainer) &&
       !restMappedContainer()
@@ -493,8 +465,8 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
             )
           : censusRestElement !== null
             ? internArray(typeOf(censusRestElement))
-            : bound === null && restUnionOfTuples !== null
-              ? internArray(typeOf(restUnionOfTuples))
+            : bound === null && restStorageElement !== null
+              ? internArray(typeOf(restStorageElement))
               : bound === null && restArray !== null
                 ? internArray(typeOf(restArray))
                 : restNotArrayShaped
@@ -794,6 +766,41 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       if (parameter && type !== undefined) parameterShapes[phantomIndex] = { ...parameter, type, slot: type, argumentsFrame: 'actual' }
     }
     const structuralResult = resultOverride === undefined && declaration ? input.resultOverrideAt?.(declaration) : null
+    // A generic closure such as `(...args) => args[0]` can have an inferred
+    // any result while its specialized rest frame already states the exact
+    // position. An immediate read of that fresh tuple cannot be invalidated
+    // by an intervening write.
+    const restPositionResult = (() => {
+      if (
+        !table ||
+        !declaration ||
+        !ts.isArrowFunction(declaration) ||
+        declaration.type ||
+        resultOverride ||
+        censusUnionArms ||
+        !((censusResult ?? checkerResult).flags & ts.TypeFlags.Any) ||
+        declaration.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+      )
+        return null
+      const read = declaration.body
+      if (!ts.isElementAccessExpression(read) || !ts.isIdentifier(read.expression) || !ts.isNumericLiteral(read.argumentExpression))
+        return null
+      const parameter = declaration.parameters.at(-1)
+      const slot = parameterShapes.at(-1)
+      if (
+        !parameter?.dotDotDotToken ||
+        !slot?.rest ||
+        !ts.isIdentifier(parameter.name) ||
+        checker.getSymbolAtLocation(read.expression)?.valueDeclaration !== parameter ||
+        !table.reusable(slot.type) ||
+        table.isOpen(slot.type)
+      )
+        return null
+      const shape = table.get(slot.type).shape
+      if (shape.kind !== 'tuple' || shape.elements.some((e) => e.rest || e.variadic)) return null
+      const position = shape.elements[Number(read.argumentExpression.text)]
+      return position && !position.optional ? position.type : null
+    })()
     // The inferred [] floor can nominate array recovery above. When the
     // collection census has open writers and no result proof recovered their
     // storage, that floor cannot establish an undefined-only mutable ABI.
@@ -802,6 +809,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       (neverOverrideResult ? typeOf(neverOverrideResult) : null) ??
       (declaredMemberResult ? typeOf(declaredMemberResult) : null) ??
       (contextualSlotResult ? typeOf(contextualSlotResult) : null) ??
+      restPositionResult ??
       bagResult ??
       collectionResult ??
       (refusedArrayReturn ? table?.intern({ kind: 'unresolved', reason: 'array-return-storage-unresolved' }) : null) ??
@@ -1007,7 +1015,11 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // the annotation while every read of it "publishes" the narrowing, which
     // is a refusal at the store and again at the return that hands it back.
     const narrowedByStatement = censusNode ? parameters.statedTypeAt(censusNode) : null
-    const declared = narrowedByStatement ?? fromCensus ?? checkerAnswer
+    // A module namespace member uses the exported cell's physical object,
+    // including Object.assign's target when a primitive source caused its
+    // checker signature to publish an impossible intersection.
+    const assigned = declaration && ts.isVariableDeclaration(declaration) ? intrinsicCopyCellType(checker, declaration) : null
+    const declared = assigned ?? narrowedByStatement ?? fromCensus ?? checkerAnswer
     // A member initialized with a function literal carries the LITERAL's one
     // convention, not its annotation's overload set -- see
     // `physicalInitializerTypeOf`. `null` for every other member, which is
@@ -1083,13 +1095,37 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
       ts.getJSDocType(declaration) === undefined
         ? declaration
         : null
-    const inferredFromWrite = inferredLiteralMember ? input.inferredLocalInitializerTypeAt?.(inferredLiteralMember.initializer) : null
+    // An unannotated local assigned through object rest can remain any in
+    // the checker even after the sole write proved all its copied members.
+    // Carry that same allocation into a fresh inferred return value.
+    const returnedRest =
+      (stated.flags & ts.TypeFlags.Any) !== 0 &&
+      censusNode &&
+      ts.isIdentifier(censusNode) &&
+      ts.isObjectLiteralExpression(censusNode.parent.parent) &&
+      ts.isReturnStatement(censusNode.parent.parent.parent)
+        ? input.returnedRestValueAt?.(censusNode)
+        : null
+    const inferredFromWrite =
+      returnedRest ?? (inferredLiteralMember ? input.inferredLocalInitializerTypeAt?.(inferredLiteralMember.initializer) : null)
+    // Generator completion is observed once. Even an IteratorReturnResult<number>
+    // reads undefined on the next step after completion. Its value property
+    // remains present, so the absence belongs in the carrier, not the key.
+    const completedStep =
+      key.kind === 'string' &&
+      key.value === 'value' &&
+      declaration &&
+      ts.isPropertySignature(declaration) &&
+      ts.isInterfaceDeclaration(declaration.parent) &&
+      declaration.parent.name.text === 'IteratorReturnResult' &&
+      declaration.getSourceFile().hasNoDefaultLib &&
+      (stated.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike)) !== 0
     const statedMemberType =
       inferredBag ??
       arraySlot ??
       inferredCollection ??
       (inferredFromWrite && optional ? input.internUnion([inferredFromWrite, typeOf(checker.getUndefinedType())]) : inferredFromWrite) ??
-      typeOf(optional ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated)
+      typeOf(optional || completedStep ? checker.getNullableType(stated, ts.TypeFlags.Undefined) : stated)
     const lifetimeStorage = input.mutableFieldStorageTypeOf?.(originalDataMember ?? symbol, statedMemberType) ?? statedMemberType
     const initializer = inferredLiteralMember?.initializer
     const initialStorage = initializer && ts.isIdentifier(initializer) ? input.initializedRecordValueTypeAt?.(initializer) : null

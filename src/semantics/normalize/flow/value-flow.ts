@@ -700,6 +700,7 @@ export const indexValueFlow = (
   const { propertyAccesses, arrayLiterals, accessorNames, classDeclarations, receiverReferences, receiverOwners } = syntax
   const { objectSpreads } = syntax
   const { indexedCallableBodies, memberReferences, referencesBySymbol, referencesByDeclaration } = syntax
+  const deletionWrites: ValueWrite[] = []
   const state: Mutable = {
     bySymbol: new Map(),
     byDeclaration: new Map(),
@@ -775,6 +776,7 @@ export const indexValueFlow = (
     }
     const write = priorWriteEqualTo(stated)
     state.allWrites.push(write)
+    if (edge === 'delete') deletionWrites.push(write)
     if (cell.symbol) push(state.bySymbol, cell.symbol, write)
     if (cell.declaration) push(state.byDeclaration, cell.declaration, write)
     state.edgeCounts.set(edge, (state.edgeCounts.get(edge) ?? 0) + 1)
@@ -874,6 +876,10 @@ export const indexValueFlow = (
       return
     }
     for (const property of pattern.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        recordAssignmentTarget(property.expression, 'destructuring', null, property)
+        continue
+      }
       if (ts.isShorthandPropertyAssignment(property)) {
         record(targetOf(property.name), 'destructuring', 'whole', null, null, property, property.name)
         if (property.objectAssignmentInitializer) {
@@ -1077,7 +1083,8 @@ export const indexValueFlow = (
     if (recordSyntax && (ts.isClassDeclaration(node) || ts.isClassExpression(node) || isConstructorFunction(node)))
       classDeclarations.push(node)
     if (recordSyntax && ts.isArrayLiteralExpression(node) && !isAssignmentPattern(node)) arrayLiterals.push(node)
-    if (recordSyntax && ts.isSpreadAssignment(node)) objectSpreads.push(node)
+    const objectSpread = ts.isSpreadAssignment(node) && !isAssignmentPattern(node.parent)
+    if (recordSyntax && objectSpread) objectSpreads.push(node)
     if (
       recordSyntax &&
       (ts.isPropertyAssignment(node) ||
@@ -1239,7 +1246,7 @@ export const indexValueFlow = (
         record({ symbol: null, nameSymbol: null, declaration: current }, 'yield', 'whole', null, node.expression, node)
         break
       }
-    } else if (ts.isSpreadAssignment(node) || ts.isSpreadElement(node)) {
+    } else if (objectSpread || ts.isSpreadElement(node)) {
       record(targetOf(node.expression), 'spread', 'bulk', null, null, node, node.expression)
     } else if (ts.isDeleteExpression(node)) {
       const target = unwrapNaming(node.expression)
@@ -1378,6 +1385,7 @@ export const indexValueFlow = (
     referencesToSymbol: (symbol) => referencesBySymbol.get(symbol) ?? NO_REFERENCES,
     referencesToDeclaration: (declaration) => referencesByDeclaration.get(declaration) ?? NO_REFERENCES,
     allWrites: state.allWrites,
+    deletionWrites,
     edgeCounts: state.edgeCounts,
     writeCount: [...state.edgeCounts.values()].reduce((total, count) => total + count, 0)
   }

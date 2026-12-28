@@ -1,4 +1,5 @@
-import { nullableUnionArmsOf } from '../representation/json-nullable.js'
+import { isMapEntryPairCarrier } from '../representation/collections.js'
+import { nullableUnionArmsOf, taggedRecordWriter } from '../representation/json-nullable.js'
 import type { DeclarationId, FunctionId, IrValueId } from '../identity/ids.js'
 import { conversionNodeIdOf, type ConversionCensus } from '../conversion/nodes.js'
 import { transfersNativeStorage, type ConversionCapability } from '../conversion/algebra.js'
@@ -454,6 +455,8 @@ export const nativeCallFrameOf = (
  * - `json-stringify` -- the typed writer reads a plain data tree's slots
  *   directly, without a Value-based field dispatcher. Accessors, callable
  *   serializers and replacers do not satisfy this limited frame proof.
+ * - `json-parse` -- the corresponding typed reader fills a fresh plain
+ *   record directly. Only one string, no reviver, no dynamic result.
  *
  * - `array-is-array` -- `isArrayText` (emit-host-invoke.ts) answers from the
  *   argument's own carrier: a constant by kind, `has_value()` for an optional,
@@ -490,7 +493,8 @@ export const hostTemplateFrameOf = (
   operation: CallOperation,
   conversions: Pick<ConversionCensus, 'nodeById'> | undefined,
   deriver: RepresentationDeriver | null,
-  classes: ReadonlyMap<DeclarationId, ClassLayout> | null
+  classes: ReadonlyMap<DeclarationId, ClassLayout> | null,
+  proof: 'native-transfer' | 'native-field-protocol' = 'native-transfer'
 ): boolean | undefined => {
   const template = operation.hostTemplate
   if (template === undefined) return undefined
@@ -505,15 +509,48 @@ export const hostTemplateFrameOf = (
       ? true
       : undefined
   }
+  if (template === 'map-group-by' || template === 'object-group-by') return groupByFrameOf(operation) ? true : undefined
+  if (template === 'object-descriptors') return descriptorMapFrameOf(operation) ? true : undefined
+  if (template === 'object-from-entries') {
+    const source = operation.arguments[0]?.representation
+    const output = result ?? abiOfCallee(operation.callee.representation)?.result
+    if (
+      operation.argumentsAreSpread ||
+      operation.arguments.length !== 1 ||
+      output?.kind !== 'dictionary' ||
+      output.key !== 'string' ||
+      output.ownership !== 'shared-refcount' ||
+      !source
+    )
+      return undefined
+    if (
+      source.kind === 'keyed-collection' &&
+      source.family === 'map' &&
+      source.key.kind === 'string' &&
+      source.value &&
+      representationKey(source.value) === representationKey(output.value)
+    )
+      return true
+    if ((source.kind !== 'array-object' || source.ownership !== 'shared-refcount') && source.kind !== 'iterator') return undefined
+    const pair = source.element
+    if (pair.kind === 'record' && (pair.accessors.length || pair.fields.some((field) => !field.required))) return undefined
+    return isMapEntryPairCarrier(pair, { kind: 'string' }, output.value) ? true : undefined
+  }
+  if (template === 'array-of') return arrayOfPackOf(operation) !== null
   if (template === 'array-from') return operation.argumentsAreSpread ? undefined : arrayFromFrameOf(operation)
   // The provider proves the actual result ABI, while argument and receiver
   // publication still follow the ordinary host effect rules.
   if (template === 'native-factory-backing') return undefined
   if (operation.argumentsAreSpread) return false
-  if (template === 'json-stringify') {
+  if (template === 'json-stringify' || template === 'json-parse') {
     const argument = operation.arguments[0]
     if (argument === undefined || operation.arguments.length !== 1 || deriver === null || classes === null) return false
-    if (result !== undefined && result.kind !== 'string' && !(result.kind === 'optional' && result.payload.kind === 'string')) return false
+    let root = argument.representation
+    if (template === 'json-parse') {
+      if (argument.representation.kind !== 'string' || result?.kind !== 'record') return false
+      root = result
+    } else if (result !== undefined && result.kind !== 'string' && !(result.kind === 'optional' && result.payload.kind === 'string'))
+      return false
     const layouts = recordShapeLayoutsOf(deriver, classes)
     const visiting = new Set<string>()
     // The typed JSON writer reads these plain fields directly. Accessors,
@@ -526,7 +563,8 @@ export const hostTemplateFrameOf = (
       if (carrier.kind === 'optional') return dataTree(carrier.payload)
       if (carrier.kind === 'tagged-union') {
         const nullable = nullableUnionArmsOf(carrier)
-        return nullable !== null && dataTree(nullable.payload)
+        if (nullable) return dataTree(nullable.payload)
+        return template === 'json-stringify' && taggedRecordWriter(carrier) && carrier.arms.every((arm) => dataTree(arm.value))
       }
       if (carrier.kind === 'array-object') return carrier.extension === null && dataTree(carrier.element)
       const key = representationKey(carrier)
@@ -540,11 +578,24 @@ export const hostTemplateFrameOf = (
           : carrier.kind === 'native-record-ref' && carrier.native === null
             ? (layouts.plainFieldsForShape?.(carrier.shapeId) ?? null)
             : null
-      const native = fields !== null && fields.every((field) => field.key !== 'toJSON' && dataTree(field.value))
+      // A declared dynamic member still reaches the dynamic JSON writer.
+      // Only the narrower field-protocol question can admit it: the record
+      // writer reads that slot directly and checks its tag before writing
+      // the key. Neither that read nor any typed sibling needs a dispatcher.
+      const native =
+        fields !== null &&
+        fields.every(
+          (field) =>
+            field.key !== 'toJSON' &&
+            ((proof === 'native-field-protocol' &&
+              field.value.kind === 'dynamic' &&
+              field.value.reason === 'declared-any-never-narrowed') ||
+              dataTree(field.value))
+        )
       visiting.delete(key)
       return native
     }
-    return dataTree(argument.representation)
+    return dataTree(root)
   }
   // `createText` renders only the one-argument null-prototype form, as the
   // empty table or struct the result carrier states (or an empty box): a
@@ -567,17 +618,128 @@ export const hostTemplateFrameOf = (
   const target = operation.arguments[0]?.representation
   if (target === undefined || operation.arguments.length < 2 || deriver === null) return false
   if (result !== undefined && representationKey(result) !== representationKey(target)) return false
+  if (operation.arrayOwnAssignment) return assignedArrayFrameOf(operation) !== null
   if (isNativeCallableCarrier(target.kind)) return callablePropertiesStayNative(operation, conversions, deriver)
   const pairs = objectAssignFieldPairsOf(operation.arguments, deriver, classes)
   return pairs !== null && pairs.every((pair) => carriedNatively(pair.source, pair.target, 'native-transfer', conversions))
 }
 
-/**
- * Whether `isArrayText` answers this carrier without its `gea::Value` overload,
- * through the optional and union it also answers. The per-kind answer is the
- * printer's own table (`isArrayConstantOf`).
- */
-/** `Array.from(source[, mapper])` over a shared Array or Set; see `hostTemplateFrameOf`. `undefined`: not proved here. */
+// The language result is exactly the fresh positional array allocated by
+// packRestArguments. A fixed-arity call or a borrowed spread is not a pack.
+export const arrayOfPackOf = (operation: CallOperation): IrOperand | null => {
+  const abi = abiOfCallee(operation.callee.representation)
+  const pack = operation.arguments[0]
+  const result = operation.result?.representation
+  if (
+    operation.hostTemplate !== 'array-of' ||
+    operation.argumentsAreSpread ||
+    operation.arguments.length !== 1 ||
+    !pack ||
+    pack.representation.kind !== 'array-object' ||
+    pack.representation.ownership !== 'shared-refcount' ||
+    abi?.restFrom !== 0 ||
+    abi.parameters.length !== 1 ||
+    !abi.parameters[0]
+  )
+    return null
+  const key = representationKey(pack.representation)
+  return representationKey(abi.parameters[0].value) === key && (!result || representationKey(result) === key) ? pack : null
+}
+
+/** GroupBy reads the array in its own element carrier. The selector
+ * returns the map key and each fresh group holds the original values. */
+export const groupByFrameOf = (operation: CallOperation) => {
+  const [array, selector] = operation.arguments
+  const result = operation.result?.representation ?? abiOfCallee(operation.callee.representation)?.result
+  if (
+    (operation.hostTemplate !== 'map-group-by' && operation.hostTemplate !== 'object-group-by') ||
+    operation.argumentsAreSpread ||
+    operation.arguments.length !== 2 ||
+    !array ||
+    !selector ||
+    !isNativeCallableCarrier(selector.representation.kind) ||
+    array.representation.kind !== 'array-object' ||
+    array.representation.ownership !== 'shared-refcount' ||
+    !result
+  )
+    return null
+  const abi = abiOfCallee(selector.representation)
+  if (!abi || abi.receiver !== null || abi.restFrom !== null || abi.parameters.length > 2) return null
+  const [item, index] = abi.parameters
+  const element = array.representation.element
+  if (item && representationKey(item.value) !== representationKey(element)) return null
+  if (index && !(index.value.kind === 'scalar' && index.value.domain === 'number')) return null
+  if (operation.hostTemplate === 'object-group-by') {
+    // A selector with a finite string key union gives a Partial<Record<...>>.
+    // Every absent field stays absent until its key is first observed.
+    if (result.kind !== 'record' || result.ownership !== 'shared-refcount' || abi.result.kind !== 'string') return null
+    const first = result.fields[0]?.value
+    if (
+      first?.kind !== 'optional' ||
+      first.absence !== 'undefined' ||
+      first.payload.kind !== 'array-object' ||
+      first.payload.ownership !== 'shared-refcount' ||
+      first.payload.extension ||
+      representationKey(first.payload.element) !== representationKey(element) ||
+      result.fields.some((field) => field.required || representationKey(field.value) !== representationKey(first))
+    )
+      return null
+    return { array, selector, result, element, bucket: first.payload }
+  }
+  if (
+    result.kind !== 'keyed-collection' ||
+    result.family !== 'map' ||
+    result.ownership !== 'shared-refcount' ||
+    result.readOnlyView ||
+    result.value?.kind !== 'array-object' ||
+    result.value.extension ||
+    result.value.ownership !== 'shared-refcount' ||
+    representationKey(abi.result) !== representationKey(result.key) ||
+    representationKey(element) !== representationKey(result.value.element)
+  )
+    return null
+  return { array, selector, result, element, bucket: result.value }
+}
+
+/** A Map mapper receives a fresh pair with exactly its two storage lanes. */
+export const arrayFromMapPairOf = (operation: CallOperation): Representation | null => {
+  const carrier = operation.arguments[0]?.representation
+  const mapper = operation.arguments[1]?.representation
+  const result = operation.result?.representation
+  if (
+    !mapper ||
+    !isNativeCallableCarrier(mapper.kind) ||
+    carrier?.kind !== 'keyed-collection' ||
+    carrier.family !== 'map' ||
+    carrier.ownership !== 'shared-refcount' ||
+    !carrier.value
+  )
+    return null
+  const abi = abiOfCallee(mapper)
+  if (!abi || abi.receiver !== null || abi.restFrom !== null || abi.parameters.length > 2) return null
+  const [pair, index] = abi.parameters
+  if (index && !(index.value.kind === 'scalar' && index.value.domain === 'number')) return null
+  if (result && (result.kind !== 'array-object' || representationKey(result.element) !== representationKey(abi.result))) return null
+  return pair && isMapEntryPairCarrier(pair.value, carrier.key, carrier.value) ? pair.value : null
+}
+
+/** The literal receipt states a complete set of own keys. Require a
+ * corresponding native field for every one before reading them directly. */
+export const denseArrayLikeElementOf = (operation: CallOperation): Representation | null => {
+  const count = operation.arrayLikeInput
+  const carrier = operation.arguments[0]?.representation
+  if (typeof count !== 'number' || carrier?.kind !== 'record' || carrier.fields.length !== count + 1) return null
+  const fields = new Map(carrier.fields.map((field) => [field.key, field]))
+  const item = fields.get('0')?.value
+  if (!item || (item.kind !== 'string' && item.kind !== 'scalar')) return null
+  for (let i = 0; i < count; i++) {
+    const field = fields.get(String(i))
+    if (!field?.required || representationKey(field.value) !== representationKey(item)) return null
+  }
+  return item
+}
+
+/** `Array.from(source[, mapper])` over a shared Array, Map or Set; see `hostTemplateFrameOf`. `undefined`: not proved here. */
 const arrayFromFrameOf = (operation: CallOperation): true | undefined => {
   const [source, mapper, ...extra] = operation.arguments
   const result = operation.result?.representation
@@ -588,8 +750,8 @@ const arrayFromFrameOf = (operation: CallOperation): true | undefined => {
       ? carrier.key
       : carrier.kind === 'array-object' && carrier.ownership === 'shared-refcount'
         ? carrier.element
-        : null
-  if (element === null) return undefined
+        : denseArrayLikeElementOf(operation)
+  if (element === null) return arrayFromMapPairOf(operation) ? true : undefined
   if (mapper === undefined) return representationKey(element) === representationKey(result.element) ? true : undefined
   if (!isNativeCallableCarrier(mapper.representation.kind)) return undefined
   const abi = abiOfCallee(mapper.representation)
@@ -621,6 +783,7 @@ export const nativeIteratorMethodFrameOf = (operation: GetIteratorOperation, con
   )
 }
 
+/** Whether isArrayText answers this carrier without its dynamic overload. */
 const isArrayAnsweredByCarrier = (carrier: Representation): boolean =>
   carrier.kind === 'optional'
     ? isArrayAnsweredByCarrier(carrier.payload)
@@ -639,6 +802,86 @@ const knownObjectFieldsOf = (carrier: Representation, deriver: RepresentationDer
   if (carrier.kind === 'class-ref' || (carrier.kind === 'native-record-ref' && carrier.native === null))
     return recordFieldsOfShape(deriver, carrier.shapeId)
   return null
+}
+
+export const assignedArrayFrameOf = (operation: CallOperation) => {
+  const [target, donor] = operation.arguments
+  const source = donor?.representation
+  if (
+    !operation.arrayOwnAssignment ||
+    operation.hostTemplate !== 'object-assign' ||
+    operation.argumentsAreSpread ||
+    operation.arguments.length !== 2 ||
+    !target ||
+    !donor ||
+    target.representation.kind !== 'array-object' ||
+    target.representation.ownership !== 'shared-refcount' ||
+    source?.kind !== 'record' ||
+    source.accessors.length ||
+    !source.fields.length ||
+    (operation.result && representationKey(operation.result.representation) !== representationKey(target.representation))
+  )
+    return null
+  const extension = target.representation.extension
+  if (
+    !extension ||
+    extension.length !== source.fields.length ||
+    !source.fields.every((field, i) => {
+      const dest = extension[i]
+      return (
+        field.required &&
+        dest?.required &&
+        field.key === dest.key &&
+        (field.value.kind === 'scalar' || field.value.kind === 'string') &&
+        representationKey(field.value) === representationKey(dest.value)
+      )
+    })
+  )
+    return null
+  return { donor, extension, fields: source.fields }
+}
+
+/** The closed descriptor result is minted only for a non-escaping literal.
+ * Keep ambient index signatures, optional keys and accessor protocols out
+ * of this direct native field transfer. */
+export const descriptorMapFrameOf = (operation: CallOperation) => {
+  const source = operation.arguments[0]?.representation
+  const result = operation.result?.representation
+  if (
+    operation.hostTemplate !== 'object-descriptors' ||
+    operation.argumentsAreSpread ||
+    operation.arguments.length !== 1 ||
+    source?.kind !== 'record' ||
+    source.accessors.length ||
+    result?.kind !== 'record' ||
+    result.accessors.length ||
+    source.fields.length !== result.fields.length
+  )
+    return null
+  const descriptors = new Map(result.fields.map((field) => [field.key, field]))
+  const pairs = []
+  for (const field of source.fields) {
+    const descriptor = descriptors.get(field.key)
+    if (
+      !field.required ||
+      !descriptor?.required ||
+      descriptor.value.kind !== 'record' ||
+      descriptor.value.accessors.length ||
+      descriptor.value.fields.length !== 4 ||
+      !descriptor.value.fields.every(
+        (part) =>
+          part.required &&
+          (part.key === 'value'
+            ? representationKey(part.value) === representationKey(field.value)
+            : ['writable', 'enumerable', 'configurable'].includes(part.key) &&
+              part.value.kind === 'scalar' &&
+              part.value.domain === 'boolean')
+      )
+    )
+      return null
+    pairs.push({ field, descriptor: descriptor.value })
+  }
+  return { result, pairs }
 }
 
 /**

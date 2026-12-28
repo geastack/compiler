@@ -5,6 +5,7 @@ import {
   type FunctionId,
   type IrValueId,
   type OperationId,
+  type RegionId,
   type ResultRole,
   type SemanticResultId,
   type StructuralTypeId
@@ -70,6 +71,10 @@ import type { IrArrayElement, IrBlockId, IrOperand } from './model.js'
  * opinion, so the projections are handed in rather than recomputed.
  */
 export interface LoweringProgram {
+  readonly cyclic?: {
+    readonly positions: ReadonlyMap<RegionId, number>
+    readonly initializers: ReadonlyMap<DeclarationId, number>
+  }
   readonly abis: ReadonlyMap<FunctionId, CallableAbi>
   readonly constructs: ReadonlyMap<FunctionId, CallableAbi>
   /** Checker-authenticated callable identity carried by semantic values. */
@@ -293,6 +298,12 @@ export const resolveRequiredOperand = (
     // (`representation/derive.ts`'s `signature.thisParameter`), so the two
     // agree by construction rather than by coincidence.
     const declared = ctx.abi?.receiver
+    if (operand.role === 'lua-guarded-receiver') {
+      const view = ctx.constantDeriver.derive(operand.type)
+      if (declared?.kind !== 'class-ref' || (view.kind !== 'string' && view.kind !== 'scalar'))
+        throw new IrLoweringBlockedError('a guarded receiver needs a class frame and a primitive slot')
+      return { value: ctx.builder.receiver(block, lineage, view), representation: view }
+    }
     if (declared) return { value: ctx.builder.receiver(block, lineage, declared), representation: declared }
     if (operand.role === 'static-class-receiver') {
       const representation = ctx.constantDeriver.derive(operand.type)
@@ -537,22 +548,38 @@ export const enter = (
     return { value: ctx.builder.convert(block, lineage, node.id, resolved, node.target), representation: node.target }
   }
   if (answer.kind !== 'slot') return resolved
+  // The unbound entry belongs to the method itself. Authenticate that
+  // callable frame before placing it in the optional property carrier.
+  const slot = answer.representation
+  const methodTarget =
+    operation.family === 'property' &&
+    operand.role === 'value' &&
+    slot.kind === 'optional' &&
+    slot.payload.kind === 'function-value-dispatch' &&
+    resolved.representation.kind === 'function-value-dispatch' &&
+    ctx.program.conversions.nodeFor(resolved.representation, slot).capability.kind === 'never' &&
+    ctx.program.conversions.nodeFor(slot.payload, slot).capability.kind !== 'never'
+      ? slot.payload
+      : slot
   const nativeSource = nativeCallableSourceOf(
     operation,
     operand,
     resolved.representation,
-    answer.representation,
+    methodTarget,
     ctx.program.callableOrigins,
     ctx.program.abis,
-    { graph: ctx.graph, classes: ctx.program.classes, representations: ctx.plan.selected, abis: ctx.program.abis }
+    { graph: ctx.graph, classes: ctx.program.classes, representations: ctx.plan.selected, abis: ctx.program.abis },
+    ctx.program.conversions
   )
   if (nativeSource !== null) {
-    const node = ctx.program.conversions.nativeMethodFor(resolved.representation, answer.representation)
-    if (node !== null)
-      return {
-        value: ctx.builder.convert(block, lineage, node.id, resolved, answer.representation, undefined, nativeSource),
-        representation: answer.representation
+    const node = ctx.program.conversions.nativeMethodFor(resolved.representation, methodTarget)
+    if (node !== null) {
+      const method = {
+        value: ctx.builder.convert(block, lineage, node.id, resolved, methodTarget, undefined, nativeSource),
+        representation: methodTarget
       }
+      return methodTarget === slot ? method : convertOrDrift(ctx, block, lineage, operation.id, operand.role, operand.ordinal, method, slot)
+    }
   }
   if (operation.family === 'invocation' && (operand.role === 'argument' || operand.role === 'receiver')) {
     const node = ctx.program.conversions.callArgumentFor(resolved.representation, answer.representation)
@@ -1654,6 +1681,17 @@ export const narrowedBindingRead = (
   declaration: DeclarationId,
   representation: Representation
 ): IrValueId => {
+  // A direct module-body read runs before any later module's lexical
+  // declarations, even through a namespace import. Emit the throw at
+  // the read so normal branch and catch semantics still apply. Function
+  // bodies can run later and cannot be classified by declaration order.
+  const cyclic = ctx.program.cyclic
+  if (cyclic && operation.caller.kind === 'region') {
+    const read = cyclic.positions.get(operation.caller.regionId)
+    const initialized = cyclic.initializers.get(declaration)
+    if (read !== undefined && initialized !== undefined && read < initialized)
+      return ctx.builder.unresolvableReference(block, lineage, representation, true)
+  }
   const placement = ctx.program.slots.input.placements.get(declaration)
   const storage = placement?.storage.kind
   const held = placement && (storage === 'local' || storage === 'region' || storage === 'external') ? placement.representation : null
@@ -1767,6 +1805,35 @@ export type ArgumentSlot = {
 }
 
 const typedArraySpreadElement: Representation = { kind: 'scalar', domain: 'number' }
+
+/**
+ * Spread consumes the acquired IteratorRecord. For a structural return from
+ * @@iterator the ordinary protocol conversion checks the next method's ABI,
+ * the result's done and value fields and the destination element conversion.
+ * A plain record used as a tuple is not an acquisition.
+ */
+export const spreadCursorOf = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  source: IrOperand,
+  element: Representation
+): IrOperand => {
+  if (source.representation.kind !== 'record' && source.representation.kind !== 'native-record-ref') return source
+  const acquired = ctx.builder
+    .operationsOf(block)
+    .some((op) => op.kind === 'get-iterator' && op.protocol === 'iterator' && op.method !== null && op.result.id === source.value)
+  if (!acquired) return source
+  return (
+    convertTo(ctx, block, lineage, source, {
+      kind: 'iterator',
+      source: 'sequence',
+      element,
+      resume: { kind: 'undefined' },
+      completion: { kind: 'undefined' }
+    }) ?? source
+  )
+}
 
 export const packRestArguments = (
   ctx: LoweringContext,
@@ -1893,7 +1960,9 @@ export const packRestArguments = (
       }
       return { kind: 'gather' as const, iterator: entry.value }
     }
-    // Set/string/cursor range sources retain their existing emitter checks.
+    const cursor = spreadCursorOf(ctx, block, lineage, entry.value, restArray.element)
+    if (cursor !== entry.value) return { kind: 'spread', value: cursor, from: entry.from ?? 0 }
+    // Set/cursor range sources retain their existing emitter checks.
     // Only a dynamic iterator needs this dedicated materialization path.
     // A source carried wider than the rest element -- an open-ended tuple's
     // tail, whose array carries the union of every position -- converts per
@@ -1901,12 +1970,15 @@ export const packRestArguments = (
     // ordinary recipes and refuses by name where none exists.
     // A typed array yields one Number per index (ECMA-262 23.2.3.37), so its
     // range copy converts whenever the rest element is not that Number.
+    // A string similarly yields one string for each Unicode code point.
     const sourceElement =
       entry.value.representation.kind === 'array-object'
         ? entry.value.representation.element
         : entry.value.representation.kind === 'typed-array'
           ? typedArraySpreadElement
-          : null
+          : entry.value.representation.kind === 'string'
+            ? entry.value.representation
+            : null
     const converts = sourceElement !== null && representationKey(sourceElement) !== representationKey(restArray.element)
     return converts
       ? { kind: 'spread' as const, value: entry.value, from: entry.from ?? 0, element: restArray.element }

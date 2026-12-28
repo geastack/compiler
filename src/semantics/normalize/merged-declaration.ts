@@ -1,5 +1,20 @@
 import ts from '#typescript'
 
+// A merged interface may state the same method that its class implements.
+// The signature is a typing view. The body owns the allocation and frame,
+// independently of which half of the merge appeared first.
+export const mergedMethodBodyOf = (symbol: ts.Symbol): ts.MethodDeclaration | null => {
+  const declarations = symbol.declarations
+  if (!(symbol.flags & ts.SymbolFlags.Method) || !declarations || declarations.length < 2) return null
+  if (!declarations.some((d) => ts.isMethodSignature(d) && ts.isInterfaceDeclaration(d.parent))) return null
+  return (
+    declarations.find(
+      (d): d is ts.MethodDeclaration =>
+        ts.isMethodDeclaration(d) && !!d.body && !d.typeParameters && ts.isClassDeclaration(d.parent) && !d.parent.typeParameters
+    ) ?? null
+  )
+}
+
 /**
  * A symbol's first declaration -- except where a CLASS merges with an
  * interface, where it is the class's.
@@ -22,6 +37,8 @@ import ts from '#typescript'
 export const mergedDeclarationOf = (symbol: ts.Symbol): ts.Declaration | null => {
   const declarations = symbol.getDeclarations() ?? []
   if (declarations.length > 1) {
+    const body = mergedMethodBodyOf(symbol)
+    if (body) return body
     if ((symbol.flags & ts.SymbolFlags.Class) !== 0 && (symbol.flags & ts.SymbolFlags.Interface) !== 0) {
       const merged = declarations.find(ts.isClassLike)
       if (merged) return merged

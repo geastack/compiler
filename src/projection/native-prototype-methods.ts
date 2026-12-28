@@ -47,6 +47,7 @@ export type NativePrototypeKind =
   | 'data-view'
   | 'string'
   | 'number'
+  | 'symbol'
   | 'bigint'
   | 'regexp'
   | 'promise'
@@ -65,6 +66,7 @@ export const nativePrototypeMethodOf = (carrier: Representation, member: string)
     return carrier.extension?.some((field) => field.key === member) !== true && arrayPrototypeMethods.has(member) ? 'array-object' : null
   if (carrier.kind === 'typed-array') return typedArrayPrototypeMethods.has(member) ? 'typed-array' : null
   if (carrier.kind === 'data-view') return dataViewPrototypeMethods.has(member) ? 'data-view' : null
+  if (carrier.kind === 'symbol') return member === 'toString' || member === 'valueOf' ? 'symbol' : null
   if (carrier.kind === 'string') return stringPrototypeMethods.has(member) ? 'string' : null
   if (carrier.kind === 'scalar') {
     if (carrier.domain === 'number' && numberPrototypeMethods.has(member)) return 'number'

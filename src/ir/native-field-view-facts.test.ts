@@ -11,6 +11,7 @@ import { createConversionNodes } from '../conversion/nodes.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
 import { representationKey, type Representation } from '../representation/model.js'
 import { allOperationsOf, type GetOperation, type SetOperation } from './model.js'
+import { localDefinitionsOf } from './body-operation-index.js'
 import { resultOfIrOperation } from './queries.js'
 import { publishNativeFieldViewFacts } from './publish-native-field-view-facts.js'
 import { constantPropertyKeyTextOf } from './native-property-key-texts.js'
@@ -434,6 +435,18 @@ test('tagged receivers claim only their actual sealed live field plans', () => {
   })
   assert.notEqual(compiled.source, null, JSON.stringify(compiled.refusals))
   const bodies = compiled.irBodies ?? []
+  // Publication may preserve the owner and replace a body. Neither the old
+  // conversion references nor its local definitions may survive that rewrite.
+  const cited = bodies.find((body) => nativeFieldViewBodyCitationsOf(body).length > 0)
+  assert.ok(cited)
+  const citations = nativeFieldViewBodyCitationsOf(cited)
+  const definitions = localDefinitionsOf(cited)
+  assert.ok(definitions.size > 0)
+  assert.equal(nativeFieldViewBodyCitationsOf(cited), citations)
+  assert.equal(localDefinitionsOf(cited), definitions)
+  const emptied = { ...cited, blocks: new Map(), blockOrder: [], iteratorCloseRegions: [] }
+  assert.deepEqual(nativeFieldViewBodyCitationsOf(emptied), [])
+  assert.equal(localDefinitionsOf(emptied).size, 0)
   const nodes = recipeClosureOf(
     bodies.flatMap(nativeFieldViewBodyCitationsOf).flatMap((id) => {
       const node = compiled.conversionCensus.nodeById(id)

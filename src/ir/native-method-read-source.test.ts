@@ -209,3 +209,33 @@ test('an exact immutable binding snapshot retains native Get provenance and cert
   ])
     assert.equal(nativeMethodReadSourceOf(saved, source, { ...reads, graph: { ...reads.graph, operations } }), null)
 })
+
+test('a detached explicit-any receiver slot requires the exact closed Get and its complete callable frame', () => {
+  const held: Representation = { ...source, abi: { ...abi, receiver: { kind: 'dynamic', reason: 'declared-any-never-narrowed' } } }
+  const fn = 'arrow' as import('../identity/ids.js').FunctionId
+  const frames = new Map([[fn, target.abi]])
+  const reads: NativeMethodReadAuthority = { ...authority, abis: frames, representations: new Map([[origin, held]]) }
+  const proof = nativeCallableSourceOf(consumer, operand, held, target, new Map(), frames, reads)
+  assert.ok(proof?.closedRead)
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const operation = {
+    kind: 'convert',
+    source: { value: 'held', representation: held },
+    result: { id: 'public', representation: target },
+    conversionUse: conversions.nativeMethodFor(held, target)!.id,
+    nativeCallableSource: proof
+  } as unknown as ConvertOperation
+  const definition = {
+    kind: 'get',
+    lineage: origin,
+    result: { id: 'held', representation: held },
+    closedCallable: { kind: 'exact', functionId: fn }
+  } as unknown as Extract<IrOperation, { kind: 'get' }>
+  const accepts = (candidate: IrOperation, physical = target.abi) =>
+    nativeCallableSourceMatches(operation, consumer, candidate, new Map(), new Map([[fn, physical]]), conversions, authority.graph, reads)
+  assert.equal(accepts(definition), true)
+  const { closedCallable: _identity, ...open } = definition
+  assert.equal(accepts(open), false)
+  assert.equal(accepts(definition, abi), false)
+  assert.equal(accepts(definition, { ...target.abi, result: { kind: 'string' } }), false)
+})

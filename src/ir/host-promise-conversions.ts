@@ -3,6 +3,7 @@ import {
   awaitedRepresentation,
   nativePromiseBaseOf,
   promiseAllResolutionOf,
+  needsTupleResolution,
   requiresPromiseAllResolution,
   type PromiseAllResolution
 } from '../representation/promise-resolution.js'
@@ -80,7 +81,7 @@ export const hostPromiseConversionInputsOf = (
           field.key === String(position) &&
           target?.required &&
           target.key === field.key &&
-          requiresPromiseAllResolution(field.value)
+          needsTupleResolution(field.value)
         )
           enter(promiseAllResolutionOf(field.value), target.value)
       }

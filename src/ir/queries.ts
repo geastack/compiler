@@ -17,9 +17,9 @@ import { representationKey } from '../representation/model.js'
  * (`ir/model.ts`'s `IrArrayElement`), and GetIterator/IteratorStep/
  * IteratorValue can each invoke a user-defined method (`producers/
  * protocol.ts`'s `mintIteratorSteps` marks every one of those steps
- * `callsUserCode: true`). A `spread` element is the opposite: a native
- * range-copy off an Array/Set/Map/string/cursor with no protocol dispatch at
- * all, and an `element`/`hole` is a value the program already has.
+ * `callsUserCode: true`). A native cursor spread also advances shared
+ * state and can resume a generator body. Array/Set/Map/string range copies
+ * do not consume their source, and an `element`/`hole` needs no iteration.
  *
  * One authority for both DCE passes that ask "is this allocation pure": a
  * body-local backward slice (`ir/shake.ts`) and a per-value dead-result check
@@ -29,7 +29,9 @@ import { representationKey } from '../representation/model.js'
  * disappeared whole, silently skipping an iteration the language always runs.
  */
 export const arrayAllocationDrainsDynamicIterator = (operation: AllocateArrayObjectOperation): boolean =>
-  operation.elements.some((element) => element.kind === 'gather')
+  operation.elements.some(
+    (element) => element.kind === 'gather' || (element.kind === 'spread' && element.value.representation.kind === 'iterator')
+  )
 
 /**
  * Carrier observations do not expose object fields or invoke coercion methods.
@@ -212,9 +214,7 @@ export const operandsOfIrOperation = (operation: IrOperation): readonly IrOperan
       // parameter), not from another operation in this body.
       return []
     case 'unresolvable-reference':
-      // Nothing is read: the fact this citation states is that the NAME has
-      // no cell anywhere, which is settled before this operation exists, not
-      // computed from an operand.
+      // The name is absent or uninitialized at this point. No cell is read.
       return []
     case 'await':
       return [operation.operand]

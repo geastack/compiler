@@ -1,3 +1,4 @@
+import { sideEffectScriptOf } from '../../module-resolution.js'
 import ts from '#typescript'
 import type { DeclarationId, OperationId } from '../../../identity/ids.js'
 import { operationId, regionId } from '../../../identity/ids.js'
@@ -234,7 +235,7 @@ export const createDeclarationLifecycleProducer = (context: ProducerContext): Fa
       return asBlocked(candidate.id, 'declaration-lifecycle', 'non-literal module specifier on a static import is not modelled', null)
     }
     const moduleSymbol = moduleSymbolOf(context.checker, node.moduleSpecifier)
-    const moduleDeclaration = moduleSymbol ? context.identities.declarationOfSymbol(moduleSymbol) : null
+    const moduleDeclaration = moduleSymbol ? context.identities.declarationOfSymbol(moduleSymbol) : sideEffectScriptOf(node, context)
     if (!moduleDeclaration) {
       // Named, because the usual cause is a non-script import (`import './x.css'`)
       // that neither the module graph lists nor an ambient declaration types.

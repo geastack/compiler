@@ -763,7 +763,9 @@ const liveRecordFieldsText = (
   const source = plan.source
   const actual = 'gea_live_source'
   const environment = (key: string, body: FunctionId, half: 'getter' | 'setter'): readonly string[] =>
-    ctx.captures.of(body).kind === 'ok' ? [storedEnvironmentText(body, `${actual}->${cppRecordAccessorEnvironmentName(key, half)}`)] : []
+    ctx.captures.classReceiverBodyOwner(body) === null && ctx.captures.of(body).kind === 'ok'
+      ? [storedEnvironmentText(body, `${actual}->${cppRecordAccessorEnvironmentName(key, half)}`)]
+      : []
   const accesses: LiveFieldViewAccess[] = []
   // A getter's body is narrowed by the integer census, so `get min() { return
   // 5 }` answers a `long long` where the route accepts a `double`; the route's

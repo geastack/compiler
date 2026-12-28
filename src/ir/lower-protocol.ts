@@ -103,7 +103,16 @@ export const lowerProtocol = (ctx: LoweringContext, block: IrBlockId, operation:
       registerResult(
         ctx,
         operation,
-        ctx.builder.getIterator(block, lineage, operation.protocol, target, method, representation, operation.nativeIterable)
+        ctx.builder.getIterator(
+          block,
+          lineage,
+          operation.protocol,
+          target,
+          method,
+          representation,
+          operation.nativeIterable,
+          operation.luaIteration?.kind
+        )
       )
       return
     }

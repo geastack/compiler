@@ -445,8 +445,32 @@ test('JSON.stringify plain native data keeps its field protocol closed without c
     true
   )
   assert.equal(frame(templateCall('json-stringify', [shapeOf('unknown-json', [{ key: 'value', value: dynamic }])], string)), false)
+  const mixed = shapeOf('mixed-json', [
+    { key: 'absent', value: dynamic },
+    { key: 'kept', value: number }
+  ])
+  const mixedCall = templateCall('json-stringify', [mixed], string)
+  const protocol = (op: CallOperation) => hostTemplateFrameOf(op, undefined, deriver, new Map(), 'native-field-protocol')
+  assert.equal(frame(mixedCall), false)
+  assert.equal(protocol(mixedCall), true)
+  assert.equal(protocol(templateCall('json-stringify', [shapeOf('json-method', [{ key: 'toJSON', value: dynamic }])], string)), false)
+  assert.equal(protocol(templateCall('json-stringify', [mixed, dynamic], string)), false)
+  assert.equal(protocol(templateCall('json-stringify', [dynamic], string)), false)
+  assert.equal(protocol(templateCall('json-parse', [string], mixed)), true)
+  assert.equal(frame(templateCall('json-parse', [string], mixed)), false)
+  assert.equal(protocol(templateCall('json-parse', [string, dynamic], mixed)), false)
+  assert.equal(protocol(templateCall('json-parse', [string], dynamic)), false)
+  const mixedExposure = reflectionExposureOf([templateBody([mixedCall])], new Map(), deriver, {
+    representations: [mixed],
+    shakeComplete: true
+  })
+  assert.equal(mixedExposure.records.get('mixed-json' as never)?.level, 'keys-only')
   const nullable = unionOf(string, { kind: 'null' }, { kind: 'undefined' })
   assert.equal(frame(templateCall('json-stringify', [shapeOf('nullable-json', [{ key: 'mid', value: nullable }])], string)), true)
+  const records = unionOf(data, shapeOf('alternative-json', [{ key: 'id', value: number }]))
+  const unionField = shapeOf('record-alternatives', [{ key: 'item', value: records }])
+  assert.equal(frame(templateCall('json-stringify', [unionField], string)), true)
+  assert.equal(frame(templateCall('json-parse', [string], unionField)), false)
   assert.equal(frame(templateCall('json-stringify', [unionOf(data, dynamic)], string)), false)
   assert.equal(frame(templateCall('json-stringify', [unionOf(string, number)], string)), false)
   assert.equal(frame(templateCall('json-stringify', [shapeOf('custom-json', [{ key: 'toJSON', value: string }])], string)), false)
@@ -569,7 +593,7 @@ test('Object.assign closes only the struct copies and Function-object stores its
   assert.equal(frame(intoCallable(held, undefined)), false)
 })
 
-test('lowering records the host template the printer spells Object.assign, Array.isArray and TypedArray.set from', () => {
+test('lowering records the host templates of Object.assign, Array.isArray, JSON.parse and TypedArray.set', () => {
   const entry = resolve('test/runtime/projected-method-overrides.ts')
   const source = `
 class Holder { x = 1 }
@@ -595,6 +619,7 @@ console.log(run(new Float32Array(4), [1, 2], [3], new Holder(), JSON.parse('[1]'
   assert.deepEqual(templated.map((call) => call.hostTemplate).sort(), [
     'array-is-array',
     'array-is-array',
+    'json-parse',
     'object-assign',
     'typed-array-set'
   ])
@@ -620,6 +645,7 @@ console.log(run(new Float32Array(4), [1, 2], [3], new Holder(), JSON.parse('[1]'
   assert.deepEqual(frames, [
     ['array-object', true],
     ['dynamic', undefined],
+    ['string', false],
     ['tagged-union', true]
   ])
 })

@@ -443,3 +443,50 @@ test('expands class references found inside a compiler-owned nominal layout', ()
     true
   )
 })
+
+test('only an exclusively invoked native iterable template omits its ambient function ABI', () => {
+  const iterable = record('lib-iterable', [])
+  const array: Representation = { kind: 'array-object', element: number, extension: null, ownership: 'shared-refcount' }
+  const owner: Representation = {
+    kind: 'native-handle',
+    native: null,
+    protocol: 'ArrayConstructor',
+    version: 1,
+    bases: [],
+    call: null,
+    construct: null
+  }
+  const method: Representation = {
+    kind: 'function-value-dispatch',
+    abi: {
+      receiver: null,
+      restFrom: null,
+      parameters: [{ value: iterable, passing: 'by-value', ownership: 'owned' }],
+      result: array
+    }
+  }
+  const key = { kind: 'constant', lineage, literal: 'string', text: 'from', result: { id: 'key', representation: string } } as never
+  const read = {
+    kind: 'get',
+    lineage,
+    receiver: { value: 'owner', representation: owner },
+    key: { value: 'key', representation: string },
+    result: { id: 'method', representation: method }
+  } as never
+  const callee = { value: 'method' as IrValueId, representation: method }
+  const invoke: IrOperation = {
+    kind: 'call',
+    lineage,
+    hostTemplate: 'array-from',
+    callee,
+    receiver: null,
+    arguments: [{ value: 'source' as IrValueId, representation: array }],
+    result: { id: 'copy' as IrValueId, representation: array }
+  }
+  const emitted = (...ops: IrOperation[]) =>
+    publishEmissionRepresentationsOf(inputOf(bodyOf([key, read, ...ops], new Map([['method', method]])))).representations
+  assert.ok(emitted(invoke).includes(array))
+  assert.ok(!emitted(invoke).includes(method))
+  assert.ok(emitted(invoke, { ...invoke, arguments: [callee] }).includes(method))
+  assert.ok(emitted({ ...invoke, hostTemplate: 'array-is-array' }).includes(method))
+})

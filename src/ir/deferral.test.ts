@@ -186,6 +186,39 @@ test('a call result forwards into an adjacent return, but not across merge write
   assert.equal(deferrableValuesOf(merged, () => false, forwardEverything).values.has(id('made')), false)
 })
 
+test('a merge must read an element before another merge moves its receiver into an optional', () => {
+  const entry = 'entry' as IrBody['entry']
+  const merge = 'merge' as IrBody['entry']
+  const optional: Representation = { kind: 'optional', payload: arrayOfNumbers, absence: 'undefined' }
+  for (const owner of ['input', 'other']) {
+    const body = bodyOf(
+      [
+        read('a', 'input', arrayOfNumbers),
+        read('b', 'other', arrayOfNumbers),
+        constant('k'),
+        { kind: 'get', lineage, receiver: operand(owner, arrayOfNumbers), key: operand('k', number), result: result('element', number) },
+        conversion(arrayOfNumbers, optional)
+      ],
+      { kind: 'jump', lineage, target: merge }
+    )
+    const incoming = (name: string, type: Representation): IrNonTerminatorOperation => ({
+      kind: 'phi',
+      lineage,
+      incoming: [{ block: entry, value: operand(name, type) }],
+      result: result(name + 'Joined', type)
+    })
+    const blocks = new Map(body.blocks)
+    blocks.set(merge, {
+      id: merge,
+      operations: [incoming('converted', optional), incoming('element', number)],
+      terminator: { kind: 'return', lineage, value: operand('elementJoined', number) }
+    })
+    const { values } = deferrableValuesOf({ ...body, blocks, blockOrder: [entry, merge] })
+    assert.equal(values.has(id('converted')), true)
+    assert.equal(values.has(id('element')), owner !== 'input')
+  }
+})
+
 test('a const cell written once and read once across an effect-free window forwards to its callee position', () => {
   const table = (between: IrNonTerminatorOperation): IrBody =>
     bodyOf([

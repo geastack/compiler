@@ -1,4 +1,6 @@
 import ts from '#typescript'
+import { functionLocalBindingWritesAreComplete } from './flow/value-provenance.js'
+import { variableInitializationPrecedesRead } from './property-key-domain.js'
 import type { ValueFlowIndex, ValueWrite } from './flow/model.js'
 import { classifyCallableMention } from './flow/callable-reach.js'
 import { isModuleExportedDeclaration } from './flow/targets.js'
@@ -22,6 +24,7 @@ export type CallbackParameterContract =
     }
   | {
       readonly intrinsic: IntrinsicArrayCallbackFrame
+      readonly literalReceiver?: ts.Type
       /**
        * What the frame's arguments depend on: the method itself and the array
        * indices (a hole read falls through to the prototype). The receiver's
@@ -49,7 +52,13 @@ export const callbackContractParameterType = (
   position: number,
   receiverTypeAt: (expression: ts.Expression) => ts.Type | null = (expression) => checker.getTypeAtLocation(expression)
 ): ts.Type | null => {
-  if ('intrinsic' in contract) return intrinsicFrameArgumentType(checker, contract.intrinsic, position, receiverTypeAt)
+  if ('intrinsic' in contract)
+    return intrinsicFrameArgumentType(
+      checker,
+      contract.intrinsic,
+      position,
+      (expression) => contract.literalReceiver ?? receiverTypeAt(expression)
+    )
   if ('stockSetKey' in contract) return position < 2 ? contract.stockSetKey : null
   const parameter = contract.signature.parameters[position]
   const declaration = parameter?.valueDeclaration ?? parameter?.declarations?.[0]
@@ -104,6 +113,66 @@ const intrinsicArrayContractAt = (checker: ts.TypeChecker, flow: ValueFlowIndex,
   }
 }
 
+/** An any[] assertion over a fresh array cannot introduce another writer.
+ * The only reference must consume it with the stock map operation. An
+ * inline arrow without the third parameter cannot see or publish the array.
+ * Both storage and callback formals use this proof and its protocol seal. */
+export function literalMapContract(checker: ts.TypeChecker, flow: ValueFlowIndex, callback: ts.Node) {
+  if (
+    !ts.isArrowFunction(callback) ||
+    !ts.isCallExpression(callback.parent) ||
+    callback.parent.arguments[0] !== callback ||
+    callback.parent.arguments.length !== 1 ||
+    callback.parameters.length !== 1 ||
+    callback.parameters[0]!.type ||
+    callback.parameters[0]!.dotDotDotToken ||
+    callback.parameters[0]!.initializer ||
+    !ts.isIdentifier(callback.parameters[0]!.name)
+  )
+    return null
+  const member = callback.parent.expression
+  if (!ts.isPropertyAccessExpression(member) || member.name.text !== 'map' || !ts.isIdentifier(member.expression)) return null
+  const receiver = member.expression
+  const binding = flow.targetOf(receiver)?.declaration
+  if (
+    !binding ||
+    !ts.isVariableDeclaration(binding) ||
+    binding.type ||
+    !ts.isIdentifier(binding.name) ||
+    !ts.isVariableDeclarationList(binding.parent) ||
+    !(binding.parent.flags & ts.NodeFlags.Const) ||
+    !binding.initializer ||
+    !ts.isAsExpression(binding.initializer) ||
+    !ts.isArrayLiteralExpression(binding.initializer.expression) ||
+    !functionLocalBindingWritesAreComplete(flow, binding) ||
+    flow.referencesToDeclaration(binding).some((ref) => ref !== binding.name && ref !== receiver) ||
+    !variableInitializationPrecedesRead(checker, flow, binding, receiver)
+  )
+    return null
+  const array = binding.initializer.expression
+  if (!array.elements.length || !array.elements.every((item) => ts.isNumericLiteral(item) || ts.isStringLiteral(item))) return null
+  const asserted = checker.getNonNullableType(checker.getTypeAtLocation(receiver))
+  const literalReceiver = checker.getTypeAtLocation(array)
+  const element = literalReceiver.getNumberIndexType()
+  if (
+    !checker.isArrayType(asserted) ||
+    !((asserted.getNumberIndexType()?.flags ?? 0) & ts.TypeFlags.Any) ||
+    !checker.isArrayType(literalReceiver) ||
+    !element ||
+    !(element.flags & (ts.TypeFlags.Number | ts.TypeFlags.String))
+  )
+    return null
+  const contract = intrinsicArrayContractAt(checker, flow, callback)
+  if (
+    !contract ||
+    !('intrinsic' in contract) ||
+    contract.intrinsic.identity !== 'standard-array-member' ||
+    contract.intrinsic.method !== 'map'
+  )
+    return null
+  return { intrinsic: contract.intrinsic, literalReceiver, requirements: contract.intrinsic.protocolRequirements }
+}
+
 /**
  * Every stated callback input contract receiving a local named function.
  * These signatures are additional caller evidence, never a substitute for
@@ -117,6 +186,10 @@ export const callbackParameterContractsFor = (
   declaration: ts.SignatureDeclaration,
   countedCalls: ReadonlySet<ts.CallExpression | ts.NewExpression>
 ): readonly CallbackParameterContract[] | null => {
+  if (ts.isArrowFunction(declaration)) {
+    const contract = literalMapContract(checker, flow, declaration)
+    return contract ? [contract] : null
+  }
   if (!ts.isFunctionDeclaration(declaration) || !declaration.name || !declaration.body) return null
   if ((ts.getCombinedModifierFlags(declaration) & (ts.ModifierFlags.Export | ts.ModifierFlags.Default)) !== 0) return null
   const symbol = checker.getSymbolAtLocation(declaration.name)

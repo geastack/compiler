@@ -15,6 +15,28 @@ import ts from '#typescript'
  * neither can disagree with the other about when something runs.
  */
 export const forEachEvaluationChild = (node: ts.Node, visit: (child: ts.Node) => void): void => {
+  // BlockDeclarationInstantiation initializes all direct functions in
+  // the single CaseBlock environment before the first label is tested.
+  // Block statements inside an arm keep their own declaration scope.
+  if (ts.isCaseBlock(node)) {
+    for (const clause of node.clauses) for (const statement of clause.statements) if (ts.isFunctionDeclaration(statement)) visit(statement)
+    for (const clause of node.clauses) visit(clause)
+    return
+  }
+  if (ts.isCaseClause(node) || ts.isDefaultClause(node)) {
+    if (ts.isCaseClause(node)) visit(node.expression)
+    for (const statement of node.statements) if (!ts.isFunctionDeclaration(statement)) visit(statement)
+    return
+  }
+  // BindingInitialization evaluates computed keys and nested defaults.
+  // Both consume the result of the initializer, even when the key itself
+  // has no data dependency on that result.
+  if (ts.isVariableDeclaration(node) && !ts.isIdentifier(node.name) && node.initializer) {
+    visit(node.initializer)
+    visit(node.name)
+    if (node.type) visit(node.type)
+    return
+  }
   // Destructuring evaluates its RHS before evaluating any target reference.
   // An ordinary assignment still evaluates its LHS reference first.
   if (

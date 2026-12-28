@@ -425,6 +425,8 @@ export interface BodyValueOrigins {
    * is only observable where the value goes somewhere other than a call.
    */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
+  /** Fresh {} used by just one operand. A structural {} type alone proves nothing about coercion hooks. */
+  readonly emptyOrdinaryLiterals: ReadonlySet<IrValueId>
   /**
    * Where each member of a record-shaped value came FROM, by member key, so a
    * consumer can still see a member's expression after it has become struct
@@ -588,6 +590,7 @@ export const bodyValueOriginsOf = (
   const conversionUses = new Map<IrValueId, ConversionNodeId>()
   const callCallees = new Map<IrValueId, IrValueId>()
   const dynamicObjectQueries = new Set<IrValueId>()
+  const emptyOrdinaryLiterals = new Set<IrValueId>()
   const recordFieldSources = new Map<IrValueId, ReadonlyMap<string, IrOperand>>()
   const thunkValues = new Map<IrValueId, FunctionId>()
   const staticKeyTexts = new Map<IrValueId, string>()
@@ -706,6 +709,8 @@ export const bodyValueOriginsOf = (
           thunkValues.set(operation.result.id, operation.functionId)
         }
       } else if (operation.kind === 'allocate-record') {
+        if (operation.ordinaryObjectPrototype && !operation.fields.length && !operation.accessorImplementations?.length)
+          emptyOrdinaryLiterals.add(operation.result.id)
         recordFieldSources.set(operation.result.id, new Map(operation.fields.map((field) => [field.key, field.value])))
       } else if (operation.kind === 'set' || operation.kind === 'define-own-property') {
         const storedKey = staticKeyTexts.get(operation.key.value)
@@ -783,6 +788,7 @@ export const bodyValueOriginsOf = (
     conversionUses,
     callCallees,
     calleeOnlyValues: new Set([...calleeReads].filter(([value, count]) => reads.get(value) === count).map(([value]) => value)),
+    emptyOrdinaryLiterals: new Set([...emptyOrdinaryLiterals].filter((id) => reads.get(id) === 1)),
     recordFieldSources,
     thunkValues,
     valueCellReads,

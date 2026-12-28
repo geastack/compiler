@@ -1,5 +1,5 @@
 import type { CallOperation } from '../../ir/model.js'
-import type { NativeOwnAssignmentRecipe } from '../../ir/native-own-assignment.js'
+import { assignSourceHasNoKeys, type NativeOwnAssignmentRecipe } from '../../ir/native-own-assignment.js'
 import { representationKey, type Representation } from '../../representation/model.js'
 import { createCppEmitBlockedError, operandText, type EmitContext } from './emit-context.js'
 import { recipeText } from './emit-narrowing.js'
@@ -26,7 +26,7 @@ export const nativeOwnAssignmentText = (ctx: EmitContext, operation: CallOperati
     return `, +[](const ${held}& gea_data) -> gea::Value { return ${rendered}; }`
   }
   const sourceText = (source: NativeOwnAssignmentRecipe['sources'][number], representation: Representation, text: string): string => {
-    if (representation.kind === 'null' || representation.kind === 'undefined') return ''
+    if (assignSourceHasNoKeys(representation)) return ''
     if (representation.kind === 'optional')
       return `if (${text}.has_value()) { ${sourceText(source, representation.payload, `(*${text})`)} }`
     if (representation.kind === 'tagged-union')

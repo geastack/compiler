@@ -309,7 +309,7 @@ export const deferrableValuesOf = (
   }
   // A block that writes merges renders statements between its last operation
   // and its terminator, so a call there is not adjacent to a `return` after it.
-  const mergeBlocks = new Set<IrBlockId>()
+  const mergeInputs = new Map<IrBlockId, Set<IrValueId>>()
   const producers = new Map<IrValueId, IrNonTerminatorOperation>()
   const bindingWriteCounts = new Map<DeclarationId, number>()
   const bindingReads = new Map<DeclarationId, { block: IrBlockId; index: number; operation: BindingReadOperation }[]>()
@@ -319,7 +319,9 @@ export const deferrableValuesOf = (
     block.operations.forEach((operation, index) => {
       if (operation.kind === 'phi') {
         for (const edge of operation.incoming) {
-          mergeBlocks.add(edge.block)
+          let inputs = mergeInputs.get(edge.block)
+          if (!inputs) mergeInputs.set(edge.block, (inputs = new Set()))
+          inputs.add(edge.value.value)
           record(edge.value.value, edge.block, body.blocks.get(edge.block)?.operations.length ?? 0)
         }
         return
@@ -361,6 +363,7 @@ export const deferrableValuesOf = (
     // Descending, because whether an operation may be deferred depends on
     // whether every LATER operation up to its use already was.
     const withheld = new Set<number>()
+    const edgeValues = mergeInputs.get(blockId)
     for (let index = block.operations.length - 1; index >= 0; index -= 1) {
       const operation = block.operations[index]
       if (!operation) continue
@@ -382,7 +385,7 @@ export const deferrableValuesOf = (
         const consumer =
           site.index === index + 1 && site.index < block.operations.length
             ? block.operations[site.index]
-            : index === block.operations.length - 1 && site.index === block.operations.length + 1 && !mergeBlocks.has(blockId)
+            : index === block.operations.length - 1 && site.index === block.operations.length + 1 && !edgeValues
               ? block.terminator
               : undefined
         // A named property assignment evaluates its receiver before the
@@ -501,6 +504,16 @@ export const deferrableValuesOf = (
       let clear = true
       for (let between = index + 1; between < limit; between += 1) if (!withheld.has(between)) clear = false
       if (!clear) continue
+      // Merge assignments can move their inputs. A read before the last
+      // transfer in IR must not slide into a later merge assignment (or
+      // the terminator) and observe moved-from storage. Follow deferred
+      // expressions backwards too: the receiver may be moved by an
+      // optional conversion that itself renders inside the first merge.
+      if (edgeValues && (site.index >= block.operations.length || edgeValues.has(result.id))) {
+        const operands = operandsOfIrOperation(operation)
+        if (operands.some((operand) => edgeValues.has(operand.value))) continue
+        for (const operand of operands) edgeValues.add(operand.value)
+      }
       withheld.add(index)
       deferrable.add(result.id)
       const reader = block.operations[site.index]

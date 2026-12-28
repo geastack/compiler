@@ -63,6 +63,33 @@ const leavesOf = (value: Representation): readonly Representation[] =>
         ? value.arms.flatMap((arm) => leavesOf(arm.value))
         : [value]
 
+// A dynamic receiver can carry a native constructor through an any
+// parameter. Index declared data keys once for both conversion proof
+// and emission. Avoid a walk over every class for unrelated reads.
+const erasedDataKeys = new WeakMap<ReadonlyMap<DeclarationId, ClassLayout>, Map<string, readonly ClassLayout[]>>()
+export const erasedConstructorClassesOf = (classes: ReadonlyMap<DeclarationId, ClassLayout>, key: string): readonly ClassLayout[] => {
+  if (classes.size === 0) return []
+  let index = erasedDataKeys.get(classes)
+  if (!index) {
+    index = new Map()
+    for (const layout of runtimeClassLayoutsOf(classes)) {
+      for (const field of layout.staticFields) index.set(field.key, [])
+    }
+    erasedDataKeys.set(classes, index)
+  }
+  const intrinsic = key === 'name' || key === 'length'
+  if (!intrinsic && !index.has(key)) return []
+  const cached = index.get(key)
+  if (cached?.length) return cached
+  const answers = runtimeClassLayoutsOf(classes).filter((layout) => {
+    if (layout.construct === null) return false
+    const site = classStaticMemberOf(classes, layout.declaration, key)
+    return site?.kind === 'field' || (site === null && intrinsic && layout.name !== null)
+  })
+  index.set(key, answers)
+  return answers
+}
+
 /** Internal static storage, getter results and method frames use the same selected class as native Get. */
 export const nativeConstructorGetInputsOf = (
   operation: GetOperation,
@@ -78,7 +105,11 @@ export const nativeConstructorGetInputsOf = (
       inputs.set(`${role}:${representationKey(source)}->${representationKey(target)}`, { role, source, target })
   }
   for (const receiver of leavesOf(operation.receiver.representation)) {
-    const candidates = nativeConstructorPropertyClassesOf(receiver, classes, keyText, result)
+    const erased = receiver.kind === 'dynamic' && keyText !== null
+    const candidates = erased
+      ? erasedConstructorClassesOf(classes, keyText)
+      : nativeConstructorPropertyClassesOf(receiver, classes, keyText, result)
+    const resultCarrier: Representation = erased ? { kind: 'dynamic', reason: 'declared-any-never-narrowed' } : result
     if (candidates === null) continue
     for (const layout of candidates) {
       const keys = new Set<string>(keyText === null ? (operation.provenKeyTexts ?? []) : [keyText])
@@ -102,29 +133,29 @@ export const nativeConstructorGetInputsOf = (
       for (const key of keys) {
         if (key === 'prototype') {
           const instance = layout.instance
-          if (instance !== null && instance.kind === 'class-ref') add('field-read', instance, result)
+          if (instance !== null && instance.kind === 'class-ref') add('field-read', instance, resultCarrier)
           continue
         }
         const stored = slots === undefined ? null : staticFieldSlotOf(slots, classes, [layout.declaration], key)
         if (stored !== null) {
-          add('field-read', stored, result)
+          add('field-read', stored, resultCarrier)
           continue
         }
         const site = classStaticMemberOf(classes, layout.declaration, key)
         if (site?.kind === 'field') {
           const field = classes.get(site.owner)?.staticFields.find((candidate) => candidate.key === key)
-          if (field?.representation !== undefined && field.representation !== null) add('field-read', field.representation, result)
+          if (field?.representation !== undefined && field.representation !== null) add('field-read', field.representation, resultCarrier)
         } else if (site?.kind === 'accessor') {
           const abi = site.accessor.getter === null ? null : abis.get(site.accessor.getter)
-          if (abi !== undefined && abi !== null) add('field-read', abi.result, result)
+          if (abi !== undefined && abi !== null) add('field-read', abi.result, resultCarrier)
         } else if (site?.kind === 'method') {
           const abi = site.method.callable === null ? null : abis.get(site.method.callable)
-          if (abi !== undefined && abi !== null) add('method-frame', { kind: 'function-value-dispatch', abi }, result)
-        } else if (site === null && key === 'name' && layout.name !== null) add('field-read', { kind: 'string' }, result)
+          if (abi !== undefined && abi !== null) add('method-frame', { kind: 'function-value-dispatch', abi }, resultCarrier)
+        } else if (site === null && key === 'name' && layout.name !== null) add('field-read', { kind: 'string' }, resultCarrier)
         else if (site === null && key === 'length' && layout.length !== null)
-          add('field-read', { kind: 'scalar', domain: 'number' }, result)
+          add('field-read', { kind: 'scalar', domain: 'number' }, resultCarrier)
         else if (receiver.kind === 'constructor-value-dispatch' && nativeConstructorPropertyMissing(classes, layout.declaration, key))
-          add('field-read', { kind: 'undefined' }, result)
+          add('field-read', { kind: 'undefined' }, resultCarrier)
       }
     }
   }

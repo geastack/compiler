@@ -94,11 +94,7 @@ const isEffectFree = (
   keyTextOf: (operand: IrOperand) => string | null
 ): boolean => {
   if (alwaysPureKinds.has(operation.kind)) return true
-  // A `gather` element drains a genuinely dynamic iterator, which can invoke
-  // a user-defined method -- see `queries.ts`'s
-  // `arrayAllocationDrainsDynamicIterator`. An ordinary literal or a native
-  // `spread` range-copy stays pure; only that one arm is not "read nothing,
-  // run nothing" the way this operation is for every other array shape.
+  // The iterator may still be observed after the array result becomes dead.
   if (operation.kind === 'allocate-array-object') return !arrayAllocationDrainsDynamicIterator(operation)
   if (operation.kind === 'get') return rules.pureGet(operation, keyTextOf(operation.key))
   if (

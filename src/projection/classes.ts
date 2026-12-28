@@ -98,6 +98,8 @@ export interface ClassMethod {
  * lookup that quietly finds a field.
  */
 export interface ClassAccessor {
+  /** The write contract can differ from the getter result. */
+  readonly setterRepresentation?: Representation
   readonly key: string
   readonly getter: FunctionId | null
   readonly setter: FunctionId | null
@@ -129,6 +131,8 @@ export interface ClassLayout {
    * call checks the instance's expando bit before dispatching normally.
    */
   readonly dynamicMethodShadows?: readonly string[]
+  /** A write in this family can change inherited Object.prototype.toString or @@toStringTag. */
+  readonly objectStringMayChange?: true
   /** Methods replaced on this prototype, rather than on ordinary instances. */
   readonly prototypeMethodMutations?: readonly string[]
   /** Uses outside the currently supported typed method-only prototype protocol. */
@@ -173,6 +177,8 @@ export interface ClassLayout {
   /** The carrier of an instance, which is what that convention returns. */
   readonly instance: Representation | null
   /** The written constructor's body, or `null` when the class relies on the implicit one. */
+  /** In assignment mode this constructor store precedes the instance initializer list. */
+  readonly fieldsAfter?: SemanticResultId
   readonly constructor: FunctionId | null
   readonly fields: readonly ClassField[]
   /** Ownership facts for synthetic overlay evidence declared by this class. */
@@ -894,7 +900,12 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
   const constructorBodyOfCopy = (operation: { readonly classDeclaration?: DeclarationId }): FunctionId | null =>
     operation.classDeclaration === undefined ? null : (constructorBodies.get(String(operation.classDeclaration)) ?? null)
 
+  const fieldsAfter = new Map<DeclarationId, SemanticResultId>()
   for (const operation of input.graph.operations.values()) {
+    if (operation.family === 'property' && operation.initializeFieldsOf) {
+      const stored = resultOf(operation, 'value')
+      if (stored) fieldsAfter.set(operation.initializeFieldsOf, stored.id)
+    }
     if (operation.family === 'allocation' && operation.allocated === 'class-constructor-object') {
       const published = resultOf(operation, 'value')
       const carrier = published ? input.plan.selected.get(published.id) : undefined
@@ -1020,11 +1031,18 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
       const selected = half?.source.kind === 'result' ? (input.plan.selected.get(half.source.result) ?? null) : null
       const merged: ClassAccessor =
         operation.event === 'define-getter'
-          ? { key: name, getter: callable, setter: existing?.setter ?? null, ...(selected ? { representation: selected } : {}) }
+          ? {
+              key: name,
+              getter: callable,
+              setter: existing?.setter ?? null,
+              ...(existing?.setterRepresentation ? { setterRepresentation: existing.setterRepresentation } : {}),
+              ...(selected ? { representation: selected } : {})
+            }
           : {
               key: name,
               getter: existing?.getter ?? null,
               setter: callable,
+              ...(selected ? { setterRepresentation: selected } : {}),
               ...(existing?.representation ? { representation: existing.representation } : {})
             }
       if (existing) bucket[bucket.indexOf(existing)] = merged
@@ -1032,7 +1050,7 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
       target.set(operation.classDeclaration, bucket)
       continue
     }
-    if (operation.event !== 'define-field') continue
+    if (operation.event !== 'define-field' || operation.inheritedStaticSetter) continue
     const initializerOperand = operation.operands.find((operand) => operand.role === 'initializer')
     const keyOperand = operation.operands.find((operand) => operand.role === 'key')
     // A field whose key is not a constant is skipped rather than guessed: a
@@ -1087,6 +1105,7 @@ export const projectClasses = (input: ClassProjectionInput): ReadonlyMap<Declara
       construct: constructs.get(declaration) ?? null,
       instance: instances.get(declaration) ?? null,
       constructor: constructors.get(declaration) ?? null,
+      ...(fieldsAfter.has(declaration) ? { fieldsAfter: fieldsAfter.get(declaration)! } : {}),
       fields: fields.get(declaration) ?? [],
       fieldOwnership: [],
       methods: methods.get(declaration) ?? [],
@@ -1156,6 +1175,7 @@ export const publishClassMethodOverrides = (
 ): ReadonlyMap<DeclarationId, ClassLayout> => {
   const overrides = new Map<DeclarationId, Map<string, RecordField>>()
   const dynamicShadows = new Map<DeclarationId, Set<string>>()
+  const mutableObjectStrings = new Set<DeclarationId>()
   const prototypeMutations = new Map<DeclarationId, Set<string>>()
   const prototypes = new Map<SemanticResultId, Set<DeclarationId>>()
   const prototypeBindings = new Map<DeclarationId, Set<DeclarationId>>()
@@ -1351,6 +1371,12 @@ export const publishClassMethodOverrides = (
       chain.push(layout)
       declaration = layout.base
     }
+    // Inherited Object.prototype members have no class declaration, so the
+    // declared-method ledger below cannot see their shadows. An unknown
+    // write through a base can also reach a derived instance and vice versa.
+    const root = chain[chain.length - 1]
+    if (root && (key === null || key === 'toString' || symbolPropertyKeyDeclarationOf(key) !== null))
+      mutableObjectStrings.add(root.declaration)
     // A runtime key reaches every method its key domain can spell. A key that
     // can only be a string or number never names a symbol-keyed member
     // (`*[Symbol.iterator]()` is `sym(<declaration>)`), so it reserves no own
@@ -1478,6 +1504,7 @@ export const publishClassMethodOverrides = (
           ...layout,
           ...(fields ? { methodOverrides: [...fields.values()] } : {}),
           ...(shadows.length > 0 ? { dynamicMethodShadows: shadows } : {}),
+          ...(mutableObjectStrings.has(declaration) ? { objectStringMayChange: true as const } : {}),
           ...(prototypeKeys ? { prototypeMethodMutations: [...prototypeKeys] } : {}),
           ...(unsupportedUses ? { prototypeUnsupportedUses: [...unsupportedUses] } : {})
         }

@@ -1073,7 +1073,38 @@ export const createMutableFieldResolver = (
     assertedFreshDestinations.set(literal, destination)
     return destination
   }
+  // Object-literal methods are own, writable data slots. A holder explicitly
+  // typed any has no checker symbol for a later Set. Use the existing keyed
+  // write inventory and the receiver's declaration identity to size this
+  // allocation for clearing writes, retaining both key presence and the
+  // original callable ABI. A method on a class prototype is not such a slot.
+  const methodStorage = (method: ts.MethodDeclaration, key: string, stated: StructuralTypeId): StructuralTypeId | null => {
+    if (!flow || !ts.isObjectLiteralExpression(method.parent)) return null
+    const literal = outermostErasureOf(method.parent)
+    const binding = literal.parent
+    if (!ts.isVariableDeclaration(binding) || binding.initializer !== literal || binding.type?.kind !== ts.SyntaxKind.AnyKeyword)
+      return null
+    const candidates = writes.get(key)
+    if (!candidates || table.isOpen(stated) || table.get(stated).shape.kind !== 'signature') return null
+    const members = [stated]
+    for (const access of candidates) {
+      const holder = unwrapErasedExpression(access.expression)
+      if (!ts.isIdentifier(holder) || flow.targetOf(holder)?.declaration !== binding) continue
+      for (const written of writtenValues.get(access) ?? []) {
+        const value = unwrapErasedExpression(written)
+        if (value.kind === ts.SyntaxKind.NullKeyword) members.push(typeOf(checker.getNullType()))
+        else if (ts.isVoidExpression(value)) members.push(typeOf(checker.getUndefinedType()))
+        else if (ts.isIdentifier(value) && value.text === 'undefined') {
+          const symbol = checker.getSymbolAtLocation(value)
+          if (symbol && checker.isUndefinedSymbol(symbol)) members.push(typeOf(checker.getUndefinedType()))
+        }
+      }
+    }
+    return members.length > 1 ? join(members) : null
+  }
   const storageTypeOf = (symbol: ts.Symbol, stated: StructuralTypeId): StructuralTypeId | null => {
+    const method = symbol.valueDeclaration
+    if (method && ts.isMethodDeclaration(method)) return methodStorage(method, symbol.getName(), stated)
     const declaration = dataDeclarationOf(symbol)
     if (watchedRecordOrigin && declaration) {
       const file = declaration.getSourceFile()

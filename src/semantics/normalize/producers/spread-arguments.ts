@@ -340,7 +340,8 @@ export const buildArgumentOperands = (
         !isArguments &&
         !hasNativeIterationCursor(context, context.types.typeAt(argument.expression)) &&
         !isTypedArraySpreadSource(context, context.types.typeAt(argument.expression)) &&
-        !isDynamicIterationSource(context, context.types.typeAt(argument.expression))
+        !isDynamicIterationSource(context, context.types.typeAt(argument.expression)) &&
+        !gathersDeclaredIterator(context, argument.expression)
       ) {
         return {
           kind: 'refused',
@@ -510,12 +511,13 @@ export const buildArgumentOperands = (
         continue
       }
       const sourceType = context.types.typeAt(argument.expression)
-      const source = isDynamicIterationSource(context, sourceType)
-        ? {
-            kind: 'result' as const,
-            result: semanticResultId(operationId(context.identities.nodeIdOf(argument), 'protocol', 1), 'iterator-record')
-          }
-        : sourceForValue(context, argument.expression)
+      const source =
+        isDynamicIterationSource(context, sourceType) || gathersDeclaredIterator(context, argument.expression)
+          ? {
+              kind: 'result' as const,
+              result: semanticResultId(operationId(context.identities.nodeIdOf(argument), 'protocol', 1), 'iterator-record')
+            }
+          : sourceForValue(context, argument.expression)
       operands.push(operand(spreadArgumentRole, position, source, sourceType, evaluation))
       position += 1
       continue

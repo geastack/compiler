@@ -662,6 +662,7 @@ export const isDeclaredStringPrototypeKey = (key: string): boolean => declaredSt
  */
 export const symbolMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrResult | null): string | null => {
   if (receiver.representation.kind !== 'symbol') return null
+  if (result && deferredScalarMethodClaim(ctx.staticKeyTexts, receiver, key)) return ''
   const staticKey = ctx.staticKeyTexts.get(key.value)
   if (staticKey === 'description') {
     const text = `gea::symbolDescription(${operandText(ctx, receiver)})`
@@ -688,14 +689,28 @@ export const symbolMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrO
  * both ask it.
  */
 export const deferredStringMethodClaim = (
-  staticKeyTexts: ReadonlyMap<IrValueId, string>,
+  ctx: EmitContext,
   receiver: IrOperand,
-  key: IrOperand
+  key: IrOperand,
+  result: IrResult | null
 ): PrototypeMethodRead | null => {
   if (receiver.representation.kind !== 'string') return null
-  const staticKey = staticKeyTexts.get(key.value)
+  const staticKey = ctx.staticKeyTexts.get(key.value)
   if (staticKey === undefined || staticKey === 'length') return null
-  if (nativePrototypeMethodOf(receiver.representation, staticKey) !== 'string') return null
+  if (nativePrototypeMethodOf(receiver.representation, staticKey) !== 'string') {
+    // An augmented String interface only supplies the Lua operation under
+    // an explicit host convention, with its exact zero-argument signature.
+    if (
+      !ctx.hosts.tstlTables ||
+      (staticKey !== 'upper' && staticKey !== 'lower') ||
+      result?.representation.kind !== 'function-value-dispatch' ||
+      !ctx.calleeOnlyValues.has(result.id) ||
+      result.representation.abi.parameters.length !== 0 ||
+      result.representation.abi.restFrom !== null ||
+      result.representation.abi.result.kind !== 'string'
+    )
+      return null
+  }
   return { receiverKind: 'string', member: staticKey, receiver: { kind: 'operand', operand: receiver }, receiverElement: null }
 }
 
@@ -715,7 +730,7 @@ export const stringMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrO
   // unmemoized scan here is what makes such a loop quadratic.
   if (staticKey === 'length') return `static_cast<double>(gea::runtime::string::utf16Length(${receiverText}))`
   if (staticKey !== undefined) {
-    if (deferredStringMethodClaim(ctx.staticKeyTexts, receiver, key) !== null) {
+    if (deferredStringMethodClaim(ctx, receiver, key, result) !== null) {
       if (result === null) {
         throw createCppEmitBlockedError(
           'property-access:string:get:false',
@@ -731,6 +746,15 @@ export const stringMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrO
     // because `ToPropertyKey` already turned the number into a String.
     const index = canonicalIndexLiteral(staticKey)
     if (index !== null) return stringIndexText(receiverText, index, result, staticKey)
+    // A numeric literal such as 1.5 has already become a property key.
+    // It cannot select a code unit, even though charAt would truncate it.
+    if (
+      String(Number(staticKey)) === staticKey &&
+      result?.representation.kind === 'optional' &&
+      result.representation.absence === 'undefined' &&
+      result.representation.payload.kind === 'string'
+    )
+      return `(static_cast<void>(${receiverText}), gea::Optional<std::string>())`
     const stated = stringMemberRefusals.get(staticKey)
     throw createCppEmitBlockedError(
       'property-access:string:get:false',
@@ -765,40 +789,12 @@ export const stringMemberText = (ctx: EmitContext, receiver: IrOperand, key: IrO
  * that projection (`substringUtf16` over `utf16Length`) -- is where the index
  * space is decided, rather than restated here where the two could disagree.
  *
- * ## Out of range, and the carrier
- *
- * The spec's answer for an out-of-range or non-integer index is `undefined`,
- * and `charAt`'s is the empty string. That divergence is not observable
- * through the type the checker gives this read: `lib.es5.d.ts` declares
- * `String`'s index signature `readonly [index: number]: string`, so the result
- * carrier is `string`, there is no `undefined` in it to produce, and a program
- * that compares the result against `undefined` is refused by the checker
- * before this emitter is reached ("types 'string' and 'undefined' have no
- * overlap"). `arrayAccessText`'s `elementAt` answers an out-of-range Array
- * index the same way and for the same reason -- the checker types `a[i]` as
- * `T`, not `T | undefined` -- so this is the backend's existing convention,
- * not a new one taken here.
- *
- * A program compiled with `noUncheckedIndexedAccess` is the case where the
- * difference IS in the type: the checker then says `string | undefined`, the
- * carrier is absence-capable, and a bare `std::string` would be the wrong
- * one. That is refused by name rather than rendered, because producing the
- * absence needs a materialization this function is not the place to decide.
- *
- * The integer guard on the computed path is this access's own rule and not
- * `charAt`'s: `charAt(1.5)` truncates to 1 and answers a real code unit,
- * while `s[1.5]` reads the ordinary property `"1.5"`, which a string does not
- * have. Under a `string` carrier the honest answer for it is the same empty
- * string every other out-of-range index gets. A constant index has already
- * been proved canonical by `canonicalIndexLiteral`, so it needs no guard at
- * all.
+ * The producer publishes optional storage where absence is observable.
+ * charAtOrAbsent uses the fact that a present code unit cannot be empty.
+ * Computed indices also require an integer check: charAt would truncate
+ * fractions and treat NaN as zero, neither of which is an indexed Get.
  */
 export const stringIndexText = (receiverText: string, indexText: string, result: IrResult | null, staticKey: string | null): string => {
-  // `noUncheckedIndexedAccess` types this read `string | undefined`: the
-  // checker's own admission the index may be out of range. `charAtOrAbsent`
-  // (gea_runtime.h) is the exact materialization -- see its own comment for
-  // why `charAt`'s empty-string-means-out-of-range convention loses nothing
-  // by becoming `Optional<std::string>()`.
   const isOptionalString = (representation: Representation): boolean =>
     representation.kind === 'optional' && representation.absence === 'undefined' && representation.payload.kind === 'string'
   const wantsAbsence = result !== null && isOptionalString(result.representation)
@@ -886,6 +882,26 @@ export const promiseMemberText = (
       'property-access:promise:get:true',
       'a promise property access keyed by a non-constant key has no ToPropertyKey or native member table installed'
     )
+  }
+  // The TSTL host declares these fields on Promise<T>. Read the same state
+  // used by await/then. Never touch the payload before successful settlement.
+  if (ctx.hosts.tstlPromiseFields && result !== null && resultRepresentation) {
+    const source = operandText(ctx, receiver)
+    if (staticKey === 'state' && resultRepresentation.kind === 'scalar' && resultRepresentation.domain === 'number')
+      return `(!${source}.settled() ? 0.0 : ${source}.rejected() ? 2.0 : 1.0)`
+    if (staticKey === 'rejectionReason' && resultRepresentation.kind === 'dynamic')
+      return `[&]() -> gea::Value { if (${source}.rejected()) { GEA_EH_TRY_VALUE(gea_observed) { ${source}.rethrow(); } GEA_EH_CATCH_VALUE(gea_observed, reason) { return reason; } GEA_EH_END } return {}; }()`
+    if (staticKey === 'value') {
+      const absent = cppUndefinedIn(resultRepresentation)
+      const payload = receiver.representation.value
+      if (absent && (payload.kind === 'void' || payload.kind === 'undefined')) return absent
+      const present =
+        resultRepresentation.kind === 'optional' && resultRepresentation.absence === 'undefined'
+          ? resultRepresentation.payload
+          : resultRepresentation
+      if (absent && representationKey(present) === representationKey(payload))
+        return `(${source}.settled() && !${source}.rejected() ? ${cppTypeOf(resultRepresentation)}(${source}.value()) : ${absent})`
+    }
   }
   if (deferredPromiseMethodClaim(ctx.staticKeyTexts, receiver, key) !== null) {
     if (result === null) {
@@ -1567,10 +1583,12 @@ export const deferredScalarMethodClaim = (
   key: IrOperand
 ): PrototypeMethodRead | null => {
   const carrier = receiver.representation
-  if (carrier.kind !== 'scalar') return null
+  if (carrier.kind !== 'scalar' && carrier.kind !== 'symbol') return null
   const staticKey = staticKeyTexts.get(key.value)
   if (staticKey === undefined) return null
   const operand = { kind: 'operand', operand: receiver } as const
+  if (nativePrototypeMethodOf(carrier, staticKey) === 'symbol')
+    return { receiverKind: 'symbol', member: staticKey, receiver: operand, receiverElement: null }
   if (nativePrototypeMethodOf(carrier, staticKey) === 'number')
     return { receiverKind: 'number', member: staticKey, receiver: operand, receiverElement: null }
   if (nativePrototypeMethodOf(carrier, staticKey) === 'bigint')

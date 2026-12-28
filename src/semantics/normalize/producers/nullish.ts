@@ -38,6 +38,19 @@ export const includesUndefined = (type: ts.Type): boolean => {
 export const holdsUndefined = (type: ts.Type): boolean =>
   (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || includesUndefined(type)
 
+/** String exotic indices count UTF-16 code units, as do the checker's
+ * literal strings. A known valid position needs no optional storage. */
+export const stringIndexPresence = (receiver: ts.Type, key: ts.Type): 'present' | 'unchecked' | null => {
+  if ((receiver.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Union)) === 0) return null
+  if ((key.flags & ts.TypeFlags.NumberLike) === 0 && !(key.isStringLiteral() && String(Number(key.value)) === key.value)) return null
+  const strings = receiver.isUnion() ? receiver.types : [receiver]
+  if (!strings.every((member) => (member.flags & ts.TypeFlags.StringLike) !== 0)) return null
+  const index = key.isNumberLiteral() || key.isStringLiteral() ? Number(key.value) : NaN
+  return Number.isInteger(index) && index >= 0 && strings.every((member) => member.isStringLiteral() && index < member.value.length)
+    ? 'present'
+    : 'unchecked'
+}
+
 /** Whether `typeof` takes this expression as its operand: it answers `"undefined"` for an absent read without consuming the value (ECMA-262 13.5.3). */
 const typeofTakesItsOperand = (inner: ts.Node, parent: ts.Node): boolean => ts.isTypeOfExpression(parent) && parent.expression === inner
 

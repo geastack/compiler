@@ -1739,6 +1739,54 @@ export const overloadInvariantReturnTypeAt = (
   return signatures.every((signature) => signature.getReturnType() === returned) ? returned : null
 }
 
+/** The exact input and output element of a freshly written, dense
+ * ArrayLike. An erased assertion on either the input or an expression
+ * mapper can otherwise instantiate Array.from at unknown/any. Neither an
+ * aliased record nor a missing index is evidence for a dense native copy. */
+export const denseArrayFromCopyAt = (checker: ts.TypeChecker, call: ts.CallExpression): ts.Type | null => {
+  const callee = call.expression
+  if (
+    call.typeArguments ||
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.name.text !== 'from' ||
+    !isStandardGlobalValue(checker, callee.expression, 'Array') ||
+    !isGlobalArrayConstructor(checker, callee.expression, checker.getTypeAtLocation(callee.expression)) ||
+    !checker.getResolvedSignature(call)?.declaration?.getSourceFile().hasNoDefaultLib
+  )
+    return null
+  const [input, mapper, ...extra] = call.arguments
+  if (!input || extra.length) return null
+  const erased = (value: ts.Expression) =>
+    ts.isAsExpression(value) && value.type.kind === ts.SyntaxKind.AnyKeyword ? value.expression : value
+  const literal = erased(input)
+  if (!ts.isObjectLiteralExpression(literal)) return null
+  const count = literal.properties.length - 1
+  const keys = new Set<string>()
+  let element: ts.Type | undefined
+  for (const property of literal.properties) {
+    if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name)) return null
+    const name = property.name.text
+    if (keys.has(name)) return null
+    keys.add(name)
+    if (name === 'length') {
+      if (!ts.isNumericLiteral(property.initializer) || Number(property.initializer.text) !== count) return null
+      continue
+    }
+    const index = Number(name)
+    if (String(index) !== name || !Number.isInteger(index) || index < 0 || index >= count) return null
+    const item = checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(property.initializer))
+    if (!(item.flags & (ts.TypeFlags.Number | ts.TypeFlags.String | ts.TypeFlags.Boolean)) || (element && item !== element)) return null
+    element = item
+  }
+  if (!element || !keys.has('length')) return null
+  if (mapper) {
+    if (!ts.isArrowFunction(mapper) || mapper.type || ts.isBlock(mapper.body) || mapper.modifiers?.length) return null
+    element = checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(erased(mapper.body)))
+    if (!(element.flags & (ts.TypeFlags.Number | ts.TypeFlags.String | ts.TypeFlags.Boolean))) return null
+  }
+  return arrayTypeWithElement(checker, element)
+}
+
 /**
  * `Array.from(source)` over a source the census typed where the checker saw
  * `any`: an array of the source's own elements.
@@ -1765,7 +1813,10 @@ export const arrayFromCopyTypeAt = (
   call: ts.CallExpression | ts.NewExpression,
   read: (node: ts.Expression) => ts.Type | null
 ): ts.Type | null => {
-  if (!ts.isCallExpression(call) || call.arguments.length !== 1) return null
+  if (!ts.isCallExpression(call)) return null
+  const dense = denseArrayFromCopyAt(checker, call)
+  if (dense) return dense
+  if (call.arguments.length !== 1) return null
   const callee = call.expression
   const source = call.arguments[0]
   if (!source || ts.isSpreadElement(source) || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'from') return null
@@ -2307,6 +2358,29 @@ export const objectAssignCellTargetType = (
   let initializer = declaration.initializer
   while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression
   return objectAssignTargetType(checker, initializer, capturedStaticMemberAt)
+}
+
+/** Immutable namespace reads and local aliases use the very same array
+ * element or target-object storage as the call that initialized the cell. */
+export const intrinsicCopyCellType = (
+  checker: ts.TypeChecker,
+  declaration: ts.Node | undefined,
+  capturedStaticMemberAt?: CapturedStaticMember
+): ts.Type | null => {
+  const assigned = objectAssignCellTargetType(checker, declaration, capturedStaticMemberAt)
+  if (
+    assigned ||
+    !declaration ||
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.type ||
+    !declaration.initializer ||
+    !ts.isVariableDeclarationList(declaration.parent) ||
+    !(declaration.parent.flags & ts.NodeFlags.Const)
+  )
+    return assigned
+  let value = declaration.initializer
+  while (ts.isParenthesizedExpression(value)) value = value.expression
+  return ts.isCallExpression(value) ? denseArrayFromCopyAt(checker, value) : null
 }
 
 /**
@@ -3814,7 +3888,7 @@ export const isTrackedCallable = (node: ts.Node): node is ts.SignatureDeclaratio
  * callee and arguments does the resolving here too, just against `callee`
  * and `args` rather than `call.expression` and `call.arguments`.
  *
- * `.apply` is unwrapped only when its argument list is a literal array with
+ * `.apply` is unwrapped only when its argument list is omitted or a literal array with
  * no spread (`.apply( this, [ a, b ] )`) -- anything else (a spread, a
  * variable holding the array) stays wrapped rather than guessed at, exactly
  * the same "refuse rather than invent" rule this module uses everywhere
@@ -3841,6 +3915,10 @@ export const unwrapExplicitThisCall = (checker: ts.TypeChecker, call: ts.CallExp
   const receiver = call.expression.expression
   if (checker.getSignaturesOfType(checker.getTypeAtLocation(receiver), ts.SignatureKind.Call).length === 0) return null
   if (name === 'call') return { callee: receiver, receiver: call.arguments[0] ?? null, args: call.arguments.slice(1) }
+  // An omitted argument list is an exact empty frame. A spread could supply
+  // both thisArg and the list, so it cannot establish that fact.
+  if (call.arguments.length <= 1 && !call.arguments.some(ts.isSpreadElement))
+    return { callee: receiver, receiver: call.arguments[0] ?? null, args: [] }
   if (call.arguments.length === 2) {
     const argumentsArray = call.arguments[1]
     if (

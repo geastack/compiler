@@ -65,16 +65,37 @@ const out = 'gea_protocol_out'
 const completion = 'gea_protocol_completion'
 
 /** One call of the object's own member, with the object as its receiver and the result awaited when it is a promise. */
-const memberCallText = (ctx: ConversionSite, plan: ProtocolIteratorPlan, member: ProtocolIteratorMember, leading: readonly string[]) => {
+const memberCallText = (
+  ctx: ConversionSite,
+  plan: ProtocolIteratorPlan,
+  member: ProtocolIteratorMember,
+  leading: readonly string[],
+  savedMethod?: string
+) => {
   const receiver =
     member.abi.receiver === null
       ? []
       : [protocolLeafText(ctx, 'emit-protocol-iterator.ts:receiver', plan.source, member.abi.receiver, holder)]
   if (receiver.some((text) => text === null)) return null
   const args = paddedArguments(member.abi, [...(receiver as string[]), ...leading], `protocol iterator ${member.key}()`)
-  const stored = `${holder}${memberAccessOperator(plan.source.ownership)}${cppRecordFieldName(member.key)}`
+  const stored = savedMethod ?? `${holder}${memberAccessOperator(plan.source.ownership)}${cppRecordFieldName(member.key)}`
   const logical = nativeCallReceiverText(plan.source, holder)
   return `${member.presence.payload ? `(*${stored})` : stored}.callWithReceiver(${logical}${args.length === 0 ? '' : `, ${args.join(', ')}`})`
+}
+
+/** Both next() lowering and a protocol cursor must read a shared result's
+ * declared fields through its view. Its public struct slots may be inert. */
+export const iteratorResultFieldText = (
+  text: string,
+  record: Extract<Representation, { kind: 'record' | 'native-record-ref' }>,
+  key: 'done' | 'value',
+  value: Representation
+): string => {
+  const field = `${text}${memberAccessOperator(record.ownership)}${cppRecordFieldName(key)}`
+  return record.ownership === 'shared-refcount'
+    ? `gea::record::readDeclaredField<${cppTypeOf(value)}, ${nativeFieldPolicyType(value)}>(${text}, ` +
+        `${cppStringLiteral(key)}, [&]() -> ${cppTypeOf(value)} { return ${field}; })`
+    : field
 }
 
 /**
@@ -91,17 +112,8 @@ const stepResultText = (ctx: ConversionSite, plan: ProtocolIteratorPlan, member:
   for (const leaf of leaves) {
     const arm = records.find((candidate) => representationKey(candidate.record) === representationKey(leaf.representation))
     if (arm === undefined || (arm.record.kind !== 'record' && arm.record.kind !== 'native-record-ref')) return null
-    const shared = arm.record.ownership === 'shared-refcount'
-    const read = `${leaf.text}${memberAccessOperator(arm.record.ownership)}`
-    // A shared result arm may be a live view whose struct slots are inert:
-    // its declared fields are read through the view's own route.
-    const field = (key: 'done' | 'value', value: Representation): string =>
-      shared
-        ? `gea::record::readDeclaredField<${cppTypeOf(value)}, ${nativeFieldPolicyType(value)}>(${leaf.text}, ` +
-          `${cppStringLiteral(key)}, [&]() -> ${cppTypeOf(value)} { return ${read}${cppRecordFieldName(key)}; })`
-        : `${read}${cppRecordFieldName(key)}`
-    const done = booleanTestText(field('done', arm.done.value), arm.done.value)
-    const valueText = field('value', arm.value.value)
+    const done = booleanTestText(iteratorResultFieldText(leaf.text, arm.record, 'done', arm.done.value), arm.done.value)
+    const valueText = iteratorResultFieldText(leaf.text, arm.record, 'value', arm.value.value)
     let yielded = 'false'
     if (arm.yields) {
       const element = protocolLeafText(ctx, 'emit-protocol-iterator.ts:element', arm.value.value, plan.target.element, valueText)
@@ -138,7 +150,8 @@ export const protocolIteratorText = (ctx: ConversionSite, source: Representation
 export const certifiedProtocolIteratorText = (
   ctx: ConversionSite,
   certified: CertifiedProtocolIteratorPlan,
-  text: string
+  text: string,
+  savedNext?: string
 ): string | null => {
   ctx = { ...ctx, protocolRecipe: certified } as ProtocolIteratorSite
   const plan = certified.view
@@ -152,11 +165,11 @@ export const certifiedProtocolIteratorText = (
   const storage = `${cursor}::ReturnStorage`
   const holderType = cppTypeOf(plan.source)
 
-  const nextCall = memberCallText(ctx, plan, plan.next, [])
+  const nextCall = memberCallText(ctx, plan, plan.next, [], savedNext)
   const nextStep = stepResultText(ctx, plan, plan.next)
   if (nextCall === null || nextStep === null) return null
   const steps = [
-    `gea_protocol_steps->next = [${holder}](${element}& ${out}, ${storage}& ${completion}) -> bool { ` +
+    `gea_protocol_steps->next = [${holder}${savedNext ? ', ' + savedNext : ''}](${element}& ${out}, ${storage}& ${completion}) -> bool { ` +
       `auto ${result} = ${nextCall}; (void)${completion}; return ${nextStep}; };`
   ]
   if (plan.finish !== null) {

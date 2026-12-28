@@ -163,6 +163,8 @@ export interface HostProtocolInput {
   readonly isIntrinsicGlobalThis: (node: ts.Node) => boolean
   /** `UnresolvableNameCensus.hostProvidedNames`: what `valueSymbolAt` asks with, so this walk and the reference producer resolve one name one way. */
   readonly hostProvidedNames: ReadonlySet<string>
+  /** External cells delivered in ordinary structural form, without a native protocol. */
+  readonly structuralExternals?: ReadonlySet<DeclarationId>
   /** Which ambient values an installed host declared it does NOT provide (`absent-globals.ts`). */
   readonly absent: AbsentGlobalCensus
 }
@@ -1102,15 +1104,16 @@ export const generatorDeclarationOf = (
   return identities.symbolDeclarationId(symbol, anchor)
 }
 
-/** The standard `MapIterator<T>` returned by `Map.prototype.entries()`. */
-export const mapIteratorDeclarationOf = (
+/** Standard cursors returned by collection methods. */
+export const collectionIteratorDeclarationOf = (
+  name: 'MapIterator' | 'SetIterator',
   checker: ts.TypeChecker,
   identities: IdentityTable,
   files: readonly ts.SourceFile[]
 ): DeclarationId | null => {
   const anchor = files[0]
   if (!anchor) return null
-  const symbol = checker.resolveName('MapIterator', anchor, ts.SymbolFlags.Interface, false)
+  const symbol = checker.resolveName(name, anchor, ts.SymbolFlags.Interface, false)
   if (!symbol) return null
   return identities.symbolDeclarationId(symbol, anchor)
 }
@@ -1785,6 +1788,7 @@ const bindAmbientValue = (
   // because this is the one walk that has both the declaration identity and
   // the file it came from in hand.
   if (file.hasNoDefaultLib) census.standardLibrary.add(externalId)
+  if (input.structuralExternals?.has(externalId)) return null
 
   const type = input.checker.getTypeOfSymbolAtLocation(symbol, reference)
   if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) return null

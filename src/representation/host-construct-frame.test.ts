@@ -3,6 +3,7 @@ import test from 'node:test'
 import type { SignatureShape } from '../semantics/model/structural-types.js'
 import type { SelectedSignature } from '../semantics/model/selected-signature.js'
 import { selectedHostConstructFrameOf } from './derive.js'
+import { nativeMapSeedFrameOf } from './collections.js'
 import type { CallableAbi, Representation } from './model.js'
 
 const number: Representation = { kind: 'scalar', domain: 'number' }
@@ -86,6 +87,40 @@ test('a zero-argument generic host construction lays out no formal and holds its
 
 test('a filled formal of an inferred generic overload has no frame', () => {
   assert.equal(selectedHostConstructFrameOf(recordingDeriver(), weakMapSignature, 1, collection), null)
+})
+
+test('a selected native Map frame receives the actual entry array only for direct typed reads', () => {
+  const callee: Representation = {
+    kind: 'native-handle',
+    protocol: 'MapConstructor',
+    version: 1,
+    native: null,
+    bases: [],
+    call: null,
+    construct: null
+  }
+  const pair: Representation = {
+    kind: 'record',
+    shapeId: 'entry',
+    ownership: 'shared-refcount',
+    accessors: [],
+    fields: [
+      { key: '0', value: { kind: 'string' }, required: true },
+      { key: '1', value: number, required: true }
+    ]
+  }
+  const seed: Representation = { kind: 'array-object', ownership: 'shared-refcount', extension: null, element: pair }
+  const frame: CallableAbi = {
+    receiver: null,
+    restFrom: null,
+    parameters: [{ value: entries, ownership: 'owned', passing: 'by-value' }],
+    result: { kind: 'keyed-collection', ownership: 'shared-refcount', family: 'map', key: { kind: 'string' }, value: number }
+  }
+  assert.equal(nativeMapSeedFrameOf(callee, frame, seed)?.parameters[0]?.value, seed)
+  assert.equal(nativeMapSeedFrameOf(callee, null, seed), null)
+  assert.equal(nativeMapSeedFrameOf({ ...callee, protocol: 'WeakMapConstructor' }, frame, seed), frame)
+  const mismatched = { ...pair, fields: [pair.fields[0]!, { key: '1', value: entries, required: true }] }
+  assert.equal(nativeMapSeedFrameOf(callee, frame, { ...seed, element: mismatched }), frame)
 })
 
 test('a non-generic host overload lays out exactly the formals the site fills', () => {

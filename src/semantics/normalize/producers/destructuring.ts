@@ -5,9 +5,15 @@ import {
   arrayAssignmentTargetOf,
   arrayAssignmentWriteTargetOf,
   isObjectAssignmentElement,
+  isObjectAssignmentRest,
   type ArrayAssignmentTarget
 } from '../assignment-patterns.js'
-import { contributeObjectAssignmentElement, contributeObjectAssignmentSource } from './object-assignment.js'
+import {
+  contributeObjectAssignmentElement,
+  contributeObjectAssignmentSource,
+  contributeObjectAssignmentRest,
+  nestedObjectAssignmentSource
+} from './object-assignment.js'
 import type { OperationId, SemanticResultId, StructuralTypeId } from '../../../identity/ids.js'
 import { operationId, regionId, semanticResultId } from '../../../identity/ids.js'
 import type { SemanticEdge } from '../../model/edges.js'
@@ -20,6 +26,7 @@ import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import type { ProducerContext } from '../producer-context.js'
 import { mintOperationId, mintResult, operand } from './mint.js'
 import {
+  arrayIteratorElementOf,
   asBlocked,
   hasNativeIterationCursor,
   isFixedArityTupleType,
@@ -268,7 +275,8 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
         const id = operationId(context.identities.nodeIdOf(loop), 'protocol', 2)
         const iterable = context.types.typeAt(loop.expression)
         const shape = context.table.get(iterable).shape
-        const type = shape.kind === 'array' ? shape.element : context.types.typeAt(pattern)
+        const item = ts.isForOfStatement(loop) && !loop.awaitModifier ? arrayIteratorElementOf(context, iterable) : null
+        const type = shape.kind === 'array' ? shape.element : (item ?? context.types.typeAt(pattern))
         return {
           source: { kind: 'result', result: semanticResultId(id, 'value') },
           type,
@@ -356,11 +364,23 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     // numeric key over a plain array reads `T | undefined` whether or not a
     // default follows, and the name's bound type has no arm for the absence.
     const censused = context.types.patternReadTypeAt(element)
-    if (censused) return context.types.typeOf(censused)
+    // A provably absent extraction still has a guarded present arm in IR.
+    // Give that arm the binding's payload while preserving absence on the read.
+    const readType = (read: ts.Type) =>
+      context.types.typeOf(
+        element.initializer && read.flags & ts.TypeFlags.Undefined
+          ? context.checker.getNullableType(context.types.rawTypeAt(element), ts.TypeFlags.Undefined)
+          : read
+      )
+    if (censused) return readType(censused)
     if (!element.initializer) return bound
     const name = element.propertyName ?? element.name
     const key = ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : null
-    if (key === null) return bound
+    if (key === null) {
+      const source = context.checker.getNonNullableType(context.types.rawTypeAt(pattern))
+      const indexed = context.checker.getIndexTypeOfType(source, ts.IndexKind.String)
+      return indexed ? readType(context.checker.getNullableType(indexed, ts.TypeFlags.Undefined)) : bound
+    }
     // HOLDS: the value this pattern destructures, read the census-aware way
     // (`context.types.rawTypeAt`, the raw-`ts.Type` form of the same answer
     // `context.types.typeAt(node)` already gives `baseType` above) rather
@@ -380,7 +400,7 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       const property = context.checker.getPropertyOfType(context.checker.getNonNullableType(base), key)
       const read =
         property && property.flags & ts.SymbolFlags.Optional ? context.checker.getNullableType(member, ts.TypeFlags.Undefined) : member
-      return context.types.typeOf(read)
+      return readType(read)
     }
     const index = context.checker.getIndexTypeOfType(context.checker.getNonNullableType(base), ts.IndexKind.String)
     return index ? context.types.typeOf(index) : bound
@@ -393,6 +413,7 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     const operations: DestructuringOperation[] = []
     const edges: SemanticEdge[] = []
     const excludedKeys: SemanticOperand[] = []
+    let ownDataNames: Set<string> | null | undefined
     let previousId: OperationId | null = null
     const chain = (id: OperationId): void => {
       if (previousId) edges.push({ kind: 'evaluation', from: previousId, to: id })
@@ -431,10 +452,33 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       const member =
         staticKey !== null && known && ts.isExpression(known.at) ? namespaceExportCellOf(context.checker, known.at, staticKey) : null
       const binding = member && context.identities.symbolValueDeclarationId(member, element)
+      const keys =
+        element.propertyName && ts.isComputedPropertyName(element.propertyName)
+          ? context.computedKeyTextsOf?.(element.propertyName.expression)
+          : null
       if (binding !== null) operations.push({ ...getOperation, resolvedBinding: binding })
-      else if (staticKey !== null && ordinaryObjectDataWriteIsAbsent(staticKey, element, context))
-        operations.push({ ...getOperation, ordinaryObjectPrototypeKeyAbsent: true })
-      else operations.push(getOperation)
+      else if (keys?.length === 1) operations.push({ ...getOperation, computedKeyText: keys[0]! })
+      else if (staticKey !== null && ordinaryObjectDataWriteIsAbsent(staticKey, element, context)) {
+        // A literal with only ordinary data members cannot expose its own
+        // identity before the pattern reads it. Accessors, spreads, prototype
+        // setters and computed names need their own descriptor proofs.
+        if (element.initializer && ownDataNames === undefined && known && ts.isObjectLiteralExpression(known.at)) {
+          ownDataNames = new Set<string>()
+          for (const property of known.at.properties) {
+            if (
+              !(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) ||
+              !(ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) || ts.isNumericLiteral(property.name)) ||
+              property.name.text === '__proto__'
+            ) {
+              ownDataNames = null
+              break
+            }
+            ownDataNames.add(property.name.text)
+          }
+        }
+        const absent = element.initializer && ownDataNames && !ownDataNames.has(staticKey)
+        operations.push({ ...getOperation, ordinaryObjectPrototypeKeyAbsent: true, ...(absent ? { freshLiteralKeyAbsent: true } : {}) })
+      } else operations.push(getOperation)
       const edge = baseEdge(getId)
       if (edge) edges.push(edge)
       const keyEdge = resultEdge(key.source, getId, 'key', 0)
@@ -497,6 +541,7 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     if (restElement) {
       const { operands: baseOperands, edge: baseEdge } = sourceOperand('base', known, baseType)
       const valueType = boundElementType(restElement, context)
+      const dynamicCopy = isDynamicIterationSource(context, baseType) || isDynamicIterationSource(context, valueType)
       const restId = mintOperationId(context.ordinals, context.identities.nodeIdOf(restElement), 'destructuring')
       const restOperation = buildOperation(
         restId,
@@ -505,10 +550,9 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
         'rest-element',
         [...excludedKeys, ...baseOperands],
         valueType,
-        normalCompletion,
-        // CopyDataProperties allocates a fresh object from the remaining own
-        // enumerable properties; it does not re-run any of the prior [[Get]]s.
-        { readsMutableState: true, writesMutableState: false, allocates: true, callsUserCode: false }
+        dynamicCopy ? throwingCompletion : normalCompletion,
+        // Dynamic CopyDataProperties can invoke getters for included keys.
+        { readsMutableState: true, writesMutableState: false, allocates: true, callsUserCode: dynamicCopy }
       )
       operations.push(restOperation)
       const edge = baseEdge(restId)
@@ -642,12 +686,36 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
     })
   }
 
+  const uninhabitedElement = (element: StructuralTypeId) => {
+    const shape = context.table.get(element).shape
+    return shape.kind === 'primitive' && (shape.primitive === 'never' || shape.primitive === 'undefined')
+  }
   const extractedArrayTypeOf = (element: ts.BindingElement, pattern: ts.ArrayBindingPattern): StructuralTypeId => {
     const bound = context.types.typeAt(element)
+    const sourceElement = arrayPatternSourceElementOf(pattern)
+    if (element.initializer && ts.isIdentifier(element.name) && sourceElement && uninhabitedElement(sourceElement))
+      return context.table.intern({ kind: 'union', members: [bound, undefinedType] })
     if (context.types.freshReturnedArrayBindingAt(element) !== null) return reconciledWithSourceElement(bound, pattern)
+    // A contextual tuple can give an arrow a receiver in the stored field
+    // even when the initializer's own signature has none. Read the stored
+    // field first and convert to the binding's type only on the store.
+    const source = context.types.typeAt(pattern)
+    const shape = context.table.get(source).shape
+    if (shape.kind === 'tuple' && isFixedArityTupleType(context, source)) {
+      const field = shape.elements[pattern.elements.indexOf(element)]
+      if (field && !field.optional) return field.type
+    }
     // The census's own answer first: a parameter's pattern has no single raw
     // source type when the census settled its callers as union arms.
     const censused = context.types.patternReadTypeAt(element)
+    if (
+      (shape.kind === 'tuple' || shape.kind === 'array') &&
+      element.initializer &&
+      ts.isIdentifier(element.name) &&
+      censused &&
+      censused.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Never)
+    )
+      return context.table.intern({ kind: 'union', members: [bound, undefinedType] })
     if (censused) return reconciledWithSourceElement(context.types.typeOf(censused), pattern)
     const base = context.checker.getNonNullableType(context.types.rawTypeAt(pattern))
     // A position the source can never fill -- past a tuple's end, or any
@@ -938,14 +1006,28 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
    * to the checker's `bound` (`any`, for an unannotated bare `var`).
    */
   const extractedArrayAssignmentTypeOf = (target: ts.Expression, position: number, baseType: StructuralTypeId): StructuralTypeId => {
+    // A dynamic iterator can finish at any position. A default or nested
+    // target must test the actual yielded value before narrowing it.
+    const defaulted = ts.isBinaryExpression(target.parent) && target.parent.left === target
+    if (
+      isDynamicIterationSource(context, baseType) &&
+      (defaulted || ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target))
+    )
+      return baseType
     const bound = context.types.typeAt(target)
     const shape = context.table.get(baseType).shape
     if (shape.kind === 'tuple') {
       const stated = shape.elements[position]
+      // Empty tuples are stored as array-object(undefined). An untyped
+      // destination cannot contribute an element to the tuple: the write,
+      // not this extraction, owns conversion to the destination carrier.
+      // Keep the existing merge layout when the target supplies a default.
+      if (shape.elements.length === 0 && !defaulted && isDynamicIterationSource(context, bound)) return undefinedType
       return stated ? stated.type : context.table.intern({ kind: 'union', members: [bound, undefinedType] })
     }
     if (shape.kind === 'array') {
-      return context.table.intern({ kind: 'union', members: [shape.element, undefinedType] })
+      const element = defaulted && uninhabitedElement(shape.element) ? bound : shape.element
+      return context.table.intern({ kind: 'union', members: [element, undefinedType] })
     }
     if (shape.kind === 'union') {
       const capable = soleArrayPatternCapableMember(baseType)
@@ -977,6 +1059,10 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       // carrier and left the write refusing to store what the read produced.
       const shape = context.table.get(baseType).shape
       if (shape.kind === 'array') return baseType
+      // Gathering allocates a fresh array even when the source iterator
+      // itself has no static yield type.
+      if (isDynamicIterationSource(context, baseType))
+        return context.table.intern({ kind: 'array', element: baseType, readonly: false, extension: [] })
       return context.types.typeAt(target.keyNode.expression)
     }
     return extractedArrayAssignmentTypeOf(target.keyNode, target.position, baseType)
@@ -1006,6 +1092,10 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
    * pattern node; this is that same fix for the array-shaped sibling.
    */
   const arrayAssignmentSourceInfo = (pattern: ts.ArrayLiteralExpression): PatternSource | null => {
+    if (ts.isPropertyAssignment(pattern.parent)) {
+      const nested = nestedObjectAssignmentSource(context, pattern.parent)
+      return nested && { source: nested.source, type: nested.structuralType, rawType: nested.rawType, at: pattern }
+    }
     const topLevel = arrayAssignmentSource(pattern)
     if (topLevel) {
       const cited = citeExpressionResult(topLevel, context)
@@ -1051,8 +1141,14 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       // what each iteration hands the pattern.
       const iterable = context.types.typeAt(parent.expression)
       const shape = context.table.get(iterable).shape
-      const type = shape.kind === 'array' ? shape.element : context.types.typeAt(pattern)
       const iterableRaw = context.checker.getNonNullableType(context.types.rawTypeAt(parent.expression))
+      // A Lua iterator's payload may itself be an array. The assignment
+      // targets [x,y] describe the destinations, not the storage returned
+      // by the callable. Read the same yield type as its iterator step.
+      const luaYield = context.luaIterationAt?.(parent.expression)
+        ? iteratorYieldStructuralType(context, iterableRaw, parent.expression)
+        : null
+      const type = luaYield ?? (shape.kind === 'array' ? shape.element : context.types.typeAt(pattern))
       const yielded = iteratorYieldTypesOf(context.checker, iterableRaw, parent.expression)
       return {
         source: { kind: 'result', result: semanticResultId(id, 'value') },
@@ -1348,7 +1444,8 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
   const contribute = (candidate: CensusCandidate): CandidateContribution => {
     const { node } = candidate
     if (ts.isObjectLiteralExpression(node)) return contributeObjectAssignmentSource(context, candidate, node)
-    if (isObjectAssignmentElement(node)) return contributeObjectAssignmentElement(context, candidate, node)
+    if (isObjectAssignmentRest(node)) return contributeObjectAssignmentRest(context, candidate, node)
+    if (isObjectAssignmentElement(node)) return contributeObjectAssignmentElement(context, candidate, node, contributeDefault)
     if (ts.isObjectBindingPattern(node)) return contributeObjectPattern(candidate, node)
     if (ts.isArrayBindingPattern(node)) return contributeArrayPattern(candidate, node)
     if (ts.isArrayLiteralExpression(node)) return contributeArrayAssignmentPattern(candidate, node)

@@ -1,6 +1,17 @@
 import ts from '#typescript'
 import type { SourceTransformExport, SourceTransformModule } from './source-transform-protocol.js'
 
+// A destructuring declaration exports its bound identifiers. Property
+// names, elisions and default expressions never introduce exports.
+export function bindingIdentifier(name: ts.BindingName, local: string): ts.Identifier | undefined {
+  if (ts.isIdentifier(name)) return name.text === local ? name : undefined
+  for (const item of name.elements) {
+    if (ts.isOmittedExpression(item)) continue
+    const found = bindingIdentifier(item.name, local)
+    if (found) return found
+  }
+  return undefined
+}
 type Answer =
   { readonly kind: 'binding'; readonly value: SourceTransformExport } | { readonly kind: 'missing' } | { readonly kind: 'refused' }
 const missing: Answer = { kind: 'missing' },
@@ -53,13 +64,18 @@ const sourceTransformExportAnswer = (module: SourceTransformModule, name: string
           if (imports && ts.isNamespaceImport(imports) && imports.name.text === local) return refused
         }
         if (
-          (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) &&
+          (ts.isFunctionDeclaration(statement) ||
+            ts.isClassDeclaration(statement) ||
+            ts.isEnumDeclaration(statement) ||
+            (ts.isModuleDeclaration(statement) &&
+              ts.isIdentifier(statement.name) &&
+              !(ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient))) &&
           statement.name?.text === local
         )
           return { kind: 'binding', value: { module: unit, localName: local, exportedName: key } }
         if (ts.isVariableStatement(statement)) {
           for (const declaration of statement.declarationList.declarations) {
-            if (!ts.isIdentifier(declaration.name) || declaration.name.text !== local) continue
+            if (!bindingIdentifier(declaration.name, local)) continue
             // A variable's binding is not its initializer's binding. In
             // particular `const alias = helper` cannot authenticate helper.
             return { kind: 'binding', value: { module: unit, localName: local, exportedName: key } }
@@ -102,13 +118,18 @@ const sourceTransformExportAnswer = (module: SourceTransformModule, name: string
           continue
         }
         if (
-          (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) &&
+          (ts.isFunctionDeclaration(statement) ||
+            ts.isClassDeclaration(statement) ||
+            ts.isEnumDeclaration(statement) ||
+            (ts.isModuleDeclaration(statement) &&
+              ts.isIdentifier(statement.name) &&
+              !(ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient))) &&
           statement.name?.text === key
         )
           explicit.push(binding(key))
         else if (
           ts.isVariableStatement(statement) &&
-          statement.declarationList.declarations.some((one) => ts.isIdentifier(one.name) && one.name.text === key)
+          statement.declarationList.declarations.some((one) => !!bindingIdentifier(one.name, key))
         )
           explicit.push(binding(key))
       }

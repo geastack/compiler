@@ -362,6 +362,19 @@ test('ambient stock bulk frames retain native planning but cannot restore a with
     null,
     'the stock source still needs its actual constant-key Get'
   )
+  assert.equal(
+    intrinsicCallFlagsMatch({ ...operation, arrayOwnAssignment: true }, source, rendering, input.definitionOf),
+    false,
+    'an ordinary assign cannot claim a fresh literal extension frame'
+  )
+  const fresh: InvocationOperation = { ...source, arrayOwnAssignment: true }
+  const freshRendering = { ...rendering, graph: { ...graph, operations: new Map(graph.operations).set(source.id, fresh) } }
+  assert.equal(intrinsicCallFlagsMatch(operation, fresh, freshRendering, input.definitionOf), false, 'a dropped fresh flag is rejected')
+  assert.equal(
+    intrinsicCallFlagsMatch({ ...operation, arrayOwnAssignment: true }, fresh, freshRendering, input.definitionOf),
+    false,
+    'the fresh flag needs both actual literal operands'
+  )
   const { intrinsicMutation: _intact, ...withdrawn } = source
   const unproved: CalleeRenderingInput = {
     ...rendering,

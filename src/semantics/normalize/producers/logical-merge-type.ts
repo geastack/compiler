@@ -2,11 +2,12 @@ import ts from '#typescript'
 import type { StructuralTypeId } from '../../../identity/ids.js'
 import { classOfConstructorType } from '../derived-expression-type.js'
 import { keptLeftPartTypeOf } from '../logical-result-type.js'
+import { unwrapErasedExpression } from './erasure.js'
 import type { ProducerContext } from '../producer-context.js'
 
 type LogicalMergeContext = Pick<
   ProducerContext,
-  'table' | 'types' | 'checker' | 'parameters' | 'logicalGuardTruthAt' | 'logicalLeftObjectTruthyAt'
+  'table' | 'types' | 'checker' | 'parameters' | 'logicalGuardTruthAt' | 'logicalLeftObjectTruthyAt' | 'undefinedPromiseInputAt'
 >
 
 const isNullish = (context: LogicalMergeContext, id: StructuralTypeId): boolean => {
@@ -83,6 +84,53 @@ export const guardedReceiverTypeOf = (context: LogicalMergeContext, receiver: ts
 }
 
 /**
+ * Determine presence from a value, never from a type assertion. A const
+ * binding initialized directly with a literal preserves that value even
+ * behind an assertion to any or a wider union. A void signature, however,
+ * can hide a returned value and therefore supplies no absence proof.
+ */
+export const nullishPresenceOf = (context: LogicalMergeContext, left: ts.Expression, leftType: StructuralTypeId): boolean | null => {
+  let value = unwrapErasedExpression(left)
+  if (ts.isIdentifier(value)) {
+    const declaration = context.checker.getSymbolAtLocation(value)?.valueDeclaration
+    if (
+      declaration &&
+      ts.isVariableDeclaration(declaration) &&
+      ts.isIdentifier(declaration.name) &&
+      declaration.initializer &&
+      (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+    )
+      value = unwrapErasedExpression(declaration.initializer)
+  }
+  if (value.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(value)) return false
+  if (
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    ts.isLiteralExpression(value) ||
+    ts.isObjectLiteralExpression(value) ||
+    ts.isArrayLiteralExpression(value)
+  )
+    return true
+  const checked = context.types.substituteTypeParameter(context.checker.getTypeAtLocation(left))
+  if (checked.flags & ts.TypeFlags.Void || keptLeftPartTypeOf(context.checker, '??', checked) !== null) return null
+  const members = membersOf(context, leftType)
+  if (members.every((id) => isNullish(context, id))) return false
+  // A void | undefined completion needs evidence about the producer,
+  // since void by itself says nothing about a callback's return value.
+  if (
+    members.some((id) => isNullish(context, id)) &&
+    members.every((id) => {
+      const shape = context.table.get(id).shape
+      return isNullish(context, id) || (shape.kind === 'primitive' && shape.primitive === 'void')
+    }) &&
+    ts.isIdentifier(value) &&
+    context.undefinedPromiseInputAt?.(value)
+  )
+    return false
+  return null
+}
+
+/**
  * The value a logical merge (`a ?? b`, `a || b`, `a && b`, and the merge half
  * of their assignment forms, which pass the BASE operator) publishes, read off
  * its two cited operand types -- or `null` where the checker's own answer for
@@ -106,6 +154,10 @@ export const logicalMergeTypeOf = (
   leftType: StructuralTypeId,
   rightType: StructuralTypeId
 ): StructuralTypeId | null => {
+  if (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+    const present = nullishPresenceOf(context, node.left, leftType)
+    if (present !== null) return present ? leftType : rightType
+  }
   if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
     const truth = context.logicalGuardTruthAt?.(node.left)
     if (truth !== undefined && truth !== null) return truth === (operator === '&&') ? rightType : leftType

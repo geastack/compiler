@@ -1,3 +1,6 @@
+import { arrayConstructionForm } from '../../ir/array-construction.js'
+import { hasWeakKeyIdentity } from '../../representation/collections.js'
+import { dynamicCallValue } from '../../representation/callable-object.js'
 import { discardedReflectDispatchMatches, nativeExplicitNewTargetSupported } from '../../ir/construct-entry.js'
 import { proxyArmWithoutHome } from '../../representation/proxy-carriers.js'
 import { operationNativeCallReceiverText } from './emit-native-method.js'
@@ -1012,8 +1015,23 @@ const emitLazyArrowFieldCall = (ctx: EmitContext, lines: string[], operation: Ca
     const directPadded = paddedArguments(physicalFrame, directArgs, 'lazy field direct call')
     const directInvocation = `${cppBodyName(plan.body)}(${[...(plan.bodyHasEnvironment ? ['nullptr'] : []), ...directPadded].join(', ')})`
 
-    const storedArgs = receivableArguments(storedAbi, operation.arguments).map((argument, position) =>
-      argumentText(ctx, storedAbi, position, argument)
+    // The stored function may declare an explicit this parameter even
+    // when the original initializer captured its receiver lexically.
+    // Reuse the evaluated receiver for both sides of the lazy dispatch.
+    const storedArgs: string[] = []
+    if (storedAbi.receiver) {
+      const receiver = alignedValueText(
+        ctx,
+        'emit-callable.ts:lazy-field-call',
+        receiverRepresentation,
+        storedAbi.receiver,
+        'gea_lazy_receiver'
+      )
+      if (receiver === null) return false
+      storedArgs.push(receiver)
+    }
+    storedArgs.push(
+      ...receivableArguments(storedAbi, operation.arguments).map((argument, position) => argumentText(ctx, storedAbi, position, argument))
     )
     const storedPadded = paddedArguments(storedAbi, storedArgs, 'lazy field stored call')
     // `snapshot` names the copy `emitGet` already rendered, read once at the
@@ -1234,7 +1252,7 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
   ) {
     // Calling Array uses the same ArrayCreate and length validation as
     // constructing it. Even an unused result does not suppress validation.
-    emitArrayConstruct(ctx, lines, { result: operation.result, arguments: operation.arguments }, operation.result.representation)
+    emitArrayConstruct(ctx, lines, operation, operation.result.representation)
     return
   }
   if (operation.result !== null && ctx.unreadValues.has(operation.result.id)) {
@@ -1505,7 +1523,8 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
   if (callee.kind === 'dynamic') {
     // The dynamic call adapter transports this separately from positional
     // arguments; the actual callable decides whether its ABI consumes it.
-    const boxed = operation.arguments.map((argument) => alignedText(ctx, callee, argument, 'boxed-callee'))
+    const frameValue = dynamicCallValue(callee)
+    const boxed = operation.arguments.map((argument) => alignedText(ctx, frameValue, argument, 'boxed-callee'))
     const receiver = operation.receiver
       ? operationNativeCallReceiverText(ctx, operation, operation.receiver.representation, operandText(ctx, operation.receiver))
       : 'gea::NativeCallReceiver::undefined()'
@@ -1523,10 +1542,10 @@ export const emitCall = (ctx: EmitContext, lines: string[], operation: CallOpera
     // ok: boolean = fn()` is the checker's answer to a call whose callee is
     // `any`, and the box has to be read back into it.
     const held = operation.result.representation
-    const converted = held.kind === 'dynamic' ? text : alignedValueText(ctx, 'emit-callable.ts:1017', callee, held, text)
+    const converted = held.kind === 'dynamic' ? text : alignedValueText(ctx, 'emit-callable.ts:1017', frameValue, held, text)
     if (converted === null) {
       throw createCppEmitBlockedError(
-        `conversion:${representationKey(callee)}->${representationKey(held)}`,
+        `conversion:${representationKey(frameValue)}->${representationKey(held)}`,
         `a dynamic call's result is read as ${representationKey(held)}, and no installed load performs that conversion`
       )
     }
@@ -2123,6 +2142,14 @@ const nativeErrorGetterStoreStatements = (ctx: EmitContext, declaration: Declara
   return statements
 }
 
+export const emitInstanceFields = (ctx: EmitContext, lines: string[], owning: import('../../projection/classes.js').ClassLayout): void => {
+  const fieldInitializers = cppFieldInitializerStatements(ctx, owning.declaration, owning.fields, cppReceiverName, (field) =>
+    owning.instance === null ? null : declaredRecordFieldOf(ctx.deriver, owning.instance, field.key, ctx.classes)
+  )
+  if (typeof fieldInitializers === 'string') throw createCppEmitBlockedError('conversion:class-property-initializer', fieldInitializers)
+  for (const statement of fieldInitializers) lines.push(statement)
+}
+
 /**
  * `super(...)`: the base's initialization against the object under
  * construction, then this class's own field initializers.
@@ -2173,11 +2200,7 @@ export const emitSuperInitialize = (ctx: EmitContext, lines: string[], operation
     )
     if (typeof baseStatements === 'string') throw createCppEmitBlockedError('call-abi:super-initialize', baseStatements)
     for (const statement of baseStatements) lines.push(statement)
-    const fieldInitializers = cppFieldInitializerStatements(ctx, owning.declaration, owning.fields, cppReceiverName, (field) =>
-      owning.instance === null ? null : declaredRecordFieldOf(ctx.deriver, owning.instance, field.key, ctx.classes)
-    )
-    if (typeof fieldInitializers === 'string') throw createCppEmitBlockedError('conversion:class-property-initializer', fieldInitializers)
-    for (const statement of fieldInitializers) lines.push(statement)
+    if (!owning.fieldsAfter) emitInstanceFields(ctx, lines, owning)
     return
   }
   if (owning.nativeBase !== null && owning.nativeBase.instance.kind === 'promise') {
@@ -2188,11 +2211,7 @@ export const emitSuperInitialize = (ctx: EmitContext, lines: string[], operation
     )
     if (typeof baseStatements === 'string') throw createCppEmitBlockedError('call-abi:super-initialize', baseStatements)
     for (const statement of baseStatements) lines.push(statement)
-    const fieldInitializers = cppFieldInitializerStatements(ctx, owning.declaration, owning.fields, cppReceiverName, (field) =>
-      owning.instance === null ? null : declaredRecordFieldOf(ctx.deriver, owning.instance, field.key, ctx.classes)
-    )
-    if (typeof fieldInitializers === 'string') throw createCppEmitBlockedError('conversion:class-property-initializer', fieldInitializers)
-    for (const statement of fieldInitializers) lines.push(statement)
+    if (!owning.fieldsAfter) emitInstanceFields(ctx, lines, owning)
     return
   }
   if (owning.nativeBase !== null) {
@@ -2215,11 +2234,7 @@ export const emitSuperInitialize = (ctx: EmitContext, lines: string[], operation
     }
     for (const statement of baseStatements) lines.push(statement)
     for (const statement of nativeErrorGetterStoreStatements(ctx, owning.declaration)) lines.push(statement)
-    const fieldInitializers = cppFieldInitializerStatements(ctx, owning.declaration, owning.fields, cppReceiverName, (field) =>
-      owning.instance === null ? null : declaredRecordFieldOf(ctx.deriver, owning.instance, field.key, ctx.classes)
-    )
-    if (typeof fieldInitializers === 'string') throw createCppEmitBlockedError('conversion:class-property-initializer', fieldInitializers)
-    for (const statement of fieldInitializers) lines.push(statement)
+    if (!owning.fieldsAfter) emitInstanceFields(ctx, lines, owning)
     return
   }
   const baseDeclaration = owning.base
@@ -2251,11 +2266,7 @@ export const emitSuperInitialize = (ctx: EmitContext, lines: string[], operation
     'super-initialize'
   )
   lines.push(`${cppInitializeName(baseDeclaration)}(${[cppReceiverName, ...args].join(', ')});`)
-  const fieldInitializers = cppFieldInitializerStatements(ctx, owning.declaration, owning.fields, cppReceiverName, (field) =>
-    owning.instance === null ? null : declaredRecordFieldOf(ctx.deriver, owning.instance, field.key, ctx.classes)
-  )
-  if (typeof fieldInitializers === 'string') throw createCppEmitBlockedError('conversion:class-property-initializer', fieldInitializers)
-  for (const statement of fieldInitializers) lines.push(statement)
+  if (!owning.fieldsAfter) emitInstanceFields(ctx, lines, owning)
 }
 
 /**
@@ -2800,18 +2811,12 @@ const emitTypedArrayConstruct = (
  * back, and a read of one still aborts by name in `elementAt` rather than
  * handing back a zero.
  *
- * The `...items` form is refused: each item owes a conversion to the array's
- * element carrier, which is lowering's to state (it is what an array literal
- * already gets), not something to improvise from the argument list here. So is
- * a single non-numeric argument -- `new Array("a")` is a one-element array,
- * `new Array(3)` is three holes, and picking between them is the argument's
- * type talking, so an argument whose carrier is neither is a refusal rather
- * than a guess.
+ * The element form shares array-literal conversion recipes.
  */
 const emitArrayConstruct = (
   ctx: EmitContext,
   lines: string[],
-  operation: Pick<ConstructOperation, 'result' | 'arguments'>,
+  operation: ConstructOperation | CallOperation,
   result: Extract<Representation, { kind: 'array-object' }>
 ): void => {
   if (result.ownership !== 'shared-refcount') {
@@ -2821,30 +2826,21 @@ const emitArrayConstruct = (
     )
   }
   const target = `gea::ArrayObject<${cppTypeOf(result.element)}>`
+  if (!operation.result) throw createCppEmitBlockedError('call-abi:construct:array', 'missing allocation result')
   const name = defineValue(ctx, operation.result)
-  const argument = operation.arguments[0]
-  if (!argument) {
-    lines.push(`${name} = gea::makeRef<${target}>();`)
+  const form = arrayConstructionForm(operation)
+  if (form === 'unknown')
+    throw createCppEmitBlockedError('call-abi:construct:array', 'the argument may request either a length or an element')
+  lines.push(`${name} = gea::makeRef<${target}>();`)
+  if (form === 'length') {
+    lines.push(`${name}->setLength(${operandText(ctx, operation.arguments[0]!)});`)
     return
   }
-  if (operation.arguments.length > 1) {
-    throw createCppEmitBlockedError(
-      'call-abi:construct:array',
-      `constructs an Array from ${operation.arguments.length} arguments; only the zero- and length-argument forms of ` +
-        'ECMA-262 23.1.1.1 are implemented, because the element form owes each item a conversion to the array element ' +
-        'carrier that only lowering states (see emitArrayConstruct)'
-    )
+  for (const arg of operation.arguments) {
+    const stored = operationConversionText(ctx, operation, 'array-element', arg.representation, result.element, operandText(ctx, arg))
+    if (stored === null) throw createCppEmitBlockedError('call-abi:construct:array', 'no certified array element conversion')
+    lines.push(`${name}->push(${stored});`)
   }
-  const carrier = argument.representation
-  if (carrier.kind !== 'scalar' || carrier.domain !== 'number') {
-    throw createCppEmitBlockedError(
-      'call-abi:construct:array',
-      `constructs an Array from a "${carrier.kind}" argument; ECMA-262 23.1.1.1 reads a single argument as a LENGTH only ` +
-        'when it is a number and as a sole ELEMENT otherwise, and the element form is not implemented'
-    )
-  }
-  lines.push(`${name} = gea::makeRef<${target}>();`)
-  lines.push(`${name}->setLength(${operandText(ctx, argument)});`)
 }
 
 /**
@@ -3028,7 +3024,10 @@ const emitKeyedCollectionConstruct = (
   // WeakMap uses the same AddEntriesFromIterable reads and pair order as
   // Map. Its own set method installs a weak key, including on replacement.
   if (
-    (result.family === 'map' || (result.family === 'weak-map' && carrier.kind === 'array-object' && carrier.element.kind === 'record')) &&
+    (result.family === 'map' ||
+      (result.family === 'weak-map' &&
+        ((carrier.kind === 'array-object' && carrier.element.kind === 'record') ||
+          (carrier.kind === 'keyed-collection' && carrier.family === 'map')))) &&
     result.value !== null
   ) {
     const seeded = mapSeedText(ctx, result, result.value, carrier, 'gea_seed_source', operation.nativeEntryFieldReads)
@@ -3087,7 +3086,10 @@ const mapSeedText = (
   // Map Iterator itself uses, each half through the one conversion authority.
   if (source.kind === 'keyed-collection' && source.family === 'map' && source.value !== null && source.ownership === 'shared-refcount') {
     const site = 'emit-callable.ts:mapSeedText:map'
-    const keyText = alignedValueText(ctx, site, source.key, result.key, 'gea_entry->first')
+    const keyText =
+      result.family === 'weak-map' && hasWeakKeyIdentity(source.key)
+        ? 'gea_entry->first'
+        : alignedValueText(ctx, site, source.key, result.key, 'gea_entry->first')
     const valueText = alignedValueText(ctx, site, source.value, value, 'gea_entry->second')
     if (keyText === null || valueText === null) return null
     const mapType = cppTypeOf({ ...result, ownership: 'owned' })
@@ -3132,7 +3134,11 @@ const mapSeedText = (
   if (first?.key !== '0' || second?.key !== '1' || !first.required || !second.required) return null
   const site = 'emit-callable.ts:mapSeedText'
   const access = pair.ownership === 'shared-refcount' ? '->' : '.'
-  const plainKey = alignedValueText(ctx, site, first.value, result.key, `gea_pair${access}${cppRecordFieldName('0')}`)
+  const keyField = `gea_pair${access}${cppRecordFieldName('0')}`
+  const plainKey =
+    result.family === 'weak-map' && hasWeakKeyIdentity(first.value)
+      ? keyField
+      : alignedValueText(ctx, site, first.value, result.key, keyField)
   // `new Map(ids.map((id) => [id, []]))`: each `[]` is typed `never[]`, and
   // every entry gets its own array in JS. The shared sentinel would make all of
   // them one array, so a push into one entry's list lands in every entry's (a
@@ -3188,9 +3194,21 @@ const collectionSeedText = (
   if (result.family === 'map') return result.value === null ? null : mapSeedText(ctx, result, result.value, source, text, reads)
   if (
     result.family === 'weak-set' &&
+    source.kind === 'keyed-collection' &&
+    source.family === 'set' &&
+    source.ownership === 'shared-refcount' &&
+    hasWeakKeyIdentity(source.key)
+  ) {
+    return (
+      `auto gea_seeded = gea::makeRef<${cppTypeOf({ ...result, ownership: 'owned' })}>(); ` +
+      `for (const auto& gea_key : ${text}->items()) gea_seeded->add(gea_key); return gea_seeded;`
+    )
+  }
+  if (
+    result.family === 'weak-set' &&
     source.kind === 'array-object' &&
     source.ownership === 'shared-refcount' &&
-    representationKey(source.element) === representationKey(result.key)
+    hasWeakKeyIdentity(source.element)
   ) {
     return (
       `auto gea_seeded = gea::makeRef<${cppTypeOf({ ...result, ownership: 'owned' })}>(); if (${text}) for (const auto& gea_slot : ${text}->readSlots()) { ` +
@@ -3674,6 +3692,23 @@ export const emitAllocateConstructor = (ctx: EmitContext, lines: string[], opera
       ? 'nullptr'
       : `&${cppConstructThunkName(operation.declaration)}`
   lines.push(`${name} = ${cppTypeOf(operation.result.representation)}{${construct}, ${environment}};`)
+  const layout = ctx.classes.get(operation.declaration)
+  const members = new Set([
+    ...(layout?.fields.map((field) => field.initializer) ?? []),
+    ...(layout?.accessors.flatMap((accessor) => [accessor.getter, accessor.setter]) ?? []),
+    ...(layout?.methods.map((method) => method.callable) ?? [])
+  ])
+  for (const id of members) {
+    if (!id || (ctx.captures.classReceiverBodyOwner(id) ?? ctx.captures.classMethodOwner(id)) !== operation.declaration) continue
+    const admission = ctx.captures.of(id)
+    if (admission.kind !== 'ok' || admission.layout.receiver !== null)
+      throw createCppEmitBlockedError(
+        'capture:class-member',
+        'An instance member must have a lexical environment without a captured receiver'
+      )
+    const captured = environmentValueText(ctx, lines, id, admission, cppEnvironmentStructName(id))
+    lines.push(`gea::installNativeClassMemberEnvironment<${cppClassName(operation.declaration)}>(${name}.environment, ${captured});`)
+  }
   // A generic's layout copy is a separate evaluation of the one class
   // JavaScript evaluates once; its static own properties live on that class.
   const shared = genericStaticOwnerOf(ctx, operation.result.representation)

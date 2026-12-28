@@ -11,6 +11,7 @@ import { isArgumentsObjectIdentifier } from './bindings.js'
 import { resolveExpressionOperand } from './boundary.js'
 import type { ProducerContext } from '../producer-context.js'
 import {
+  arrayIteratorElementOf,
   hasNativeIterationCursor,
   isTypedArraySpreadSource,
   iterationPayloadArm,
@@ -18,6 +19,7 @@ import {
   isNativeIterableSetType,
   isNativeIterableStringType,
   objectSpreadCopiesAtRuntime,
+  literalArraySpreadFieldsOf,
   dynamicSpreadSourceTypeOf,
   spreadSourceTypeOf,
   staticSpreadMembersOf,
@@ -67,6 +69,25 @@ export const isDynamicIterationSource = (context: ProducerContext, type: Structu
 /** Which well-known-symbol chain an operation's protocol follows -- `iteration-yield.ts`'s question, asked in this file's own vocabulary. */
 const iterationProtocolOf = (protocol: ProtocolOperation['protocol']): IterationProtocol =>
   protocol === 'async-iterator' ? 'async' : 'sync'
+
+const luaStateElement = (context: ProducerContext, type: StructuralTypeId) => {
+  const shape = context.table.get(type).shape
+  if (shape.kind === 'tuple' && shape.elements.length === 3) {
+    const [fn, state, initial] = shape.elements
+    const step = context.table.get(fn!.type).shape
+    if (step.kind === 'signature' && step.call.length === 1) {
+      const call = step.call[0]!
+      if (
+        call.parameters.length === 2 &&
+        call.parameters[0]?.type === state!.type &&
+        call.parameters[1]?.type === initial!.type &&
+        call.result === initial!.type
+      )
+        return call.result
+    }
+  }
+  return unresolvedType(context, 'Lua iterator step must accept the state and initial value and return the next value')
+}
 
 /**
  * The element type an iteration step yields.
@@ -144,6 +165,8 @@ const iterationElementType = (
   // off the source's own carrier, and a `next` value typed anything else
   // would make the cursor and the value it yields disagree.
   if (isNativeIterableStringType(context, effectiveType)) return context.table.intern({ kind: 'primitive', primitive: 'string' })
+  const arrayItem = protocol === 'async-iterator' ? null : arrayIteratorElementOf(context, effectiveType)
+  if (arrayItem) return arrayItem
   // A native `Set<T>` yields T directly (ECMA-262 24.2.3.10
   // `%SetPrototype%[Symbol.iterator]` delegates to
   // `%SetIteratorPrototype%.next`, whose `value` is the element itself) --
@@ -342,6 +365,28 @@ const ownCopyReceiver = (
   return context.table.intern({ ...shape, call: shape.call.map((call) => ({ ...call, thisParameter: receiver })) })
 }
 
+/**
+ * An ambient interface may describe a raw Lua table as Iterable<T>. That
+ * declares a yield type but puts no @@iterator function on the table.
+ * Require a concrete method, including the direct record returned by a
+ * source factory whose explicit IterableIterator<T> annotation hides it.
+ */
+const hasIteratorImplementation = (context: ProducerContext, iterated: ts.Node | null): boolean => {
+  if (!iterated || !ts.isExpression(iterated)) return false
+  const implemented = (value: ts.Expression) =>
+    iteratorMethodSymbolOf(context.checker.getTypeAtLocation(value))?.declarations?.some(
+      (member) => ts.isMethodDeclaration(member) && !!member.body
+    ) === true
+  if (implemented(iterated)) return true
+  if (!ts.isCallExpression(iterated)) return false
+  const declaration = context.checker.getResolvedSignature(iterated)?.declaration
+  if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body) return false
+  const statements = declaration.body.statements
+  const tail = statements.at(-1)
+  if (!tail || !ts.isReturnStatement(tail) || !tail.expression || !ts.isObjectLiteralExpression(tail.expression)) return false
+  return statements.slice(0, -1).every(ts.isVariableStatement) && implemented(tail.expression)
+}
+
 const declaredIteratorMethodAndRecordTypes = (
   context: ProducerContext,
   iterated: ts.Node | null,
@@ -394,6 +439,7 @@ const declaredIteratorMethodAndRecordTypes = (
 }
 
 export interface IteratorProtocolOptions {
+  readonly luaIteration?: import('../../model/lua-operators.js').LuaIteration
   /** `for`-`in` enumerates the object directly; it never looks up a method. */
   readonly includeGetMethod: boolean
   /** Only sync/async iteration calls `IteratorClose` on early exit; enumerate and plain spread never do. */
@@ -509,7 +555,12 @@ export const mintIteratorSteps = (
   // below -- the record and the value it eventually yields must agree on one
   // element type, not derive it twice.
   const rawIterated = source.rawIterated ?? null
-  const elementType = iterationElementType(context, protocol, source.type, source.iterated, rawIterated)
+  // A stateful Lua iterator carries [step, state, initial]. Its values
+  // are yielded by step(state, previous), not the union of the three slots.
+  const elementType =
+    options.luaIteration === 'StateIterable'
+      ? luaStateElement(context, source.type)
+      : iterationElementType(context, protocol, source.type, source.iterated, rawIterated)
   const dynamicSource = isDynamicIterationSource(context, source.type)
   // `enumerate` is the one protocol with no method at all: `for`-`in` reads
   // the object directly and never resolves a `[Symbol.iterator]`, so there is
@@ -586,6 +637,18 @@ export const mintIteratorSteps = (
     id: getIteratorId,
     protocol,
     step: 'get-iterator',
+    ...(options.luaIteration ? { luaIteration: { kind: options.luaIteration, element: elementType } } : {}),
+    // A user-defined iterator is acquired by a real method read. Unlike
+    // raw Lua cursor brands this carries the getter's identity as well.
+    ...(context.luaIterationAt &&
+    !options.luaIteration &&
+    protocol === 'iterator' &&
+    methodResult &&
+    declaredRecord &&
+    !generatorRecordType &&
+    hasIteratorImplementation(context, source.iterated)
+      ? { luaIteratorMethod: { method: methodResult, element: elementType } }
+      : {}),
     caller: candidate.caller,
     operands: getIteratorOperands,
     results: [mintResult(getIteratorId, 'iterator-record', iteratorRecordType)],
@@ -703,7 +766,8 @@ const literalKeysWrittenAfter = (context: ProducerContext, literal: ts.ObjectLit
     const key = literalMemberKey(member)
     if (key !== null) earlier.add(key)
     if (!ts.isSpreadAssignment(member)) continue
-    const members = staticSpreadMembersOf(context, spreadSourceTypeOf(context, member.expression))
+    const members =
+      literalArraySpreadFieldsOf(context, member) ?? staticSpreadMembersOf(context, spreadSourceTypeOf(context, member.expression))
     if ('blocked' in members) continue
     for (const named of members.members) if (named.key.kind !== 'symbol') earlier.add(String(named.key.value))
   }
@@ -712,7 +776,8 @@ const literalKeysWrittenAfter = (context: ProducerContext, literal: ts.ObjectLit
     const keys: string[] = []
     if (ts.isSpreadAssignment(member)) {
       if (objectSpreadCopiesAtRuntime(context, member)) break
-      const members = staticSpreadMembersOf(context, spreadSourceTypeOf(context, member.expression))
+      const members =
+        literalArraySpreadFieldsOf(context, member) ?? staticSpreadMembersOf(context, spreadSourceTypeOf(context, member.expression))
       if (!('blocked' in members)) for (const named of members.members) if (named.key.kind !== 'symbol') keys.push(String(named.key.value))
     } else {
       const key = literalMemberKey(member)
@@ -905,7 +970,7 @@ const contributeIterationSpread = (context: ProducerContext, candidate: CensusCa
       // gather step -- for a typed custom iterable (`[...new Range(1, 4)]`)
       // exactly as for a dynamic one. A speculative `next()` here would eat
       // the first value before the gather ever ran.
-      includeNext: !(consumedWithoutIterator && (dynamicSource || ts.isArrayLiteralExpression(node.parent)))
+      includeNext: !consumedWithoutIterator
     }
   )
   return { kind: 'operations', operations: steps.operations, edges: steps.edges }

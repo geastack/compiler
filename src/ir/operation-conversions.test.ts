@@ -47,6 +47,26 @@ test('a string length selected from a primitive union cites its physical number 
   assert.equal(operationConversionsMatch(inputs, recipes, census), true)
 })
 
+test('a literal index into a string or array widens each present element to the published result', () => {
+  const array: Representation = { kind: 'array-object', element: number, extension: null, ownership: 'shared-refcount' }
+  const published = sum(string, number)
+  const operation: IrOperation = {
+    kind: 'get',
+    lineage: 'native-index' as never,
+    receiver: operand(sum(string, array)),
+    key: operand(string),
+    result: result(published)
+  }
+  const inputs = operationConversionInputsOf(operation, '0', deriver, new Map())
+  assert.deepEqual(inputs, [
+    { role: 'index-read', source: string, target: published },
+    { role: 'index-read', source: number, target: published }
+  ])
+  const census = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const recipes = operationConversionsOf(inputs, census)
+  assert.equal(operationConversionsMatch(inputs, recipes, census), true)
+})
+
 test('a guarded bind seals its lazy native owner materializer and the dynamic answer adapter', () => {
   const source: Extract<Representation, { kind: 'function-value-dispatch' }> = {
     kind: 'function-value-dispatch',

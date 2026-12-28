@@ -1,6 +1,6 @@
 import type { IrBlockId, IrPhiIncoming } from './model.js'
 import { narrowedOperandView } from '../conversion/operand-view.js'
-import { sharedNativeHostMethodOf } from '../projection/callee.js'
+import { deferredCalleeOf, sharedNativeHostMethodOf } from '../projection/callee.js'
 import { callableOwnPrototypeAt } from '../semantics/callable-origins.js'
 import type { NamespaceKeyedBinding, PropertyOperation } from '../semantics/model/operations.js'
 import { resultOf } from '../semantics/model/operands.js'
@@ -201,13 +201,13 @@ const booleanCarrier: Representation = { kind: 'scalar', domain: 'boolean' }
 const publishProperty = (ctx: LoweringContext, operation: PropertyOperation, value: IrValueId | null): void => {
   if (value === null) return
   registerResult(ctx, operation, value)
-  if (operation.internalMethod !== 'get') return
+  if (operation.internalMethod !== 'get' && operation.internalMethod !== 'delete') return
   if (operation.shortCircuitAlwaysPresent) {
     const expression = resultOf(operation, 'short-circuit')
     if (expression) ctx.values.set(expression.id, value)
     return
   }
-  const representation = requireResultRepresentation(ctx, operation, 'value', 'a property get operation')
+  const representation = requireResultRepresentation(ctx, operation, 'value', 'a property access operation')
   const pending = pendingShortCircuitOf(ctx, operation, { value, representation })
   if (pending) ctx.shortCircuits.set(pending.result, pending)
 }
@@ -228,6 +228,37 @@ const lowerPropertyOn = (
     case 'get': {
       const keyOperand = namedOperand(operation, 'key')
       const key = resolveRequiredOperand(ctx, block, lineage, keyOperand)
+      // A Function-typed binding of a known source closure can invoke the
+      // inherited builtin without extracting a typed function from any.
+      // Demand the same provenance and shadow checks as the invocation.
+      if (
+        receiver.representation.kind === 'dynamic' &&
+        receiver.representation.reason === 'untyped-callable' &&
+        !operation.keyIsComputed &&
+        !resultOf(operation, 'short-circuit') &&
+        keyOperand.source.kind === 'constant' &&
+        (keyOperand.source.text === 'call' || keyOperand.source.text === 'apply' || keyOperand.source.text === 'bind')
+      ) {
+        const member = keyOperand.source.text
+        const published = resultOf(operation, 'value')
+        const uses = published ? directCallMemberUsersOf(ctx.graph, published.id) : []
+        if (
+          uses.length &&
+          uses.every((edge) => {
+            const call = ctx.graph.operations.get(edge.to)
+            if (edge.role !== 'callee' || call?.family !== 'invocation') return false
+            const deferred = deferredCalleeOf(ctx.program.slots.input, call)
+            return (
+              deferred?.member === member &&
+              deferred.frame === 'boxed' &&
+              deferred.functionId !== null &&
+              !deferred.shadowGuard &&
+              !deferred.bindShadowGuard
+            )
+          })
+        )
+          return null
+      }
       if (
         receiver.representation.kind === 'tagged-union' &&
         !operation.keyIsComputed &&
@@ -333,7 +364,8 @@ const lowerPropertyOn = (
         operation.exactAbsentMemberArms,
         operation.nativeCallbackComputedKeys,
         operation.nativeHostNumericIndexRead,
-        operation.exactComputedPrototypeMethods
+        operation.exactComputedPrototypeMethods,
+        operation.stockArrayMethodPresent
       )
       const value =
         held === null

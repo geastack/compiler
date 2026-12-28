@@ -1,3 +1,14 @@
+import { taggedRestReads } from './tagged-rest-reads.js'
+import { closedDynamicImports } from './closed-dynamic-imports.js'
+import { delegatedYields } from './delegated-yields.js'
+import { closedNamespaceValues } from './closed-namespace-values.js'
+import { explicitResources } from './explicit-resources.js'
+import { localInstanceHooks } from './local-instance-hook.js'
+import { privateMetatableMethods } from './private-metatable-methods.js'
+import { prepareNativeLuaOperators, type LuaModuleArguments } from './native-lua-operators.js'
+import { luaExternalImports } from './lua-external-modules.js'
+import { prepareClassicJsx } from './classic-jsx.js'
+import { prepareStandardDecorators, remainingDecorators, unsupportedDecoratorCode } from './standard-decorators.js'
 import { prepareFixedPoint } from './fixed-point.js'
 import type { PackageSource } from './package-sources.js'
 import ts from '#typescript'
@@ -18,7 +29,7 @@ import { knownCallerPredicateParameters } from './known-caller-predicate-paramet
 import { uncheckedWriteMemberDeclarations } from './unchecked-write-member-declarations.js'
 import type { SourceTransform, SourceTransformProtocol, SourceTransformModule } from './source-transform-protocol.js'
 import { linkTransformedCapture } from './source-transform-capture.js'
-import { resolveSourceTransformExport, sourceTransformExportStatus } from './source-transform-exports.js'
+import { bindingIdentifier, resolveSourceTransformExport, sourceTransformExportStatus } from './source-transform-exports.js'
 import type { HostMethodBinding } from './host-methods.js'
 
 /**
@@ -124,6 +135,21 @@ export interface ProgramInput {
    * and C++ symbol isolation, neither of which supplies this guarantee.
    */
   readonly closedScriptScope?: boolean
+  readonly nativeInstanceHooks?: true
+  readonly luaExtensions?: 'native' | 'private-tables'
+  readonly luaModuleArguments?: LuaModuleArguments
+  readonly luaExternalModules?: ReadonlySet<string>
+  readonly luaDecoratorClassNames?: boolean
+  readonly preserveLuaDecoratorContext?: boolean
+  /** TSTL loaders report an empty JSON document when its module executes. */
+  readonly throwOnEmptyJson?: boolean
+  readonly mergeScriptEnums?: boolean
+  /** The embedding host can inspect top-level script bindings after execution. */
+  readonly observableScriptBindings?: boolean
+  readonly luaSetmetatable?: true
+  readonly immediateImports?: boolean
+  /** Hosts whose JSON loader binds a namespace import to the document itself. */
+  readonly jsonNamespaceAsDefault?: boolean
   readonly projectFileName?: string | null
   /**
    * Rewrites a plugin performs on a file's text before this program parses it
@@ -137,6 +163,7 @@ export interface ProgramInput {
    * case and costs nothing.
    */
   readonly sourceTransforms?: readonly SourceTransform[]
+  readonly onUnsupportedDecorator?: (d: ts.Decorator) => void
   readonly acceptSourceTransform?: (file: ts.SourceFile, protocols: readonly SourceTransformProtocol[]) => boolean
 }
 
@@ -185,6 +212,8 @@ export interface CompiledProgram {
   readonly diagnostics: readonly ts.Diagnostic[]
   /** Exact stale package-source directives blanked before the final checker pass. */
   readonly sourcePreparations: readonly DiagnosticSourcePreparationAudit[]
+  readonly luaExternalLoaders?: ReadonlyMap<string, string>
+  readonly luaExternalOrigins?: ReturnType<typeof luaExternalImports>['origins']
   readonly sourceTransformProtocols?: ReadonlyMap<ts.SourceFile, readonly SourceTransformProtocol[]>
 }
 
@@ -315,8 +344,16 @@ const scriptKindOf = (fileName: string): ts.ScriptKind => {
  * external, and a program that reads it hits `bindingReference`'s "this
  * program never introduces" refusal at every use.
  */
-const jsonModuleAsTypeScript = (fileName: string, text: string, required: ReadonlySet<string>): string | null => {
+const jsonModuleAsTypeScript = (fileName: string, text: string, required: ReadonlySet<string>, throwOnEmpty: boolean): string | null => {
   if (!fileName.endsWith('.json')) return null
+  // An empty document has no value expression. In the TSTL loader the error
+  // belongs to module evaluation, so keep the same export and let its
+  // initializer throw. Only a BOM and JSON whitespace can precede this EOF.
+  // Keep a representable export slot for importers even though this
+  // initializer never completes.
+  if (throwOnEmpty && /^\uFEFF?[ \t\r\n]*$/.test(text)) {
+    text = '((): undefined => { throw new SyntaxError("Unexpected end of JSON input"); })()'
+  }
   // A JSON document a static `require` reaches is the CommonJS module Node's
   // own loader makes of it (`Module._extensions['.json']`: `module.exports =
   // JSONParse(text)`), whatever the enclosing package's `type`. `require`
@@ -536,7 +573,9 @@ const isAmbiguousEntry = (file: ts.SourceFile, input: ProgramInput): boolean =>
  * never-called helpers of a program that compiled before still do not count.
  */
 const moduleGoalForAmbiguousEntry = (file: ts.SourceFile, input: ProgramInput): string | null =>
-  isAmbiguousEntry(file, input) && !observesGlobalObject(file) ? `${file.text}\nexport {}\n` : null
+  !input.observableScriptBindings && input.options.alwaysStrict !== false && isAmbiguousEntry(file, input) && !observesGlobalObject(file)
+    ? `${file.text}\nexport {}\n`
+    : null
 
 /**
  * The compiler host, with the installed plugins' source transforms -- and the
@@ -763,6 +802,7 @@ const transformingHost = (
   transformed: TransformOutputs = new Map()
 ): ts.CompilerHost => {
   const transforms = input.sourceTransforms ?? []
+  const throwOnEmptyJson = !!input.throwOnEmptyJson && !!options.resolveJsonModule
   const overlay = input.sourceOverlay
   const host = ts.createCompilerHost(options, true)
   memoizeExistenceProbes(host, input.resolutionProbe)
@@ -861,7 +901,7 @@ const transformingHost = (
         : ts.createSourceFile(fileName, overlaid, languageVersionOrOptions, true, scriptKindOf(fileName))
     if (!file) return file
     if (file.isDeclarationFile) return withoutShadowedAmbientModules(file, shadowedSpecifiers, languageVersionOrOptions)
-    const original = jsonModuleAsTypeScript(fileName, file.text, requiredJsonFiles) ?? file.text
+    const original = jsonModuleAsTypeScript(fileName, file.text, requiredJsonFiles, throwOnEmptyJson) ?? file.text
     const declarationFileName = declarations.get(resolve(fileName))
     let text = original
     // The transforms are a pure function of (file, text, declaration): every
@@ -874,7 +914,12 @@ const transformingHost = (
       const protocols: SourceTransformProtocol[] = []
       for (const [index, transform] of transforms.entries()) {
         const output = timing.measure(`transform:${index}:${transform.name}`, () =>
-          transform({ fileName, text, ...(declarationFileName ? { declarationFileName } : {}) })
+          transform({
+            fileName,
+            text,
+            ...(index === 0 && file.text === text ? { sourceFile: file } : {}),
+            ...(declarationFileName ? { declarationFileName } : {})
+          })
         )
         if (typeof output === 'string') text = output
         else if (output !== null) {
@@ -1240,6 +1285,140 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
     prepared = new Map([...preparation.sourceText, ...redeclarations, ...ambientRestatements])
     configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
   }
+  const externalLua = input.luaExternalModules?.size ? luaExternalImports(configured.program, input.luaExternalModules) : undefined
+  if (externalLua?.sources.size) {
+    resolutionDiagnostics.length = 0
+    for (const [file, text] of externalLua.sources) prepared.set(resolve(file), text)
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  // JSON source files were prepared as default exports above. Only remap
+  // namespace bindings that the checker actually resolved to one of them.
+  if (input.jsonNamespaceAsDefault && configured.program.getCompilerOptions().resolveJsonModule) {
+    const checker = configured.program.getTypeChecker()
+    let changed = false
+    for (const file of configured.program.getSourceFiles()) {
+      if (file.isDeclarationFile) continue
+      let text = file.text
+      for (const statement of [...file.statements].reverse()) {
+        if (!ts.isImportDeclaration(statement)) continue
+        const clause = statement.importClause
+        const binding = clause?.namedBindings
+        if (!binding || !ts.isNamespaceImport(binding) || clause?.isTypeOnly || clause?.name) continue
+        const target = checker.getSymbolAtLocation(statement.moduleSpecifier)?.valueDeclaration
+        if (
+          !target ||
+          !ts.isSourceFile(target) ||
+          !target.fileName.endsWith('.json') ||
+          !target.statements.some((s) => ts.isExportAssignment(s) && !s.isExportEquals)
+        )
+          continue
+        text = text.slice(0, binding.getStart(file)) + text.slice(binding.name.getStart(file))
+      }
+      if (text !== file.text) {
+        changed = true
+        prepared.set(resolve(file.fileName), text)
+      }
+    }
+    if (changed) {
+      resolutionDiagnostics.length = 0
+      configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+    }
+  }
+  if (input.immediateImports) {
+    const imports = closedDynamicImports(configured.program)
+    if (imports.size) {
+      resolutionDiagnostics.length = 0
+      prepared = new Map([...prepared, ...imports])
+      configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+    }
+  }
+  const namespaces = closedNamespaceValues(configured, input.closedScriptScope === true, input.mergeScriptEnums)
+  if (namespaces.size) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...namespaces])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  const classicJsx = prepareClassicJsx(configured.program)
+  if (classicJsx.size) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...classicJsx])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  const descriptorProtocols: readonly SourceTransformProtocol[] = [
+    { intrinsic: 'Object', member: 'getOwnPropertyDescriptor' },
+    { intrinsic: 'Object', member: 'defineProperty' }
+  ]
+  const descriptorFiles = new Set<string>()
+  const decorators = prepareStandardDecorators(
+    configured.program,
+    (file) => {
+      if (input.acceptSourceTransform?.(file, descriptorProtocols) === false) return false
+      descriptorFiles.add(file.fileName)
+      return true
+    },
+    input.luaDecoratorClassNames,
+    input.preserveLuaDecoratorContext
+  )
+  if (decorators.size > 0) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...decorators])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  const restReads = taggedRestReads(configured.program)
+  if (restReads.size) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...restReads])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  const yields = delegatedYields(configured.program)
+  if (yields.size) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...yields])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  const resources = explicitResources(configured.program)
+  if (resources.prepared.size) {
+    resolutionDiagnostics.length = 0
+    prepared = new Map([...prepared, ...resources.prepared])
+    configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+  }
+  if (input.luaSetmetatable) {
+    const methods = privateMetatableMethods(configured.program, input.luaExtensions !== 'private-tables')
+    if (methods.size) {
+      resolutionDiagnostics.length = 0
+      prepared = new Map([...prepared, ...methods])
+      configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+    }
+  }
+  if (input.nativeInstanceHooks) {
+    const hooks = localInstanceHooks(configured.program)
+    if (hooks.size) {
+      resolutionDiagnostics.length = 0
+      prepared = new Map([...prepared, ...hooks])
+      configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+    }
+  }
+  const nativeLuaDiagnostics: ts.Diagnostic[] = []
+  const nativeLuaProtocols = new Map<string, readonly SourceTransformProtocol[]>()
+  if (input.luaExtensions) {
+    const operators = prepareNativeLuaOperators(
+      configured.program,
+      input.luaExtensions,
+      nativeLuaDiagnostics,
+      (file, protocols) => {
+        if (!protocols.length) return true
+        if (input.acceptSourceTransform?.(file, protocols) === false) return false
+        nativeLuaProtocols.set(file.fileName, protocols)
+        return true
+      },
+      input.luaModuleArguments
+    )
+    if (operators.size > 0) {
+      resolutionDiagnostics.length = 0
+      prepared = new Map([...prepared, ...operators])
+      configured = configuredProgram(input, resolutionDiagnostics, prepared, timing, transformOutputs)
+    }
+  }
   // Asked of the program the preparations above produced, so each rewritten
   // text already carries theirs (`unchecked-guard-argument-copies.ts`).
   const guardCopies = timing.measure('unchecked-guard-argument-copies', () =>
@@ -1290,7 +1469,21 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
   const program = configured.program
   const checker = withStableTypeQueries(program.getTypeChecker(), program)
   const sourceFiles = program.getSourceFiles().filter((file) => !file.isDeclarationFile)
+  const decoratorsLeft = remainingDecorators(sourceFiles)
+  // Lua reports unsupported syntax through module certification. A target
+  // with no syntax reporter still needs a blocking frontend diagnostic.
+  if (input.onUnsupportedDecorator) decoratorsLeft.forEach(input.onUnsupportedDecorator)
   const diagnostics = [
+    ...resources.diagnostics,
+    ...nativeLuaDiagnostics,
+    ...(input.onUnsupportedDecorator ? [] : decoratorsLeft).map((d): ts.Diagnostic => ({
+      file: d.getSourceFile(),
+      start: d.getStart(),
+      length: d.getWidth(),
+      code: unsupportedDecoratorCode,
+      category: ts.DiagnosticCategory.Error,
+      messageText: 'unsupported decorator'
+    })),
     ...timing.measure('syntactic-diagnostics', () => program.getSyntacticDiagnostics()),
     ...timing
       .measure('semantic-diagnostics', () => program.getSemanticDiagnostics())
@@ -1302,7 +1495,13 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
   timing.report()
   const sourceTransformProtocols = new Map(
     sourceFiles.flatMap((file) => {
-      const protocols = transformOutputs.get(file.fileName)?.protocols
+      const previous = transformOutputs.get(file.fileName)?.protocols
+      const nativeLua = nativeLuaProtocols.get(file.fileName)
+      const original = nativeLua ? [...(previous ?? []), ...nativeLua] : previous
+      const protocols =
+        descriptorFiles.has(file.fileName) && decorators.has(resolve(file.fileName))
+          ? [...(original ?? []), ...descriptorProtocols]
+          : original
       return protocols?.length ? [[file, protocols] as const] : []
     })
   )
@@ -1351,18 +1550,23 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
       const symbols = new Set<ts.Symbol>()
       for (const statement of file.statements) {
         if (
-          (ts.isClassDeclaration(statement) || ts.isFunctionDeclaration(statement) || ts.isEnumDeclaration(statement)) &&
+          (ts.isClassDeclaration(statement) ||
+            ts.isFunctionDeclaration(statement) ||
+            ts.isEnumDeclaration(statement) ||
+            (ts.isModuleDeclaration(statement) &&
+              ts.isIdentifier(statement.name) &&
+              !(ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient))) &&
           statement.name?.text === binding.localName
         ) {
           const symbol = checker.getSymbolAtLocation(statement.name)
           if (symbol) symbols.add(symbol)
         }
         if (ts.isVariableStatement(statement))
-          for (const declaration of statement.declarationList.declarations)
-            if (ts.isIdentifier(declaration.name) && declaration.name.text === binding.localName) {
-              const symbol = checker.getSymbolAtLocation(declaration.name)
-              if (symbol) symbols.add(symbol)
-            }
+          for (const declaration of statement.declarationList.declarations) {
+            const name = bindingIdentifier(declaration.name, binding.localName)
+            const symbol = name && checker.getSymbolAtLocation(name)
+            if (symbol) symbols.add(symbol)
+          }
       }
       const [symbol] = symbols
       return symbols.size === 1 && symbol ? { kind: 'binding', symbol } : { kind: 'refused' }
@@ -1374,6 +1578,7 @@ export const createProgram = (input: ProgramInput): CompiledProgram => {
     sourceFiles,
     entryFiles: entryFilesOf(program, input.rootFileNames),
     sourcePreparations: preparation.audit,
+    ...(externalLua ? { luaExternalLoaders: externalLua.loaders, luaExternalOrigins: externalLua.origins } : {}),
     sourceTransformProtocols,
     // A program that does not typecheck has no well-defined semantics to port.
     // Collecting these here means the compiler can refuse before normalizing,

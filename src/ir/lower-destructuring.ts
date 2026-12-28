@@ -56,9 +56,8 @@ import type { IrBlockId, IrOperand, IrRecordFieldInit } from './model.js'
  * A `default-value` is a conditional evaluation whose guard is "the extracted
  * value is `undefined`": the extraction step it is chained after is the guard,
  * `gating.ts` puts the initializer in that guard's absent arm, and this merges
- * the two. An object-pattern rest element over a genuinely dynamic source is
- * still refused: `CopyDataProperties` over a key set computed at runtime has
- * no IR primitive. Over a `record`/`native-record-ref` source, though, the key
+ * the two. A dynamic rest copy needs a runtime own-key traversal with
+ * exclusions. Over a `record`/`native-record-ref` source, though, the key
  * set is CLOSED -- TypeScript already resolved the rest binding's own type to
  * `Omit<Source, K>` -- so `lowerObjectPatternRest` reads it back as an
  * ordinary field-by-field copy, no different from an object literal's own
@@ -141,8 +140,23 @@ const lowerObjectPatternStep = (ctx: LoweringContext, flow: FlowController, bloc
     return
   }
   const receiver = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'base'))
+  if (
+    operation.freshLiteralKeyAbsent &&
+    operation.ordinaryObjectPrototypeKeyAbsent &&
+    (representation.kind === 'undefined' || representation.kind === 'optional')
+  ) {
+    registerResult(ctx, operation, ctx.builder.constant(block, lineage, 'undefined', 'undefined', representation))
+    return
+  }
   const keyOperand = namedOperand(operation, 'key')
-  const key = resolveRequiredOperand(ctx, block, lineage, keyOperand)
+  const evaluatedKey = resolveRequiredOperand(ctx, block, lineage, keyOperand)
+  const key: IrOperand =
+    operation.computedKeyText === undefined
+      ? evaluatedKey
+      : {
+          value: ctx.builder.constant(block, lineage, operation.computedKeyText, 'string', { kind: 'string' }),
+          representation: { kind: 'string' }
+        }
   // `const { initialize } = mod` over an optional dependency's
   // `Module | makeErrorModule(...)`: the pattern's `[[Get]]` is a proxy's
   // `[[Get]]` when the union holds the proxy arm, so it branches on the arm
@@ -567,10 +581,70 @@ const lowerArrayPatternRest = (ctx: LoweringContext, block: IrBlockId, operation
     registerResult(ctx, operation, ctx.builder.allocateArrayObject(block, lineage, [{ kind: 'gather', iterator: source }], representation))
     return
   }
+  // A fixed tuple's remaining positions are known, but its storage is a
+  // record, not a contiguous array. Read each position once and renumber
+  // it into a fresh rest tuple (or a homogeneous native array).
+  if (isTupleCarrier(source.representation.kind)) {
+    const start = indexOfArrayPatternElement(ctx.graph, iteratorOperand, operation.id)
+    const sourceFields = recordLayoutOf(ctx, source.representation)
+    if (!sourceFields || !sourceFields.every((field, i) => field.required && field.key === String(i)))
+      throw new IrLoweringBlockedError('tuple rest requires an exact sequence of required positions')
+    const remaining = sourceFields.slice(start)
+    const target = isTupleCarrier(representation.kind) ? recordLayoutOf(ctx, representation) : null
+    if (
+      representation.kind !== 'array-object' &&
+      (!target || target.length !== remaining.length || !target.every((field, i) => field.required && field.key === String(i)))
+    )
+      throw new IrLoweringBlockedError('tuple rest destination does not have the remaining tuple positions')
+    const values = remaining.map((field, i): IrOperand => {
+      const slot = representation.kind === 'array-object' ? representation.element : target![i]!.value
+      if (representationKey(slot) !== representationKey(field.value))
+        throw new IrLoweringBlockedError('tuple rest position ' + i + ' requires a carrier conversion')
+      const key: IrOperand = {
+        value: ctx.builder.constant(block, lineage, field.key, 'string', { kind: 'string' }),
+        representation: { kind: 'string' }
+      }
+      return { value: ctx.builder.get(block, lineage, source, key, slot), representation: slot }
+    })
+    registerResult(
+      ctx,
+      operation,
+      representation.kind === 'array-object'
+        ? ctx.builder.allocateArrayObject(
+            block,
+            lineage,
+            values.map((value) => ({ kind: 'element' as const, value })),
+            representation
+          )
+        : ctx.builder.allocateRecord(
+            block,
+            lineage,
+            values.map((value, i) => ({ key: String(i), value })),
+            representation
+          )
+    )
+    return
+  }
   if (source.representation.kind !== 'array-object') {
     throw new IrLoweringBlockedError(
       `an array-pattern rest element reads a "${source.representation.kind}" source; the array/string fast path only range-copies an "array-object" source`
     )
+  }
+  const index = indexOfArrayPatternElement(ctx.graph, iteratorOperand, operation.id)
+  if (representation.kind === 'array-object' && representation.element.kind === 'undefined' && iteratorOperand.source.kind === 'result') {
+    // An empty tuple rest is fresh storage, even though its source may
+    // have held another element carrier. Prove exhaustion at the literal.
+    const iterator = ctx.graph.operations.get(operationOfResult(iteratorOperand.source.result))
+    const base = iterator && operandOf(iterator, 'base')?.source
+    const literal = base?.kind === 'result' ? ctx.graph.operations.get(operationOfResult(base.result)) : null
+    if (
+      literal?.family === 'allocation' &&
+      literal.allocated === 'array-literal' &&
+      literal.operands.every((item) => item.role === 'element' && item.ordinal < index)
+    ) {
+      registerResult(ctx, operation, ctx.builder.allocateArrayObject(block, lineage, [], representation))
+      return
+    }
   }
   if (
     representation.kind !== 'array-object' ||
@@ -581,7 +655,6 @@ const lowerArrayPatternRest = (ctx: LoweringContext, block: IrBlockId, operation
         'conversion into the destination carrier, which the shared range-copy primitive does not perform'
     )
   }
-  const index = indexOfArrayPatternElement(ctx.graph, iteratorOperand, operation.id)
   registerResult(
     ctx,
     operation,
@@ -617,13 +690,32 @@ const lowerObjectPatternRest = (ctx: LoweringContext, block: IrBlockId, operatio
       : base
   const representation = requireResultRepresentation(ctx, operation, 'value', 'an object-pattern rest element')
 
+  // A dynamic source may expose accessors. Exclude keys before reading
+  // values, since copying everything and deleting later can run getters twice.
+  if (
+    (source.representation.kind === 'record' ||
+      (source.representation.kind === 'dynamic' && source.representation.reason === 'declared-any-never-narrowed')) &&
+    representation.kind === 'dynamic' &&
+    representation.reason === 'declared-any-never-narrowed'
+  ) {
+    const excluded = operation.operands
+      .filter((operand) => operand.role === 'excluded-key')
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((operand) => resolveRequiredOperand(ctx, block, lineage, operand))
+    registerResult(
+      ctx,
+      operation,
+      ctx.builder.compute(block, lineage, 'object-rest', 'CopyDataProperties', [source, ...excluded], representation)
+    )
+    return
+  }
   // CopyDataProperties over an open dictionary is a runtime key walk. Reuse
   // object spread's exact dictionary copy primitive, then delete the excluded
   // keys from the new table. Dictionary entries are data properties, so this
   // produces the same key order and values as skipping those keys during the
   // copy, while keeping the source untouched.
   if (source.representation.kind === 'dictionary' && representation.kind === 'dictionary') {
-    const value = ctx.builder.allocateRecord(block, lineage, [], representation)
+    const value = ctx.builder.allocateRecord(block, lineage, [], representation, undefined, undefined, true)
     const target: IrOperand = { value, representation }
     ctx.builder.spreadCopy(block, lineage, target, source)
     const excluded = operation.operands
@@ -687,7 +779,7 @@ const lowerObjectPatternRest = (ctx: LoweringContext, block: IrBlockId, operatio
     }
     return { key: field.key, value: { value: ctx.builder.get(block, lineage, source, key, field.value), representation: field.value } }
   })
-  registerResult(ctx, operation, ctx.builder.allocateRecord(block, lineage, fields, representation))
+  registerResult(ctx, operation, ctx.builder.allocateRecord(block, lineage, fields, representation, undefined, undefined, true))
 }
 
 /**

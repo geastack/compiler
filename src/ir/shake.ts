@@ -178,10 +178,7 @@ const carriesDynamic = (representation: Representation): boolean => {
  */
 export const effectOf = (operation: IrNonTerminatorOperation): OperationEffect => {
   switch (operation.kind) {
-    // A `gather` element drains a genuinely dynamic iterator -- see
-    // `queries.ts`'s `arrayAllocationDrainsDynamicIterator` -- so an
-    // allocation with one is not "a fresh object with no user code run" the
-    // way an ordinary literal or a native range-copy (`spread`) is.
+    // Consuming an iterator can run user code even if the new array is discarded.
     case 'allocate-array-object':
       return arrayAllocationDrainsDynamicIterator(operation) ? 'always' : 'pure'
     // Allocation observes nothing and runs no user code: a fresh object, a
@@ -239,6 +236,14 @@ export const effectOf = (operation: IrNonTerminatorOperation): OperationEffect =
         ? 'always'
         : 'pure'
     case 'set':
+      // ArraySetLength can throw even on an otherwise dead fresh literal.
+      // Only a numeric key rules out "length" without consulting definitions.
+      if (
+        operation.receiver.representation.kind === 'array-object' &&
+        !(operation.key.representation.kind === 'scalar' && operation.key.representation.domain === 'number')
+      )
+        return 'always'
+      return 'store'
     case 'delete':
     case 'define-own-property':
     case 'spread-copy':
@@ -397,7 +402,8 @@ const sliceBody = (
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
   liveCells: ReadonlySet<DeclarationId>,
   structuralViewScopes: ReadonlyMap<string, readonly string[]>,
-  memberKey: MemberKeyOf
+  memberKey: MemberKeyOf,
+  preserveReceiverReads: boolean
 ): BodySlice => {
   const definitions = new Map<IrValueId, IrOperation>()
   const blocks: IrBlock[] = []
@@ -440,7 +446,7 @@ const sliceBody = (
     if (result && keptValues.has(result.id)) return true
     const effect = effectOf(operation)
     if (effect === 'always') return true
-    if (effect === 'pure') return false
+    if (effect === 'pure') return preserveReceiverReads && operation.kind === 'receiver'
     if (effect === 'cell-store') {
       if (operation.kind !== 'binding-write') return true
       const placement = placements.get(operation.declaration)
@@ -1319,6 +1325,10 @@ const prunedBody = (body: IrBody, slice: BodySlice): IrBody => {
 }
 
 export interface IrShakeInput {
+  readonly entryExportCells?: Iterable<DeclarationId>
+  /** Keep frame receiver reads observable to an attached source debugger. */
+  readonly preserveReceiverReads?: boolean
+  readonly exposeInstanceMembers?: boolean
   readonly bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   readonly placements: ReadonlyMap<DeclarationId, BindingPlacement>
   readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
@@ -1397,6 +1407,20 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   // class member is rooted the moment its key enters this set, and never
   // before -- see `MemberReach`.
   const liveKeys = new Set<string>()
+  // A library consumer may call any instance member or read any field.
+  // Keep the corresponding initialization even if the module drops its instance.
+  if (input.exposeInstanceMembers) {
+    for (const layout of input.classes.values()) {
+      if (layout.constructor) reach(layout.constructor)
+      for (const accessor of [...layout.accessors, ...layout.staticAccessors]) {
+        if (accessor.getter) reach(accessor.getter)
+        if (accessor.setter) reach(accessor.setter)
+      }
+      for (const method of [...layout.methods, ...layout.staticMethods]) if (method.callable) reach(method.callable)
+      for (const field of layout.staticFields) if (field.initializer) reach(field.initializer)
+      for (const field of layout.fields) if (field.initializer) reach(field.initializer)
+    }
+  }
   // A construction runs a class's constructor and its field initializers
   // whatever else the program does, so those are roots on the same footing as
   // a region. The MEMBERS are not, and `rootReachableMembers` is what admits
@@ -1477,7 +1501,7 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
   }
   rootReachableMembers()
 
-  const liveCells = new Set<DeclarationId>()
+  const liveCells = new Set<DeclarationId>(input.entryExportCells)
   const slices = new Map<PhysicalBodyId, BodySlice>()
 
   // A writer is queued once per cell it writes, so one pass can pop the same
@@ -1516,7 +1540,7 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
     const freshCells: DeclarationId[] = []
     let freshKeys = false
     for (const body of bodiesByOwner.get(owner) ?? []) {
-      const slice = sliceBody(body, input.placements, liveCells, structuralViewScopes, memberKey)
+      const slice = sliceBody(body, input.placements, liveCells, structuralViewScopes, memberKey, input.preserveReceiverReads === true)
       slices.set(body.owner, slice)
       for (const cell of slice.readCells) {
         if (liveCells.has(cell)) continue

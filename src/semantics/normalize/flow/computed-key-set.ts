@@ -1,4 +1,7 @@
 import ts from '#typescript'
+import { isObjectAssignmentElement } from '../assignment-patterns.js'
+import { callableCompletionValuesOf } from './callable-completions.js'
+import { mayExposeBinding } from './value-provenance.js'
 import { isClassSpelledSourceClass, type SourceClass, type ValueFlowIndex } from './model.js'
 import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
 import { isStrictContext } from '../producers/shared.js'
@@ -721,6 +724,41 @@ export const computedKeySetVerdictOf = (
     if (ts.isConditionalExpression(value)) {
       keyValues(value.whenTrue)
       return keyValues(value.whenFalse)
+    }
+    // A computed pattern key can be a call whose declared return is any.
+    // Keep the call for its effects and infer only its ToPropertyKey text.
+    if (
+      ts.isCallExpression(value) &&
+      ts.isComputedPropertyName(value.parent) &&
+      (ts.isBindingElement(value.parent.parent) || isObjectAssignmentElement(value.parent.parent)) &&
+      !ts.isCallChain(value) &&
+      ts.isIdentifier(value.expression)
+    ) {
+      const declaration = flow.targetOf(value.expression)?.declaration
+      if (
+        declaration &&
+        ts.isFunctionDeclaration(declaration) &&
+        declaration.body &&
+        ts.isBlock(declaration.parent) &&
+        ts.isFunctionLike(declaration.parent.parent) &&
+        !flow.writesToDeclaration(declaration).some((write) => write.slot === 'whole' && write.edge !== 'return') &&
+        checker.getResolvedSignature(value)?.getDeclaration() === declaration &&
+        !mayExposeBinding(declaration.parent.parent)
+      ) {
+        const results = callableCompletionValuesOf(flow, declaration)
+        if (results) {
+          for (const result of results) {
+            if (ts.isStringLiteralLike(result)) keys.add(result.text)
+            else if (ts.isNumericLiteral(result)) keys.add(canonicalNumber(result.text))
+            else if (ts.isIdentifier(result) && result.text === 'undefined') {
+              const symbol = checker.getSymbolAtLocation(result)
+              if (!symbol || !checker.isUndefinedSymbol(symbol)) return refuse('key-origin-unsupported', result)
+              keys.add('undefined')
+            } else return refuse('key-origin-unsupported', result)
+          }
+          return
+        }
+      }
     }
     if (!ts.isIdentifier(value)) return refuse('key-origin-unsupported', value)
     const declaration = flow.targetOf(value)?.declaration

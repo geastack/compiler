@@ -3,6 +3,7 @@ import type { ConversionCensus } from '../conversion/nodes.js'
 import type { DeclarationId, FunctionId, PhysicalBodyId, StructuralTypeId } from '../identity/ids.js'
 import { allOperationsOf, type IrBody, type IrOperation, type IrOperand } from './model.js'
 import { operandsOfIrOperation, resultOfIrOperation } from './queries.js'
+import { iterableTemplateReadsOf } from './native-method-frames.js'
 import { nativeFieldViewCitationsOf } from './native-field-view-facts.js'
 import type { ClassLayout, PhysicalClassRefResolver } from '../projection/classes.js'
 import type { BindingPlacement } from '../projection/bindings.js'
@@ -201,7 +202,9 @@ export const publishEmissionRepresentationsOf = (input: EmissionRepresentationIn
   // intentionally: their separate reasons tell target consumers whether a
   // carrier is needed by an emitted slot or by an operation's ABI.
   for (const body of input.bodies.values()) {
+    const deferred = iterableTemplateReadsOf(body)
     for (const [value, representation] of body.values) {
+      if (deferred.has(value)) continue
       enqueue(representation, { kind: 'body-value', owner: String(body.owner), detail: String(value) }, true)
     }
     if (body.abi)
@@ -226,9 +229,11 @@ export const publishEmissionRepresentationsOf = (input: EmissionRepresentationIn
       const block = body.blocks.get(blockId)
       if (!block) continue
       for (const operation of allOperationsOf(block)) {
-        for (const operand of operandsOfIrOperation(operation)) citeOperand(body, operation, operand, 'operation-operand')
+        for (const operand of operandsOfIrOperation(operation))
+          if (!deferred.has(operand.value)) citeOperand(body, operation, operand, 'operation-operand')
         const result = resultOfIrOperation(operation)
-        if (result) citeOperand(body, operation, { value: result.id, representation: result.representation }, 'operation-result')
+        if (result && !deferred.has(result.id))
+          citeOperand(body, operation, { value: result.id, representation: result.representation }, 'operation-result')
         if (operation.kind === 'convert') citeConversion(operation.conversionUse, operationOwnerOf(body, operation))
         for (const conversion of nativeFieldViewCitationsOf(operation)) citeConversion(conversion, operationOwnerOf(body, operation))
         if (operation.kind === 'get' && operation.nativeFieldOwnerRead) {

@@ -243,6 +243,12 @@ export const citeExpressionResult = (
 ): ExpressionCitation => {
   const identities = facts.identities
   const real = unwrapErasedExpression(expression)
+  const constant = facts.namespacePaths.ambientEnumValue?.(real)
+  if (constant !== undefined)
+    return {
+      kind: 'source',
+      source: { kind: 'constant', text: String(constant), literal: typeof constant === 'number' ? 'number' : 'string' }
+    }
   const literal = literalConstantOf(real)
   if (literal !== null) return { kind: 'source', source: { kind: 'constant', text: literal.text, literal: literal.literal } }
   // `this` publishes its value directly: `ResolveThisBinding` returns a value,
@@ -497,6 +503,21 @@ const isPlainAssignmentTarget = (node: ts.Node): boolean => {
   return ts.isBinaryExpression(parent) && parent.left === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
 }
 
+export const intrinsicGlobalThisType = (context: ProducerContext): StructuralTypeId => {
+  // `globalThis` is a language-owned singleton, but the checker represents
+  // it as a synthetic symbol with no declaration. Its physical surface is
+  // necessarily open: hosts and programs may install arbitrary global
+  // properties. Carry the object itself as one native dictionary and only
+  // box its values, whose source type is genuinely `unknown`.
+  const unknown = context.table.intern({ kind: 'primitive', primitive: 'unknown' })
+  return context.table.intern({
+    kind: 'object',
+    members: [],
+    index: [{ key: 'string', value: unknown, readonly: false }],
+    membersDropped: false
+  })
+}
+
 /**
  * Whether `const alias = subject` names a callable whose type is settled PER
  * CALL rather than once at the declaration.
@@ -529,6 +550,25 @@ const aliasIsInstantiatedPerCall = (checker: ts.TypeChecker, initializer: ts.Exp
     .getTypeAtLocation(initializer)
     .getCallSignatures()
     .some((signature) => (signature.typeParameters?.length ?? 0) > 0)
+
+const globalReference = (candidate: CensusCandidate, node: ts.Node, context: ProducerContext, id: OperationId): CandidateContribution => {
+  const globalType = intrinsicGlobalThisType(context)
+  const operation: ReferenceOperation = {
+    id,
+    family: 'reference',
+    form: 'global-this',
+    strict: ts.isExternalModule(node.getSourceFile()),
+    unresolvableThrows: false,
+    hasNoCell: false,
+    caller: candidate.caller,
+    operands: [],
+    results: [mintResult(id, 'value', globalType)],
+    completion: normalCompletion,
+    effects: { ...pureEffects, readsMutableState: true },
+    evaluationOrdinal: candidate.evaluationOrdinal
+  }
+  return { kind: 'operations', operations: [operation], edges: [] }
+}
 
 const buildReference = (
   candidate: CensusCandidate,
@@ -655,35 +695,7 @@ const buildReference = (
         call && !ts.isNewExpression(call) && !overloadedIntrinsicAlias
         ? calleeAwareTypeAt(context, node)
         : context.types.typeAt(node))
-  if (ts.isIdentifier(node) && context.unresolvableNames.isIntrinsicGlobalThis(node)) {
-    // `globalThis` is a language-owned singleton, but the checker represents
-    // it as a synthetic symbol with no declaration. Its physical surface is
-    // necessarily open: hosts and programs may install arbitrary global
-    // properties. Carry the object itself as one native dictionary and only
-    // box its values, whose source type is genuinely `unknown`.
-    const unknown = context.table.intern({ kind: 'primitive', primitive: 'unknown' })
-    const globalType = context.table.intern({
-      kind: 'object',
-      members: [],
-      index: [{ key: 'string', value: unknown, readonly: false }],
-      membersDropped: false
-    })
-    const operation: ReferenceOperation = {
-      id,
-      family: 'reference',
-      form: 'global-this',
-      strict: ts.isExternalModule(node.getSourceFile()),
-      unresolvableThrows: false,
-      hasNoCell: false,
-      caller: candidate.caller,
-      operands: [],
-      results: [mintResult(id, 'value', globalType)],
-      completion: normalCompletion,
-      effects: { ...pureEffects, readsMutableState: true },
-      evaluationOrdinal: candidate.evaluationOrdinal
-    }
-    return { kind: 'operations', operations: [operation], edges: [] }
-  }
+  if (ts.isIdentifier(node) && context.unresolvableNames.isIntrinsicGlobalThis(node)) return globalReference(candidate, node, context, id)
   // Every citation of the name `undefined` is the language constant
   // (`literalConstantOf`). A declaration of that name would make some
   // citations a real binding read and leave the two disagreeing, silently, on
@@ -1013,13 +1025,19 @@ const buildThisReference = (candidate: CensusCandidate, node: ts.Node, context: 
   const captured = nearestOwningScopeIsArrow(node) && classBound
   const staticOwner = staticThisOwner(node)
   const id = mintOperationId(context.ordinals, candidate.id, 'reference')
-  const type = staticOwner ? context.types.valueTypeAt(staticOwner.classNode) : context.types.typeAt(node)
+  if (context.globalReceiverAt?.(node)) return globalReference(candidate, node, context, id)
+  const guarded = !staticOwner && !captured ? context.luaGuardedReceiverAt?.(node) : undefined
+  const type = staticOwner
+    ? context.types.valueTypeAt(staticOwner.classNode)
+    : guarded
+      ? context.types.typeOf(guarded)
+      : context.types.typeAt(node)
   const canThrow = thisCanThrow(node)
   const operation: ReferenceOperation = {
     id,
     family: 'reference',
     form: 'this',
-    ...(classBound && !staticOwner ? { classBoundReceiver: true as const } : {}),
+    ...(classBound && !staticOwner && !guarded ? { classBoundReceiver: true as const } : {}),
     strict: ts.isExternalModule(node.getSourceFile()),
     unresolvableThrows: canThrow,
     hasNoCell: false,
@@ -1029,9 +1047,15 @@ const buildThisReference = (candidate: CensusCandidate, node: ts.Node, context: 
     // evaluates it, and an operand that claimed to would order an evaluation
     // the language does not perform.
     operands: [
-      operand(captured ? 'captured-receiver' : staticOwner?.block ? 'static-class-receiver' : 'receiver', 0, { kind: 'receiver' }, type, {
-        kind: 'provenance'
-      })
+      operand(
+        guarded ? 'lua-guarded-receiver' : captured ? 'captured-receiver' : staticOwner?.block ? 'static-class-receiver' : 'receiver',
+        0,
+        { kind: 'receiver' },
+        type,
+        {
+          kind: 'provenance'
+        }
+      )
     ],
     results: [mintResult(id, 'value', type)],
     completion: canThrow ? throwingCompletion : normalCompletion,

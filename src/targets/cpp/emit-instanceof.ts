@@ -444,6 +444,10 @@ export const cppInstanceofLeftKinds: readonly string[] = [
  * operand, upcast or not (see that function's own doc comment).
  */
 const constructorFamilyLeftKinds: readonly string[] = [
+  'constant',
+  'scalar',
+  'string',
+  'function-value-dispatch',
   'class-ref',
   'dynamic',
   'optional',
@@ -456,10 +460,14 @@ const constructorFamilyLeftKinds: readonly string[] = [
 export const cppInstanceofHelperKeys: ReadonlySet<string> = new Set([
   ...[...errorConstructorNames.keys()].map((protocol) => `computation:instanceof:dynamic:native-handle(${protocol})`),
   ...[...errorConstructorNames.keys()].map((protocol) => `computation:instanceof:native-record-ref:native-handle(${protocol})`),
-  ...cppInstanceofLeftKinds.map((left) => `computation:instanceof:${left}:undefined`),
+  ...cppInstanceofLeftKinds.flatMap((left) => ['undefined', 'constant'].map((right) => `computation:instanceof:${left}:${right}`)),
+  ...['record', 'native-record-ref', 'constant', 'function-value-dispatch', 'scalar', 'string', 'array-object'].map(
+    (left) => `computation:instanceof:${left}:native-handle(ObjectConstructor)`
+  ),
   ...[...dynamicNativeInstanceTests.keys()].map((protocol) => `computation:instanceof:dynamic:native-handle(${protocol})`),
   ...[...dynamicNativeInstanceTests.keys()].map((protocol) => `computation:instanceof:dictionary:native-handle(${protocol})`),
   'computation:instanceof:scalar:native-handle(NumberConstructor)',
+  'computation:instanceof:scalar:native-handle(SetConstructor)',
   'computation:instanceof:tagged-union(primitive-only):native-handle(NumberConstructor)',
   // The native element domain is also sufficient when narrowing has already
   // removed the union: it is the same identity used for each union arm.
@@ -562,6 +570,8 @@ export const instanceofText = (ctx: EmitContext, left: IrOperand, right: IrOpera
   // native widening back to the whole test union the renderer takes.
   const test = recipe === undefined ? undefined : recipe.test
   if (test !== undefined && test.kind === 'throws-non-object') return classInstanceTestText(test, operandText(ctx, left))
+  if (constructor.kind === 'native-handle' && constructor.protocol === 'ObjectConstructor' && test?.kind === 'constant')
+    return classInstanceTestText(test, operandText(ctx, left))
   if (constructor.kind === 'undefined') {
     return `(gea::host::throwInstanceofNonObject("undefined"), false)`
   }
@@ -629,9 +639,12 @@ export const instanceofText = (ctx: EmitContext, left: IrOperand, right: IrOpera
     return `((void)(${operandText(ctx, left)}), false)`
   }
   // OrdinaryHasInstance returns false for a primitive. A scalar carrier is
-  // never a Number wrapper object, including when an erased `as unknown`
+  // never a Number wrapper or Set, including when an erased `as unknown`
   // assertion was used to write the test. Keep evaluation of the operand.
-  if (constructor.protocol === 'NumberConstructor' && left.representation.kind === 'scalar') {
+  if (
+    (constructor.protocol === 'NumberConstructor' || constructor.protocol === 'SetConstructor') &&
+    left.representation.kind === 'scalar'
+  ) {
     return `((void)(${operandText(ctx, left)}), false)`
   }
   if (

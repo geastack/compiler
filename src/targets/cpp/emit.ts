@@ -203,6 +203,7 @@ import {
   emitAllocateRecord,
   emitAllocateRegExp,
   emitAllocateTemplateObject,
+  emitObjectRest,
   emitToNumericCoercion,
   emitSpreadCopy
 } from './emit-allocation.js'
@@ -214,6 +215,7 @@ import {
   emitCall,
   emitConstruct,
   emitSuperInitialize,
+  emitInstanceFields,
   staticPrefixCallableText
 } from './emit-callable.js'
 import { classRefTransportKind } from './class-ref-transport.js'
@@ -853,6 +855,8 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (!first)
     throw createCppEmitBlockedError('runtime-helper:computation:no-operands', 'a computation with no operands has no C++ spelling')
 
+  if (operation.form === 'object-rest') return emitObjectRest(ctx, lines, operation)
+
   if (operation.form === 'require-object-coercible') {
     // An authenticated host namespace, singleton or method is a present identity
     // the target fuses into its member path and never materializes (see
@@ -1090,6 +1094,15 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   // the number that gets stored, so it never appears as a C++ `++`.
   if (operation.form === 'update') {
     const step = updateStepOperators.get(operation.operator)
+    const result = operation.result.representation
+    // A numeric prefix update folds the coercion into its sole read.
+    if (step && first.representation.kind === 'dynamic' && result.kind === 'scalar' && result.domain === 'number') {
+      const number = toNumberText(operandText(ctx, first), first.representation)
+      if (number !== null) {
+        lines.push(`${defineValue(ctx, operation.result)} = ${number} ${step} 1.0;`)
+        return
+      }
+    }
     if (!step || !binaryOperatorFor(step, first.representation)) {
       throw createCppEmitBlockedError(
         `runtime-helper:computation:update:${operation.operator}:${first.representation.kind}`,
@@ -1932,7 +1945,11 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
     named.target.kind === 'scalar' &&
     named.target.integerWidth === 'int32' &&
     ctx.float32.arithmetic.has(operation.source.value)
-  const numeric = named === null || consumedEmpty !== null ? null : namedConversionText(ctx, 'emit.ts:conversion', named, sourceText)
+  // GetIterator already fetched next. Its cursor conversion must use that
+  // exact callable even if a step replaces the object's next property.
+  const savedNext = operation.result.representation.kind === 'iterator' ? ctx.protocolNextMethods.get(operation.source.value) : undefined
+  const site = savedNext === undefined ? ctx : { ...ctx, iteratorNextMethod: { conversion: operation.conversionUse, name: savedNext } }
+  const numeric = named === null || consumedEmpty !== null ? null : namedConversionText(site, 'emit.ts:conversion', named, sourceText)
   const text =
     consumedEmpty ??
     (narrowFloat && numeric !== null
@@ -2200,10 +2217,15 @@ const emitGlobalThis = (ctx: EmitContext, lines: string[], operation: GlobalThis
  * templated on this result's declared type, so it type-checks without
  * producing one -- the `[[noreturn]] void` idiom generalized to a value spot.
  */
+const earlyReadError = 'gea::host::throwRuntimeError("ReferenceError", "Cannot access binding before initialization");'
 const emitUnresolvableReference = (ctx: EmitContext, lines: string[], operation: UnresolvableReferenceOperation): void => {
   const name = defineValue(ctx, operation.result)
   const type = storageTypeOf(ctx, operation.result.id, operation.result.representation)
-  lines.push(`${name} = gea::host::detail::throwReferenceError<${type}>();`)
+  lines.push(
+    operation.temporalDeadZone
+      ? `${name} = []() -> ${type} { ${earlyReadError} }();`
+      : `${name} = gea::host::detail::throwReferenceError<${type}>();`
+  )
 }
 
 /** Every non-terminator kind this file lowers. Anything else falls to the `default` and refuses, including kinds added after this file was written. */
@@ -2323,6 +2345,7 @@ const emitOperationStatements = (
     }
     case 'set':
       emitFieldStore(ctx, classTableLines(ctx, lines, operation.receiver.value), operation, 'set')
+      if (ctx.constructorOf?.layout.fieldsAfter === operation.lineage) emitInstanceFields(ctx, lines, ctx.constructorOf.layout)
       // A keyed arm keeping a component that must be built again when a prop changes -- see `componentArmReset`.
       lines.push(...componentArmReset(ctx, operation))
       return
@@ -2525,6 +2548,13 @@ const spelledExitsOf = (
     { label: whenTrue, condition: 'when-true' },
     { label: whenFalse, condition: 'always' }
   ]
+}
+
+// A JS empty infinite loop must not fall through. C++20 permits optimizers
+// to assume forward progress, so a bare self-goto needs an observable step.
+const preserveEmptyLoop = (lines: string[], block: IrBlock | undefined): void => {
+  if (block?.terminator.kind === 'jump' && block.terminator.target === block.id && !block.operations.length)
+    lines.push('{ volatile unsigned char progress = 0; (void)progress; }')
 }
 
 const emitTerminator = (
@@ -3616,6 +3646,7 @@ export const emitBody = (
     callCallees: origins.callCallees,
     objectPrototypeTests: origins.objectPrototypeTests,
     calleeOnlyValues: origins.calleeOnlyValues,
+    emptyOrdinaryLiterals: origins.emptyOrdinaryLiterals,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(
       [...body.blocks.values()].flatMap((block) =>
@@ -4384,6 +4415,7 @@ export const emitBody = (
           for (const operation of hoists.into.get(partBlock) ?? []) emitOperation(partCtx, partLines, operation)
         },
         emitBlockTail: (partCtx, partLines, partBlock, partLabels) => {
+          preserveEmptyLoop(partLines, body.blocks.get(partBlock))
           emitGemvEntries(partCtx, partLines, partBlock, partLabels)
           emitDenseSetup(partCtx, partLines, partBlock)
           const partFill = partCtx.fillLoops.get(partBlock)
@@ -4425,7 +4457,30 @@ export const emitBody = (
       if (label !== null && plan === null) lines.push(`${label}:`)
       const sunkStores = sunkStoresOf(ctx)
       const heldStores = new Map<number, IrNonTerminatorOperation[]>()
+      let endsInReferenceError = false
       for (const [index, operation] of block.operations.entries()) {
+        // GetValue of an unresolvable reference always throws. In a single
+        // straight-line body there is no successor, catch or suspended frame
+        // that could observe its result. Do not demand a native class (or
+        // any of its members) for the name that failed to resolve.
+        if (
+          operation.kind === 'unresolvable-reference' &&
+          isSingleBlock &&
+          block.terminator.kind === 'return' &&
+          !body.tryRegions.length &&
+          !body.iteratorCloseRegions?.length &&
+          !body.async &&
+          !ctx.generatorBody &&
+          !heldStores.size &&
+          !hoists.into.has(blockId) &&
+          !ctx.deadValues.has(operation.result.id)
+        ) {
+          const start = lines.length
+          lines.push(operation.temporalDeadZone ? earlyReadError : 'gea::host::detail::throwReferenceError<void>();')
+          ctx.debugSource?.decorate(operation.lineage, lines, start)
+          endsInReferenceError = true
+          break
+        }
         if (operation.kind === 'allocate-record') {
           const reuse = recordReuse?.get(operation.result.id)
           if (reuse !== undefined) {
@@ -4505,8 +4560,9 @@ export const emitBody = (
       emitDenseSetup(ctx, lines, blockId)
       // A counted `push` loop's header does not branch: it appends (`emit-arrays.ts`).
       const fill = ctx.fillLoops.get(blockId)
+      preserveEmptyLoop(lines, block)
       if (fill) emitFillLoop(ctx, lines, fill, requireBlockLabel(labels, fill.exit))
-      if (!fill || fill.kind !== 'append')
+      if (!endsInReferenceError && (!fill || fill.kind !== 'append'))
         emitTerminator(ctx, lines, labels, isSingleBlock, block.terminator, layout.nextLabel.get(blockId) ?? null)
 
       const artifact: CppArtifact = {

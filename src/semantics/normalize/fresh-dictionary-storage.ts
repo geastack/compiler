@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { objectAssignmentSource } from './assignment-patterns.js'
 import { createFreshIndexedStorageAuthority, type FreshIndexedStorageComponent } from './fresh-indexed-storage.js'
 import { closedCallableAuthorityOf } from './flow/callable-reach.js'
 import { callableCompletionSummaryOf } from './flow/callable-completions.js'
@@ -32,6 +33,9 @@ export interface FreshDictionaryStorageFact {
  * @semanticCategory generic-primitive
  */
 export interface FreshDictionaryStorageCensus {
+  /** A destructuring store can introduce undefined even with unchecked indexing. */
+  readonly absentEntries: ReadonlyMap<ts.Type, ts.Type>
+  readonly absentReads: ReadonlyMap<ts.Node, ts.Type>
   readonly storageAt: (node: ts.Node) => FreshDictionaryStorageFact | null
   readonly resultOf: (declaration: ts.SignatureDeclaration) => FreshDictionaryStorageFact | null
 }
@@ -186,7 +190,9 @@ export const censusFreshDictionaryStorage = (
   flow: ValueFlowIndex | undefined,
   parameters: ParameterBindingCensus
 ): FreshDictionaryStorageCensus => {
-  const empty: FreshDictionaryStorageCensus = { storageAt: () => null, resultOf: () => null }
+  const absentEntries = new Map<ts.Type, ts.Type>()
+  const absentReads = new Map<ts.Node, ts.Type>()
+  const empty: FreshDictionaryStorageCensus = { absentEntries, absentReads, storageAt: () => null, resultOf: () => null }
   if (!flow) return empty
   const ledger = deferredIntrinsicProtocolLedgerOf(flow)
   ledger?.replace('fresh-dictionary-storage', [])
@@ -230,6 +236,29 @@ export const censusFreshDictionaryStorage = (
     if (write.target.declaration && write.slot === 'whole') addNode(write.target.declaration)
     if (write.propertyAccess) {
       const receiver = unwrapErasedExpression(write.propertyAccess.expression)
+      // A computed pattern lookup is not a proof of presence. Preserve
+      // absence at the extraction and in the destination's checked table
+      // type so a returned alias and its original storage agree. A target
+      // with a default has a binary write site and does not enter here.
+      if (
+        write.edge === 'destructuring' &&
+        write.slot === 'member' &&
+        ts.isPropertyAssignment(write.site) &&
+        ts.isComputedPropertyName(write.site.name) &&
+        ts.isObjectLiteralExpression(write.site.parent)
+      ) {
+        const source = objectAssignmentSource(write.site.parent)
+        const destination = typeAt(receiver)
+        const index = dictionaryArmIndexOf(checker, destination)
+        if (source && index?.key === 'string' && index.value.flags & (ts.TypeFlags.String | ts.TypeFlags.Number | ts.TypeFlags.Boolean)) {
+          const value = checker.getIndexTypeOfType(typeAt(source), ts.IndexKind.String)
+          if (value && value === index.value) {
+            const read = checker.getNullableType(value, ts.TypeFlags.Undefined)
+            absentEntries.set(destination, read)
+            absentReads.set(write.site, read)
+          }
+        }
+      }
       const declaration = flow.targetOf(receiver)?.declaration
       if (declaration) addNode(declaration)
     }
@@ -661,6 +690,8 @@ export const censusFreshDictionaryStorage = (
     return { key, component }
   }
   return {
+    absentEntries,
+    absentReads,
     resultOf: (declaration) => factOf(aliasResults.get(declaration) ?? declaration),
     storageAt: (node) => {
       if (nodes.has(node)) return factOf(node)

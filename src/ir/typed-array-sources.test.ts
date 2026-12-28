@@ -34,3 +34,17 @@ test('a real shared block is not treated as an ordinary DataView buffer', () => 
   assert.equal(shared.result.source, null)
   assert.ok(shared.result.refusals.some((row) => row.key === 'call-abi:construct:data-view'))
 })
+
+test('Array.from reads fresh dense literal fields and refuses unproved numeric storage', () => {
+  const dense = check('console.log(Array.from({1:5, length:2, 0:4}, (x:number) => x + 1).join(","))')
+  assert.ok(dense.result.source)
+  assert.ok(!dense.result.source.includes('::fromLength('))
+  for (const body of [
+    'const items = Array.from({ length: 2, 0: 3 }, (value: number) => value);',
+    'const source = {length: 1, 0: 42}; const items = Array.from(source, (value: number) => value);'
+  ]) {
+    const indexed = check(body + ' console.log(items[0]);')
+    assert.equal(indexed.result.source, null)
+    assert.ok(indexed.result.refusals.some((row) => row.key === 'host-member-call:ArrayConstructor.from'))
+  }
+})

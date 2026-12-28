@@ -50,7 +50,7 @@ export const isInheritedConstructorMember = (checker: ts.TypeChecker, type: ts.T
 export type MemberKeeper = (properties: readonly ts.Symbol[], members: 'data-only' | 'interface') => (property: ts.Symbol) => boolean
 
 /** The member rules, bound to the identity table they need to read declarations from. */
-export const createMemberRules = (identities: IdentityTable): { readonly keeperFor: MemberKeeper } => {
+export const createMemberRules = (identities: IdentityTable, checker: ts.TypeChecker): { readonly keeperFor: MemberKeeper } => {
   const declarationOfSymbol = (property: ts.Symbol): ts.Declaration | null => identities.declarationOfSymbol(property)
 
   const isDataMember = (property: ts.Symbol): boolean => (property.flags & ts.SymbolFlags.Property) !== 0
@@ -65,8 +65,7 @@ export const createMemberRules = (identities: IdentityTable): { readonly keeperF
    * `Promise.then<TResult1, TResult2>` mints a fresh anchor whose return type
    * is a fresh `Promise` of fresh parameters, so walking one never converges.
    *
-   * OVERLOADED. A symbol with more than one declaration has more than one call
-   * signature, and a field holding it would have to name ONE calling
+   * OVERLOADED. A symbol with distinct signatures would have to name ONE calling
    * convention. `RegExp`'s `[Symbol.replace]`
    * (`lib.es2015.symbol.wellknown.d.ts`) is the standing case: two signatures
    * differing in whether `replaceValue` is a string or a callback. Carrying it
@@ -79,7 +78,27 @@ export const createMemberRules = (identities: IdentityTable): { readonly keeperF
    * question at all; treating it as uncarriable keeps the walk finite.
    */
   const isUncarriableMethod = (property: ts.Symbol): boolean => {
-    if ((property.getDeclarations()?.length ?? 0) > 1) return true
+    const declarations = property.getDeclarations()
+    if (declarations && declarations.length > 1) {
+      // Compatibility libraries can repeat a standard library declaration.
+      // Both Node and ESNext state Disposable[Symbol.dispose](): void.
+      // A repeated nullary signature still names one exact frame.
+      let result: ts.Type | undefined
+      for (const member of declarations) {
+        if (
+          !ts.isMethodSignature(member) ||
+          !member.getSourceFile().isDeclarationFile ||
+          member.typeParameters?.length ||
+          member.parameters.length ||
+          member.questionToken ||
+          !member.type
+        )
+          return true
+        const type = checker.getTypeFromTypeNode(member.type)
+        if (result !== undefined && result !== type) return true
+        result = type
+      }
+    }
     const declaration = declarationOfSymbol(property)
     if (declaration === null) return true
     if (!ts.isMethodSignature(declaration) && !ts.isMethodDeclaration(declaration)) return true
