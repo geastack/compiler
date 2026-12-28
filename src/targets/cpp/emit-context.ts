@@ -2080,6 +2080,8 @@ export interface EmitContext {
    * `formalCells`.
    */
   readonly directBindingSinks: ReadonlyMap<IrValueId, DeclarationId>
+  /** Single-use optional injections fed by ordinary class allocations. */
+  readonly freshFieldSources: ReadonlyMap<IrValueId, IrOperand>
   /**
    * Cells this body never materializes: written once, read once in the same
    * effect-free window, and private to this frame, so the write renders
@@ -2230,6 +2232,7 @@ export interface EmitBodyPrepassFacts {
   readonly formalCells: Map<DeclarationId, string>
   readonly narrowedFormalValues: Set<IrValueId>
   readonly directBindingSinks: Map<IrValueId, DeclarationId>
+  readonly freshFieldSources: Map<IrValueId, IrOperand>
   readonly forwardedBindings: Map<DeclarationId, ForwardedBinding>
   readonly capacityHints: Map<IrValueId, CapacitySource>
   readonly outOfLineLiteralPushes: Set<IrValueId>
@@ -2416,6 +2419,7 @@ export const createEmitContext = (
   const callableEntryTexts = new Map<string, FunctionId>()
   const narrowedFormalValues = new Set<IrValueId>()
   const directBindingSinks = new Map<IrValueId, DeclarationId>()
+  const freshFieldSources = new Map<IrValueId, IrOperand>()
   const forwardedBindings = new Map<DeclarationId, ForwardedBinding>()
   const capacityHints = new Map<IrValueId, CapacitySource>()
   const outOfLineLiteralPushes = new Set<IrValueId>()
@@ -2622,6 +2626,7 @@ export const createEmitContext = (
     valueCellReads: bodyFacts.valueCellReads,
     declaredBindings: new Set(),
     directBindingSinks,
+    freshFieldSources,
     forwardedBindings,
     declarations: [],
     symbolKeys,
@@ -2671,6 +2676,7 @@ export const createEmitContext = (
       formalCells,
       narrowedFormalValues,
       directBindingSinks,
+      freshFieldSources,
       forwardedBindings,
       capacityHints,
       outOfLineLiteralPushes,

@@ -1232,6 +1232,8 @@ export interface IrRecordFieldInit {
 export interface AllocateRecordOperation extends IrOperationBase {
   /** Source allocation has the standard Object prototype; a tuple's record carrier cannot claim it. */
   readonly ordinaryObjectPrototype?: true
+  /** Distinguish a rest copy from a tuple, even for empty and all-index shapes. */
+  readonly objectRest?: true
   readonly kind: 'allocate-record'
   readonly fields: readonly IrRecordFieldInit[]
   /**

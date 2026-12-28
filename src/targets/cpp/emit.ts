@@ -12,7 +12,7 @@ import type { NativeSelectionHelper } from './native-selection-helpers.js'
 import { stableBorrowActualsOf } from '../../ir/borrowed-call-arguments.js'
 import { lazySplitsOf } from '../../ir/lazy-splits.js'
 import { borrowedArmProjectionsOf } from './borrowed-arm-projections.js'
-import { redundantPureConversionsOf } from '../../ir/pure-conversion-reuse.js'
+import { pureNativeConversion, redundantPureConversionsOf } from '../../ir/pure-conversion-reuse.js'
 import { owningConversionInputText } from './owning-conversion-input.js'
 import type { StableBorrowEntry } from './borrowed-call-entry.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
@@ -42,7 +42,9 @@ import type { FunctionId, DeclarationId, IrValueId } from '../../identity/ids.js
 import type { CallableFlowCandidate } from '../../ir/callable-flow-candidates.js'
 import type { BindingPlacement } from '../../projection/bindings.js'
 import { classLayoutsConstructedBy, constructedBaseOf, type ClassLayout } from '../../projection/classes.js'
-import { recordFieldsOfShape } from '../../projection/fields.js'
+import { declaredFieldRepresentationOf, recordFieldsOfShape } from '../../projection/fields.js'
+import type { RecordReuse } from '../../ir/reusable-records.js'
+import { tailAwareFieldWriteText } from './records.js'
 import type {
   AwaitOperation,
   ComputeOperation,
@@ -71,7 +73,7 @@ import { deferredMethodValuesOf } from '../../ir/native-method-frames.js'
 import { namesMoreThanOnce } from './evaluated-once.js'
 import type { CallableAbi, Representation } from '../../representation/model.js'
 import { carriesNativeUndefined, isOpenDocument, representationKey } from '../../representation/model.js'
-import { classFamilyMayAllocate } from '../../projection/dispatch.js'
+import { classFamilyMayAllocate, classFieldAccessorArmsOf } from '../../projection/dispatch.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import type { CppArtifact, CppFacts, CppSectionOwner } from './document.js'
 import type { HostSpellings } from './host/host-members.js'
@@ -221,6 +223,7 @@ import {
   cppCommonJsModuleName,
   cppCommonJsRecordName,
   cppConstantLiteral,
+  cppRecordFieldPresenceName,
   cppStringLiteral,
   cppScalarType,
   cppTypeOf,
@@ -3404,7 +3407,9 @@ export const emitBody = (
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
-  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set()
+  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
+  recordReuse: ReadonlyMap<IrValueId, RecordReuse> | null = new Map(),
+  transferFreshFields = true
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3445,6 +3450,16 @@ export const emitBody = (
         ].filter(([later, earlier]) => !borrowedArmProjections.has(later) && !borrowedArmProjections.has(earlier))
   )
   const pinnedConversions = new Set([...repeatedConversions.keys(), ...repeatedConversions.values()])
+  const receiverRenames = receiverRenamesOf(body)
+  // The final property definition aliases the original allocation. Keep
+  // both handles live through the last constructor using this slot.
+  if (recordReuse?.size) {
+    for (const id of body.values.keys()) {
+      const owner = recordReuse.get(id)?.owner
+      if (owner !== undefined) pinnedConversions.add(owner)
+    }
+    for (const [alias, root] of receiverRenames) if (pinnedConversions.has(root)) pinnedConversions.add(alias)
+  }
   const pinnedOut = <T extends IrValueId>(values: readonly T[]): T[] => values.filter((value) => !pinnedConversions.has(value))
   // The sunk stores stay whole: a pinned read stops moving, but its store has
   // already been placed behind it.
@@ -3560,7 +3575,7 @@ export const emitBody = (
     constructorOf,
     ownedDyingValues,
     transferDyingValues,
-    receiverRenames: receiverRenamesOf(body),
+    receiverRenames,
     sunkStores,
     consumingFormalConversions: formalInputs.conversions,
     classTableRoots: classTableRootsOf(body),
@@ -3775,6 +3790,49 @@ export const emitBody = (
       return struct === null || ctx.hosts.reactive.celled.get(struct)?.has(key) !== true
     },
     forwarding: {
+      forwardsField: (store, conversion, producer) => {
+        if (recordReuse === null) return false
+        const receiver = store.receiver.representation
+        const key = keyTexts.get(store.key.value)
+        if (
+          receiver.kind !== 'class-ref' ||
+          key === undefined ||
+          !codeFreeStore(store) ||
+          store.nativeObjectDataSlot ||
+          store.nativeCallableReadonlySet ||
+          ctx.sunkStores.has(store.value.value) ||
+          ctx.nativeIntegrityRestricted.restricts(receiver, key) ||
+          classMemberOf(classes, receiver.declaration, key)?.kind !== 'field' ||
+          classFieldAccessorArmsOf(classes, receiver.declaration, key).length !== 0 ||
+          !conversions ||
+          !pureNativeConversion(conversion, conversions) ||
+          !nativeSumWidenable(conversion.source.representation, store.value.representation)
+        )
+          return false
+        const field = declaredFieldRepresentationOf(ctx.deriver, receiver, key, classes)
+        if (field === null || representationKey(field) !== representationKey(store.value.representation)) return false
+        // A successful ordinary class allocation is present. Calls and reflected
+        // constructors may instead return a sentinel that needs sum widening.
+        const source = conversion.source.representation
+        if (
+          transferFreshFields &&
+          producer.kind === 'construct' &&
+          producer.entry === undefined &&
+          producer.callee.value === producer.newTarget.value &&
+          producer.target.kind === 'exact' &&
+          producer.callee.representation.kind === 'constructor-family' &&
+          producer.callee.representation.members.length === 1 &&
+          source.kind === 'class-ref' &&
+          source.ownership === 'shared-refcount' &&
+          producer.callee.representation.members[0] === source.declaration &&
+          (producer.target.target.kind === 'function' || producer.target.target.classDeclaration === source.declaration) &&
+          representationKey(producer.callee.representation.abi.result) === representationKey(source) &&
+          field.kind === 'optional' &&
+          representationKey(field.payload) === representationKey(source)
+        )
+          prepass.freshFieldSources.set(conversion.result.id, conversion.source)
+        return true
+      },
       // Only the renderers that pass every argument through `argumentText`
       // once: a call by program body or through a `CallableObject`, and a
       // construct of a program class. A host or prototype fusion spells its
@@ -4320,6 +4378,21 @@ export const emitBody = (
       const sunkStores = sunkStoresOf(ctx)
       const heldStores = new Map<number, IrNonTerminatorOperation[]>()
       for (const [index, operation] of block.operations.entries()) {
+        if (operation.kind === 'allocate-record') {
+          const reuse = recordReuse?.get(operation.result.id)
+          if (reuse !== undefined) {
+            const slot = nameOfValue(ctx, reuse.owner)
+            defineValueAlias(ctx, operation.result, slot)
+            const rep = operation.result.representation
+            const fields = rep.kind === 'native-record-ref' ? recordFieldsOfShape(deriver, rep.shapeId) : null
+            if (!fields) throw new Error('a reused literal requires its declared scalar fields')
+            for (const key of reuse.clear) {
+              const target = `${slot}->${tailAwareFieldWriteText(fields, key)}`
+              lines.push(`${target} = decltype(${target}){}; ${slot}->${cppRecordFieldPresenceName(key)} = false;`)
+            }
+            continue
+          }
+        }
         const sunk = operation.kind === 'set' ? sunkStores.get(operation.value.value) : undefined
         if (sunk !== undefined && sunk.block === blockId) {
           heldStores.set(sunk.anchor, [...(heldStores.get(sunk.anchor) ?? []), operation])

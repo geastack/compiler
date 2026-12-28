@@ -2941,7 +2941,12 @@ const emitFieldStoreLines = (
     const target = `${receiverText}${accessor}${fieldMemberText(ctx, operation.receiver.representation, fieldName)}`
     const append = held?.kind === 'string' ? propertyAppendLines(ctx, operation, fieldName, target) : null
     const field = declaredRecordFieldOf(ctx.deriver, operation.receiver.representation, fieldName, ctx.classes)
-    const stores = append === null ? [`${target} = ${valueText};`] : [...append]
+    // Use Optional<Ref<T>>::operator=(Ref<T>&&) only while both expressions
+    // are still deferred. A materialized conversion already owns the handle.
+    const fresh = ctx.freshFieldSources.get(operation.value.value)
+    const assigned =
+      fresh && ctx.deferredTexts.has(operation.value.value) && ctx.deferredTexts.has(fresh.value) ? operandText(ctx, fresh) : valueText
+    const stores = append === null ? [`${target} = ${assigned};`] : [...append]
     // A member the NATIVE base owns (`name` on `gea::runtime::Error`) has the
     // one member and nothing beside it: no presence bit, no attribute triple,
     // and no way to be absent or read-only. Emitting the generated-struct

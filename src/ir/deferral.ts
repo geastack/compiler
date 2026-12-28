@@ -6,6 +6,7 @@ import type {
   BindingWriteOperation,
   CallOperation,
   ConstructOperation,
+  ConvertOperation,
   GetOperation,
   IrBlockId,
   IrBody,
@@ -95,6 +96,8 @@ export type CallSink = CallOperation | ConstructOperation | SetOperation | Bindi
  * spell an operand exactly once, and which cells are private enough to lose.
  */
 export interface ForwardingPolicy {
+  /** A plain field store that always consumes the widened result exactly once. */
+  readonly forwardsField?: (store: SetOperation, conversion: ConvertOperation, producer: ConstructOperation | CallOperation) => boolean
   /**
    * Whether the target's rendering of `consumer` spells `value` exactly once
    * on every path, with no conversion that could spell it again. The census
@@ -376,6 +379,33 @@ export const deferrableValuesOf = (
             : index === block.operations.length - 1 && site.index === block.operations.length + 1 && !mergeBlocks.has(blockId)
               ? block.terminator
               : undefined
+        // A named property assignment evaluates its receiver before the
+        // RHS. Only its literal key and the optional injection may intervene.
+        // The producing operation stays a barrier, preserving the receiver
+        // snapshot even when the producer changes the field it came from.
+        if (
+          (operation.kind === 'construct' || operation.kind === 'call') &&
+          result.representation.kind === 'class-ref' &&
+          site.index === index + 2
+        ) {
+          const key = block.operations[index + 1]
+          const conversion = block.operations[index + 2]
+          const store = block.operations[index + 3]
+          if (
+            key?.kind === 'constant' &&
+            key.literal === 'string' &&
+            conversion?.kind === 'convert' &&
+            conversion.source.value === result.id &&
+            conversion.result.representation.kind === 'optional' &&
+            uses.get(conversion.result.id)?.length === 1 &&
+            store?.kind === 'set' &&
+            store.key.value === key.result.id &&
+            store.value.value === conversion.result.id &&
+            forwarding.forwardsField?.(store, conversion, operation)
+          )
+            deferrable.add(result.id)
+          continue
+        }
         if (consumer === undefined) continue
         const sink = callSinkOf(consumer, result.id)
         if (sink === null || !forwarding.forwardsCallInto(sink.sink, sink.operand)) continue

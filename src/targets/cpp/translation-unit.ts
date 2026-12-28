@@ -26,6 +26,7 @@ import {
   type StableBorrowEntry
 } from './borrowed-call-entry.js'
 import { programFactsOf } from '../../ir/program-facts.js'
+import { reusableRecordStorageOf } from '../../ir/reusable-records.js'
 import { integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
 import { keyOrderObservationOf, nothingProvenUnobserved } from '../../ir/key-order-observation.js'
 import { nativeOrdinaryConstructInstanceMatches } from '../../ir/construct-entry.js'
@@ -2151,6 +2152,20 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const keyOrderUnobserved = (
     process.env['GEA_KEY_ORDER_TRACKING'] === '1' ? nothingProvenUnobserved : keyOrderObservationOf(input.bodies, input.reflection)
   ).unobserved
+  // Measure field forwarding and options reuse against the same compiler,
+  // class layouts and SDK. A null plan preserves every original temporary.
+  const transferFreshFields = process.env['GEA_KEEP_OPTIONAL_WIDENING'] !== '1'
+  const recordReuse =
+    process.env['GEA_KEEP_CONSTRUCTOR_TEMPORARIES'] === '1'
+      ? null
+      : reusableRecordStorageOf(
+          input.bodies,
+          input.classes,
+          input.deriver,
+          input.placements,
+          (cell) => !captures.isBoxed(cell) && !captures.isCaptured(cell),
+          keyOrderUnobserved
+        )
   const unsafeForStoreSink = new Set<DeclarationId>()
   for (const [declaration, layout] of input.classes) {
     const chain: DeclarationId[] = []
@@ -3081,7 +3096,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         allocationCells,
         codeFreeFieldRead,
         borrowSunkStores,
-        safeArithmeticCalls
+        safeArithmeticCalls,
+        recordReuse,
+        transferFreshFields
       )
       const commonJsScope = [
         ...coroutineEnvironmentPrologueOf(promiseView ?? body, captures),
