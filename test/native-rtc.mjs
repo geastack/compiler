@@ -1,3 +1,4 @@
+import { framework, root as core } from './support/framework.mjs'
 import { executableSuffix } from './executable-suffix.mjs'
 import { nativeOptimization } from '../scripts/native-optimization.mjs'
 import assert from 'node:assert/strict'
@@ -11,13 +12,12 @@ const root = resolve(import.meta.dirname, '..')
 const output = resolve(root, 'measurements/cxx-native-rtc')
 mkdirSync(output, { recursive: true })
 process.env.TMPDIR = output
-const core = resolve(root, '../core')
-adoptGeaPackage(resolve(core, 'packages/geatsc-plugin-gea/dist/index.js'))
+adoptGeaPackage(resolve(framework.plugin, 'dist/index.js'))
 const flags = [
   '-std=c++20',
   ...nativeOptimization('correctness'),
-  `-I${resolve(core, 'packages/host/include')}`,
-  `-I${resolve(core, 'packages/core/include')}`,
+  `-I${resolve(framework.host, 'include')}`,
+  `-I${resolve(framework.core, 'include')}`,
   `-I${resolve(core, 'packages/engine')}`,
   `-I${resolve(core, 'packages/engine/ui')}`,
   `-I${resolve(core, 'packages/elements/ui')}`,
@@ -25,8 +25,8 @@ const flags = [
 ]
 for (const fixture of ['native-rtc', 'native-rtc-dom']) {
   const result = compile({
-    rootFileNames: [resolve(core, `packages/geatsc-plugin-gea/test/${fixture}.ts`)],
-    projectFileName: resolve(core, `packages/geatsc-plugin-gea/test/${fixture}.tsconfig.json`)
+    rootFileNames: [resolve(framework.plugin, `test/${fixture}.ts`)],
+    projectFileName: resolve(framework.plugin, `test/${fixture}.tsconfig.json`)
   })
   assert.ok(result.certificate, JSON.stringify({ fixture, diagnostics: result.diagnostics.diagnostics, blockers: result.loweringBlockers }))
   assert.deepEqual(result.loweringBlockers, [])
@@ -57,9 +57,9 @@ for (const fixture of ['native-rtc', 'native-rtc-dom']) {
       '-x',
       'c++',
       '-',
-      resolve(core, 'packages/host/host/rtc.cpp'),
-      resolve(core, 'packages/host/host/media.cpp'),
-      resolve(core, 'packages/host/host/worker.cpp'),
+      resolve(framework.host, 'host/rtc.cpp'),
+      resolve(framework.host, 'host/media.cpp'),
+      resolve(framework.host, 'host/worker.cpp'),
       '-o',
       generatedBinary
     ],
@@ -113,7 +113,7 @@ int main() {
 const binary = resolve(output, `test_rtc_adapter${executableSuffix}`)
 execFileSync(
   'clang++',
-  [...flags, resolve(root, 'test/runtime/rtc-objects-adapter.cpp'), resolve(core, 'packages/host/host/rtc.cpp'), '-o', binary],
+  [...flags, resolve(root, 'test/runtime/rtc-objects-adapter.cpp'), resolve(framework.host, 'host/rtc.cpp'), '-o', binary],
   { stdio: 'inherit' }
 )
 execFileSync(binary, { stdio: 'inherit' })
