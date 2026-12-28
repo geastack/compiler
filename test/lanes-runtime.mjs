@@ -440,7 +440,7 @@ const expected = programs.map((p) => {
   return Buffer.from(memory)
 })
 
-const build = path.join(here, '../../core/packages/core/test/.build')
+const build = path.join(here, '../measurements')
 // One name per run: two runs at once would delete each other's program.
 const host = path.join(build, `lanes-runtime-${process.pid}`)
 fs.mkdirSync(build, { recursive: true })

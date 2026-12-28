@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { inspectNativeFunctionSignature } from './native-signatures.js'
@@ -33,7 +34,9 @@ test('actual host RAF aliases authenticate a bounded integer callback', () => {
   const signature = inspectNativeFunctionSignature({
     cppFunction: 'gea::host::requestAnimationFrame',
     headers: ['host/timers.h'],
-    includeDirectories: [fileURLToPath(new URL('../../core/packages/host/include', import.meta.url))],
+    includeDirectories: [
+      resolve(process.env.GEA_HOST_DIR || fileURLToPath(new URL('../node_modules/@geastack/host', import.meta.url)), 'include')
+    ],
     expectedParameterCount: 1,
     expectedCallbacks: [{ parameter: 0, arguments: 1 }]
   })

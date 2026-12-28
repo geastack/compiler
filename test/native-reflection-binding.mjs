@@ -1,3 +1,4 @@
+import { framework } from './support/framework.mjs'
 // Built-compiler installed native carrier contract probe, not a CLI certificate or executable.
 // Run with the actual Core package graph; never synthesize a native interface.
 import assert from 'node:assert/strict'
@@ -16,10 +17,9 @@ import {
 } from '../dist/semantics/normalize/deferred-intrinsic-protocols.js'
 
 assert.ok(process.env.GEA_CORE_ROOT, 'GEA_CORE_ROOT must name the actual Core source graph')
-const core = resolve(process.env.GEA_CORE_ROOT)
-const { geaHostShims } = await import(pathToFileURL(join(core, 'packages/geatsc-plugin-gea/dist/host-shims.js')).href)
+const { geaHostShims } = await import(pathToFileURL(join(framework.plugin, 'dist/host-shims.js')).href)
 assert.equal(geaHostShims.nativeTypes.Element, 'gea::embedded::ui::NodeHandle')
-const index = join(core, 'packages/core/index.d.ts')
+const index = join(framework.core, 'index.d.ts')
 const entry = resolve('test/fixtures/native-reflection-binding.ts')
 function intact(body) {
   const source = `import type {Element} from ${JSON.stringify(index)};\n${body}`

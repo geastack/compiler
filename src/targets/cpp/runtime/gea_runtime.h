@@ -53202,8 +53202,8 @@ extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() {
  * A geapp's objects are buffered in the host's cycle state and carry
  * operation tables that live in the geapp's image. Left buffered, the next
  * collection -- the incoming program's first, at the end of its init -- calls
- * through those tables after the image was freed and its memory reused: the
- * Mosaico panicked there on the second launch of Settings from Home. So
+ * through those tables after the image was freed and its memory reused.
+ * This caused a panic on the second launch of an installed program. So
  * queued work and node subscriptions are dropped unrun, and buffered
  * candidates are forgotten: a live one gives up its pin, a dead one keeps its
  * block pinned, since returning it would call into the image being unloaded.

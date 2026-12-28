@@ -5,7 +5,7 @@ import test from 'node:test'
 import ts from 'typescript'
 import { dirname, join, resolve, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createModuleResolver, mappedTypeScriptSource } from '../dist/semantics/module-resolution.js'
 import { createProgram, defaultCompilerOptions } from '../dist/semantics/program.js'
 import { compile } from '../dist/compiler.js'
@@ -469,16 +469,21 @@ test('resolved declarations supply primitive parameter types to the JavaScript i
 // Real installed packages, from corpus checkouts this repo does not own. See
 // test/corpus-roots.mjs: the location is supplied, and a test whose corpus is
 // absent skips instead of failing.
-const nodeCompat = nodeCompatRoot()
-const apps = appsRoot()
+const corpus = (root) => {
+  if (!root) return () => ''
+  const entries = JSON.parse(readFileSync(join(root, 'scripts/compiler-corpus.json'), 'utf8'))
+  return (name) => join(root, entries[name])
+}
+const nodeCompat = corpus(nodeCompatRoot())
+const apps = corpus(appsRoot())
 const installed = [
-  ['fastify', nodeCompat && join(nodeCompat, 'apps/fastify-hello/server.ts'), /\/fastify\/fastify\.js$/],
-  ['hono', nodeCompat && join(nodeCompat, 'apps/hono-hello/server.ts'), /\/hono\/dist\/index\.js$/],
-  ['hono/tiny', nodeCompat && join(nodeCompat, 'apps/hono-hello/server.ts'), /\/hono\/dist\/preset\/tiny\.js$/],
-  ['mongodb', nodeCompat && join(nodeCompat, 'apps/hono-mongodb-todo/server.ts'), /\/mongodb\/(lib\/index\.js|src\/index\.ts)$/],
-  ['bson', nodeCompat && join(nodeCompat, 'apps/hono-mongodb-todo/server.ts'), /\/bson\/lib\/bson\.node\.mjs$/],
-  ['three', apps && join(apps, 'apps/three-angle-metal/index.tsx'), /\/three\/build\/three\.module\.js$/],
-  ['three/src/math/Vector3.js', apps && join(apps, 'apps/three-angle-metal/index.tsx'), /\/three\/src\/math\/Vector3\.js$/]
+  ['fastify', nodeCompat('fastify'), /\/fastify\/fastify\.js$/],
+  ['hono', nodeCompat('hono'), /\/hono\/dist\/index\.js$/],
+  ['hono/tiny', nodeCompat('hono'), /\/hono\/dist\/preset\/tiny\.js$/],
+  ['mongodb', nodeCompat('mongodb'), /\/mongodb\/(lib\/index\.js|src\/index\.ts)$/],
+  ['bson', nodeCompat('mongodb'), /\/bson\/lib\/bson\.node\.mjs$/],
+  ['three', apps('three'), /\/three\/build\/three\.module\.js$/],
+  ['three/src/math/Vector3.js', apps('three'), /\/three\/src\/math\/Vector3\.js$/]
 ]
 for (const [specifier, entry, expected] of installed) {
   test(
