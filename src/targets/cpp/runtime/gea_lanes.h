@@ -2035,9 +2035,20 @@ template <auto P, int S = 0>
   }
 }
 
+// Both cores of an ESP32 share one small instruction cache, and code past it
+// comes from flash a line at a time. Two busy cores keep evicting each other's
+// loops, and a loop that is entered hundreds of times a frame then waits for
+// flash on every entry, for longer than it runs. With GEA_LANES_ON_CHIP=1 the
+// loops are in the chip's own memory, which nothing evicts: some 250 bytes each.
+#if defined(GEA_LANES_ON_CHIP) && GEA_LANES_ON_CHIP && defined(ESP_PLATFORM)
+#define GEA_LANES_PLACED , gnu::section(".iram1.gea_lanes")
+#else
+#define GEA_LANES_PLACED
+#endif
+
 // Kept out of its caller: it takes most of the address registers.
 template <auto P, std::uint32_t Unaligned>
-[[gnu::noinline]] void groups(Frame<Compiled<P, Unaligned>::body.asides> &frame, int count) {
+[[gnu::noinline GEA_LANES_PLACED]] void groups(Frame<Compiled<P, Unaligned>::body.asides> &frame, int count) {
   using Code = Compiled<P, Unaligned>;
 #if GEA_LANES_PIE == 2
   // Whoever preempts this saves the vectors.
