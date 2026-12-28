@@ -30,11 +30,24 @@ correctness program at `-O2` with the runtime compiled into it, where
 undefined-behaviour and aliasing defects surface. See
 [NATIVE-BUILD-CACHE.md](NATIVE-BUILD-CACHE.md).
 
-`npm run test:release` delegates to the workspace coordinator in
-`pipelines/scripts`. Set `GEASTACK_ROOT` to the workspace containing both
-checkouts. Run `node scripts/release-suite.mjs --list` to inspect the plan.
-The workspace release procedure lives in `pipelines/RELEASE.md`.
-Missing checkouts and unexpected skips fail the run.
+## Full local release check
+
+From the compiler checkout, run `npm run release:check`. The workspace
+coordinator in the sibling `pipelines` checkout resolves the full test plan.
+The compiler runs its checks, build and emitted-set gate in sequence. If all
+three succeed, `test:release` runs the complete workspace suite. A failed
+stage stops the check. Missing plans and unexpected skips fail the run.
+
+Use `npm run release:check -- --list` to see the stages, commands and host
+exclusions without running builds or switching package links. Use
+`npm run test:release -- --only=<lane>` for focused testing.
+
+Local runs use the sibling checkouts as they are, including local edits.
+No remote build host is needed. The workspace root defaults to the parent
+of this checkout. Set `GEASTACK_ROOT` only to select another workspace.
+For a fresh workspace, check out `pipelines` beside `compiler` and run
+`node scripts/release-setup.mjs` to install dependencies and prepare
+siblings. See `pipelines/RELEASE.md` for the separate remote release gate.
 
 `npm run gate` reports changed C++ hashes, added and removed fixtures, and
 diagnostic report changes. The same comparison runs during `release:check`.

@@ -75,7 +75,7 @@
     "build": "npm run lint && npm run architecture && tsc -p tsconfig.json && node scripts/mark-bins-executable.mjs && node scripts/build-checks.mjs",
     "gate": "node scripts/emitted-gate.mjs",
     "test:release": "node scripts/release-suite.mjs",
-    "release:check": "npm run check && npm run build && npm run gate && npm run test:release",
+    "release:check": "node scripts/release-check.mjs",
     "release:gate": "bash scripts/release-gate.sh",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
