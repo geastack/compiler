@@ -216,6 +216,7 @@ import {
   emitSuperInitialize,
   staticPrefixCallableText
 } from './emit-callable.js'
+import { classRefTransportKind } from './class-ref-transport.js'
 import { nativeSumWidenable } from './emit-sum-widening.js'
 import {
   cppBodyName,
@@ -1847,8 +1848,13 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
   // a static `fromOptions` factory widened each of its option records this way.
   // A presence-checked load stays as it is: `presentOrThrow` hands the cell
   // back by reference, and the widening then copies from that reference.
+  const sourceCarrier = operation.source.representation
+  const movingUpcast =
+    sourceCarrier.kind === 'class-ref' &&
+    sourceCarrier.ownership === 'shared-refcount' &&
+    classRefTransportKind(sourceCarrier, operation.result.representation) === 'upcast'
   const input =
-    operation.presence !== 'checked' && nativeSumWidenable(operation.source.representation, operation.result.representation)
+    operation.presence !== 'checked' && (movingUpcast || nativeSumWidenable(sourceCarrier, operation.result.representation))
       ? movedValueText(ctx, operation.source, operation.source.representation, rawInput)
       : rawInput
   // A load no program fact proves present (`ir/presence-proof.ts`) tests the
@@ -2689,7 +2695,13 @@ const noSunkStores: ReadonlyMap<IrValueId, SunkStore> = new Map<IrValueId, SunkS
 /** Sunk stores the block loop is emitting at their new position right now. */
 const emittingSunkStore = new WeakSet<object>()
 
-const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTerminatorOperation, emitReturn?: EmitReturnAtYield): void => {
+const emitOperation = (
+  ctx: EmitContext,
+  lines: string[],
+  operation: IrNonTerminatorOperation,
+  emitReturn?: EmitReturnAtYield,
+  straightLine = false
+): void => {
   const debugStart = lines.length
   // A store whose formal was proven dying only because the store moved behind its
   // reads would empty the formal under them if rendered where it is written.
@@ -2701,7 +2713,13 @@ const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTermin
       settleDeadCalleeSideEffects(ctx, operation)
       return
     }
-    if (result === null || !ctx.deferrable.has(result.id)) {
+    const rep = result?.representation
+    const direct =
+      straightLine &&
+      (operation.kind === 'call' || operation.kind === 'construct') &&
+      (rep?.kind === 'class-ref' || rep?.kind === 'record') &&
+      rep.ownership === 'shared-refcount'
+    if (result === null || (!direct && !ctx.deferrable.has(result.id))) {
       const lineMark = lines.length
       emitOperationStatements(ctx, lines, operation, emitReturn)
       bindPastedOperandsOnce(ctx, lines, lineMark, operation)
@@ -2724,6 +2742,14 @@ const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTermin
     const statement = lines[lineMark] ?? ''
     const prefix = `${name} = `
     if (!statement.startsWith(prefix) || !statement.endsWith(';')) return
+    // A straight-line producer can initialize its handle in place, avoiding
+    // an empty handle and cleanup on every preceding throw path. Reuse the
+    // same single-assignment check as deferral AFTER pasted operands bind:
+    // an operation wrapped in a private scope must keep its outer slot.
+    if (!ctx.deferrable.has(result.id)) {
+      if (ctx.ownedValues.has(result.id)) lines[lineMark] = `${ctx.declarations.pop()!.type} ${statement}`
+      return
+    }
     const held = ctx.declarations.pop()
     lines.pop()
     const text = statement.slice(prefix.length, statement.length - 1)
@@ -3833,6 +3859,28 @@ export const emitBody = (
           prepass.freshFieldSources.set(conversion.result.id, conversion.source)
         return true
       },
+      forwardsUpcast: (operation) => {
+        const source = operation.source.representation
+        if (source.kind !== 'class-ref' || source.ownership !== 'shared-refcount') return false
+        const capability = conversions?.nodeById(operation.conversionUse)?.capability
+        return (
+          operation.presence === undefined &&
+          operation.rebuild === undefined &&
+          operation.releasesSource === undefined &&
+          classRefTransportKind(source, operation.result.representation) === 'upcast' &&
+          (capability?.kind === 'atom' || capability?.kind === 'static') &&
+          capability.materializer.id === 'gea::Ref::converting-ctor'
+        )
+      },
+      forwardsInjection: (operation) => {
+        const source = operation.source.representation
+        return (
+          source.kind === 'class-ref' &&
+          conversions !== null &&
+          pureNativeConversion(operation, conversions) &&
+          nativeSumWidenable(source, operation.result.representation)
+        )
+      },
       // Only the renderers that pass every argument through `argumentText`
       // once: a call by program body or through a `CallableObject`, and a
       // construct of a program class. A host or prototype fusion spells its
@@ -4400,8 +4448,12 @@ export const emitBody = (
         }
         const result = 'result' in operation ? operation.result : null
         if (!(result && hoists.relocated.has(result.id))) {
-          emitOperation(ctx, lines, operation, (targetLines, terminator) =>
-            emitTerminator(ctx, targetLines, labels, isSingleBlock, terminator)
+          emitOperation(
+            ctx,
+            lines,
+            operation,
+            (targetLines, terminator) => emitTerminator(ctx, targetLines, labels, isSingleBlock, terminator),
+            isSingleBlock && !ctx.debugSource && !body.tryRegions.length && !body.iteratorCloseRegions?.length && !ctx.generatorBody
           )
         }
         for (const held of heldStores.get(index) ?? []) {

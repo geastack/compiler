@@ -27,7 +27,7 @@ import {
 } from './borrowed-call-entry.js'
 import { programFactsOf } from '../../ir/program-facts.js'
 import { reusableRecordStorageOf } from '../../ir/reusable-records.js'
-import { integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
+import { classIntegrityMembersOf, integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
 import { keyOrderObservationOf, nothingProvenUnobserved } from '../../ir/key-order-observation.js'
 import { nativeOrdinaryConstructInstanceMatches } from '../../ir/construct-entry.js'
 import type { CapabilityCertificate } from '../../ir/certificate.js'
@@ -123,7 +123,12 @@ import {
 } from '../../ir/integer-storage.js'
 import type { DeclaredIntegerWidth } from '../../ir/integers.js'
 import type { ReflectionExposure } from '../../ir/reflection-demand.js'
-import { classesConstructedUnobservably, functionsIgnoringTheirReceiver, type InstantiationFacts } from '../../ir/instantiation.js'
+import {
+  classesConstructedUnobservably,
+  functionsIgnoringTheirReceiver,
+  heritageOnlyConstructors,
+  type InstantiationFacts
+} from '../../ir/instantiation.js'
 import { renderJsonStructDeclarations } from './emit-json.js'
 import { programConversionText, type ConversionSite, type PrinterDrift } from './emit-narrowing.js'
 import { recordLayoutPolicyOf } from '../../projection/fields.js'
@@ -1118,7 +1123,8 @@ const constructionsOf = (
   bodyAbis: ReadonlyMap<string, CallableAbi | null>,
   /** The classes whose struct holds `gea_method_state` statically -- `cppRecordDeclarations`' own report, never re-derived here. */
   staticMethodStateClasses: ReadonlySet<DeclarationId> = new Set<DeclarationId>(),
-  parallelRegions = false
+  parallelRegions = false,
+  heritageOnly?: ReadonlySet<DeclarationId>
 ): readonly ClassConstruction[] => {
   // Layout-only classes publish no requested construction. Every runtime
   // construction still passes the complete ABI/initialization checks below.
@@ -1175,6 +1181,10 @@ const constructionsOf = (
     if (extended.has(layout.declaration)) {
       initializerPrototype = `${initializerSignature};`
       definitions.push([`${initializerSignature} {`, ...statements, '}'].join('\n'))
+    }
+    if (heritageOnly?.has(layout.declaration)) {
+      constructions.push({ declaration: layout.declaration, initializerPrototype, constructPrototypes: [], definitions })
+      continue
     }
     const name = cppConstructName(layout.declaration)
     // A raw pointer, not a `Ref`: the caller reads it off a class cell it
@@ -2470,6 +2480,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     ])
   )
   const instantiation: InstantiationFacts = {
+    heritageOnly: heritageOnlyConstructors(input.bodies),
     receiverIgnoringFunctions: functionsIgnoringTheirReceiver(input.bodies),
     unobservableConstructions: classesConstructedUnobservably(classConstructions, input.bodies)
   }
@@ -2585,7 +2596,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     new Set(nativeViewTargets.map(cppRecordStructName)),
     (callable) => abiByBody.get(String(callable)) ?? null,
     programSite,
-    recordBindings.props
+    recordBindings.props,
+    classIntegrityMembersOf(input.bodies)
   )
   const recursiveContainers = cppRecursiveContainerDeclarations(input.plan, emissionRepresentations)
 
@@ -3013,7 +3025,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     linkage,
     abiByBody,
     structs.staticMethodStateClasses,
-    input.parallelRegions === true
+    input.parallelRegions === true,
+    instantiation.heritageOnly
   )
 
   // One intern table for the whole program, shared by every body: two bodies

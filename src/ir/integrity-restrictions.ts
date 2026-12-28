@@ -440,3 +440,33 @@ export const fixedFieldDeletionsOf = (bodies: readonly IrBody[]): boolean => {
   }
   return false
 }
+
+export type IntegrityMember = 'freeze' | 'isFrozen' | 'seal' | 'isSealed'
+
+/**
+ * A test of integrity needs its own virtual entry even when nothing changes
+ * integrity. Count the member read, not only direct calls, so aliases count.
+ * Unknown lookups on a possible Object namespace retain all four entries.
+ * Structural records keep the implicit tuple protocol used by the runtime.
+ */
+export const classIntegrityMembersOf = (bodies: readonly IrBody[]): ReadonlySet<IntegrityMember> => {
+  const all = new Set<IntegrityMember>(['freeze', 'isFrozen', 'seal', 'isSealed'])
+  const used = new Set<IntegrityMember>()
+  let dynamicRead = false
+  for (const body of bodies) {
+    const constants = stringConstantsOf(body)
+    for (const block of body.blocks.values()) {
+      for (const op of block.operations) {
+        if (op.kind !== 'get') continue
+        const member = op.hostMethod?.member ?? constants.get(op.key.value)
+        if (member === 'freeze' || member === 'isFrozen' || member === 'seal' || member === 'isSealed') used.add(member)
+        if (member === 'eval' || member === 'Function') return all
+        if (member !== undefined) continue
+        const receiver = op.receiver.representation
+        if (receiver.kind === 'unresolved' || isRestrictingNamespace(receiver)) return all
+        if (receiver.kind === 'dynamic' || receiver.kind === 'native-handle') dynamicRead = true
+      }
+    }
+  }
+  return dynamicRead && restrictingNamespaceEscapes(bodies) ? all : used
+}

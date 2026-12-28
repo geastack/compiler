@@ -98,6 +98,10 @@ export type CallSink = CallOperation | ConstructOperation | SetOperation | Bindi
 export interface ForwardingPolicy {
   /** A plain field store that always consumes the widened result exactly once. */
   readonly forwardsField?: (store: SetOperation, conversion: ConvertOperation, producer: ConstructOperation | CallOperation) => boolean
+  /** One shared handle upcast, spelled once without any property access. */
+  readonly forwardsUpcast?: (operation: ConvertOperation) => boolean
+  /** A non-branching injection of a reference into a native sum. */
+  readonly forwardsInjection?: (operation: ConvertOperation) => boolean
   /**
    * Whether the target's rendering of `consumer` spells `value` exactly once
    * on every path, with no conversion that could spell it again. The census
@@ -366,7 +370,9 @@ export const deferrableValuesOf = (
         withheld.add(index)
         continue
       }
-      if (forwardableProducerKinds.has(operation.kind)) {
+      const injection =
+        operation.kind === 'convert' && operation.result.representation.kind === 'tagged-union' && forwarding.forwardsInjection?.(operation)
+      if (injection || forwardableProducerKinds.has(operation.kind)) {
         const result = resultOfIrOperation(operation)
         const sites = result === null ? undefined : uses.get(result.id)
         const site = sites?.length === 1 ? sites[0] : undefined
@@ -407,6 +413,33 @@ export const deferrableValuesOf = (
           continue
         }
         if (consumer === undefined) continue
+        // new Derived() -> Ref<Base> -> argument. The conversion can
+        // disappear too, so audit its final reader before moving the call.
+        // Only a second, independent receiver upcast may sit in between.
+        // Keep the producer as a barrier to all earlier reads.
+        if (consumer.kind === 'convert' && operation.kind === 'construct' && forwarding.forwardsUpcast?.(consumer)) {
+          const readers = uses.get(consumer.result.id)
+          const reader = readers?.length === 1 ? readers[0] : undefined
+          if (!reader || reader.block !== blockId || consumer.source.value !== result.id) continue
+          const terminal = block.operations[reader.index]
+          if (!terminal || (terminal.kind !== 'call' && terminal.kind !== 'construct')) continue
+          if (reader.index !== index + 2) {
+            const view = block.operations[index + 2]
+            if (
+              reader.index !== index + 3 ||
+              view?.kind !== 'convert' ||
+              terminal.kind !== 'call' ||
+              terminal.receiver?.value !== view.result.id ||
+              !deferrable.has(view.result.id) ||
+              !forwarding.forwardsUpcast(view)
+            )
+              continue
+          }
+          const argument = callSinkOf(terminal, consumer.result.id)
+          if (argument && forwarding.forwardsCallInto(argument.sink, argument.operand)) deferrable.add(result.id)
+          continue
+        }
+        if (injection && (consumer.kind !== 'call' || consumer.target?.kind !== 'direct')) continue
         const sink = callSinkOf(consumer, result.id)
         if (sink === null || !forwarding.forwardsCallInto(sink.sink, sink.operand)) continue
         deferrable.add(result.id)

@@ -5772,6 +5772,15 @@ inline RefHeader* refHeaderOf(void* object) {
   return reinterpret_cast<RefHeader*>(static_cast<unsigned char*>(object) - refHeaderStride);
 }
 
+// Non-final handles already use the allocation's operations table. This
+// out-of-line path has no type-dependent operation. Keep the decrement and
+// the final-type destructor path specialized at the original call sites.
+[[gnu::noinline]] inline void releaseLastThroughHeader(void* pointer, RefCounts* counts) {
+  std::uint32_t weak = counts->weak;
+  if ((weak & cycleBuffered) != 0 && forgetDeadCandidate(counts)) weak &= ~cycleBuffered;
+  refHeaderOf(pointer)->operations->drop(pointer, counts, weak);
+}
+
 /**
  * The two counts every block carries, standalone or not -- the only part of a
  * block a handle to a standalone type may touch. For every other type this is
@@ -6078,9 +6087,20 @@ struct Ref : detail::RefStorage {
   [[gnu::always_inline]] Ref(Ref&& other) noexcept : detail::RefStorage{other.erased_} { other.erased_ = nullptr; }
 
   template <typename Other, typename = std::enable_if_t<std::is_convertible_v<Other*, T*>>>
-  Ref(const Ref<Other>& other)
-      : detail::RefStorage{other.isUndefined() ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(2))
-                                             : static_cast<void*>(static_cast<T*>(other.get()))} {
+  Ref(const Ref<Other>& other) : detail::RefStorage{convertedPointer(other)} { retain(); }
+
+  // An upcast of the final owner transfers the same count. Keep the same
+  // layout checks as a copy, including the undefined receiver sentinel.
+  // Erased handles are used by the runtime's receiver adapters. Keep their
+  // existing copy semantics. Only a typed base receives a moved upcast.
+  template <typename Other, typename = std::enable_if_t<!std::is_void_v<T> && std::is_convertible_v<Other*, T*>>>
+  Ref(Ref<Other>&& other) noexcept : detail::RefStorage{convertedPointer(other)} {
+    other.erased_ = nullptr;
+  }
+
+ private:
+  template <typename Other>
+  static void* convertedPointer(const Ref<Other>& other) noexcept {
     // A STANDALONE block may never be named by a handle of another type --
     // that is the whole of `refStandalone`'s contract, and both halves of a
     // block's addressing depend on it: `refCountsOf` subtracts
@@ -6091,14 +6111,16 @@ struct Ref : detail::RefStorage {
     static_assert(!detail::refStandalone<Other>,
                   "a standalone gea::Ref may not convert to a handle of another type (see refStandalone)");
 #ifndef NDEBUG
-    if (other.get() != nullptr && static_cast<const void*>(pointer()) != static_cast<const void*>(other.get())) {
+    if (other.get() != nullptr && static_cast<const void*>(static_cast<T*>(other.get())) != static_cast<const void*>(other.get())) {
       std::fprintf(stderr, "gea: a Ref conversion moved the object address; the base subobject is not at offset zero\n");
       gea::detail::abortAfterFlush();
     }
 #endif
-    retain();
+    return other.isUndefined() ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(2))
+                               : static_cast<void*>(static_cast<T*>(other.get()));
   }
 
+ public:
   [[gnu::always_inline]] Ref& operator=(const Ref& other) {
     Ref copy(other);
     swap(copy);
@@ -6336,7 +6358,8 @@ struct Ref : detail::RefStorage {
       }
       return;
     }
-    releaseLast(pointer, counts);
+    if constexpr (std::is_final_v<T> && !detail::NativeViewTarget<T>::value) releaseLast(pointer, counts);
+    else detail::releaseLastThroughHeader(pointer, counts);
   }
 
   // Keep the common retain/release pair visible to the optimizer without
@@ -6351,40 +6374,29 @@ struct Ref : detail::RefStorage {
   // handles whose null-ness clang had just written and then had to re-test,
   // because this call had taken their address on the previous iteration.
   [[gnu::noinline]] static void releaseLast(T* pointer, detail::RefCounts* counts) {
-    if constexpr (std::is_final_v<T> && !detail::NativeViewTarget<T>::value) {
+    static_assert(std::is_final_v<T> && !detail::NativeViewTarget<T>::value);
 #if defined(GEA_PROFILE_ALLOCATIONS)
-      detail::profileRefDestroyed<T>(detail::refBlockSize<T>, detail::cycleState().collecting, pointer);
+    detail::profileRefDestroyed<T>(detail::refBlockSize<T>, detail::cycleState().collecting, pointer);
 #endif
-      std::uint32_t weak = counts->weak;
-      if ((weak & detail::expandoTagged) != 0) [[unlikely]] {
-        detail::dropTaggedExpando(pointer, counts);
-        weak = counts->weak;
-      }
-      if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
-      // See `RefOperationsFor::destroy`: an object that died `cycleMature`
-      // must not carry the bit into the `weak == 0` check just below.
-      //
-      // Pinned across the destructor, in the same store: an object can hold a
-      // `WeakRef` to ITSELF (a method installed on its own object literal
-      // binds its holder weakly, `CallableObject::bindHolder`), and that
-      // handle dies inside `~T()`. Unpinned, it would see `strong == 0 &&
-      // weak == 0` and free the block mid-destruction, and the test below
-      // would free it again. The cycle collector's destroy loop pins the same
-      // way.
-      counts->weak = (weak & ~(detail::cycleMature | detail::cyclePermanent)) + 1;
-      pointer->~T();
-      if (--counts->weak == 0) detail::AllocationPool<detail::refBlockSize<T>, detail::refBlockAlign<T>>::give(counts);
-      return;
-    } else {
-      // See the final-type branch above. One indirect call, not two: the
-      // table's `drop` pins, destroys and gives the block back, where this
-      // used to call `destroy` and then `release` through the same table --
-      // a second indirect branch, at a site every type shares, so its target
-      // changes with the type that dies.
-      std::uint32_t weak = counts->weak;
-      if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
-      detail::refHeaderOf(pointer)->operations->drop(pointer, counts, weak);
+    std::uint32_t weak = counts->weak;
+    if ((weak & detail::expandoTagged) != 0) [[unlikely]] {
+      detail::dropTaggedExpando(pointer, counts);
+      weak = counts->weak;
     }
+    if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
+    // See `RefOperationsFor::destroy`: an object that died `cycleMature`
+    // must not carry the bit into the `weak == 0` check just below.
+    //
+    // Pinned across the destructor, in the same store: an object can hold a
+    // `WeakRef` to ITSELF (a method installed on its own object literal
+    // binds its holder weakly, `CallableObject::bindHolder`), and that
+    // handle dies inside `~T()`. Unpinned, it would see `strong == 0 &&
+    // weak == 0` and free the block mid-destruction, and the test below
+    // would free it again. The cycle collector's destroy loop pins the same
+    // way.
+    counts->weak = (weak & ~(detail::cycleMature | detail::cyclePermanent)) + 1;
+    pointer->~T();
+    if (--counts->weak == 0) detail::AllocationPool<detail::refBlockSize<T>, detail::refBlockAlign<T>>::give(counts);
   }
 
   /** The object, typed: the base stores it erased so every handle type reads the one member under one access path (see `detail::RefStorage`). */

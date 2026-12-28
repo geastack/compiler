@@ -926,18 +926,30 @@ const resolveClassMethod = (
   if (receiver.kind !== 'class-ref') return null
   // An indexed read can carry undefined even after a source non-null
   // assertion. Lowering checks coercibility at the Get, before arguments.
-  // Keep the virtual family only for a call that narrows that exact object
-  // to its payload. A detached method or a shadow still needs a real Get.
-  if (
-    source.kind === 'optional' &&
-    (invocation?.thisArgument?.value !== producer.receiver.value ||
-      invocation.receiver?.representation.kind !== 'class-ref' ||
-      representationKey(invocation.receiver.representation) !== representationKey(receiver) ||
+  // An immediate invocation can use the payload directly. An inherited
+  // method may also receive the same object through its base view, but
+  // virtual dispatch still needs the original family's receiver.
+  if (source.kind === 'optional') {
+    const actual = invocation?.receiver
+    if (
+      invocation?.thisArgument?.value !== producer.receiver.value ||
+      actual?.representation.kind !== 'class-ref' ||
       classDynamicMethodShadowOf(classes, receiver.declaration, key) ||
-      classMethodOverrideOf(classes, receiver.declaration, key) !== null ||
-      classFamilyOverridesOf(classes, receiver.declaration, key).length === 0)
-  )
-    return null
+      classMethodOverrideOf(classes, receiver.declaration, key) !== null
+    )
+      return null
+    if (representationKey(actual.representation) !== representationKey(receiver)) {
+      const view = producers.get(actual.value)
+      if (
+        view?.kind !== 'convert' ||
+        view.source.value !== producer.receiver.value ||
+        actual.representation.ownership !== receiver.ownership ||
+        !receiver.ancestors.includes(actual.representation.declaration) ||
+        classFamilyOverridesOf(classes, receiver.declaration, key).length !== 0
+      )
+        return null
+    }
+  }
   const prefer = methodCopyPreferenceOf(abiOfCallee(producer.result.representation), abiOf)
   // Use the named heritage chain to break ABI ties. Within an inherited
   // method, this carries the specialization of the executing body.

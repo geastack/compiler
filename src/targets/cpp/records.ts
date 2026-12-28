@@ -1,3 +1,4 @@
+import type { IntegrityMember } from '../../ir/integrity-restrictions.js'
 import type { DeclarationId, FunctionId, StructuralTypeId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
 import {
@@ -1965,7 +1966,8 @@ const renderFieldDispatcher = (
    * instance reach the prototype accessor, so the base slot answers for none
    * of its own-property hooks.
    */
-  shadowedKeys: readonly string[] = []
+  shadowedKeys: readonly string[] = [],
+  integrityMembers?: ReadonlySet<IntegrityMember>
 ): readonly string[] => {
   // A write through the property protocol that creates a declared field of a
   // record creates its key now, after every key already present, the same
@@ -2959,7 +2961,17 @@ const renderFieldDispatcher = (
   // recipes the dynamic protocol would emit, unreachable until reflection
   // demand turns the protocol on. Stating only the predicate tripped the
   // fail-closed static_assert in native-symbol-property-identity.
+  const integrityMember = (member: IntegrityMember, indexed = false) =>
+    (indexed && !indexProtocol) || integrityMembers?.has(member) === false ? () => [] : classMember
   const indexMember = indexProtocol ? classMember : () => []
+  // An empty subclass sees exactly the inherited set of keys. Inherit
+  // these slots too, so its vtable doesn't keep four forwarding functions
+  // and a second sort of the same keys alive. A shadow changes presence
+  // even without introducing storage and must still override the base.
+  const keyMember =
+    classDispatch && base && !base.native && ownKeys.length === 0 && layout.indexes.length === 0 && shadowedKeys.length === 0
+      ? () => []
+      : classMember
   const dynamicIndexMember = indexProtocol ? dynamicMember : () => []
   const nativeIndexMember = sidecarNativeWrites.size > 0 ? classMember : dynamicMember
   const nativeWriteMethods = [...sidecarNativeWrites].flatMap(([valueType, writes]) => [
@@ -2973,7 +2985,7 @@ const renderFieldDispatcher = (
     ...stringFieldMetadata,
     ...ownFieldTable,
     // This struct's declared fields, as a boxed `gea::Value` reads them. `false` means the struct does not declare the key, which sends it to the box's expando table.
-    ...classMember('bool gea_ownFieldPresent(const gea::PropertyKey& gea_key, bool& gea_out) const', [
+    ...keyMember('bool gea_ownFieldPresent(const gea::PropertyKey& gea_key, bool& gea_out) const', [
       ...symbolBranchFor('gea_ownFieldPresent(gea_key, gea_out)', true),
       ...nameOf([...shadows, ...presentFields]),
       ...shadows,
@@ -2981,7 +2993,7 @@ const renderFieldDispatcher = (
       ...(base && !base.native ? [`    if (this->${base.structName}::gea_ownFieldPresent(gea_key, gea_out)) return true;`] : []),
       '    return false;'
     ]),
-    ...classMember('bool gea_ownFieldEnumerable(const gea::PropertyKey& gea_key, bool& gea_out) const', [
+    ...keyMember('bool gea_ownFieldEnumerable(const gea::PropertyKey& gea_key, bool& gea_out) const', [
       ...symbolBranchFor('gea_ownFieldEnumerable(gea_key, gea_out)', true),
       ...nameOf([...shadows, ...enumerableFields]),
       ...shadows,
@@ -3122,20 +3134,23 @@ const renderFieldDispatcher = (
       '    return false;'
     ]),
     // SetIntegrityLevel(frozen) changes descriptors, never the fixed fields' native carriers.
-    ...classMember('void gea_freezeOwnFields()', [
+    ...integrityMember('freeze')('void gea_freezeOwnFields()', [
       ...baseFreezeFields,
       ...viaTable(freezeFields, 'gea::detail::nativeFreezeOwnFields(*this);')
     ]),
     // SetIntegrityLevel(sealed) retains writability while making present fields non-configurable.
-    ...classMember('void gea_sealOwnFields()', [...baseSealFields, ...viaTable(sealFields, 'gea::detail::nativeSealOwnFields(*this);')]),
+    ...integrityMember('seal')('void gea_sealOwnFields()', [
+      ...baseSealFields,
+      ...viaTable(sealFields, 'gea::detail::nativeSealOwnFields(*this);')
+    ]),
     // TestIntegrityLevel(frozen) over present fixed data properties.
-    ...classMember('bool gea_ownFieldsFrozen() const', [
+    ...integrityMember('isFrozen')('bool gea_ownFieldsFrozen() const', [
       ...baseFrozenFields,
       ...viaTable(frozenFields, 'if (!gea::detail::nativeOwnFieldsFrozen(*this)) return false;'),
       '    return true;'
     ]),
     // TestIntegrityLevel(sealed) over present fixed data properties.
-    ...classMember('bool gea_ownFieldsSealed() const', [
+    ...integrityMember('isSealed')('bool gea_ownFieldsSealed() const', [
       ...baseSealedFields,
       ...viaTable(sealedFields, 'if (!gea::detail::nativeOwnFieldsSealed(*this)) return false;'),
       '    return true;'
@@ -3177,20 +3192,20 @@ const renderFieldDispatcher = (
       '    return false;'
     ]),
     // Freeze the sidecar entries without changing their native value carrier.
-    ...indexMember('void gea_freezeOwnIndex()', [...baseIndexFreeze, ...sidecarFreeze]),
+    ...integrityMember('freeze', true)('void gea_freezeOwnIndex()', [...baseIndexFreeze, ...sidecarFreeze]),
     // Seal keeps typed index values writable while making their present entries non-configurable.
-    ...indexMember('void gea_sealOwnIndex()', [
+    ...integrityMember('seal', true)('void gea_sealOwnIndex()', [
       ...(base && !base.native ? [`    this->${base.structName}::gea_sealOwnIndex();`] : []),
       ...sidecarSeal
     ]),
     // TestIntegrityLevel(frozen) over present typed index entries.
-    ...indexMember('bool gea_ownIndexFrozen() const', [
+    ...integrityMember('isFrozen', true)('bool gea_ownIndexFrozen() const', [
       ...(base && !base.native ? [`    if (!this->${base.structName}::gea_ownIndexFrozen()) return false;`] : []),
       ...sidecarFrozen,
       '    return true;'
     ]),
     // TestIntegrityLevel(sealed) over present typed index entries.
-    ...indexMember('bool gea_ownIndexSealed() const', [
+    ...integrityMember('isSealed', true)('bool gea_ownIndexSealed() const', [
       ...(base && !base.native ? [`    if (!this->${base.structName}::gea_ownIndexSealed()) return false;`] : []),
       ...sidecarSealed,
       '    return true;'
@@ -3199,7 +3214,7 @@ const renderFieldDispatcher = (
     // The keys are appended to `gea_out` itself and ordered in place: a
     // separate list copied in afterwards was a string copy per key per listing
     // (every spread of an options record lists its keys).
-    ...classMember('void gea_ownFieldKeys(std::vector<gea::PropertyKey>& gea_out) const', [
+    ...keyMember('void gea_ownFieldKeys(std::vector<gea::PropertyKey>& gea_out) const', [
       '    const std::size_t gea_start = gea_out.size();',
       '    std::vector<gea::PropertyKey>& gea_declared = gea_out;',
       ...baseKeys,
@@ -3219,7 +3234,7 @@ const renderFieldDispatcher = (
     // object a serializing program walked. `false` hands the caller
     // back to that path: a key 10.1.11.1 orders ahead of the fields, or a base
     // this emitter did not generate.
-    ...classMember('bool gea_ownEnumerableStringKeys(std::vector<std::string>& gea_out) const', enumerableStringKeysBody)
+    ...keyMember('bool gea_ownEnumerableStringKeys(std::vector<std::string>& gea_out) const', enumerableStringKeysBody)
   ]
 }
 
@@ -3893,7 +3908,8 @@ const renderStructDefinition = (
   indexProtocol = true,
   dynamicFieldLoad?: DynamicFieldLoad,
   /** See `renderFieldDispatcher`'s parameter of the same name. */
-  shadowedKeys: readonly string[] = []
+  shadowedKeys: readonly string[] = [],
+  integrityMembers?: ReadonlySet<IntegrityMember>
 ): string | CppRecordRefusal => {
   const isNarrowed = (field: RecordField): boolean => narrowedSlots.has(integerStorageSlot(structName, field.key))
   // A class keeps every field inline. Its fields are stored by the
@@ -4149,7 +4165,8 @@ const renderStructDefinition = (
     indexProtocol,
     dynamicFieldLoad,
     (field) => fieldCellPayloadType(field, reactive, celled, isNarrowed(field)),
-    shadowedKeys
+    shadowedKeys,
+    integrityMembers
   ))
     lines.push(line)
   if (unaddressableDemands.length > 0)
@@ -4311,7 +4328,8 @@ export const cppRecordDeclarations = (
   /** Generated dynamic writes consume the selected artifact's certified pair. */
   conversionSite?: ConversionSite,
   /** The component PROPS record fields a caller refreshes reactively -- `ReactiveRecordBindings.props`. */
-  propsRecordFields: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>()
+  propsRecordFields: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>(),
+  classIntegrityMembers?: ReadonlySet<IntegrityMember>
 ): {
   readonly declarations: readonly string[]
   readonly fieldDefinitionsByStruct: ReadonlyMap<string, readonly string[]>
@@ -4607,7 +4625,8 @@ export const cppRecordDeclarations = (
       immortalStateRoots.has(structName),
       declaration === undefined ? layout.indexes.length > 0 : classIndexProtocols.get(declaration) !== false,
       dynamicFieldLoad,
-      declaration === undefined ? [] : classAccessorShadowedFieldKeysOf(classes, declaration)
+      declaration === undefined ? [] : classAccessorShadowedFieldKeysOf(classes, declaration),
+      declaration === undefined ? undefined : classIntegrityMembers
     )
   })
   const refused = rendered.filter((entry): entry is CppRecordRefusal => typeof entry !== 'string')

@@ -246,8 +246,26 @@ export const deadValuesOf = (body: IrBody, rules: DeadValueRules): ReadonlySet<I
       if (result !== null) producers.set(result.id, operation)
     }
   }
+  // The Get itself is not generally pure on an optional receiver. For an
+  // immediate resolved method the preceding coercibility check already owns
+  // its throw, and only the unread Function object can be dropped.
+  const checkedMethods = new Set<IrValueId>()
   for (const block of body.blocks.values()) {
-    for (const operation of block.operations) for (const operand of readsOf(operation)) count(operand.value, 1)
+    let previous: IrNonTerminatorOperation | undefined
+    for (const operation of block.operations) {
+      if (
+        operation.kind === 'get' &&
+        operation.receiver.representation.kind === 'optional' &&
+        operation.receiver.representation.payload.kind === 'class-ref' &&
+        previous?.kind === 'compute' &&
+        previous.form === 'require-object-coercible' &&
+        previous.operands[0]?.value === operation.receiver.value &&
+        rules.directCallee(operation)
+      )
+        checkedMethods.add(operation.result.id)
+      previous = operation
+      for (const operand of readsOf(operation)) count(operand.value, 1)
+    }
     for (const operand of operandsOfIrOperation(block.terminator)) count(operand.value, 1)
   }
   for (const region of body.iteratorCloseRegions ?? []) count(region.iterator.value, 1)
@@ -255,7 +273,7 @@ export const deadValuesOf = (body: IrBody, rules: DeadValueRules): ReadonlySet<I
   const keyTextOf = (operand: IrOperand): string | null => strings.get(operand.value) ?? null
   const pure = (value: IrValueId): boolean => {
     const producer = producers.get(value)
-    return producer !== undefined && isEffectFree(producer, rules, keyTextOf)
+    return checkedMethods.has(value) || (producer !== undefined && isEffectFree(producer, rules, keyTextOf))
   }
   const dead = new Set<IrValueId>()
   const pending = [...producers.keys()].filter((value) => (readers.get(value) ?? 0) === 0 && pure(value))

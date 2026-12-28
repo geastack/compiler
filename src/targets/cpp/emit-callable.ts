@@ -460,7 +460,7 @@ export const alignedText = (ctx: EmitContext, slot: Representation | undefined, 
   if (derivesFrom(ctx, argument.representation, slot)) {
     const prefixed = staticPrefixCallableText(ctx, argument, slot)
     if (prefixed !== null) return prefixed
-    return text
+    return argument.representation.kind === 'class-ref' ? movedValueText(ctx, argument, argument.representation, text) : text
   }
   // Native sum widening owns its source. Preserve a proven dying input's
   // value category through that conversion, rather than copying before the
@@ -491,8 +491,7 @@ const argumentText = (ctx: EmitContext, abi: CallableAbi, position: number, argu
   // the cell it reads is never looked at again, so the increment on the way in
   // and the release on the way out are both pure cost. Only a carrier that
   // OWNS a count can move -- and only into a slot carrying exactly what the
-  // argument already holds, since any conversion (`derivesFrom`'s upcast
-  // included: `Ref` has no converting MOVE constructor) has already produced a
+  // argument already holds, since any conversion has already produced a
   // temporary of its own, and moving that is no cheaper than leaving it.
   return movedValueText(ctx, argument, slot ?? null, text)
 }
@@ -3670,7 +3669,10 @@ export const emitAllocateConstructor = (ctx: EmitContext, lines: string[], opera
   // Certification authenticates this definition-only status against the
   // semantic allocation. Its static receiver still owns this evaluation,
   // but no source construction can consume a construct entry.
-  const construct = operation.constructionDeferred ? 'nullptr' : `&${cppConstructThunkName(operation.declaration)}`
+  const construct =
+    operation.constructionDeferred || ctx.instantiation.heritageOnly?.has(operation.declaration)
+      ? 'nullptr'
+      : `&${cppConstructThunkName(operation.declaration)}`
   lines.push(`${name} = ${cppTypeOf(operation.result.representation)}{${construct}, ${environment}};`)
   // A generic's layout copy is a separate evaluation of the one class
   // JavaScript evaluates once; its static own properties live on that class.
