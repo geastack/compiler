@@ -35,7 +35,7 @@ import {
 import { isMaterializable } from './conversion/algebra.js'
 import { recipeClosureOf } from './conversion/recipe-closure.js'
 import { buildConversionGraph, resetNarrowingMemos, type ConversionGraph } from './conversion/build.js'
-import { forgetRememberedCallableFlows } from './ir/callable-class-flow.js'
+import { forgetRememberedCallableFlows, prepareCallableFlowForCertification } from './ir/callable-class-flow.js'
 import { createConversionNodes, type ConversionCensus } from './conversion/nodes.js'
 import type { ConversionRuntimeRegistry } from './conversion/registry.js'
 import type { DiagnosticLocation, DiagnosticReport } from './diagnostics/model.js'
@@ -2020,10 +2020,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     sharedEmptyBodies ? dropUnreadPureConversions(sharedEmptyBodies, conversionCensus) : sharedEmptyBodies
   )
   sharedEmptyBodies = null
-  // The remembered flow solutions were solved over the bodies before the
-  // pass above rewrote them, and each whole-program solution is gigabytes on
-  // a large program: held into certification they are the bulk of its peak.
-  forgetRememberedCallableFlows()
+  // Release superseded solutions before certification. The last program
+  // flow may still match when finalization only marked checked conversions
+  // and shared empty records.
+  prepareCallableFlowForCertification(executableClasses)
   stage('reflection')
   // Certification is a walk of the IR lowering actually built
   // (one question, one census): every capability the printer

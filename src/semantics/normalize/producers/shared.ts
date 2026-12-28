@@ -14,6 +14,7 @@ import type { ProducerContext } from '../producer-context.js'
 import { citeExpressionResult, type CitedBranch } from './references.js'
 import { isShortCircuitingCall, presentReturnTypeOf } from './optional-chain.js'
 import { enclosingCallIfCallee } from './erasure.js'
+import { producerTypeAt } from './producer-type-at.js'
 import { implementationSignatureOf, physicalOverloadTypeAt } from '../structural-declarations.js'
 import { inheritedImplementationOf } from '../merged-declaration.js'
 export { unwrapErasedExpression as unwrapErased } from './erasure.js'
@@ -657,7 +658,20 @@ export const erasedAnyCopyFrameAt = (
   }
 }
 
+// The callee read and the invocation ask for the same frame. Keep that
+// answer separate from the expression value tested by an optional call.
+const calleeFrames = new WeakMap<ProducerContext, (node: ts.Expression) => StructuralTypeId | null>()
+
 export const resolvedCalleeSignatureType = (context: ProducerContext, node: ts.Expression): StructuralTypeId | null => {
+  let resolve = calleeFrames.get(context)
+  if (!resolve) {
+    resolve = producerTypeAt((expression: ts.Expression) => resolveCalleeFrame(context, expression), context.table)
+    calleeFrames.set(context, resolve)
+  }
+  return resolve(node)
+}
+
+const resolveCalleeFrame = (context: ProducerContext, node: ts.Expression): StructuralTypeId | null => {
   const call = enclosingCallIfCallee(node)
   const signature = call ? context.checker.getResolvedSignature(call) : undefined
   if (!call || !signature) return null

@@ -50,6 +50,14 @@ const unsupportedArmsOf = (value: Representation): readonly Representation[] => 
   return nativeLogicalReceiverProtocolSupported(nativeLogicalReceiverProtocolOf(value)) ? [] : [value]
 }
 
+// Publication can decide whether it needs callable identities before building
+// the output bodies. Only Proxy Get traps can supply this proof, and every
+// unsupported arm must have one.
+export const nonNormalReceiverArmsOf = (value: Representation): readonly Representation[] | null => {
+  const unsupported = unsupportedArmsOf(value)
+  return unsupported.length > 0 && unsupported.every((arm) => arm.kind === 'proxy-object') ? unsupported : null
+}
+
 /** Every link is an actual SSA definition in this body, selected by its own canonical payload recipe. */
 const sameReceiver = (value: IrValueId, root: IrValueId, input: NonNormalReceiverInput, citations: Set<string>): boolean => {
   const visited = new Set<IrValueId>()
@@ -92,8 +100,8 @@ export const nonNormalReceiverProofOf = (operation: CallOperation, input: NonNor
   const selectedKey = operandOf(property, 'key')?.source
   const selectedReceiver = operandOf(property, 'receiver')?.source
   if (selectedKey?.kind !== 'constant' || selectedKey.literal !== 'string' || selectedReceiver === undefined) return undefined
-  const unsupported = unsupportedArmsOf(logical.representation)
-  if (unsupported.length === 0 || unsupported.some((arm) => arm.kind !== 'proxy-object')) return undefined
+  const unsupported = nonNormalReceiverArmsOf(logical.representation)
+  if (unsupported === null) return undefined
   const roots = new Map<FunctionId, IrBody[]>()
   for (const body of input.bodies) {
     const id = body.sourceOwner as FunctionId

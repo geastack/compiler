@@ -7,7 +7,12 @@ import type { SemanticOperation } from '../semantics/model/operations.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
 import { createIrBodyBuilder } from './build.js'
 import type { CallCalleeIdentity, CallOperation, IrBody, IrOperand, IrOperation } from './model.js'
-import { nonNormalReceiverProofMatches, nonNormalReceiverProofOf, type NonNormalReceiverInput } from './non-normal-receiver.js'
+import {
+  nonNormalReceiverArmsOf,
+  nonNormalReceiverProofMatches,
+  nonNormalReceiverProofOf,
+  type NonNormalReceiverInput
+} from './non-normal-receiver.js'
 import { resultOfIrOperation } from './queries.js'
 
 const string: Representation = { kind: 'string' }
@@ -170,6 +175,17 @@ const fixture = () => {
   }
   return { input, operation, definitions, trapBody, get, root, selectedKey, call, plain, proxyBlock, plainBlock, trapFunction }
 }
+
+test('only unsupported Proxy arms can require a callable flow for a receiver proof', () => {
+  const sum = fixture().operation.thisArgument!.representation
+  assert.ok(sum.kind === 'tagged-union')
+  const proxy = sum.arms[1]!.value
+  assert.ok(proxy.kind === 'proxy-object')
+  assert.deepEqual(nonNormalReceiverArmsOf(sum), [proxy])
+  assert.equal(nonNormalReceiverArmsOf(module), null)
+  assert.equal(nonNormalReceiverArmsOf(proxy.handler), null)
+  assert.equal(nonNormalReceiverArmsOf({ ...sum, arms: [{ ...sum.arms[0]!, value: proxy.handler }, sum.arms[1]!] }), null)
+})
 
 test('only the selected Proxy arm is non-normal; the ordinary Function and its real receiver stay live', () => {
   const found = fixture()

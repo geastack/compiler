@@ -10,6 +10,7 @@ import { createDeclarationLifecycleProducer } from './declaration-lifecycle.js'
 import { createDestructuringProducer } from './destructuring.js'
 import { createDynamicLanguageProducer } from './dynamic-language.js'
 import { createElementProducer } from './jsx.js'
+import { producerTypeAt } from './producer-type-at.js'
 import { createInvocationProducer } from './invocations.js'
 import { createPropertyProducer } from './properties.js'
 import { createProtocolProducer } from './protocol.js'
@@ -57,5 +58,6 @@ export const installedProducers =
   (context: ProducerContext): readonly FamilyProducer[] => {
     const contributed = pluginProducers(context)
     const claimed = new Set(contributed.map((producer) => producer.family))
-    return [...coreProducers(context).filter((producer) => !claimed.has(producer.family)), ...contributed]
+    const types = { ...context.types, typeAt: producerTypeAt(context.types.typeAt, context.table) }
+    return [...coreProducers({ ...context, types }).filter((producer) => !claimed.has(producer.family)), ...contributed]
   }

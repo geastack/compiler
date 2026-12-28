@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { closedClassFieldCallablesOf, nativeCallableFlowOf } from './callable-class-flow.js'
+import {
+  closedClassFieldCallablesOf,
+  forgetRememberedCallableFlows,
+  nativeCallableFlowOf,
+  prepareCallableFlowForCertification
+} from './callable-class-flow.js'
 import { reflectionExposureOf } from './reflection-demand.js'
 import { nativeClassAccessorEntryOf } from './native-class-accessor.js'
 import { publishOmittedArgumentConversions } from './call-entry.js'
@@ -636,6 +641,42 @@ const assertExternalEntry = (value: ReturnType<typeof fixture>) => {
 
 test('storing an uncalled function does not execute its body or invent an external parameter', () => {
   assert.deepEqual(identities(fixture()).get('read-worker' as never), { kind: 'exact', functionId: 'worker' })
+})
+
+test('dispatch reuses ids across field-view publication without sharing the installed identities', () => {
+  const { bodies, receiver } = fixture()
+  const placements = new Map()
+  const classes = new Map()
+  const before = nativeCallableFlowOf(bodies, placements, classes)
+  const root = bodies[0]!
+  const operations = root.blocks.get(root.entry)!.operations.map((operation): IrNonTerminatorOperation =>
+    operation.kind === 'get'
+      ? {
+          ...operation,
+          nativeFieldViewRead: {
+            receiver: operation.receiver.value,
+            carrier: representationKey(receiver),
+            key: 'run',
+            result: representationKey(callable),
+            sources: []
+          }
+        }
+      : operation
+  )
+  const published = [body('root', operations, null), ...bodies.slice(1)]
+  const ids = closedClassFieldCallablesOf(published, placements, classes)
+  assert.deepEqual(ids, before.callables)
+  assert.notEqual(ids.get('read-worker' as never), before.callables.get('read-worker' as never))
+  assert.equal(nativeCallableFlowOf(bodies, placements, classes), before, 'dispatch left the original whole-program answer intact')
+  const changed = [
+    body(
+      'root',
+      operations.filter((operation) => operation.kind !== 'get'),
+      null
+    ),
+    ...bodies.slice(1)
+  ]
+  assert.equal(closedClassFieldCallablesOf(changed, placements, classes).has('read-worker' as never), false)
 })
 
 test('a sealed native data definition transports stored callable origins and its returned receiver', () => {
@@ -1319,6 +1360,15 @@ test('allocation isolation covers native class slots, arrays and dictionary entr
     const flow = nativeCallableFlowOf([root, body('first-worker', []), body('second-worker', [])], new Map(), classes)
     assert.equal(flow.callables.has('first-read' as never), false, kind)
     assert.deepEqual(flow.callables.get('second-read' as never), { kind: 'exact', functionId: 'second-worker' }, kind)
+    const workers = [body('first-worker', []), body('second-worker', [])]
+    const placements = new Map()
+    const operations = root.blocks.get(root.entry)!.operations
+    for (const publish of [true, false, true]) {
+      const current = publish ? body('root', [...operations, unknownCall(operand('second', receiver))], null) : root
+      const revision = nativeCallableFlowOf([current, ...workers], placements, classes)
+      assert.equal(revision.callables.has('first-read' as never), false, kind)
+      assert.equal(revision.callables.has('second-read' as never), !publish, kind)
+    }
   }
 })
 
@@ -2073,6 +2123,34 @@ test('an accessor proof cannot borrow another override, host layout or payload c
   assert.equal(entry(), null)
 })
 
+test('a late callee on a published cycle still enters and retains both publication sites', () => {
+  const alias = (id: string, ...sources: string[]): IrNonTerminatorOperation => ({
+    kind: 'phi',
+    lineage,
+    incoming: sources.map((source) => ({ block: 'root-entry' as never, value: operand(source, callable) })),
+    result: result(id, callable)
+  })
+  const first = unknownCall(operand('a', callable))
+  const second = unknownCall(operand('b', callable))
+  const call: IrNonTerminatorOperation = {
+    kind: 'call',
+    lineage,
+    callee: operand('a', callable),
+    receiver: null,
+    arguments: [],
+    result: null
+  }
+  for (const reverse of [false, true]) {
+    const operations = [alias('a', 'b'), alias('b', 'a', 'worker-value'), first, second, call, allocate('worker')]
+    const root = body('root', reverse ? operations.reverse() : operations, null)
+    const flow = nativeCallableFlowOf([root, body('worker', [])], new Map(), new Map())
+    assert.ok(flow.enteredBodies.has('worker' as never))
+    const sites = flow.callablePublications.get('worker' as never)
+    assert.ok(sites?.has(first))
+    assert.ok(sites?.has(second))
+  }
+})
+
 test('cyclic aliases carry late callable origins and propagate publication backwards', () => {
   const receiver = record('cyclic-alias', 'run', callable)
   for (const publish of [false, true]) {
@@ -2118,6 +2196,25 @@ test('cyclic aliases carry late callable origins and propagate publication backw
       if (!publish) assert.deepEqual(flow.callables.get('read' as never), { kind: 'exact', functionId: 'worker' })
     }
   }
+})
+
+test('certification forgets superseded flows and rechecks the final bodies', () => {
+  const { bodies } = fixture()
+  const classes = new Map()
+  const placements = new Map()
+  const recipes: ProgramConversionRecipe[] = []
+  const solve = (program: readonly IrBody[]) => nativeCallableFlowOf(program, placements, classes, undefined, undefined, null, recipes)
+  const original = solve(bodies)
+  prepareCallableFlowForCertification(classes)
+  const changed = [body('root', [], null), ...bodies.slice(1)]
+  assert.equal(solve(changed).callables.size, 0)
+  assert.ok(original.callables.size > 0)
+  const current = solve(bodies)
+  prepareCallableFlowForCertification(new Map())
+  assert.notEqual(solve(bodies), current)
+  const last = solve(bodies)
+  forgetRememberedCallableFlows()
+  assert.notEqual(solve(bodies), last)
 })
 
 test('a remembered flow answers a request whose program conversions differ but cite the same view nodes', () => {
