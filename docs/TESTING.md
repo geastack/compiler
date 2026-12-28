@@ -33,10 +33,10 @@ undefined-behaviour and aliasing defects surface. See
 ## Full local release check
 
 From the compiler checkout, run `npm run release:check`. The workspace
-coordinator in the sibling `pipelines` checkout resolves the full test plan.
+coordinator is discovered by its `workspace:suite` npm script.
 The compiler runs its checks, build and emitted-set gate in sequence. If all
 three succeed, `test:release` runs the complete workspace suite. A failed
-stage stops the check. Missing plans and unexpected skips fail the run.
+stage stops the check. Missing required scripts and unexpected skips fail the run.
 
 Use `npm run release:check -- --list` to see the stages, commands and host
 exclusions without running builds or switching package links. Use
@@ -45,9 +45,8 @@ exclusions without running builds or switching package links. Use
 Local runs use the sibling checkouts as they are, including local edits.
 No remote build host is needed. The workspace root defaults to the parent
 of this checkout. Set `GEASTACK_ROOT` only to select another workspace.
-For a fresh workspace, check out `pipelines` beside `compiler` and run
-`node scripts/release-setup.mjs` to install dependencies and prepare
-siblings. See `pipelines/RELEASE.md` for the separate remote release gate.
+For a fresh workspace, install the workspace coordinator beside this checkout
+and run `node scripts/release-setup.mjs` to prepare dependencies.
 
 `npm run gate` reports changed C++ hashes, added and removed fixtures, and
 diagnostic report changes. The same comparison runs during `release:check`.

@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
-exec bash "$root/pipelines/scripts/release-gate.sh" "$@"
+cd "$(dirname "$0")"
+exec node --input-type=module -e "import { runWorkspace } from './workspace-command.mjs'; runWorkspace('gate', process.argv.slice(1))" -- "$@"
