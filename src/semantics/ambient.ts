@@ -162,23 +162,30 @@ export const declaredBaseTypesOf = (checker: ts.TypeChecker, type: ts.Type): rea
  */
 export type ModuleAmbientGlobal = { readonly kind: 'global'; readonly symbol: ts.Symbol } | { readonly kind: 'unresolvable' }
 
-const isModuleLocalAmbientStatement = (statement: ts.Node, declaration: ts.Declaration): boolean => {
+const isModuleLocalAmbientStatement = (statement: ts.Node, declaration: ts.Declaration, includeScript: boolean): boolean => {
   if (!ts.isSourceFile(statement.parent)) return false
   const file = statement.parent
-  if (file.isDeclarationFile || !ts.isExternalModule(file)) return false
+  if (file.isDeclarationFile || (!includeScript && !ts.isExternalModule(file))) return false
   const flags = ts.getCombinedModifierFlags(declaration)
   return (flags & ts.ModifierFlags.Ambient) !== 0 && (flags & ts.ModifierFlags.Export) === 0
 }
 
-const isModuleLocalAmbientValue = (declaration: ts.Declaration): boolean => {
+const isModuleLocalAmbientValue = (declaration: ts.Declaration, includeScript: boolean): boolean => {
   if (ts.isVariableDeclaration(declaration)) {
     if (declaration.initializer !== undefined || !ts.isIdentifier(declaration.name)) return false
     const list = declaration.parent
     if (!ts.isVariableDeclarationList(list) || !ts.isVariableStatement(list.parent)) return false
-    return isModuleLocalAmbientStatement(list.parent, declaration)
+    return isModuleLocalAmbientStatement(list.parent, declaration, includeScript)
   }
   if (ts.isFunctionDeclaration(declaration)) {
-    return declaration.body === undefined && declaration.name !== undefined && isModuleLocalAmbientStatement(declaration, declaration)
+    return (
+      declaration.body === undefined &&
+      declaration.name !== undefined &&
+      isModuleLocalAmbientStatement(declaration, declaration, includeScript)
+    )
+  }
+  if (includeScript && (ts.isClassDeclaration(declaration) || ts.isEnumDeclaration(declaration) || ts.isModuleDeclaration(declaration))) {
+    return !!declaration.name && ts.isIdentifier(declaration.name) && isModuleLocalAmbientStatement(declaration, declaration, true)
   }
   return false
 }
@@ -186,12 +193,19 @@ const isModuleLocalAmbientValue = (declaration: ts.Declaration): boolean => {
 const introducesNoBinding = (declaration: ts.Declaration): boolean =>
   ts.isTypeAliasDeclaration(declaration) || ts.isInterfaceDeclaration(declaration)
 
-export const moduleAmbientGlobalOf = (checker: ts.TypeChecker, symbol: ts.Symbol): ModuleAmbientGlobal | null => {
+export const moduleAmbientGlobalOf = (checker: ts.TypeChecker, symbol: ts.Symbol, includeScript = false): ModuleAmbientGlobal | null => {
   if ((symbol.flags & ts.SymbolFlags.Value) === 0) return null
-  const values = (symbol.declarations ?? []).filter((declaration) => !introducesNoBinding(declaration))
-  if (values.length === 0 || !values.every(isModuleLocalAmbientValue)) return null
+  // This is on the identifier path. Avoid allocating a filtered list or
+  // a closure for every reference in a program.
+  let found = false
+  for (const declaration of symbol.declarations ?? []) {
+    if (introducesNoBinding(declaration)) continue
+    if (!isModuleLocalAmbientValue(declaration, includeScript)) return null
+    found = true
+  }
+  if (!found) return null
   const global = checker.resolveName(symbol.getName(), undefined, ts.SymbolFlags.Value, false)
-  if (global === undefined) return { kind: 'unresolvable' }
+  if (global === undefined || (includeScript && global === symbol)) return { kind: 'unresolvable' }
   return global !== symbol ? { kind: 'global', symbol: global } : null
 }
 
@@ -207,8 +221,15 @@ export const moduleAmbientGlobalOf = (checker: ts.TypeChecker, symbol: ts.Symbol
  * a thrown ReferenceError. `hostProvided` is every name the installed hosts'
  * function and constant tables define (`FrontendInput.hostProvidedNames`).
  */
-export const isUnresolvableModuleAmbient = (checker: ts.TypeChecker, symbol: ts.Symbol, hostProvided: ReadonlySet<string>): boolean =>
-  moduleAmbientGlobalOf(checker, symbol)?.kind === 'unresolvable' && !hostProvided.has(symbol.getName())
+export const isUnresolvableModuleAmbient = (
+  checker: ts.TypeChecker,
+  symbol: ts.Symbol,
+  hostProvided: ReadonlySet<string> & {
+    readonly unboundScriptGlobals?: ReadonlySet<string>
+  }
+): boolean =>
+  moduleAmbientGlobalOf(checker, symbol, hostProvided.unboundScriptGlobals?.has(symbol.name))?.kind === 'unresolvable' &&
+  !hostProvided.has(symbol.getName())
 
 /**
  * Whether the global behind a module-local ambient declaration satisfies the

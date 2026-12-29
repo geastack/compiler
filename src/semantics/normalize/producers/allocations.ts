@@ -1,13 +1,17 @@
 import { hasReflectedConstructorDemand } from '../../new-callee-class-tag-source-transform.js'
 import ts from '#typescript'
+import { emptySpreadOperand } from '../empty-spread-operand.js'
 import { operationId, semanticResultId, type OperationId, type SemanticResultId, type StructuralTypeId } from '../../../identity/ids.js'
 import type { CensusCandidate } from '../census.js'
 import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import type { ProducerContext } from '../producer-context.js'
+import { ordinaryCallableDataWriteIsAbsent } from '../callable-data-write.js'
 import { bindingKindOf } from './binding-kind.js'
 import { declaresExactArms } from './exact-arms.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
 import { citeExpressionResult } from './references.js'
+import { citedValueTypeAt } from './cited-value-type.js'
+import { unwrapErasedExpression } from './erasure.js'
 import {
   sourceForValue,
   valueEdgesInto,
@@ -16,6 +20,7 @@ import {
   staticPropertyKeyTextOf,
   isRuntimeSymbolMember,
   objectSpreadCopiesAtRuntime,
+  literalArraySpreadFieldsOf,
   spreadSourceTypeOf,
   staticSpreadMembersOf,
   staticFunctionNameOf,
@@ -36,7 +41,7 @@ import {
   type StructuralMember,
   type StructuralShape
 } from '../../model/structural-types.js'
-import { normalCompletion, pureEffects, type OperandSource, type SemanticOperand } from '../../model/operands.js'
+import { normalCompletion, throwingCompletion, pureEffects, type OperandSource, type SemanticOperand } from '../../model/operands.js'
 import type {
   AllocatedAccessorImplementation,
   AllocationOperation,
@@ -313,9 +318,11 @@ const spreadCopyOf = (
   | { readonly operations: readonly PropertyOperation[]; readonly edges: readonly SemanticEdge[] }
   | { readonly blocked: string }
   | { readonly deferred: OperationId } => {
+  if (emptySpreadOperand(context.checker, property.expression)) return { operations: [], edges: [] }
   const sourceType = spreadSourceTypeOf(context, property.expression)
-  const admitted = staticSpreadMembersOf(context, sourceType)
-  if ('blocked' in admitted || objectSpreadCopiesAtRuntime(context, property)) {
+  const array = literalArraySpreadFieldsOf(context, property)
+  const admitted = array ?? staticSpreadMembersOf(context, sourceType)
+  if ('blocked' in admitted || (!array && objectSpreadCopiesAtRuntime(context, property))) {
     // A source with no statically known own-property set is not a refusal
     // here any more -- `producers/protocol.ts`'s `contributeObjectSpread`
     // mints a `protocol: 'spread'` operation for this EXACT `SpreadAssignment`
@@ -340,7 +347,7 @@ const spreadCopyOf = (
   // Runtime copying owns excess keys as well as non-static sources. At this
   // point every copied key fits a declared destination field; no observable
   // key may be discarded just because the literal's checker type omitted it.
-  const target = staticSpreadMembersOf(context, receiverType)
+  const target = array ?? staticSpreadMembersOf(context, receiverType)
   if ('blocked' in target) {
     return { blocked: `an object spread into a target with no statically known field set cannot place its copies (${target.blocked})` }
   }
@@ -358,7 +365,7 @@ const spreadCopyOf = (
     // is readable without a second check that could disagree with it.
     if (member.key.kind === 'symbol') continue
     const key = String(member.key.value)
-    const destinationType = installable.get(key)
+    const destinationType = array?.destination ?? installable.get(key)
     if (destinationType === undefined) continue
     const read = mintOperationId(context.ordinals, spreadNode, 'property')
     const readOperands: SemanticOperand[] = [
@@ -668,7 +675,10 @@ const nameBindingOf = (
   candidate: CensusCandidate,
   context: ProducerContext
 ): readonly BindingOperation[] => {
-  if (!(ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) || !node.name) return []
+  if (!(ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node))) return []
+  // Anonymous default declarations still initialize the module's synthetic
+  // default binding. Importers resolve to the declaration itself.
+  if (!node.name && !(ts.isFunctionDeclaration(node) && node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword))) return []
   const value = allocation.results[0]
   if (!value) return []
   const id = mintOperationId(context.ordinals, candidate.id, 'binding')
@@ -701,6 +711,78 @@ const nameBindingOf = (
   ]
 }
 
+// A merged namespace installs its exports on the original constructor or
+// closure. Reuse the evaluated value so an initializer runs exactly once.
+export function namespaceValueInstall(
+  node: CallableAllocationNode | ts.VariableDeclaration,
+  value: Pick<SemanticOperand, 'source' | 'type'>,
+  candidate: CensusCandidate,
+  context: ProducerContext
+): readonly [BindingOperation, PropertyOperation] | null {
+  if (!ts.isVariableDeclaration(node) && !(ts.isFunctionDeclaration(node) && node.body)) return null
+  if (!node.name || !ts.isIdentifier(node.name)) return null
+  const statement = ts.isVariableDeclaration(node) ? node.parent.parent : node
+  if (!(ts.isVariableStatement(statement) || ts.isFunctionDeclaration(statement)) || !ts.isModuleBlock(statement.parent)) return null
+  if (!(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export)) return null
+  const namespace = statement.parent.parent
+  const symbol = context.checker.getSymbolAtLocation(namespace.name)
+  const owner = symbol?.declarations?.find(
+    (d): d is ts.ClassDeclaration | ts.FunctionDeclaration => ts.isClassDeclaration(d) || (ts.isFunctionDeclaration(d) && !!d.body)
+  )
+  if (!owner || owner.parent !== namespace.parent || ts.getCombinedModifierFlags(owner) & ts.ModifierFlags.Ambient) return null
+  const shape = context.types.valueTypeAt(owner)
+  const readId = mintOperationId(context.ordinals, candidate.id, 'binding')
+  const receiver: BindingOperation = {
+    id: readId,
+    family: 'binding',
+    action: 'read',
+    declaration: context.identities.declarationIdOf(owner),
+    ...bindingKindOf(owner),
+    caller: candidate.caller,
+    operands: [],
+    results: [mintResult(readId, 'value', shape)],
+    completion: throwingCompletion,
+    effects: { ...pureEffects, readsMutableState: true },
+    evaluationOrdinal: candidate.evaluationOrdinal
+  }
+  const id = mintOperationId(context.ordinals, candidate.id, 'property')
+  const install: PropertyOperation = {
+    id,
+    family: 'property',
+    internalMethod: 'set',
+    ...(ts.isFunctionDeclaration(owner) && ordinaryCallableDataWriteIsAbsent(node.name.text, node, context)
+      ? { ordinaryCallableDataWriteAbsent: true as const }
+      : {}),
+    strict: true,
+    keyIsComputed: false,
+    descriptor: null,
+    caller: candidate.caller,
+    operands: [
+      operand('receiver', 0, { kind: 'result', result: receiver.results[0]!.id }, shape),
+      operand(
+        'key',
+        0,
+        { kind: 'constant', text: node.name.text, literal: 'string' },
+        context.table.intern({ kind: 'primitive', primitive: 'string' })
+      ),
+      operand('value', 0, value.source, value.type)
+    ],
+    results: [mintResult(id, 'value', shape)],
+    completion: throwingCompletion,
+    effects: { ...pureEffects, writesMutableState: true, callsUserCode: true },
+    evaluationOrdinal: candidate.evaluationOrdinal
+  }
+  return [receiver, install]
+}
+
+// A folded conditional publishes only the chosen arm. Match the value
+// cited by the spread protocol, which may have a native cursor even
+// when the checker's whole union (e.g. Generator<T> | T[]) has none.
+const iterationSourceType = (context: ProducerContext, expression: ts.Expression): StructuralTypeId => {
+  const source = unwrapErasedExpression(expression)
+  return ts.isConditionalExpression(source) ? citedValueTypeAt(context, source) : context.types.typeAt(expression)
+}
+
 /**
  * A spread source that is neither a native cursor nor dynamic, but declares
  * its own `[Symbol.iterator]` -- a class with a `*[Symbol.iterator]()`, the
@@ -719,7 +801,7 @@ export const gathersDeclaredIterator = (context: ProducerContext, expression: ts
   // they are excluded here rather than asked: citing a record nobody publishes
   // is a withheld certificate, which is what `[...state.items, action.item]`
   // became when this predicate answered on the symbol alone.
-  const type = context.types.typeAt(expression)
+  const type = iterationSourceType(context, expression)
   if (
     hasNativeIterationCursor(context, type) ||
     isTypedArraySpreadSource(context, type) ||
@@ -852,15 +934,17 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
       // refused here exactly as before. `.find()` rather than `.some()`
       // because the refusal needs to name a candidate; which one is a detail,
       // not part of the contract.
-      const inadmissibleSpread = node.elements.find(
-        (element) =>
-          ts.isSpreadElement(element) &&
-          !hasNativeIterationCursor(context, context.types.typeAt(element.expression)) &&
-          !isTypedArraySpreadSource(context, context.types.typeAt(element.expression)) &&
-          !isDynamicIterationSource(context, context.types.typeAt(element.expression)) &&
+      const inadmissibleSpread = node.elements.find((element) => {
+        if (!ts.isSpreadElement(element)) return false
+        const type = iterationSourceType(context, element.expression)
+        return (
+          !hasNativeIterationCursor(context, type) &&
+          !isTypedArraySpreadSource(context, type) &&
+          !isDynamicIterationSource(context, type) &&
           !isClosedTupleSpread(context, element.expression) &&
           !gathersDeclaredIterator(context, element.expression)
-      )
+        )
+      })
       if (inadmissibleSpread) {
         return {
           kind: 'blocked',
@@ -917,7 +1001,7 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
           // element at the same position -- collapsing the two under 'element'
           // would leave that lowering no way to know which push shape a given
           // operand needs.
-          const sourceType = context.types.typeAt(element.expression)
+          const sourceType = iterationSourceType(context, element.expression)
           // A dynamic spread consumes the one GetIterator record the protocol
           // candidate publishes.  Re-reading the source here would invoke
           // @@iterator twice and lose observable iterator identity.
@@ -1046,10 +1130,17 @@ export const createAllocationProducer = (context: ProducerContext): FamilyProduc
     }
 
     if (isCallableNode(node)) {
+      const bindings = nameBindingOf(node, operation, candidate, context)
+      const install = namespaceValueInstall(
+        node,
+        { source: { kind: 'result', result: operation.results[0]!.id }, type: operation.shape },
+        candidate,
+        context
+      )
       return {
         kind: 'operations',
-        operations: [operation, ...nameBindingOf(node, operation, candidate, context)],
-        edges: valueEdgesInto(operationIdentity, operands)
+        operations: [operation, ...bindings, ...(install ?? [])],
+        edges: [...valueEdgesInto(operationIdentity, operands), ...(install ? valueEdgesInto(install[1].id, install[1].operands) : [])]
       }
     }
 

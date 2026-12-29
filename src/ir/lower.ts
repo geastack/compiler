@@ -1,4 +1,4 @@
-import type { DeclarationId, FunctionId, OperationId, PhysicalBodyId, SemanticResultId } from '../identity/ids.js'
+import type { DeclarationId, FunctionId, OperationId, PhysicalBodyId, RegionId, SemanticResultId } from '../identity/ids.js'
 import { classLayoutOfCopy, type ClassLayout } from '../projection/classes.js'
 import type { SlotCensus } from '../projection/slots.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
@@ -84,7 +84,10 @@ const classConstructorObjectOf: OperationIndexSelection = (entry) =>
  */
 
 export interface IrLoweringInput {
+  /** Optional source metadata for control-only edges with no value lineage. */
+  readonly onLoopHeader?: (header: IrBlockId, operation: OperationId) => void
   readonly graph: SemanticGraph
+  readonly cyclicModuleOrder?: readonly RegionId[]
   readonly plan: SealedRepresentationPlan
   /**
    * The very deriver that produced `plan`, not an equivalent one.
@@ -634,7 +637,8 @@ const lowerControl = (
       ctx.builder.return(
         block,
         lineage,
-        value !== null && returned !== undefined ? enter(ctx, block, lineage, operation, returned, value) : value
+        value !== null && returned !== undefined ? enter(ctx, block, lineage, operation, returned, value) : value,
+        value === null && returned?.source.kind === 'result' ? returned.source.result : undefined
       )
       return
     }
@@ -769,16 +773,9 @@ const lowerControl = (
       // `if`'s arms are built from "guard" membership. The try marker itself
       // computes nothing and writes no value.
       //
-      // A `finally` clause needs no completion record here and no dispatch
-      // after it: `targets/cpp/emit-exceptions.ts` renders it as a SCOPE
-      // GUARD's destructor around the whole region, and C++ already runs a
-      // destructor on every way out of the scope it guards -- falling off the
-      // end, `return`, a `goto` past it (which is what `break`/`continue`
-      // lower to), and an exception unwinding. That is exactly ECMAScript's
-      // "the finally block runs whatever the completion", so the completions
-      // stay ordinary and only the SHAPES C++ cannot express refuse, by name,
-      // at emission: a `return`/`break`/`continue` written INSIDE the finally
-      // clause, which would leave the guard body rather than the function.
+      // Preserve abrupt transfers in the IR. The backend can use a
+      // scope guard for a straight-line finally or park the completion
+      // and run the clause inline when it can suspend or return.
       return
     case 'yield': {
       // A real suspension: the enclosing body is emitted as a C++20 coroutine
@@ -1017,6 +1014,7 @@ const lowerOneOperation = (
         const operand =
           operandOf(operation, 'receiver', 0) ??
           operandOf(operation, 'captured-receiver', 0) ??
+          operandOf(operation, 'lua-guarded-receiver', 0) ??
           namedOperand(operation, 'static-class-receiver')
         const resolved = resolveRequiredOperand(ctx, block, lineage, operand)
         registerResult(ctx, operation, resolved.value)
@@ -1445,7 +1443,8 @@ const lowerOwner = (
   /** Whether this owner is a `function*` -- see `generatorPrologueBoundary` below. */
   isGenerator: boolean,
   /** Whether this owner's declaration states `@gea-exact-arms` -- see `LoweringContext.exactArmNarrowing`. */
-  exactArmNarrowing: boolean
+  exactArmNarrowing: boolean,
+  onLoopHeader?: IrLoweringInput['onLoopHeader']
 ): IrBody => {
   // Membership first: the execution order below keeps each branch's operations
   // contiguous, which it can only do once every operation's scope chain is
@@ -1498,6 +1497,10 @@ const lowerOwner = (
     builder,
     membership,
     resolveGuardOperand: (guard) => resolveResultValue(ctx, guard, `conditional guard ${guard}`),
+    guardIsAlwaysPresent: (guard) => {
+      const publisher = graph.operations.get(operationOfResult(guard))
+      return publisher?.family === 'property' && publisher.stockArrayMethodPresent === true
+    },
     provenBooleanGuards,
     renewPerIterationBindings: (loop, block) => {
       for (const renewal of program.perIterationRenewals.get(loop) ?? []) builder.bindingRenew(block, renewal.lineage, renewal.declaration)
@@ -1514,8 +1517,18 @@ const lowerOwner = (
   for (const operationId of order) {
     const operation = graph.operations.get(operationId)
     if (!operation) continue
-    const scope = membership.requiredScopeOf(operationId)
+    let scope = membership.requiredScopeOf(operationId)
     if (knownDeadScope(scope)) continue
+    // No instruction opens the frame of an empty unconditional loop.
+    // Its closing marker is then the only place to enter it. The usual
+    // unwind will emit the back edge without repeating preceding code.
+    if (
+      operation.family === 'control' &&
+      (operation.form === 'loop' || operation.form === 'loop-tail') &&
+      operation.operands.length === 0 &&
+      flow.loopHeaderOf(operationId) === null
+    )
+      scope = [...scope, { kind: 'loop', loop: operationId }]
     // IteratorClose is owned by its `for`-`of` completion region. Positioning
     // it in ordinary flow would invoke `.return()` before the loop body.
     if (operation.family === 'protocol' && operation.step === 'close' && deferredIteratorCloses.has(operation.id)) continue
@@ -1585,6 +1598,10 @@ const lowerOwner = (
     // exactly that point keeps `lower-flow.ts` ignorant of what a short circuit
     // is, while still settling at the one moment that is safe.
     let block = flow.enterScope(scope, () => settleShortCircuits(ctx, flow, ctx.shortCircuits, scope), placesNothing)
+    if (onLoopHeader && operation.family === 'control' && (operation.form === 'loop' || operation.form === 'loop-tail')) {
+      const header = flow.loopHeaderOf(operationId)
+      if (header !== null) onLoopHeader(header, operationId)
+    }
     const finiteCloseAtStart = finiteCloseByStart.get(operationId)
     if (finiteCloseAtStart) {
       const close = graph.operations.get(finiteCloseAtStart)
@@ -1738,7 +1755,21 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
   const reactiveFields = mergedReactiveClassFields(input.plugins)
   const demandedResults = new Set<SemanticResultId>()
   const valueOnlyInputs = new Map<SemanticResultId, SemanticResultId[]>()
+  const cyclic = input.cyclicModuleOrder && {
+    positions: new Map(input.cyclicModuleOrder.map((region, index) => [region, index])),
+    initializers: new Map<DeclarationId, number>()
+  }
   for (const operation of input.graph.operations.values()) {
+    if (
+      cyclic &&
+      operation.family === 'binding' &&
+      operation.temporalDeadZone &&
+      (operation.action === 'initialize' || operation.action === 'declare') &&
+      operation.caller.kind === 'region'
+    ) {
+      const position = cyclic.positions.get(operation.caller.regionId)
+      if (position !== undefined) cyclic.initializers.set(operation.declaration, position)
+    }
     // Comma and conditional computations evaluate their operands separately.
     // Their selected value matters only to a consumer of their result, but
     // any guard is still needed to control operand evaluation.
@@ -1761,6 +1792,7 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
     }
   }
   const program: LoweringProgram = {
+    ...(cyclic ? { cyclic } : {}),
     abis: input.abis,
     constructs: input.constructs,
     callableOrigins: input.callableOrigins,
@@ -1887,7 +1919,8 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
         regionParts,
         deferredIteratorCloses,
         facts?.generator === true,
-        exactArmOwners.has(owner as FunctionId)
+        exactArmOwners.has(owner as FunctionId),
+        input.onLoopHeader
       )
       bodies.set(body.owner, facts === undefined ? body : { ...body, ...facts })
     } catch (error) {

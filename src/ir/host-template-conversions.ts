@@ -1,3 +1,4 @@
+import { flatteningOf, flatStores } from './array-flattening.js'
 import type { ConversionNode } from '../conversion/algebra.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
@@ -196,11 +197,7 @@ const descriptorValueOf = (deriver: RepresentationDeriver, result: Representatio
  * `fromLength` reads no element: it hands `Undefined{}` for every k, which is
  * step 7.e.i's `Get(arrayLike, Pk)` only while the array-like holds none. The
  * carrier cannot say so -- `ArrayLike<T>`'s index signature gives even
- * `{ length: 8 }` an index table -- so the literal proves it. Each member
- * definition answers the object it installed into, so the chain from the call
- * back to the allocation is that one object; when every key on it is a
- * non-numeric string and nothing but the next link and this call uses any of
- * it, nothing can have stored an element before the call reads it.
+ * `{ length: 8 }` an index table -- so the fresh literal proves it.
  */
 const arrayFromElementOf = (
   call: CallOperation,
@@ -214,29 +211,184 @@ const arrayFromElementOf = (
   if (carrier.kind === 'typed-array') return number
   if (carrier.kind === 'string') return string
   if (carrier.kind === 'keyed-collection' && carrier.family === 'set') return carrier.key
-  if (body === undefined || (carrier.kind !== 'record' && carrier.kind !== 'record-with-index' && carrier.kind !== 'native-record-ref'))
-    return null
-  const chain = new Set<IrValueId>()
-  let value = source.value
-  let definition = definitionOf(value)
-  while (definition?.kind === 'define-own-property') {
-    const key = definitionOf(definition.key.value)
-    if (key?.kind !== 'constant' || key.literal !== 'string' || isCanonicalNumberPropertyKeyText(key.text)) return null
-    chain.add(value)
-    value = definition.receiver.value
-    definition = definitionOf(value)
-  }
-  if (definition?.kind !== 'allocate-record' || definition.fields.some((field) => isCanonicalNumberPropertyKeyText(field.key))) return null
-  chain.add(value)
-  for (const block of body.blocks.values())
-    for (const operation of allOperationsOf(block)) {
-      const uses = operandsOfIrOperation(operation).filter((operand) => chain.has(operand.value))
-      if (uses.length === 0) continue
-      const isThisCall = operation.kind === 'call' && operation.lineage === call.lineage && operation.callee.value === call.callee.value
-      const isLink = operation.kind === 'define-own-property' && operation.result !== null && chain.has(operation.result.id)
-      if (uses.length > 1 || !(isThisCall || isLink)) return null
+  return body && arrayLikeIndexPlanOf(call, definitionOf, body) === 'length-only' ? undefinedValue : null
+}
+
+export const arrayLikeInputOf = (
+  call: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody
+): CallOperation['arrayLikeInput'] => (call.hostTemplate === 'array-from' ? arrayLikeIndexPlanOf(call, definitionOf, body) : undefined)
+
+// Only a candidate fresh allocation needs use evidence. Build it once for
+// that immutable body, including terminator uses. Repeated Array.from,
+// Promise.race and flat calls must not each rescan the entire function.
+type UseSite = { op: IrOperation; operand: IrOperand; block: number; index: number }
+const allocationBlocks = new WeakMap<IrBody, Map<IrValueId, number>>()
+const allocationUses = new WeakMap<IrBody, Map<IrValueId, UseSite[]>>()
+function usesIn(body: IrBody, id: IrValueId): readonly UseSite[] {
+  let index = allocationUses.get(body)
+  if (!index) {
+    index = new Map()
+    const recordBlocks = new Map<IrValueId, number>()
+    allocationBlocks.set(body, recordBlocks)
+    let block = 0
+    for (const node of body.blocks.values()) {
+      for (const [position, op] of allOperationsOf(node).entries()) {
+        if (op.kind === 'allocate-record') recordBlocks.set(op.result.id, block)
+        for (const operand of operandsOfIrOperation(op)) {
+          const uses = index.get(operand.value)
+          const site = { op, operand, block, index: position }
+          if (uses) uses.push(site)
+          else index.set(operand.value, [site])
+        }
+      }
+      block++
     }
-  return undefinedValue
+    allocationUses.set(body, index)
+  }
+  return index.get(id) ?? []
+}
+
+/** Prove the one fresh ArrayLike argument has a fixed, complete set of own
+ * indices. Literal definitions can be siblings on the same allocation, so
+ * searching only the last receiver chain would lose earlier numeric writes.
+ * No object alias may escape before the mapper reads it. */
+const arrayLikeIndexPlanOf = (
+  call: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody
+): CallOperation['arrayLikeInput'] => {
+  const source = call.arguments[0]
+  if (!source || call.argumentsAreSpread || call.arguments.length > 2) return undefined
+  const carrier = source.representation
+  if (carrier.kind !== 'record' && carrier.kind !== 'record-with-index' && carrier.kind !== 'native-record-ref') return undefined
+  const final = definitionOf(source.value)
+  if (final?.kind !== 'define-own-property') return undefined
+  const root = final.receiver.value
+  const allocation = definitionOf(root)
+  if (
+    allocation?.kind !== 'allocate-record' ||
+    allocation.fields.length ||
+    !allocation.ordinaryObjectPrototype ||
+    allocation.accessorImplementations?.length
+  )
+    return undefined
+  const indexes = new Set<number>()
+  const definitions = new Set<IrValueId>()
+  let length: number | undefined
+  let hasLength = false
+  const consumers = usesIn(body, source.value)
+  const consumer = consumers[0]
+  if (
+    !consumer ||
+    consumers.length !== 1 ||
+    consumer.op.kind !== 'call' ||
+    consumer.op.lineage !== call.lineage ||
+    consumer.op.callee.value !== call.callee.value ||
+    consumer.operand !== consumer.op.arguments[0]
+  )
+    return undefined
+  if (allocationBlocks.get(body)?.get(root) !== consumer.block) return undefined
+  const rootUses = usesIn(body, root)
+  for (const { op, operand, index, block } of rootUses) {
+    if (
+      block !== consumer.block ||
+      index >= consumer.index ||
+      op.kind !== 'define-own-property' ||
+      operand !== op.receiver ||
+      !op.result ||
+      !op.attributes.enumerable ||
+      !op.attributes.writable ||
+      !op.attributes.configurable
+    )
+      return undefined
+    definitions.add(op.result.id)
+    const key = definitionOf(op.key.value)
+    if (key?.kind !== 'constant' || key.literal !== 'string') return undefined
+    if (key.text === 'length') {
+      if (hasLength) return undefined
+      hasLength = true
+      const value = definitionOf(op.value.value)
+      if (value?.kind === 'constant' && value.literal === 'number') length = Number(value.text)
+    } else if (isCanonicalNumberPropertyKeyText(key.text)) {
+      const index = canonicalIndexLiteral(key.text)
+      if (index === null || indexes.has(Number(index))) return undefined
+      indexes.add(Number(index))
+    }
+  }
+  if (!hasLength || !definitions.has(source.value)) return undefined
+  for (const id of definitions) if (id !== source.value && usesIn(body, id).length) return undefined
+  if (!indexes.size) return 'length-only'
+  return indexes.size === length && [...indexes].every((index) => index < length) ? length : undefined
+}
+
+// An array of fresh empty arrays produces no values at positive depth.
+// The receiver, each child, and any layout conversions must be unaliased.
+export const flatEmptyChildren = (
+  call: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody | undefined
+): boolean => {
+  if (
+    !body ||
+    call.result?.representation.kind !== 'array-object' ||
+    call.argumentsAreSpread ||
+    call.arguments.length > 1 ||
+    (call.arguments[0] && call.arguments[0].representation.kind !== 'undefined')
+  )
+    return false
+  const read = definitionOf(call.callee.value)
+  if (
+    read?.kind !== 'get' ||
+    read.receiver.representation.kind !== 'array-object' ||
+    read.receiver.representation.element.kind !== 'array-object'
+  )
+    return false
+  const key = definitionOf(read.key.value)
+  if (key?.kind !== 'constant' || key.literal !== 'string' || key.text !== 'flat') return false
+  const outer = definitionOf(read.receiver.value)
+  if (outer?.kind !== 'allocate-array-object' || !outer.elements.length) return false
+  const ids = new Set<IrValueId>([read.receiver.value])
+  for (const slot of outer.elements) {
+    if (slot.kind !== 'element') return false
+    let value = slot.value.value
+    while (!ids.has(value)) {
+      ids.add(value)
+      const op = definitionOf(value)
+      if (op?.kind === 'allocate-array-object' && op.elements.length === 0) break
+      if (op?.kind !== 'convert' || op.source.representation.kind !== 'array-object') return false
+      value = op.source.value
+    }
+    if (definitionOf(value)?.kind !== 'allocate-array-object' || value === read.receiver.value) return false
+  }
+  for (const id of ids)
+    for (const { op } of usesIn(body, id)) {
+      if (
+        op === outer ||
+        op === read ||
+        (op.kind === 'convert' && ids.has(op.result.id)) ||
+        (op.kind === 'call' && op.lineage === call.lineage && op.callee.value === call.callee.value)
+      )
+        continue
+      return false
+    }
+  return true
+}
+
+export const emptyPromiseInput = (
+  call: CallOperation,
+  definitionOf: (value: IrValueId) => IrOperation | null,
+  body: IrBody | undefined
+): boolean => {
+  const arg = call.arguments[0]
+  if (!body || call.result?.representation.kind !== 'promise' || call.arguments.length !== 1 || call.argumentsAreSpread || !arg)
+    return false
+  const allocation = definitionOf(arg.value)
+  if (allocation?.kind !== 'allocate-array-object' || allocation.elements.length !== 0) return false
+  const uses = usesIn(body, arg.value)
+  const op = uses[0]?.op
+  return uses.length === 1 && op?.kind === 'call' && op.lineage === call.lineage && op.callee.value === call.callee.value
 }
 
 const typedArrayConstructors = new Set(Object.values(typedArrayTagNames).map((tag) => tag + 'Constructor'))
@@ -303,6 +455,17 @@ export const hostTemplateConversionInputsOf = (
         const packed = operation.arguments[0]?.representation
         if (packed?.kind === 'array-object') add('prototype-argument', packed.element, element)
       }
+      if (member === 'concat' && element.kind === 'tagged-union') {
+        const packed = operation.arguments[0]?.representation
+        if (
+          packed?.kind === 'array-object' &&
+          packed.element.kind === 'tagged-union' &&
+          representationKey(packed.element) !== representationKey(element)
+        ) {
+          const held = new Set(element.arms.map(({ value }) => representationKey(value)))
+          for (const { value } of packed.element.arms) if (held.has(representationKey(value))) add('prototype-argument', value, element)
+        }
+      }
       if (['map', 'filter', 'forEach', 'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every', 'flatMap'].includes(member)) {
         const callback = operation.arguments[0]?.representation
         if (callback?.kind === 'function-value-dispatch' && callback.abi.receiver === null && callback.abi.parameters[0])
@@ -347,7 +510,7 @@ export const hostTemplateConversionInputsOf = (
       // SortCompare hands the comparator two elements; the emitter converts
       // each into its parameter's carrier (`sortText`), so both pairs are
       // this call's own certified conversions.
-      if (member === 'sort') {
+      if (member === 'sort' || member === 'toSorted') {
         const comparator = operation.arguments[0]?.representation
         if (comparator?.kind === 'function-value-dispatch' && comparator.abi.receiver === null)
           for (const parameter of comparator.abi.parameters.slice(0, 2)) add('prototype-callback', element, parameter.value)
@@ -373,6 +536,11 @@ export const hostTemplateConversionInputsOf = (
       if (result && ['find', 'findLast', 'at', 'pop', 'shift'].includes(member))
         add('prototype-result', { kind: 'optional', payload: element, absence: 'undefined' }, result)
       if (member === 'filter' && result?.kind === 'array-object') add('prototype-result', element, result.element)
+      if (member === 'flat' && result?.kind === 'array-object') {
+        const depth = operation.arguments[0] && definitionOf(operation.arguments[0].value)
+        const plan = flatteningOf(operation, element, deriver, depth?.kind === 'constant' ? depth.text : undefined)
+        if (plan) for (const stored of flatStores(plan)) add('prototype-result', stored, result.element)
+      }
       if (
         member === 'flat' &&
         element.kind === 'record' &&

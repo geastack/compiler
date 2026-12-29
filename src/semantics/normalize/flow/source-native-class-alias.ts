@@ -5,6 +5,7 @@ import { exactSourceConstructionOf } from './member-call-forwarding.js'
 import type { ValueFlowIndex } from './model.js'
 import { sourceValueSessionOf } from './source-value-session.js'
 import { isModuleExportedDeclaration } from './targets.js'
+import { functionLocalBindingWritesAreComplete } from './value-provenance.js'
 
 /** An immutable local alias of one closed native class family retains that
  * allocation carrier. An `any` assertion does not allocate a dynamic owner;
@@ -27,11 +28,56 @@ export const sourceNativeClassAliasTypeAt = (checker: ts.TypeChecker, flow: Valu
     !ts.isIdentifier(declaration.name) ||
     !declaration.initializer ||
     !ts.isVariableDeclarationList(declaration.parent) ||
-    (declaration.parent.flags & ts.NodeFlags.Const) === 0 ||
-    isModuleExportedDeclaration(checker, declaration, checker.getSymbolAtLocation(declaration.name) ?? null) ||
-    (checker.getTypeAtLocation(declaration).flags & ts.TypeFlags.Any) === 0
+    (!(declaration.parent.flags & ts.NodeFlags.Const) &&
+      (!(declaration.parent.flags & ts.NodeFlags.Let) ||
+        declaration.type?.kind !== ts.SyntaxKind.AnyKeyword ||
+        !ts.isNewExpression(declaration.initializer)))
   )
     return null
+  const declared = checker.getTypeAtLocation(declaration)
+  // A local let can be just as stable as const, but only when every read
+  // returns to the allocated class and the sole definition is its initializer.
+  // Erasing an assertion must not manufacture a runtime nominal type test.
+  if ((declaration.parent.flags & ts.NodeFlags.Const) === 0) {
+    if (!functionLocalBindingWritesAreComplete(flow, declaration)) return null
+    const actual = checker.getTypeAtLocation(declaration.initializer)
+    const reads = flow.referencesToDeclaration(declaration).filter((read) => read !== declaration.name)
+    if (!reads.length || !isClassInstance(actual)) return null
+    for (const read of reads) {
+      const asserted = outermostErasureOf(read)
+      if (asserted === read || checker.getTypeAtLocation(asserted) !== actual) return null
+    }
+  }
+  if ((declared.flags & ts.TypeFlags.Any) === 0) {
+    // A structural interface can present a setter-only member as data. A
+    // copied view would either invoke a missing getter or lose the write.
+    // Keep the native allocation only when all uses are direct accesses
+    // and no use requires that nonexistent getter.
+    if (
+      !declaration.type ||
+      !ts.isNewExpression(declaration.initializer) ||
+      !((declared.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Interface)
+    )
+      return null
+    const actual = checker.getTypeAtLocation(declaration.initializer)
+    if (!isClassInstance(actual) || !checker.isTypeAssignableTo(actual, declared)) return null
+    let writesSetter = false
+    for (const read of flow.referencesToDeclaration(declaration)) {
+      if (read === declaration.name) continue
+      const access = read.parent
+      if (!ts.isPropertyAccessExpression(access) || access.expression !== read || ts.isPropertyAccessChain(access)) return null
+      const member = actual.getProperty(access.name.text)
+      if (!member) return null
+      if ((member.flags & ts.SymbolFlags.SetAccessor) !== 0 && (member.flags & ts.SymbolFlags.GetAccessor) === 0) {
+        const assignment = access.parent
+        if (!ts.isBinaryExpression(assignment) || assignment.left !== access || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+          return null
+        writesSetter = true
+      }
+    }
+    if (!writesSetter) return null
+  }
+  if (isModuleExportedDeclaration(checker, declaration, checker.getSymbolAtLocation(declaration.name) ?? null)) return null
   const writes = flow.writesToDeclaration(declaration).filter((write) => write.slot === 'whole')
   if (writes.length !== 1 || writes[0]!.edge !== 'declaration-initializer' || writes[0]!.value !== declaration.initializer) return null
   const roots = sourceValueSessionOf(checker, flow).closedValuesOf(declaration.initializer)

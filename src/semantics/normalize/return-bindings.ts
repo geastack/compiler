@@ -9,11 +9,13 @@ import {
   sourceNativeSingletonAliasKnown
 } from '../host-declaration-provenance.js'
 import { definitelyReturns } from './return-paths.js'
+import { forwardedCallbackResults, forwardedReturnCall } from './forwarded-callback-results.js'
 import { carriesUnsubstitutedGeneric, emptyParameterBindingCensus, type ParameterBindingCensus } from './parameter-bindings.js'
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
 import { emptyObjectBagCensus, type ObjectBagCensus } from './object-bag-bindings.js'
 import { deferredIntrinsicProtocolLedgerOf, type IntrinsicProtocolRequirement, captureAnswer } from './deferred-intrinsic-protocols.js'
 import type { ValueFlowIndex } from './flow/model.js'
+import { sourceNativeExplicitInvocationTypeAt } from './flow/source-native-explicit-invocation.js'
 import { readsStatedDynamicValue } from './stated-dynamic-value.js'
 import {
   computedPrimitiveReadTypeOf,
@@ -34,6 +36,7 @@ import { privateDirectCallSitesOf } from './property-key-domain.js'
 import { unwrapErasedExpression } from './producers/erasure.js'
 import { mixedNumberLiteralAdditionTypeOf } from './number-literal-addition.js'
 import {
+  nominalConstructorChoiceTypeAt,
   annotationStatesNothing,
   containsUnstatedPosition,
   narrowsOnlyUnstatedPositions,
@@ -165,6 +168,8 @@ export interface ReturnBindingCensus {
    * the same way `parameter-bindings.ts`'s own internal resolver does.
    */
   readonly typeAt: (node: ts.Node) => ts.Type | null
+  /** A closed call whose runtime completion is more precise than TypeScript's structural join or contextual void. */
+  readonly preferredTypeAt?: (node: ts.Node) => ts.Type | null
   /** A direct source call whose function returns a proven native field projection. */
   readonly projectedNativeCallTypeAt?: (node: ts.Node) => ts.Type | null
   /** The member list for a SYNTHESIZED disjoint-union carrier at this node -- see `ParameterBindingCensus.unionArmsAt`, the same rule asked of a function's `return`s instead of a parameter's argument set. */
@@ -454,6 +459,29 @@ const unwrapParens = (node: ts.Expression): ts.Expression => {
   return current
 }
 
+/** TypeScript can infer just one side of a conditional whose constructor
+ * types are mutually assignable. That would lose the other constructor's
+ * identity at return, before the caller can select its construct entry. */
+const inferredConstructorChoice = (
+  checker: ts.TypeChecker,
+  owner: ReturnCandidateDeclaration,
+  body: ts.ConciseBody,
+  inferred: ts.Type
+): ts.Type | null => {
+  const first = ts.isBlock(body) ? body.statements[0] : null
+  const value = ts.isBlock(body)
+    ? body.statements.length === 1 && first && ts.isReturnStatement(first)
+      ? first.expression
+      : undefined
+    : body
+  if (!value) return null
+  const choice = unwrapParens(value)
+  if (!ts.isConditionalExpression(choice) || owner.type || owner.typeParameters?.length || inferred.isUnionOrIntersection()) return null
+  const union = nominalConstructorChoiceTypeAt(checker, choice, (arm) => checker.getTypeAtLocation(arm))
+  if (!union?.isUnion() || !union.types.includes(inferred)) return null
+  return union.types.every((arm) => checker.isTypeAssignableTo(inferred, arm) && checker.isTypeAssignableTo(arm, inferred)) ? union : null
+}
+
 /** The runtime expression beneath an explicit `value as unknown as T` assertion. */
 const sourcePastUnknownAssertion = (checker: ts.TypeChecker, node: ts.Expression): ts.Expression | null => {
   const outer = unwrapParens(node)
@@ -603,6 +631,9 @@ export const censusReturnBindings = (
     objectAssignedValueTypeOf(checker, node, (expression) => sourceValueSessionOf(checker, flow).capturedStaticMemberAt(expression))
 
   const candidates: ReturnCandidateDeclaration[] = []
+  const bound = new Map<ReturnCandidateDeclaration, ts.Type>()
+  const preferred = new Map<ts.SignatureDeclaration, ts.Type>()
+  const voidForwarders = new Map<ts.FunctionDeclaration, ts.CallExpression>()
   /** Stated functions whose explicit unknown assertion changes only the type-system view, never runtime storage. */
   const physicalAssertionReturns = new Set<ReturnCandidateDeclaration>()
   /** The annotation a STATED candidate may only narrow WITHIN -- see `statedReturnBound`. Absent for a candidate admitted for having no statement at all. */
@@ -632,6 +663,16 @@ export const censusReturnBindings = (
       // places, so this asks `annotationStatesNothing` of the resolved return
       // type as well.
       if (returned && (isAnyType(returned) || annotationStatesNothing(checker, node, returned))) candidates.push(node)
+      else if (returned && (returned.flags & ts.TypeFlags.Object) !== 0) {
+        const constructors = inferredConstructorChoice(checker, node, node.body, returned)
+        if (constructors) {
+          bound.set(node, constructors)
+          preferred.set(node, constructors)
+        }
+      } else if (returned && (returned.flags & ts.TypeFlags.Void) !== 0 && ts.isFunctionDeclaration(node)) {
+        const call = forwardedReturnCall(flow, node)
+        if (call) voidForwarders.set(node, call)
+      }
     }
     // ...and the third shape: a STATED return type that is only an upper
     // bound. `hasStatedReturnType` above turns it away, correctly, for the
@@ -656,6 +697,11 @@ export const censusReturnBindings = (
     ts.forEachChild(node, visit)
   }
   for (const file of files) forEachReachableStatement(reachable, file, visit)
+  const forwarded = forwardedCallbackResults(checker, flow, voidForwarders)
+  for (const [declaration, result] of forwarded) {
+    preferred.set(declaration, result)
+    if (ts.isFunctionDeclaration(declaration)) bound.set(declaration, result)
+  }
 
   /**
    * Whole-program evidence this module used to gather for itself with a
@@ -734,7 +780,6 @@ export const censusReturnBindings = (
     return writes
   }
 
-  const bound = new Map<ReturnCandidateDeclaration, ts.Type>()
   /** The synthesized union arms for a function whose `return`s disagree but disjointly -- see `computeReturnType`. */
   const unionArms = new Map<ReturnCandidateDeclaration, readonly ts.Type[]>()
   const guardedNativeFields = new WeakMap<ts.PropertyAccessExpression, ts.Type>()
@@ -1228,6 +1273,15 @@ export const censusReturnBindings = (
       if (thisType) return thisType
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      // Function.prototype.apply overloads describe argument packs. A
+      // closed literal invoked through an erased signature already supplies
+      // the one result the invocation produces, regardless of those overloads.
+      if (ts.isCallExpression(node) && !ts.isCallChain(node)) {
+        const frame = flow.callSiteOf(node)?.explicitThis
+        const method = frame && sourceNativeExplicitInvocationTypeAt(checker, flow, frame.callee)
+        const result = method?.getCallSignatures()[0]?.getReturnType()
+        if (result && result.flags & (ts.TypeFlags.Number | ts.TypeFlags.String | ts.TypeFlags.Boolean)) return result
+      }
       const invariant = overloadInvariantReturnTypeAt(checker, node, (operand) => knownOrResolve(operand, owner))
       if (invariant) return invariant
       const callee = knownOrResolve(node.expression, owner)
@@ -1759,6 +1813,36 @@ export const censusReturnBindings = (
   }
 
   return {
+    ...(preferred.size
+      ? {
+          preferredTypeAt: (node: ts.Node) => {
+            // An unannotated const holds the completion unchanged. Reading
+            // its checker type again would discard a value through void
+            // even after the callback and every call agree on the result.
+            let call: ts.Node = node
+            if (!ts.isCallExpression(call)) {
+              const cell = ts.isIdentifier(node) ? flow.targetOf(node)?.declaration : node
+              if (
+                !cell ||
+                !ts.isVariableDeclaration(cell) ||
+                !ts.isIdentifier(cell.name) ||
+                cell.type ||
+                !cell.initializer ||
+                !ts.isVariableDeclarationList(cell.parent) ||
+                !(cell.parent.flags & ts.NodeFlags.Const) ||
+                ts.getJSDocType(cell)
+              )
+                return null
+              call = unwrapParens(cell.initializer)
+            }
+            if (!ts.isCallExpression(call) || ts.isCallChain(call)) return null
+            const signature = flow.callSiteOf(call)?.checkerDeclaration
+            return signature && (isReturnCandidateKind(signature) || ts.isFunctionTypeNode(signature))
+              ? (preferred.get(signature) ?? null)
+              : null
+          }
+        }
+      : {}),
     projectedNativeCallTypeAt: (node) => {
       if (!ts.isCallExpression(node) || ts.isCallChain(node) || node.arguments.some(ts.isSpreadElement)) return null
       const callee = unwrapParens(node.expression)
@@ -1788,9 +1872,11 @@ export const censusReturnBindings = (
     },
     typeAt: (node) => {
       if (ts.isConditionalExpression(node)) return nativeReturnExpressions.get(node) ?? null
+      if (forwarded.size && ts.isFunctionTypeNode(node)) return forwarded.get(node) ?? null
       if (isReturnCandidateKind(node)) return bound.get(node) ?? null
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const declaration = checker.getResolvedSignature(node)?.declaration
+        if (forwarded.size && declaration && ts.isFunctionTypeNode(declaration)) return forwarded.get(declaration) ?? null
         if (declaration && isReturnCandidateKind(declaration)) return bound.get(declaration) ?? null
       }
       return null
@@ -1898,6 +1984,9 @@ export const composeReturnBindings = (
   return {
     view: {
       ...parameters,
+      ...(returns.preferredTypeAt
+        ? { preferredTypeAt: (node: ts.Node) => parameters.preferredTypeAt?.(node) ?? returns.preferredTypeAt?.(node) ?? null }
+        : {}),
       typeAt: (node) => parameters.typeAt(node) ?? returns.typeAt(node),
       statedTypeAt: (node) => parameters.statedTypeAt(node) ?? returns.statedTypeAt(node),
       unionArmsAt: (node) => parameters.unionArmsAt(node) ?? returns.unionArmsAt(node),

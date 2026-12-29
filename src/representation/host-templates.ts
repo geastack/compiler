@@ -15,7 +15,19 @@ import type { Representation } from './model.js'
  * the printer no longer emits.
  */
 export type HostTemplate =
-  'object-assign' | 'object-create' | 'array-is-array' | 'array-from' | 'typed-array-set' | 'json-stringify' | 'native-factory-backing'
+  | 'object-descriptors'
+  | 'object-assign'
+  | 'object-create'
+  | 'array-is-array'
+  | 'array-from'
+  | 'array-of'
+  | 'object-from-entries'
+  | 'map-group-by'
+  | 'object-group-by'
+  | 'typed-array-set'
+  | 'json-stringify'
+  | 'json-parse'
+  | 'native-factory-backing'
 
 /**
  * The host protocol a member read off this receiver is looked up on, or `null`.
@@ -41,17 +53,29 @@ export const callSiteHostReadIsDeferred = (read: Representation): boolean => rea
 
 /** The template a deferred host member's call is spelled from, for the members this file names. */
 export const hostMemberTemplateOf = (protocol: string, member: string): HostTemplate | null =>
-  protocol === 'ArrayConstructor' && member === 'isArray'
-    ? 'array-is-array'
-    : protocol === 'ArrayConstructor' && member === 'from'
-      ? 'array-from'
-      : protocol === 'ObjectConstructor' && member === 'assign'
-        ? 'object-assign'
-        : protocol === 'ObjectConstructor' && member === 'create'
-          ? 'object-create'
-          : protocol === 'JSON' && member === 'stringify'
-            ? 'json-stringify'
-            : null
+  protocol === 'ObjectConstructor' && member === 'getOwnPropertyDescriptors'
+    ? 'object-descriptors'
+    : protocol === 'ObjectConstructor' && member === 'groupBy'
+      ? 'object-group-by'
+      : protocol === 'MapConstructor' && member === 'groupBy'
+        ? 'map-group-by'
+        : protocol === 'ArrayConstructor' && member === 'isArray'
+          ? 'array-is-array'
+          : protocol === 'ArrayConstructor' && (member === 'from' || member === 'of')
+            ? member === 'from'
+              ? 'array-from'
+              : 'array-of'
+            : protocol === 'ObjectConstructor' && member === 'fromEntries'
+              ? 'object-from-entries'
+              : protocol === 'ObjectConstructor' && member === 'assign'
+                ? 'object-assign'
+                : protocol === 'ObjectConstructor' && member === 'create'
+                  ? 'object-create'
+                  : protocol === 'JSON' && member === 'stringify'
+                    ? 'json-stringify'
+                    : protocol === 'JSON' && member === 'parse'
+                      ? 'json-parse'
+                      : null
 
 /** A union whose every arm is a typed array: one `%TypedArray%.prototype` receiver whose arm the invoker dispatches. */
 export const typedArrayUnionOnly = (representation: Representation): boolean =>

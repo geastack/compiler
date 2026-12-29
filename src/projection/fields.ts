@@ -275,6 +275,8 @@ export const declaredRecordFieldOf = (
   fieldName: string,
   classes: ReadonlyMap<DeclarationId, ClassLayout> | null = null
 ): RecordField | null => {
+  // Named extensions such as TemplateStringsArray.raw have typed storage.
+  if (representation.kind === 'array-object') return representation.extension?.find((field) => field.key === fieldName) ?? null
   if (representation.kind === 'class-ref' && classes !== null) {
     const override = classMethodOverrideOf(classes, representation.declaration, fieldName)
     if (override) return override
@@ -771,4 +773,28 @@ export const recordAccessorBodiesOf = (
     }
   }
   return accessorBodies
+}
+
+/** Instance accessors and field initializers enter through the instance.
+ * Their lexical environment belongs to the class that defined them,
+ * even when initializing or accessing a derived instance. */
+export function instanceReceiverBodyOwnersOf(classes: ReadonlyMap<DeclarationId, ClassLayout>) {
+  const owners = new Map<FunctionId, DeclarationId>()
+  for (const layout of classes.values()) {
+    for (const field of layout.fields) if (field.initializer) owners.set(field.initializer, layout.declaration)
+    for (const accessor of layout.accessors) {
+      if (accessor.getter) owners.set(accessor.getter, layout.declaration)
+      if (accessor.setter) owners.set(accessor.setter, layout.declaration)
+    }
+  }
+  return owners
+}
+
+/** A prototype method closes over the class evaluation where it was
+ * created, even when detached and invoked with an unrelated receiver. */
+export function instanceMethodOwnersOf(classes: ReadonlyMap<DeclarationId, ClassLayout>) {
+  const owners = new Map<FunctionId, DeclarationId>()
+  for (const layout of classes.values())
+    for (const method of layout.methods) if (method.callable) owners.set(method.callable, layout.declaration)
+  return owners
 }

@@ -255,6 +255,22 @@ const nativeCursorIteratorOf = (
   if (operation.step !== 'get-iterator' || result.role !== 'iterator-record') return null
   const target = operandOf(operation, 'target')
   if (!target) return null
+  if (operation.protocol === 'iterator' && operation.luaIteratorMethod) {
+    const method = operandOf(operation, 'method')?.source
+    if (method?.kind !== 'result' || method.result !== operation.luaIteratorMethod.method) return null
+    return sequenceIterator(deriver.derive(operation.luaIteratorMethod.element))
+  }
+  // A Lua Pairs brand selects a raw key/value cursor only when the
+  // checked iterator supplies that exact pair. A malformed declaration
+  // cannot make the cursor present two values as a scalar.
+  if (operation.protocol === 'iterator' && operation.luaIteration) {
+    const { kind, element } = operation.luaIteration
+    const shape = structuralTypes.get(element)?.shape
+    if (kind === 'Pairs' && (shape?.kind !== 'tuple' || shape.elements.length !== 2 || shape.elements.some((e) => e.rest || e.variadic)))
+      return null
+    if (kind === 'Range' && (shape?.kind !== 'primitive' || shape.primitive !== 'number')) return null
+    return sequenceIterator(deriver.derive(element))
+  }
   // `for`-`in` never produces the synthetic `{ next }` method record used by
   // the general iterator protocol. Its producer has no get-method step at all:
   // `get-iterator` is the backend's own key-snapshot operation and `next`

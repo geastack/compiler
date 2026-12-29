@@ -94,6 +94,8 @@ export interface CoroutineReturn {
   readonly statements: readonly string[]
   readonly payload: string | null
   readonly adopts: boolean
+  /** A direct promise, before the normal return adapter awaits a void result. */
+  readonly promise?: string
 }
 
 /**
@@ -102,8 +104,8 @@ export interface CoroutineReturn {
  */
 const adoptionOf = (payload: Representation, promise: string): CoroutineReturn =>
   payload.kind === 'void'
-    ? { statements: [`co_await ${promise};`], payload: null, adopts: false }
-    : { statements: [], payload: promise, adopts: true }
+    ? { statements: [`co_await ${promise};`], payload: null, adopts: false, promise }
+    : { statements: [], payload: promise, adopts: true, promise }
 
 /**
  * What a valueless `return` hands `co_return` when the coroutine completes with

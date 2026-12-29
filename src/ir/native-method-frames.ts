@@ -14,6 +14,8 @@ import { nativeUnboundMethodContractOf } from '../conversion/native-method.js'
 import type { CallableAbi, Representation } from '../representation/model.js'
 import { representationKey } from '../representation/model.js'
 import { allOperationsOf, type GetOperation, type IrBody, type IrOperation } from './model.js'
+import { hostTemplateFrameOf } from './call-entry.js'
+import { hostTemplateOfRead, type HostTemplate } from '../representation/host-templates.js'
 import { operandsOfIrOperation } from './queries.js'
 
 /** Immediate native calls can consume the method selection without building a Function object. */
@@ -24,9 +26,37 @@ export const deferredMethodValuesOf = (body: IrBody): ReadonlySet<IrValueId> => 
   if (remembered !== undefined) return remembered
   const immediate = new Set<IrValueId>()
   const escaped = new Set<IrValueId>()
+  // Reuse the sole-use walk. Bodies without these static names need no
+  // extra maps. hostTemplateOfRead and the checked frame decide eligibility.
+  let keys: Map<IrValueId, string> | undefined
+  let reads: Map<IrValueId, HostTemplate> | undefined
+  let consumed: Set<IrValueId> | undefined
   for (const block of body.blocks.values())
     for (const operation of allOperationsOf(block)) {
+      if (
+        operation.kind === 'constant' &&
+        operation.literal === 'string' &&
+        (operation.text === 'from' || operation.text === 'fromEntries')
+      )
+        (keys ??= new Map()).set(operation.result.id, operation.text)
+      if (
+        keys &&
+        operation.kind === 'get' &&
+        operation.receiver.representation.kind === 'native-handle' &&
+        !operation.hostMethod &&
+        !escaped.has(operation.result.id)
+      ) {
+        const name = keys.get(operation.key.value)
+        const template = name && hostTemplateOfRead(operation.receiver.representation, name, operation.result.representation)
+        if (template === 'array-from' || template === 'object-from-entries') (reads ??= new Map()).set(operation.result.id, template)
+      }
       if (operation.kind === 'call') {
+        const value = operation.callee.value
+        if (reads?.has(value)) {
+          if (reads.get(value) === operation.hostTemplate && hostTemplateFrameOf(operation, undefined, null, null) === true)
+            (consumed ??= new Set()).add(value)
+          else reads.delete(value)
+        }
         const target = operation.target
         if (target !== undefined && target.kind !== 'unresolved') immediate.add(operation.callee.value)
         else escaped.add(operation.callee.value)
@@ -40,11 +70,26 @@ export const deferredMethodValuesOf = (body: IrBody): ReadonlySet<IrValueId> => 
         )
           continue
         escaped.add(operand.value)
+        reads?.delete(operand.value)
       }
     }
   const values = new Set([...immediate].filter((value) => !escaped.has(value)))
+  if (consumed) {
+    for (const value of consumed) if (!reads?.has(value)) consumed.delete(value)
+    deferredIterables.set(body, consumed)
+  }
   deferredMethodValues.set(body, values)
   return values
+}
+
+// A deferred host read used only by its native template is not
+// materialized. Keep every argument and the actual result in the inventory,
+// but not the ambient Iterable<T> function signature that has no C++ slot.
+const deferredIterables = new WeakMap<IrBody, ReadonlySet<IrValueId>>()
+const noIterables: ReadonlySet<IrValueId> = new Set()
+export const iterableTemplateReadsOf = (body: IrBody): ReadonlySet<IrValueId> => {
+  deferredMethodValuesOf(body)
+  return deferredIterables.get(body) ?? noIterables
 }
 
 const receiverArmsOf = (receiver: Representation): readonly Representation[] =>

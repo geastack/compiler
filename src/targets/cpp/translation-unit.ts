@@ -1,4 +1,5 @@
 import { asyncResultConventionsOf } from '../../ir/async-result-conventions.js'
+import type { LuaBundle } from '../../semantics/model/lua-operators.js'
 import { prototypePropertyDeclarationsOf, type ProgramConversionRecipe } from '../../ir/program-conversions.js'
 import { dynamicProtocolOmissionsOf } from '../../ir/dynamic-protocol.js'
 import { createNativeDebugSource, type NativeDebugInfo } from './native-debug-source.js'
@@ -15,7 +16,13 @@ import { cppErrorNativeType } from './error-types.js'
 import { isNativeErrorBaseRefusal, nativeErrorBaseInitializeStatements } from './native-error-base.js'
 import { nativeCollectionBaseInitializeStatements } from './native-collection-base.js'
 import { nativePromiseBaseInitializeStatements } from './native-promise-base.js'
-import { classFieldStorageOwnerOf, classMemberOf, classMethodOverrideOf } from '../../projection/fields.js'
+import {
+  classFieldStorageOwnerOf,
+  classMemberOf,
+  classMethodOverrideOf,
+  instanceReceiverBodyOwnersOf,
+  instanceMethodOwnersOf
+} from '../../projection/fields.js'
 import { balanceCppUnits, chunkCppItems, cppChunkFileName, splitCppProgram, type CppUnitItem } from './balanced-units.js'
 import { readonlyBorrowFormalsOf } from '../../ir/borrowed-call-arguments.js'
 import {
@@ -26,7 +33,8 @@ import {
   type StableBorrowEntry
 } from './borrowed-call-entry.js'
 import { programFactsOf } from '../../ir/program-facts.js'
-import { integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
+import { reusableRecordStorageOf } from '../../ir/reusable-records.js'
+import { classIntegrityMembersOf, integrityRestrictionsOf } from '../../ir/integrity-restrictions.js'
 import { keyOrderObservationOf, nothingProvenUnobserved } from '../../ir/key-order-observation.js'
 import { nativeOrdinaryConstructInstanceMatches } from '../../ir/construct-entry.js'
 import type { CapabilityCertificate } from '../../ir/certificate.js'
@@ -122,7 +130,12 @@ import {
 } from '../../ir/integer-storage.js'
 import type { DeclaredIntegerWidth } from '../../ir/integers.js'
 import type { ReflectionExposure } from '../../ir/reflection-demand.js'
-import { classesConstructedUnobservably, functionsIgnoringTheirReceiver, type InstantiationFacts } from '../../ir/instantiation.js'
+import {
+  classesConstructedUnobservably,
+  functionsIgnoringTheirReceiver,
+  heritageOnlyConstructors,
+  type InstantiationFacts
+} from '../../ir/instantiation.js'
 import { renderJsonStructDeclarations } from './emit-json.js'
 import { programConversionText, type ConversionSite, type PrinterDrift } from './emit-narrowing.js'
 import { recordLayoutPolicyOf } from '../../projection/fields.js'
@@ -322,6 +335,7 @@ const hostPreamblesOf = (
 export type CppSymbolIsolation = 'required' | 'preferred' | 'off'
 
 export interface CppTranslationUnitInput {
+  readonly nativeFrameName?: (owner: FunctionId | RegionId) => string
   readonly programConversionRecipes?: readonly ProgramConversionRecipe[]
   readonly debugLocations?: ReadonlyMap<SemanticResultId, DiagnosticLocation>
   readonly plan: SealedRepresentationPlan
@@ -383,6 +397,7 @@ export interface CppTranslationUnitInput {
    */
   readonly runtimeDefinitions: readonly RuntimeDefinition[]
   readonly moduleOrder: readonly RegionId[]
+  readonly luaBundle?: LuaBundle
   /**
    * The C++ name the target starts this program at, or `null` to emit none.
    *
@@ -950,9 +965,11 @@ const initializationStatements = (
   actuals: readonly string[],
   bodyAbis: ReadonlyMap<string, CallableAbi | null>
 ): readonly string[] | string => {
-  const fieldInitializers = cppFieldInitializerStatements(site, layout.declaration, layout.fields, cppReceiverName, (field) =>
-    layout.instance === null ? null : declaredRecordFieldOf(deriver, layout.instance, field.key, classes)
-  )
+  const fieldInitializers = layout.fieldsAfter
+    ? []
+    : cppFieldInitializerStatements(site, layout.declaration, layout.fields, cppReceiverName, (field) =>
+        layout.instance === null ? null : declaredRecordFieldOf(deriver, layout.instance, field.key, classes)
+      )
   if (typeof fieldInitializers === 'string') return fieldInitializers
   let constructorCall: readonly string[] = []
   if (layout.constructor) {
@@ -1117,7 +1134,8 @@ const constructionsOf = (
   bodyAbis: ReadonlyMap<string, CallableAbi | null>,
   /** The classes whose struct holds `gea_method_state` statically -- `cppRecordDeclarations`' own report, never re-derived here. */
   staticMethodStateClasses: ReadonlySet<DeclarationId> = new Set<DeclarationId>(),
-  parallelRegions = false
+  parallelRegions = false,
+  heritageOnly?: ReadonlySet<DeclarationId>
 ): readonly ClassConstruction[] => {
   // Layout-only classes publish no requested construction. Every runtime
   // construction still passes the complete ABI/initialization checks below.
@@ -1174,6 +1192,10 @@ const constructionsOf = (
     if (extended.has(layout.declaration)) {
       initializerPrototype = `${initializerSignature};`
       definitions.push([`${initializerSignature} {`, ...statements, '}'].join('\n'))
+    }
+    if (heritageOnly?.has(layout.declaration)) {
+      constructions.push({ declaration: layout.declaration, initializerPrototype, constructPrototypes: [], definitions })
+      continue
     }
     const name = cppConstructName(layout.declaration)
     // A raw pointer, not a `Ref`: the caller reads it off a class cell it
@@ -1280,7 +1302,7 @@ const signatureOf = (
   const formals = bodyFormalsOf(
     cppEnvironmentStructOf(captures, body.sourceOwner),
     effectiveAbi,
-    admission,
+    captures.classReceiverBodyOwner(body.sourceOwner) === null ? admission : { kind: 'none' },
     narrowed,
     borrowsReceiver(body),
     borrowed,
@@ -1329,7 +1351,7 @@ const thunkOf = (
   if (!body.abi) return null
   const abi = body.abi
   const admission = captures.of(body.sourceOwner)
-  const hasEnvironment = admission.kind === 'ok'
+  const hasEnvironment = admission.kind === 'ok' && captures.classReceiverBodyOwner(body.sourceOwner) === null
   const formals = [hasEnvironment ? `void* ${cppEnvironmentParamName}` : 'void*', ...formalsOf(abi)]
   // One pointer of stack, which `gea::unpackEnvironment` copies the captured
   // state into where the state fits in the pointer the carrier holds and
@@ -1564,6 +1586,47 @@ export interface CppTranslationUnitResult {
   readonly printerDrift: readonly PrinterDrift[]
 }
 
+// The TSTL bundle caches a module only after its initializer completes.
+// Its static dependency list executes before the initializer, so re-entering
+// an active module would repeat the same imports until stack exhaustion.
+// Schedule the completed prefix and raise at the offending edge. Modules
+// that throw earlier still win. A diamond reuses the already completed node.
+function bundleStartup(bundle: LuaBundle, calls: ReadonlyMap<RegionId, string>): string[] {
+  const completed = new Set<RegionId>()
+  const active = new Set<RegionId>()
+  const steps: string[] = []
+  for (const root of [...bundle.entries, ...calls.keys()]) {
+    const stack = [{ id: root, next: 0 }]
+    while (stack.length) {
+      const frame = stack[stack.length - 1]!
+      const call = calls.get(frame.id)
+      if (!call || completed.has(frame.id)) {
+        stack.pop()
+        continue
+      }
+      if (frame.next === 0) {
+        if (active.has(frame.id)) {
+          steps.push('gea::host::throwRuntimeError("RangeError", "stack overflow");')
+          return steps
+        }
+        active.add(frame.id)
+      }
+      const dependency = bundle.imports.get(frame.id)?.[frame.next++]
+      if (dependency !== undefined) {
+        stack.push({ id: dependency, next: 0 })
+        continue
+      }
+      steps.push(call)
+      completed.add(frame.id)
+      active.delete(frame.id)
+      stack.pop()
+    }
+  }
+  // With no re-entry, keep the frontend's complete order. It also
+  // includes global scripts that have no static import edges.
+  return [...calls.values()]
+}
+
 /**
  * The program's entry: the module bodies, called in evaluation order.
  *
@@ -1587,10 +1650,12 @@ const entryDefinitionOf = (
   moduleOrder: readonly RegionId[],
   bodies: readonly IrBody[],
   commonJsModules: ReadonlySet<RegionId>,
-  hasBuiltinModuleRegistry: boolean
+  hasBuiltinModuleRegistry: boolean,
+  luaBundle?: LuaBundle
 ): { readonly text: string } | { readonly refusal: CppEmissionRefusal } => {
   const byOwner = new Map(bodies.map((body) => [body.sourceOwner, body]))
   const calls: string[] = hasBuiltinModuleRegistry ? ['gea_register_commonjs_builtin_modules();'] : []
+  const initializers = luaBundle?.imports.size ? new Map<RegionId, string>() : undefined
   for (const region of moduleOrder) {
     const body = byOwner.get(region)
     if (!body) {
@@ -1615,8 +1680,11 @@ const entryDefinitionOf = (
         }
       }
     }
-    calls.push(commonJsModules.has(region) ? `${cppCommonJsModuleName(region)}();` : `${cppBodyName(region)}();`)
+    const call = commonJsModules.has(region) ? `${cppCommonJsModuleName(region)}();` : `${cppBodyName(region)}();`
+    if (initializers) initializers.set(region, call)
+    else calls.push(call)
   }
+  if (initializers && luaBundle) calls.push(...bundleStartup(luaBundle, initializers))
   // Script evaluation ends with a microtask checkpoint. Synchronously settled
   // Promise reactions queued by a module body must run before a standalone
   // entry returns; otherwise a plain compiled program drops `Promise.resolve()
@@ -2130,7 +2198,13 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // An accessor body is named by the shape, never allocated as a value, so the
   // set has to come from the carriers rather than from the operations -- see
   // `recordAccessorBodiesOf`.
-  const captures = buildCaptureIndex(input.bodies, input.placements, recordAccessorBodiesOf(emissionRepresentations, input.deriver))
+  const captures = buildCaptureIndex(
+    input.bodies,
+    input.placements,
+    recordAccessorBodiesOf(emissionRepresentations, input.deriver),
+    instanceReceiverBodyOwnersOf(input.classes),
+    instanceMethodOwnersOf(input.classes)
+  )
   const directCallables = buildDirectCallableIndex(input.bodies, captures, input.placements)
   // A class constructor body is entered only from its construct function (and a
   // derived class's `super(...)`), both of which hand it OWNED arguments --
@@ -2151,6 +2225,20 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const keyOrderUnobserved = (
     process.env['GEA_KEY_ORDER_TRACKING'] === '1' ? nothingProvenUnobserved : keyOrderObservationOf(input.bodies, input.reflection)
   ).unobserved
+  // Measure field forwarding and options reuse against the same compiler,
+  // class layouts and SDK. A null plan preserves every original temporary.
+  const transferFreshFields = process.env['GEA_KEEP_OPTIONAL_WIDENING'] !== '1'
+  const recordReuse =
+    process.env['GEA_KEEP_CONSTRUCTOR_TEMPORARIES'] === '1'
+      ? null
+      : reusableRecordStorageOf(
+          input.bodies,
+          input.classes,
+          input.deriver,
+          input.placements,
+          (cell) => !captures.isBoxed(cell) && !captures.isCaptured(cell),
+          keyOrderUnobserved
+        )
   const unsafeForStoreSink = new Set<DeclarationId>()
   for (const [declaration, layout] of input.classes) {
     const chain: DeclarationId[] = []
@@ -2455,6 +2543,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     ])
   )
   const instantiation: InstantiationFacts = {
+    heritageOnly: heritageOnlyConstructors(input.bodies, input.classes),
     receiverIgnoringFunctions: functionsIgnoringTheirReceiver(input.bodies),
     unobservableConstructions: classesConstructedUnobservably(classConstructions, input.bodies)
   }
@@ -2570,7 +2659,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     new Set(nativeViewTargets.map(cppRecordStructName)),
     (callable) => abiByBody.get(String(callable)) ?? null,
     programSite,
-    recordBindings.props
+    recordBindings.props,
+    classIntegrityMembersOf(input.bodies)
   )
   const recursiveContainers = cppRecursiveContainerDeclarations(input.plan, emissionRepresentations)
 
@@ -2998,7 +3088,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     linkage,
     abiByBody,
     structs.staticMethodStateClasses,
-    input.parallelRegions === true
+    input.parallelRegions === true,
+    instantiation.heritageOnly
   )
 
   // One intern table for the whole program, shared by every body: two bodies
@@ -3081,9 +3172,22 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         allocationCells,
         codeFreeFieldRead,
         borrowSunkStores,
-        safeArithmeticCalls
+        safeArithmeticCalls,
+        recordReuse,
+        transferFreshFields
       )
+      // Accessors and field initializers enter through their instance, including
+      // super and virtual calls. The lexical environment belongs to that
+      // instance's class evaluation rather than an extra caller formal.
+      const owner = captures.classReceiverBodyOwner(body.sourceOwner)
+      if (owner !== null && (body.abi?.receiver?.kind !== 'class-ref' || captures.of(body.sourceOwner).kind !== 'ok'))
+        throw createCppEmitBlockedError('capture:class-accessor', 'A class member environment requires an admitted instance frame')
       const commonJsScope = [
+        ...(owner === null
+          ? []
+          : [
+              `auto* ${cppEnvironmentLocalName} = gea::nativeClassMemberEnvironment<${cppClassName(owner)}, ${cppEnvironmentStructOf(captures, body.sourceOwner)}>(${cppReceiverName}->gea_method_state);`
+            ]),
         ...coroutineEnvironmentPrologueOf(promiseView ?? body, captures),
         ...(commonJsOwner === null || commonJsOwner.nativeRecord
           ? []
@@ -3106,6 +3210,12 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         ),
         [...commonJsScope, ...sections.map((section) => section.text)]
       )
+      // A coroutine may suspend or resume on a different native stack.
+      // Only synchronous lexical bodies can own a thread-local frame.
+      if (input.nativeFrameName && !isCoroutineBody(body)) {
+        const label = input.nativeFrameName(body.sourceOwner).replaceAll('\0', '\\0')
+        commonJsScope.unshift(`gea::runtime::SourceFrame gea_source_frame(${cppStringLiteral(label)});`)
+      }
       renderedBodies.push({
         body,
         artifacts: [
@@ -3163,7 +3273,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
       input.moduleOrder,
       input.bodies,
       commonJs.modules,
-      commonJs.hasBuiltinModuleRegistry
+      commonJs.hasBuiltinModuleRegistry,
+      input.luaBundle
     )
     if ('refusal' in rendered) refused.push(rendered.refusal)
     else entry = rendered.text

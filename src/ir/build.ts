@@ -110,7 +110,8 @@ export interface IrBodyBuilder {
     exactAbsentMemberArms?: GetOperation['exactAbsentMemberArms'],
     nativeCallbackComputedKeys?: GetOperation['nativeCallbackComputedKeys'],
     nativeHostNumericIndexRead?: true,
-    exactComputedPrototypeMethods?: GetOperation['exactComputedPrototypeMethods']
+    exactComputedPrototypeMethods?: GetOperation['exactComputedPrototypeMethods'],
+    stockArrayMethodPresent?: true
   ) => IrValueId
   readonly set: (
     block: IrBlockId,
@@ -192,7 +193,7 @@ export interface IrBodyBuilder {
     intrinsicCarrierPredicate?: true,
     intrinsicReflection?: CallOperation['intrinsicReflection'],
     hostTemplate?: CallOperation['hostTemplate'],
-    builtinShadowGuard?: CallOperation['builtinShadowGuard'],
+    forwarding?: { member: 'call' | 'apply'; shadowGuard: boolean },
     thisArgument?: IrOperand,
     intrinsicReturnIdentity?: CallOperation['intrinsicReturnIdentity'],
     intrinsicIntegrity?: CallOperation['intrinsicIntegrity'],
@@ -202,7 +203,10 @@ export interface IrBodyBuilder {
     borrowedOwnKeyCall?: true,
     stockArrayPushApply?: true,
     jsonDecodeKeys?: CallOperation['jsonDecodeKeys'],
-    methodOwnerCopy?: CallOperation['methodOwnerCopy']
+    methodOwnerCopy?: CallOperation['methodOwnerCopy'],
+    luaOperator?: CallOperation['luaOperator'],
+    luaMultiResult?: CallOperation['luaMultiResult'],
+    arrayOwnAssignment?: true
   ) => IrValueId | null
   readonly commonJsRequire: (
     block: IrBlockId,
@@ -247,7 +251,8 @@ export interface IrBodyBuilder {
     /** `ConstructOperation.hostFrame`: the site's selected host-constructor frame, where one was derived. */
     hostFrame?: CallableAbi,
     reflectedNewTargetPrototype?: import('./construct-entry.js').ReflectedNewTargetPrototype,
-    entry?: ConstructOperation['entry']
+    entry?: ConstructOperation['entry'],
+    luaTableNew?: true
   ) => IrValueId
 
   readonly constant: (
@@ -270,7 +275,12 @@ export interface IrBodyBuilder {
   readonly parameter: (block: IrBlockId, lineage: SemanticResultId, ordinal: number, representation: Representation) => IrValueId
   readonly receiver: (block: IrBlockId, lineage: SemanticResultId, representation: Representation, origin?: 'lexical') => IrValueId
   readonly globalThis: (block: IrBlockId, lineage: SemanticResultId, representation: Representation) => IrValueId
-  readonly unresolvableReference: (block: IrBlockId, lineage: SemanticResultId, representation: Representation) => IrValueId
+  readonly unresolvableReference: (
+    block: IrBlockId,
+    lineage: SemanticResultId,
+    representation: Representation,
+    temporalDeadZone?: true
+  ) => IrValueId
   /**
    * `await`. `representation` is the awaited *result's* carrier (the payload
    * an `await` expression evaluates to), not the operand's -- exactly the
@@ -335,7 +345,7 @@ export interface IrBodyBuilder {
    * semantic operation for its end to cite, and inventing one would attribute
    * the close to work that did not produce it.
    */
-  readonly return: (block: IrBlockId, lineage: SemanticResultId | null, value: IrOperand | null) => void
+  readonly return: (block: IrBlockId, lineage: SemanticResultId | null, value: IrOperand | null, voidSource?: SemanticResultId) => void
   readonly throw: (block: IrBlockId, lineage: SemanticResultId, value: IrOperand) => void
   readonly unreachable: (block: IrBlockId) => void
   readonly switch: (
@@ -411,7 +421,8 @@ export interface IrBodyBuilder {
     fields: readonly IrRecordFieldInit[],
     representation: Representation,
     ordinaryObjectPrototype?: true,
-    accessorImplementations?: readonly AllocatedAccessorImplementation[]
+    accessorImplementations?: readonly AllocatedAccessorImplementation[],
+    objectRest?: true
   ) => IrValueId
   readonly allocateTemplateObject: (
     block: IrBlockId,
@@ -484,7 +495,8 @@ export interface IrBodyBuilder {
     receiver: IrOperand,
     method: IrOperand | null,
     representation: Representation,
-    nativeIterable?: NativeIterableReceipt
+    nativeIterable?: NativeIterableReceipt,
+    luaIteration?: import('../semantics/model/lua-operators.js').LuaIteration
   ) => IrValueId
   readonly iteratorNext: (
     block: IrBlockId,
@@ -553,6 +565,7 @@ export const createIrBodyBuilder = (
   let blockOrdinal = 0
   let valueOrdinal = 0
   let sealed = false
+  let hasLuaOperatorReferences = false
 
   const successorsOfBlock = (block: IrBlockId): readonly IrBlockId[] => {
     const found = blocks.get(block)
@@ -644,7 +657,8 @@ export const createIrBodyBuilder = (
     exactAbsentMemberArms,
     nativeCallbackComputedKeys,
     nativeHostNumericIndexRead,
-    exactComputedPrototypeMethods
+    exactComputedPrototypeMethods,
+    stockArrayMethodPresent
   ) => {
     const result = mintResult(representation)
     append(block, {
@@ -664,6 +678,7 @@ export const createIrBodyBuilder = (
       ...(exactAbsentMemberArms === undefined ? {} : { exactAbsentMemberArms }),
       ...(nativeCallbackComputedKeys === undefined ? {} : { nativeCallbackComputedKeys }),
       ...(nativeHostNumericIndexRead === undefined ? {} : { nativeHostNumericIndexRead }),
+      ...(stockArrayMethodPresent ? { stockArrayMethodPresent } : {}),
       ...(exactComputedPrototypeMethods === undefined ? {} : { exactComputedPrototypeMethods }),
       ...(ordinaryObjectPrototypeKeyAbsent === undefined || !mayCarryOrdinaryObject(receiver.representation)
         ? {}
@@ -797,7 +812,7 @@ export const createIrBodyBuilder = (
     intrinsicCarrierPredicate,
     intrinsicReflection,
     hostTemplate,
-    builtinShadowGuard,
+    forwarding,
     thisArgument,
     intrinsicReturnIdentity,
     intrinsicIntegrity,
@@ -807,8 +822,12 @@ export const createIrBodyBuilder = (
     borrowedOwnKeyCall,
     stockArrayPushApply,
     jsonDecodeKeys,
-    methodOwnerCopy
+    methodOwnerCopy,
+    luaOperator,
+    luaMultiResult,
+    arrayOwnAssignment
   ) => {
+    if (luaOperator) hasLuaOperatorReferences = true
     const result = mintOptionalResult(representation)
     append(block, {
       kind: 'call',
@@ -823,6 +842,9 @@ export const createIrBodyBuilder = (
       ...(stockArrayPushApply ? { stockArrayPushApply } : {}),
       ...(jsonDecodeKeys ? { jsonDecodeKeys } : {}),
       ...(methodOwnerCopy ? { methodOwnerCopy } : {}),
+      ...(luaOperator ? { luaOperator } : {}),
+      ...(luaMultiResult ? { luaMultiResult } : {}),
+      ...(arrayOwnAssignment ? { arrayOwnAssignment } : {}),
       ...(family ? { family } : {}),
       ...(builtinModuleLookup ? { builtinModuleLookup } : {}),
       ...(argumentsAreSpread ? { argumentsAreSpread } : {}),
@@ -837,7 +859,8 @@ export const createIrBodyBuilder = (
       ...(intrinsicDataDefinition && namedDataDefinitionKey !== undefined ? { namedDataDefinitionKey } : {}),
       ...(hostTemplate ? { hostTemplate } : {}),
       ...(fixedDataDefinition ? { fixedDataDefinition } : {}),
-      ...(builtinShadowGuard ? { builtinShadowGuard } : {})
+      ...(forwarding ? { forwardedBuiltin: forwarding.member } : {}),
+      ...(forwarding?.shadowGuard ? { builtinShadowGuard: forwarding.member } : {})
     })
     return result?.id ?? null
   }
@@ -888,11 +911,14 @@ export const createIrBodyBuilder = (
     representation,
     hostFrame,
     reflectedNewTargetPrototype,
-    entry
+    entry,
+    luaTableNew
   ) => {
+    if (luaTableNew) hasLuaOperatorReferences = true
     const result = mintResult(representation)
     append(block, {
       kind: 'construct',
+      ...(luaTableNew ? { luaTableNew } : {}),
       lineage,
       callee,
       newTarget,
@@ -944,9 +970,9 @@ export const createIrBodyBuilder = (
     return result.id
   }
 
-  const unresolvableReference: IrBodyBuilder['unresolvableReference'] = (block, lineage, representation) => {
+  const unresolvableReference: IrBodyBuilder['unresolvableReference'] = (block, lineage, representation, temporalDeadZone) => {
     const result = mintResult(representation)
-    append(block, { kind: 'unresolvable-reference', lineage, result })
+    append(block, { kind: 'unresolvable-reference', lineage, result, ...(temporalDeadZone ? { temporalDeadZone } : {}) })
     return result.id
   }
 
@@ -989,8 +1015,8 @@ export const createIrBodyBuilder = (
     terminate(block, { kind: 'jump', lineage, target })
   }
 
-  const returnOp: IrBodyBuilder['return'] = (block, lineage, value) => {
-    terminate(block, { kind: 'return', lineage, value })
+  const returnOp: IrBodyBuilder['return'] = (block, lineage, value, voidSource) => {
+    terminate(block, { kind: 'return', lineage, value, ...(voidSource ? { voidSource } : {}) })
   }
 
   const throwOp: IrBodyBuilder['throw'] = (block, lineage, value) => {
@@ -1120,7 +1146,8 @@ export const createIrBodyBuilder = (
     fields,
     representation,
     ordinaryObjectPrototype,
-    accessorImplementations
+    accessorImplementations,
+    objectRest
   ) => {
     const result = mintResult(representation)
     append(block, {
@@ -1129,6 +1156,7 @@ export const createIrBodyBuilder = (
       fields,
       result,
       ...(ordinaryObjectPrototype === true ? { ordinaryObjectPrototype } : {}),
+      ...(objectRest ? { objectRest } : {}),
       ...(accessorImplementations !== undefined && accessorImplementations.length > 0 ? { accessorImplementations } : {})
     })
     return result.id
@@ -1221,9 +1249,27 @@ export const createIrBodyBuilder = (
     return result.id
   }
 
-  const getIterator: IrBodyBuilder['getIterator'] = (block, lineage, protocol, receiver, method, representation, nativeIterable) => {
+  const getIterator: IrBodyBuilder['getIterator'] = (
+    block,
+    lineage,
+    protocol,
+    receiver,
+    method,
+    representation,
+    nativeIterable,
+    luaIteration
+  ) => {
     const result = mintResult(representation)
-    append(block, { kind: 'get-iterator', lineage, protocol, receiver, method, result, ...(nativeIterable ? { nativeIterable } : {}) })
+    append(block, {
+      kind: 'get-iterator',
+      lineage,
+      protocol,
+      receiver,
+      method,
+      result,
+      ...(luaIteration ? { luaIteration } : {}),
+      ...(nativeIterable ? { nativeIterable } : {})
+    })
     return result.id
   }
 
@@ -1277,6 +1323,7 @@ export const createIrBodyBuilder = (
     sealed = true
     const body: IrBody = Object.freeze({
       owner,
+      ...(hasLuaOperatorReferences ? { hasLuaOperatorReferences: true as const } : {}),
       sourceOwner,
       abi,
       construct: constructAbi,

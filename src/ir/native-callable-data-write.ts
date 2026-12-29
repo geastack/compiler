@@ -14,7 +14,7 @@ import {
 import { identityOperandOf, immutableBindingInitializerOf, operandOf, type SemanticOperand } from '../semantics/model/operands.js'
 import type { SemanticGraph } from '../semantics/model/graph.js'
 import type { IrBody, IrOperand, IrOperation } from './model.js'
-import { allOperationsOf } from './model.js'
+import { bodyOperationIndexOf } from './body-operation-index.js'
 import { resultOfIrOperation } from './queries.js'
 import {
   recipeHasNormalResult,
@@ -156,15 +156,7 @@ export const nativeCallableDataWritesOf = (input: NativeCallableDataWriteInput):
 }
 const nativeCallableDataWritesUncached = (input: NativeCallableDataWriteInput): ReadonlyMap<IrOperation, NativeCallableDataWrite> => {
   const owners = nativeCallableDataOwnerAuthorityOf(input)
-  const definitions = new Map<IrValueId, IrOperation>()
-  const operations: IrOperation[] = []
-  for (const body of input.bodies.values())
-    for (const block of body.blocks.values())
-      for (const operation of allOperationsOf(block)) {
-        operations.push(operation)
-        const result = resultOfIrOperation(operation)
-        if (result) definitions.set(result.id, operation)
-      }
+  const { operations, definitions } = bodyOperationIndexOf(input.bodies)
   const matches = (actual: IrOperand, expected: SemanticOperand | undefined): boolean => {
     if (!expected) return false
     const aliases = new Set<string>()

@@ -136,6 +136,7 @@ export interface GetOperation extends IrOperationBase {
   readonly kind: 'get'
   /** Source prototype absence for this exact key; only closed ordinary allocation descriptors may consume it. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
+  readonly stockArrayMethodPresent?: true
   /** Semantic proof that normal completion is the undefined value. */
   readonly normalResult?: 'undefined'
   readonly receiver: IrOperand
@@ -367,11 +368,18 @@ export interface SpreadCopyOperation extends IrOperationBase {
  * mint an SSA id for.
  */
 export interface CallOperation extends IrOperationBase {
+  readonly luaMultiResult?: import('../semantics/model/lua-operators.js').LuaMultiResult
+  readonly luaOperator?: import('../semantics/model/lua-operators.js').LuaOperator
   /** An authenticated borrowed own-key query uses ToPropertyKey before ToObject. */
   readonly borrowedOwnKeyCall?: true
   readonly stockArrayPushApply?: true
   /** Immediate index-free literal whose typed array mapper sees undefined at every index. */
   readonly typedArrayFromLengthOnly?: true
+  /** A direct Array.from literal with all own indices or with no index writes. */
+  readonly arrayLikeInput?: number | 'length-only'
+  /** A direct, unaliased empty literal passed to a Promise combinator. */
+  readonly emptyPromiseInput?: true
+  readonly flatEmptyChildren?: true
   /**
    * `JSON.parse(text) as T`: for each interface family layout `T` reaches,
    * keyed by carrier shape id, the keys the members `T` names declare. The
@@ -453,6 +461,8 @@ export interface CallOperation extends IrOperationBase {
    * name.
    */
   readonly builtinShadowGuard?: 'call' | 'apply'
+  /** The callee is the original callable. The supplied thisArgument is not a builtin method base. */
+  readonly forwardedBuiltin?: 'call' | 'apply'
   /**
    * Which of the three ways this call can bypass the callee's own
    * `CallableObject` invoke pointer, or `unresolved` for the ordinary
@@ -542,6 +552,8 @@ export interface CallOperation extends IrOperationBase {
    * own frame (`ir/call-entry.ts`'s `hostTemplateFrameOf`) instead of that ABI.
    */
   readonly hostTemplate?: import('../representation/host-templates.js').HostTemplate
+  /** Fresh array plus a literal donor. Source proof excludes inherited setters, aliases and shape changes. */
+  readonly arrayOwnAssignment?: true
   /** A native fixed-slot descriptor update; no unknown callable boundary. */
   readonly fixedDataDefinition?: FixedDataDefinitionRecipe
   readonly objectValueConversions?: readonly import('./object-value-conversions.js').ObjectValueConversion[]
@@ -697,6 +709,7 @@ export interface ReparentConstructorOperation extends IrOperationBase {
  * construction site pass as ordinary construction instead of failing closed.
  */
 export interface ConstructOperation extends IrOperationBase {
+  readonly luaTableNew?: true
   readonly kind: 'construct'
   readonly callee: IrOperand
   readonly newTarget: IrOperand
@@ -801,16 +814,16 @@ export interface GlobalThisOperation extends IrOperationBase {
 }
 
 /**
- * A binding that resolves to no declaration anywhere in the program --
- * `ResolveBinding` (ECMA-262 6.2.5.6) finds no environment record naming it,
- * so `GetValue` throws a ReferenceError before any value is produced.
+ * A statically known ReferenceError. The binding is absent or the read
+ * precedes initialization of a lexical export in an ES module cycle.
+ * In both cases GetValue throws before producing a value.
  *
  * `semantics/normalize/producers/references.ts`'s `buildReference` publishes
  * this citation's `value` result anyway, and says why: "the result exists so
  * the graph can be built and the throw stated, not because a value ever
  * arrives". A citing operand still needs an SSA id to name -- an argument
  * list, a callee slot -- and this is what that id resolves to: a fact about
- * the PROGRAM (the name really is undeclared) that is decidable with no C++
+ * the PROGRAM (the name is unavailable here) that is decidable with no C++
  * value at all, the same way `class-ref`'s "no own `toString`" case answers
  * `"[object Object]"` without a call.
  *
@@ -823,6 +836,7 @@ export interface GlobalThisOperation extends IrOperationBase {
  */
 export interface UnresolvableReferenceOperation extends IrOperationBase {
   readonly kind: 'unresolvable-reference'
+  readonly temporalDeadZone?: true
   readonly result: IrResult
 }
 
@@ -933,6 +947,8 @@ export interface ComputeOperation extends IrOperationBase {
     | 'in'
     | 'instanceof'
     | 'template'
+    /** CopyDataProperties over an open source. Remaining operands are excluded keys. */
+    | 'object-rest'
     | 'require-object-coercible'
     /**
      * The presence half of an array pattern's own possibly-absent source
@@ -1016,6 +1032,9 @@ export interface JumpOperation extends Omit<IrOperationBase, 'lineage'> {
 export interface ReturnOperation extends Omit<IrOperationBase, 'lineage'> {
   readonly lineage: SemanticResultId | null
   readonly kind: 'return'
+  /** Source provenance only. A call typed void can still return a value
+   * in JavaScript, unlike an implicit exit or a bare return statement. */
+  readonly voidSource?: SemanticResultId
   /** `null` for a body whose declared result is `void`; there is no value to carry. */
   readonly value: IrOperand | null
 }
@@ -1232,6 +1251,8 @@ export interface IrRecordFieldInit {
 export interface AllocateRecordOperation extends IrOperationBase {
   /** Source allocation has the standard Object prototype; a tuple's record carrier cannot claim it. */
   readonly ordinaryObjectPrototype?: true
+  /** Distinguish a rest copy from a tuple, even for empty and all-index shapes. */
+  readonly objectRest?: true
   readonly kind: 'allocate-record'
   readonly fields: readonly IrRecordFieldInit[]
   /**
@@ -1442,6 +1463,7 @@ export interface MergeLiveArmRebuildOperation extends IrOperationBase {
  */
 export interface GetIteratorOperation extends IrOperationBase {
   readonly nativeIterable?: NativeIterableReceipt
+  readonly luaIteration?: import('../semantics/model/lua-operators.js').LuaIteration
   readonly kind: 'get-iterator'
   /** GetIterator captures next once on the returned iterator, before the first step. */
   readonly nativeNextMethodRead?: import('./native-iterator-field-views.js').NativeIteratorFieldRead
@@ -1720,6 +1742,8 @@ export interface IrBlock {
 export const allOperationsOf = (block: IrBlock): readonly IrOperation[] => [...block.operations, block.terminator]
 
 export interface IrBody {
+  /** Presence hint only. Actual type-only callee uses are proven from the sealed operations. */
+  readonly hasLuaOperatorReferences?: true
   /** Binding creation sites constrain cell lifetime even when no initializer writes a value. */
   readonly bindingLifetimeOrigins?: ReadonlyMap<DeclarationId, IrBlockId>
   /** Host binding/path resolution published before conversion certification. */

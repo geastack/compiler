@@ -12,7 +12,7 @@ test('object property and shorthand publications retain their own member identit
   const source = `const item = { value: 1 }; const alias = item;
     const box = { item, selected: alias, inner: { chosen: item } };
     box.item; box.selected; box.inner.chosen;
-    let target; ({ item: target } = box);`
+    let target, rest; ({ item: target, ...rest } = box);`
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, allowJs: true }
   const host = ts.createCompilerHost(options)
   const original = host.getSourceFile.bind(host)
@@ -45,6 +45,11 @@ test('object property and shorthand publications retain their own member identit
     assert.equal(flow.targetOf(reference)?.declaration, publication.target.declaration)
   }
   assert.ok(!publications.some((write) => write.site.getText() === 'item: target'), 'assignment patterns are not object publications')
+  const rest = declarations.find((declaration) => declaration.name.getText() === 'rest')!
+  assert.deepEqual(
+    flow.writesToDeclaration(rest).map((write) => [write.edge, write.slot, write.site.getText()]),
+    [['destructuring', 'whole', '...rest']]
+  )
   assert.equal(flow.calls.length, 0)
 })
 

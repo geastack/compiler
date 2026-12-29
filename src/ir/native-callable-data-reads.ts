@@ -237,7 +237,7 @@ export const nativeCallableOptionalDataReadsOf = (
   aliases?: NativeCallableReadPositions
 ): ReadonlyMap<IrOperation, NativeCallableDataSlot> => {
   const result = new Map<IrOperation, NativeCallableDataSlot>()
-  const operations = [...input.bodies.values()].flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
+  const { operations, definitions } = bodyOperationIndexOf(input.bodies)
   const functionReceiver = (operation: GetOperation): boolean => {
     const receiver = operation.receiver.representation
     return (
@@ -248,12 +248,9 @@ export const nativeCallableOptionalDataReadsOf = (
     )
   }
   if (!operations.some((operation) => operation.kind === 'get' && functionReceiver(operation))) return result
-  const definitions = new Map<IrValueId, IrOperation>()
   const byLineage = new Map<SemanticResultId, IrOperation | null>()
   const writes = nativeCallableDataWritesOf(input)
   for (const operation of operations) {
-    const value = resultOfIrOperation(operation)
-    if (value !== null) definitions.set(value.id, operation)
     // Inline keys and conversion temporaries share the write's lineage. Only
     // authenticated actual Set/Reflect.set operations can install the slot.
     if (operation.lineage !== null && writes.has(operation))

@@ -76,6 +76,8 @@ export type HostMember =
       readonly kind: 'method'
       readonly emit: string
       readonly arity: number
+      /** ECMA-262 21.1.2: reject non-Numbers before selecting a numeric host overload. */
+      readonly numberPredicate?: true
       /** Additional evaluated JS arguments the provider permits this entry to discard. */
       readonly ignoredTrailingArguments?: number
       /** Fixed parameter ordinals whose host declaration requires JavaScript ToString. */
@@ -564,6 +566,8 @@ export interface ReactiveCellPlan {
 }
 
 export interface HostSpellings {
+  readonly tstlPromiseFields?: boolean
+  readonly tstlTables?: boolean
   readonly members: HostMemberTable
   readonly constructors: HostConstructorTable
   readonly invocations: HostInvocationTable
@@ -642,6 +646,13 @@ export interface HostSpellings {
  * lived elsewhere would be two authorities over one question, and the drift
  * between them is silent -- preflight certifies, emission refuses by name.
  */
+const numberPredicate = (name: string): HostMember => ({
+  kind: 'method',
+  emit: `gea::host::NumberConstructor::${name}({arg0})`,
+  arity: 1,
+  numberPredicate: true
+})
+
 const nativeHandleProperty = (protocol: string, emit: string): HostMember => ({
   kind: 'property',
   store: null,
@@ -732,6 +743,8 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // runtime's `warn` overloads). An app's recoverable load-failure paths call
   // it, and each call refused by name until this row existed.
   ['Console.warn', { kind: 'method', emit: 'gea::host::console::warn({args})', arity: 'variadic' }],
+  ['Console.trace', { kind: 'method', emit: '/* see consoleDiagnosticText */', arity: 'call-site' }],
+  ['Console.assert', { kind: 'method', emit: '/* see consoleDiagnosticText */', arity: 'call-site' }],
   // `localStorage`. `gea::host::storage` is a singleton table rather than a
   // per-handle one, so no template here names a `{receiver}`.
   ['Storage.getItem', { kind: 'method', emit: 'gea::host::storage::getItem({arg0})', arity: 1 }],
@@ -921,35 +934,21 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
     'DateConstructor.UTC',
     { kind: 'method', emit: '/* unused: see dateConstructorCallText, emit-prototype-date.ts */', arity: 'call-site' }
   ],
-  // `Number.isInteger`/`Number.isFinite` -- ECMA-262 21.1.2.3 / 21.1.2.2.
-  //
-  // `method`, not `property`, and for the reason `Promise.resolve` is: there
-  // is no readable `CallableObject` behind them and there could not be one.
-  // `lib.es2015.core.d.ts` declares both `(number: unknown) => boolean`, so a
-  // callable carrier would have to name a parameter the declaration says is
-  // `unknown` -- which is to say it would have to box a number to ask whether
-  // it is an integer. The call has a spelling, the member on its own does not,
-  // and `gea::host::NumberConstructor`'s overload set refuses in clang for any
-  // carrier it cannot answer for rather than answering `false` for a value
-  // that is in fact an integer.
-  ['NumberConstructor.isInteger', { kind: 'method', emit: 'gea::host::NumberConstructor::isInteger({arg0})', arity: 1 }],
+  // These predicates test the argument's language type without ToNumber.
+  // The host overloads accept Numbers and already-dynamic values only.
+  ['NumberConstructor.isInteger', numberPredicate('isInteger')],
+  ['NumberConstructor.isFinite', numberPredicate('isFinite')],
+  ['NumberConstructor.isNaN', numberPredicate('isNaN')],
+  ['NumberConstructor.isSafeInteger', numberPredicate('isSafeInteger')],
   ['BigIntConstructor.asIntN', { kind: 'method', emit: 'gea::host::BigIntConstructor::asIntN({arg0}, {arg1})', arity: 2 }],
   ['BigIntConstructor.asUintN', { kind: 'method', emit: 'gea::host::BigIntConstructor::asUintN({arg0}, {arg1})', arity: 2 }],
-  ['NumberConstructor.isFinite', { kind: 'method', emit: 'gea::host::NumberConstructor::isFinite({arg0})', arity: 1 }],
-  // `isNaN`/`isSafeInteger` -- ECMA-262 21.1.2.4 / 21.1.2.5, `method` for the
-  // identical reason: both are declared `(number: unknown) => boolean`, so
-  // there is no callable carrier to read, and the overload set in
-  // `gea_runtime.h` refuses in clang for any carrier it cannot answer for.
-  ['NumberConstructor.isNaN', { kind: 'method', emit: 'gea::host::NumberConstructor::isNaN({arg0})', arity: 1 }],
-  ['NumberConstructor.isSafeInteger', { kind: 'method', emit: 'gea::host::NumberConstructor::isSafeInteger({arg0})', arity: 1 }],
   // `Number.parseInt` / `Number.parseFloat` -- 21.1.2.13 / 21.1.2.12, which the
   // specification defines as *the same function objects* the globals name.
   // `method`, not `property`: the runtime spells them as free functions, since
   // `parseInt`'s second parameter is optional and a `CallableObject`'s C++
-  // signature is one fixed arity. `arity: 2` is the declaration's own frame --
-  // `parseInt(string, radix?)` -- and the absent radix arrives as the `0` the
-  // clause's step 7 means by "absent", not as a guess.
-  ['NumberConstructor.parseInt', { kind: 'method', emit: 'gea::host::NumberConstructor::parseInt({arg0}, {arg1})', arity: 2 }],
+  // signature is one fixed arity. The runtime defaults an omitted radix
+  // to zero, selecting the language's prefix-based radix inference.
+  ['NumberConstructor.parseInt', { kind: 'method', emit: 'gea::host::NumberConstructor::parseInt({args})', arity: 'pass-through' }],
   ['NumberConstructor.parseFloat', { kind: 'method', emit: 'gea::host::NumberConstructor::parseFloat({arg0})', arity: 1 }],
   // The five `NumberConstructor` data properties -- 21.1.2.1 `EPSILON`, .6
   // `MAX_SAFE_INTEGER`, .7 `MAX_VALUE`, .8 `MIN_SAFE_INTEGER`, .9 `MIN_VALUE`.
@@ -973,6 +972,9 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // straight to C++, which has no overload for one. See `isArrayText`
   // (emit-host-invoke.ts).
   ['ArrayConstructor.isArray', { kind: 'method', emit: '/* unused: see isArrayText, emit-host-invoke.ts */', arity: 'call-site' }],
+  ['ObjectConstructor.groupBy', { kind: 'method', emit: '/* see groupByText */', arity: 'call-site' }],
+  ['MapConstructor.groupBy', { kind: 'method', emit: '/* unused: see groupByText, emit-host-invoke.ts */', arity: 'call-site' }],
+  ['ArrayConstructor.of', { kind: 'method', emit: '/* unused: returns the fresh rest array */', arity: 'call-site' }],
   ['ArrayConstructor.from', { kind: 'method', emit: '/* unused: see arrayFromText, emit-host-invoke.ts */', arity: 'call-site' }],
   // `Array.prototype` READ AS A VALUE -- `describe(Array.prototype, 'join')`
   // (test/runtime/static-intrinsic-reflection.runtime.js) passes it as an
@@ -1095,6 +1097,7 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   // promise it mints is typed by the call's own `Awaited<T>` and the per-element
   // registration is a carrier question only the emitter can answer, so the
   // renderer hands the runtime an adopter lambda rather than a fixed spelling.
+  ['PromiseConstructor.any', { kind: 'method', emit: '/* see promiseAnyText */', arity: 'call-site' }],
   ['PromiseConstructor.race', { kind: 'method', emit: '/* unused: see promiseRaceText, emit-host-invoke.ts */', arity: 'call-site' }],
   // `Symbol.for` -- ECMA-262 20.4.2.2. `call-site` because a LITERAL key does
   // not render as a call at all: `symbolMemberText` (emit-host-invoke.ts)
@@ -1201,6 +1204,10 @@ export const coreHostMembers: HostMemberTable = new Map<string, HostMember>([
   ['ObjectConstructor.create', { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }],
   [
     'ObjectConstructor.defineProperty',
+    { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }
+  ],
+  [
+    'ObjectConstructor.getOwnPropertyDescriptors',
     { kind: 'method', emit: '/* unused: see objectMemberText, emit-host-invoke.ts */', arity: 'call-site' }
   ],
   [
@@ -1414,6 +1421,9 @@ const hostIntrinsicLengths: ReadonlyMap<string, number> = new Map<string, number
   // `lib.d.ts` overloads say. It is read as a VALUE rather than called, so
   // there is no census arity behind it to fall back to -- see
   // `statedHostIntrinsicLength` below.
+  ['ObjectConstructor.groupBy', 2],
+  ['MapConstructor.groupBy', 2],
+  ['ArrayConstructor.of', 0],
   ['ArrayConstructor.from', 1]
 ])
 

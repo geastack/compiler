@@ -20,6 +20,7 @@ import { hostObjectWalkedSourcesOf } from './host-template-conversions.js'
 import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
 import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
+import { iterableTemplateReadsOf } from './native-method-frames.js'
 import { hostTemplateFrameOf, nativeCallFrameOf, nativeIteratorMethodFrameOf, receivedCallArguments } from './call-entry.js'
 import { censusClassStaticFieldSlots, staticFieldSlotOf } from './class-static-fields.js'
 import { classConstructorBodyMatches, constructMatchesAbi } from './construct-entry.js'
@@ -1589,11 +1590,22 @@ export const reflectionExposureOf = (
   // lower-invocation publishes intrinsicReflection only for an authenticated
   // template callee. Its actual field effects are handled below; its unused
   // function-value ABI cannot expose the descriptor that template constructs.
+  const bodyByFunction = new Map<string, IrBody | null>()
+  const bodyByOperation = new Map<IrOperation, IrBody>()
+  for (const body of bodies) {
+    for (const block of body.blocks.values())
+      for (const operation of [...block.operations, block.terminator]) bodyByOperation.set(operation, body)
+    if (body.abi === null) continue
+    const key = String(body.sourceOwner)
+    bodyByFunction.set(key, bodyByFunction.has(key) ? null : body)
+  }
   const nativeTemplateCallee = (operation: IrOperation): boolean =>
     operation.kind === 'call' &&
     (operation.fixedDataDefinition?.nativeFieldProtocol === 'unused' ||
       operation.intrinsicReflection !== undefined ||
-      operation.nativeOwnAssignment !== undefined)
+      operation.nativeOwnAssignment !== undefined ||
+      ((operation.hostTemplate === 'array-from' || operation.hostTemplate === 'object-from-entries') &&
+        iterableTemplateReadsOf(bodyByOperation.get(operation)!).has(operation.callee.value)))
   const nativeDefinitionCallees = new Set<IrValueId>()
   for (const operation of operations)
     if (operation.kind === 'call' && nativeTemplateCallee(operation)) nativeDefinitionCallees.add(operation.callee.value)
@@ -1622,15 +1634,6 @@ export const reflectionExposureOf = (
       if (!nativeDefinitionCallees.has(operand.value)) materializedRepresentations.add(representationKey(operand.representation))
       observedValues.add(operand.value)
     }
-  }
-  const bodyByFunction = new Map<string, IrBody | null>()
-  const bodyByOperation = new Map<IrOperation, IrBody>()
-  for (const body of bodies) {
-    for (const block of body.blocks.values())
-      for (const operation of [...block.operations, block.terminator]) bodyByOperation.set(operation, body)
-    if (body.abi === null) continue
-    const key = String(body.sourceOwner)
-    bodyByFunction.set(key, bodyByFunction.has(key) ? null : body)
   }
   const unobservedInputs = createUnobservedCallableInputs(bodies, (operation) => bodyByOperation.get(operation))
   const storedCallableIgnores = (
@@ -1964,7 +1967,7 @@ export const reflectionExposureOf = (
     // A call the printer spells from a host template never enters the callee's
     // declared convention, so that convention is not its frame; the template's
     // own is (`hostTemplateFrameOf`), and where it answers it alone decides.
-    const template = hostTemplateFrameOf(operation, options.conversions, deriver, classes)
+    const template = hostTemplateFrameOf(operation, options.conversions, deriver, classes, 'native-field-protocol')
     if (template !== undefined) {
       if (template) closedCallOperations.add(operation)
       continue

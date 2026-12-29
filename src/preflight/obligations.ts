@@ -143,6 +143,9 @@ export interface TargetRuntimeManifest {
   /** Property-access recipes, keyed `${internalMethod}:${keyIsComputed}`. */
   readonly propertyRecipes: ReadonlySet<string>
   /** Ownerships (`Ownership` values, plus `'value'`) the capture path can transport. */
+  /** Reference identities retained directly in a managed closure cell,
+   * without copying the captured carrier into a native environment. */
+  readonly managedCaptures?: ReadonlySet<'promise' | 'iterator'>
   readonly captureOwnershipSupport: ReadonlySet<string>
   /** Authenticated host protocols, keyed `${protocol}@${version}`. */
   readonly nativeProtocols: ReadonlySet<string>

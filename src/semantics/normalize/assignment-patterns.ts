@@ -36,10 +36,26 @@ export const isObjectAssignmentElement = (node: ts.Node): node is ObjectAssignme
   ts.isObjectLiteralExpression(node.parent) &&
   isAssignmentPattern(node.parent)
 
+export const isObjectAssignmentRest = (node: ts.Node): node is ts.SpreadAssignment =>
+  ts.isSpreadAssignment(node) && ts.isObjectLiteralExpression(node.parent) && isAssignmentPattern(node.parent)
+
+export const objectAssignmentDefault = (node: ObjectAssignmentElement): ts.Expression | undefined => {
+  if (ts.isShorthandPropertyAssignment(node)) return node.objectAssignmentInitializer
+  const rhs = node.initializer
+  return ts.isBinaryExpression(rhs) && rhs.operatorToken.kind === ts.SyntaxKind.EqualsToken ? rhs.right : undefined
+}
+
 /** A target reference is evaluated, but its old value is never read. */
 export const objectAssignmentElementOfTarget = (node: ts.Node): ObjectAssignmentElement | null => {
   let current = node
   while (current.parent && ts.isParenthesizedExpression(current.parent)) current = current.parent
+  if (
+    current.parent &&
+    ts.isBinaryExpression(current.parent) &&
+    current.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    current.parent.left === current
+  )
+    current = current.parent
   const parent = current.parent
   if (!parent || !isObjectAssignmentElement(parent)) return null
   return (ts.isPropertyAssignment(parent) ? parent.initializer : parent.name) === current ? parent : null

@@ -595,6 +595,8 @@ export interface ConditionalMembership {
    * here is.
    */
   readonly hasLatch: (loop: OperationId) => boolean
+  /** A constant-false head test exits before the first iteration. */
+  readonly skipsBody: (loop: OperationId) => boolean
   /**
    * The condition a *tail*-tested loop repeats on -- `do`/`while`'s own test.
    *
@@ -610,7 +612,7 @@ export interface ConditionalMembership {
    * back edge is unconditional and whose loop-tail operation therefore carries
    * no condition operand at all.
    */
-  readonly tailTestOf: (loop: OperationId) => SemanticResultId | null
+  readonly tailTestOf: (loop: OperationId) => SemanticResultId | false | null
 }
 
 /**
@@ -734,7 +736,8 @@ export const collectConditionalMembership = (
   const arms = new Map<SemanticResultId, { truthy: boolean; falsy: boolean }>()
   const predicates = new Map<SemanticResultId, TestPredicate>()
   const loopGuards = new Map<SemanticResultId, OperationId>()
-  const tailTests = new Map<OperationId, SemanticResultId>()
+  const skippedBodies = new Set<OperationId>()
+  const tailTests = new Map<OperationId, SemanticResultId | false>()
   const latchLoops = new Set<OperationId>()
 
   // Edge order is the chain order WITHIN one publisher, and the chains are
@@ -868,6 +871,12 @@ export const collectConditionalMembership = (
     if (operation?.family !== 'control') continue
     if (operation.form !== 'loop' && operation.form !== 'loop-tail') continue
     const condition = operandOf(operation, 'condition', 0)
+    // The producer omits truthy constants. A remaining literal exits
+    // before a head-tested body or after one tail-tested iteration.
+    if (condition?.source.kind === 'constant') {
+      if (operation.form === 'loop-tail') tailTests.set(operationId, false)
+      else skippedBodies.add(operationId)
+    }
     if (condition?.source.kind !== 'result') continue
     if (operation.form === 'loop') loopGuards.set(condition.source.result, operationId)
     else tailTests.set(operationId, condition.source.result)
@@ -890,6 +899,7 @@ export const collectConditionalMembership = (
       return null
     },
     hasLatch: (loop) => latchLoops.has(loop),
+    skipsBody: (loop) => skippedBodies.has(loop),
     tailTestOf: (loop) => tailTests.get(loop) ?? null
   }
 }

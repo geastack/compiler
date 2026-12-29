@@ -588,3 +588,51 @@ test('publishing a callback cache or obtaining values through opaque code cannot
     assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
   }
 })
+
+test('a closure observes the current native Function table across an outer installation', () => {
+  const result = compileSource(readFileSync(resolve('test/runtime/native-function-live-data.runtime.ts'), 'utf8'))
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const live = receiptsOf(result).find(({ receipt }) => receipt.key === 'bar' && receipt.optionalRead)
+  assert.ok(live && live.operation.kind === 'get')
+  assert.equal(live.receipt.storage.kind, 'string')
+  assert.equal(live.operation.result.representation.kind, 'optional')
+  assert.equal(live.receipt.materialization, null)
+  assert.ok(live.receipt.optionalRead)
+  assert.equal(
+    nativeCallableDataSlotMatches(live.receipt, {
+      ...live.receipt,
+      optionalRead: { ...live.receipt.optionalRead, absent: live.receipt.optionalRead.present }
+    }),
+    false
+  )
+})
+
+test('a Function data installation in the entry block dominates its iterator body', () => {
+  const program = `export {};
+    function run(){
+      function *foo(s:string){yield s}
+      foo.bar="bar";
+      for(const s of foo("foo")) return s+foo.bar
+    }
+    console.log(run())`
+  const result = compileSource(program)
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const read = receiptsOf(result).find(({ operation, receipt }) => operation.kind === 'get' && receipt.key === 'bar')
+  assert.ok(read)
+  assert.equal(read.receipt.storage.kind, 'string')
+  assert.match(result.source!, /callableNativeDataGet/)
+  // An installation on just one edge cannot provide the same evidence.
+  const conditional = compileSource(
+    program
+      .replace('function run()', 'function run(install=true)')
+      .replace('foo.bar=', 'if(install) foo.bar=')
+      .replace('s+foo.bar', 's+(foo as typeof foo).bar')
+  )
+  assert.equal(conditional.diagnostics.clean, true, JSON.stringify(conditional.diagnostics.diagnostics))
+  assert.equal(conditional.certificate, null)
+  assert.ok(conditional.refusals.some((r) => r.key === 'property-access:function:get:native-data-slot'))
+})

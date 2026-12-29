@@ -1,3 +1,4 @@
+import { classRefTransportKind } from '../class-ref-transport.js'
 import { nativePrototypeObjectText } from './native-prototype.js'
 import { staticFieldStorageAlongOf, constructorViewFieldsOf } from '../../../ir/class-static-fields.js'
 import type { CallableAbi, RecordField, Representation } from '../../../representation/model.js'
@@ -12,6 +13,7 @@ import {
   bindingReference,
   captureFieldText,
   cppEnvironmentStructName,
+  cppConstructThunkName,
   cppThunkEntryText,
   createCppEmitBlockedError,
   frameHandleText,
@@ -41,6 +43,7 @@ import {
   cppRecordStructName,
   cppResultTypeOf,
   cppStringLiteral,
+  literalPropertyKeyText,
   cppTypeOf,
   cppUndefinedIn,
   cppUndefinedValue
@@ -91,7 +94,11 @@ import {
  * `make(41)` dies on `gea_e->c0`. The environment is not optional information
  * this can default; it is the frame the body will read.
  *
- * The fields are read with `bindingReference` in the frame performing the
+ * For an instance method the class evaluation has already captured all
+ * fields. A Get retains that environment in the extracted Function, so
+ * invoking it later never consults the caller's lexical frame or receiver.
+ *
+ * Other method fields are read with `bindingReference` in the frame performing the
  * READ, which is the same rule `emitAllocateCallable` uses in the frame
  * performing the allocation -- and it is what makes this fail closed rather
  * than guess: a read from a frame that cannot name the captured cell raises
@@ -108,11 +115,16 @@ import {
  *   exists only if the reading frame has a receiver at all, a fact this
  *   expression-level path has no way to establish.
  */
-export const methodEnvironmentText = (ctx: EmitContext, callable: FunctionId, what: string): string => {
+export const methodEnvironmentText = (ctx: EmitContext, callable: FunctionId, what: string, state?: string): string => {
   const admission = ctx.captures.of(callable)
   if (admission.kind === 'none') return 'nullptr'
   if (admission.kind === 'refused') {
     throw createCppEmitBlockedError('capture:refused', `${what} reads a method whose environment cannot be built: ${admission.reason}`)
+  }
+  const owner = ctx.captures.classMethodOwner(callable)
+  if (owner !== null) {
+    if (!state) throw createCppEmitBlockedError('capture:class-method', `${what} has no prototype evaluation`)
+    return `gea::packTransientEnvironment(*gea::nativeClassMemberEnvironment<${cppClassName(owner)}, ${cppEnvironmentStructName(callable)}>(${state}))`
   }
   if (admission.layout.slots.some((slot) => slot.boxed)) {
     throw createCppEmitBlockedError(
@@ -179,7 +191,6 @@ export const classMethodValueText = (
       `method "${key}" names no body to take a function object of`
     )
   }
-  const environment = methodEnvironmentText(ctx, method.callable, `a "get" of "${key}"`)
   const valueType = cppTypeOf(valueRepresentation)
   const bodyAbi = ctx.abiOfCallable(method.callable)
   if (bodyAbi === null) throw createCppEmitBlockedError('call-abi:class-method', `method "${key}" body has no callable convention`)
@@ -188,7 +199,6 @@ export const classMethodValueText = (
     layout.methods.some((entry) => entry.callable === method.callable && entry.key === key)
   )
   if (owner === undefined) throw createCppEmitBlockedError('call-abi:class-method-owner', `method "${key}" has no declaring prototype`)
-  const payload = `${cppTypeOf(bodyRepresentation)}{${cppThunkEntryText(ctx, method.callable)}, ${environment}}`
   const override =
     receiverRepresentation.kind === 'class-ref' && !dispatchesStatically(ctx, operation.receiver)
       ? classMethodOverrideOf(ctx.classes, receiverRepresentation.declaration, key)
@@ -205,6 +215,8 @@ export const classMethodValueText = (
     classDynamicMethodShadowOf(ctx.classes, receiverRepresentation.declaration, key)
   const heldReceiver = override === null && !shadowed ? receiverText : 'gea_method_receiver'
   const state = `${heldReceiver}->gea_method_state`
+  const environment = methodEnvironmentText(ctx, method.callable, `a "get" of "${key}"`, state)
+  const payload = `${cppTypeOf(bodyRepresentation)}{${cppThunkEntryText(ctx, method.callable)}, ${environment}}`
   const bodyValue = `gea::nativeClassMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}>(${state}, ${payload})`
   const carrier = prototypeMethodCarrierOf(valueRepresentation)
   const materialized =
@@ -1031,6 +1043,26 @@ export const exactComputedPrototypeMethodText = (ctx: EmitContext, operation: Ge
   return `([&]() -> ${type} { const std::string& gea_method_key = ${keyText}; ${branches.join(' ')} return gea::host::unreachableValue<${type}>(); })()`
 }
 
+/** Static accessors can be inherited. Preserve the evaluating subclass's
+ * environment and adapt the construct thunk to the declaring class ABI. */
+export function staticAccessorReceiverText(source: Representation, target: Representation, text: string): string {
+  if (representationKey(source) === representationKey(target)) return text
+  if (
+    source.kind === 'constructor-family' &&
+    target.kind === 'constructor-family' &&
+    source.members.length === 1 &&
+    target.members.length === 1 &&
+    source.abi.result.kind === 'class-ref' &&
+    source.abi.result.declaration === source.members[0] &&
+    target.abi.result.kind === 'class-ref' &&
+    target.abi.result.declaration === target.members[0] &&
+    classRefTransportKind(source.abi.result, target.abi.result) === 'upcast' &&
+    abiKey({ ...source.abi, result: target.abi.result }) === abiKey(target.abi)
+  )
+    return `gea::upcastConstructor<${cppTypeOf(target)}, &${cppConstructThunkName(source.members[0]!)}>(${text})`
+  throw createCppEmitBlockedError('property-access:static-accessor:receiver', 'Static accessor requires a compatible constructor receiver')
+}
+
 /**
  * The emitted global one `ClassName.KEY` names, or `null` when the
  * whole-program census claimed no storage for it.
@@ -1178,7 +1210,7 @@ export const classConstructorStaticMemberTextFor = (
       if (abi === null)
         throw createCppEmitBlockedError('property-access:class-prototype:method-abi', 'prototype method has no native convention')
       const representation: Representation = { kind: 'function-value-dispatch', abi }
-      const environment = methodEnvironmentText(ctx, method.callable, `prototype method ${method.key}`)
+      const environment = methodEnvironmentText(ctx, method.callable, `prototype method ${method.key}`, state)
       const payload = `${cppTypeOf(representation)}{${cppThunkEntryText(ctx, method.callable)}, ${environment}}`
       return {
         representation,
@@ -1243,7 +1275,7 @@ export const classConstructorStaticMemberTextFor = (
       // `structural-receiver.ts`'s static branch); `C.method` is the call
       // `getter(C)`, the same shape the instance read above renders.
       const getterAbi = ctx.abiOfCallable(site.accessor.getter)
-      const called = `${cppBodyName(site.accessor.getter)}(${getterAbi?.receiver ? receiverText() : ''})`
+      const called = `${cppBodyName(site.accessor.getter)}(${getterAbi?.receiver ? staticAccessorReceiverText(receiver, getterAbi.receiver, receiverText()) : ''})`
       // The call yields the getter's OWN result carrier; a site publishing a
       // different one (a computed read boxes to `dynamic`) converts from it
       // rather than pretending the call already produced the published type.
@@ -1273,13 +1305,16 @@ export const classConstructorStaticMemberTextFor = (
     const object = `{${cppThunkEntryText(ctx, site.method.callable)}, ${methodEnvironmentText(ctx, site.method.callable, `a "get" of static "${key}"`)}}`
     if (methodAbi === null) return `${cppTypeOf(result)}${object}`
     const methodRepresentation: Representation = { kind: 'function-value-dispatch', abi: methodAbi }
-    const converted = alignedValueText(
-      ctx,
-      'class-properties/emit-class-properties.ts:776',
-      methodRepresentation,
-      result,
-      `${cppTypeOf(methodRepresentation)}${object}`
-    )
+    // Repeated reads of a static method must share the Function on the
+    // declaring constructor, even through a subclass or an ABI adapter.
+    const tag = `&${cppCallableDeclarationTagName(site.method.callable)}`
+    const payload = `${cppTypeOf(methodRepresentation)}${object}`
+    const shared = genericStaticOwnerOf(ctx, receiver)
+    const methodValue =
+      shared !== null
+        ? `gea::nativeClassMethodValueAt<${tag}>(gea::sharedConstructorStaticState(${cppStringLiteral(shared)}), ${payload})`
+        : `gea::nativeClassMethodValue<${cppClassName(site.owner)}, ${tag}>(gea::nativeClassMethodStateFromEnvironment((${receiverText()}).environment), ${payload})`
+    const converted = alignedValueText(ctx, 'class-properties/emit-class-properties.ts:776', methodRepresentation, result, methodValue)
     if (converted !== null) return converted
     throw createCppEmitBlockedError(
       `conversion:${representationKey(methodRepresentation)}->${representationKey(result)}`,
@@ -1325,6 +1360,17 @@ export const classConstructorStaticMemberTextFor = (
       )
     }
   }
+  // For a dynamic observation of a source class the declared static
+  // chain is exhausted. An instance field of the same name is irrelevant.
+  // Consult the constructor's sidecar, then Function.prototype.
+  if (
+    result.kind === 'dynamic' &&
+    key !== 'name' &&
+    key !== 'length' &&
+    receiver.members.length &&
+    receiver.members.every((id) => ctx.classes.get(id)?.nativeBase === null)
+  )
+    return `gea::constructorExtraGet(${receiverText()}, ${literalPropertyKeyText(key)})`
   throw createCppEmitBlockedError(
     `property-access:${representationKey(receiver)}:get:false`,
     `"${key}" is not a static field, accessor or method of class ${receiver.members.join('|')} or of any class it extends`

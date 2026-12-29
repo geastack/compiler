@@ -71,3 +71,10 @@ export const promiseAllResolutionOf = (input: Representation): PromiseAllResolut
 export const requiresPromiseAllResolution = (input: Representation): boolean =>
   (input.kind === 'optional' && holdsThenable(input.payload)) ||
   ((input.kind === 'optional' || input.kind === 'tagged-union') && awaitedRepresentation(input) === null)
+
+/** PromiseResolve cannot observe a then property on a primitive. A literal
+ * tuple mixes these already-fulfilled positions with pending promises. */
+export const plainPromiseInput = (input: Representation): boolean =>
+  input.kind === 'string' || input.kind === 'scalar' || input.kind === 'null' || input.kind === 'undefined' || input.kind === 'symbol'
+
+export const needsTupleResolution = (input: Representation): boolean => plainPromiseInput(input) || requiresPromiseAllResolution(input)

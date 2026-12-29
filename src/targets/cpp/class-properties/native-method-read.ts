@@ -43,10 +43,10 @@ export const nativeClassMethodReadText = (
         'capture:native-method-view',
         `a structural read of method "${key}" cannot name its published lexical environment in this frame`
       )
-    const environment = ctx.methodEnvironment?.(method.callable, `a structural read of method "${key}"`) ?? 'nullptr'
     const entry = cppThunkEntryText({ functionFacts: ctx.functionFacts, abiOfCallable: ctx.abiOfCallable }, method.callable)
     const object = 'gea_method_object'
     const state = `${object}->gea_method_state`
+    const environment = ctx.methodEnvironment?.(method.callable, `a structural read of method "${key}"`, state) ?? 'nullptr'
     const native =
       `gea::nativeClassMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(method.callable)}>` +
       `(${state}, ${cppTypeOf(own)}{${entry}, ${environment}})`

@@ -1769,6 +1769,10 @@ export const partialDeadMergeArms = (representation: Representation): PartialMer
  */
 export const ownershipOf = (representation: Representation): string | null => {
   switch (representation.kind) {
+    case 'promise':
+      // Both Promise<V> and Promise<void> copy a strong Ref to their
+      // settlement state. Capturing the handle retains that same state.
+      return 'shared-refcount'
     case 'void':
     case 'scalar':
     case 'string':
@@ -1833,7 +1837,7 @@ export const ownershipOf = (representation: Representation): string | null => {
     }
     default:
       // `unresolved`, `proxy-object`, `borrowed-ref`, `dense-buffer`,
-      // `native-sequence`, `iterator`, `promise`: none states a copy-safe
+      // `native-sequence`, `iterator`: none states a copy-safe
       // ownership, either because the carrier has no ownership field to read
       // (a proxy's two-part identity) or because it is explicitly borrowed
       // from somewhere else. Refusing them is the fail-closed answer, not a

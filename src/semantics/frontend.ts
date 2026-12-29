@@ -1,3 +1,17 @@
+import { fileURLToPath } from 'node:url'
+import { invalidModuleArgumentSyntax, invalidRangeSyntax } from './native-lua-operators.js'
+import { sideEffectScriptOf } from './module-resolution.js'
+import type { LuaBundle, LuaModuleVarargs } from './model/lua-operators.js'
+import { luaScriptKey, luaSourceDiagnostics, type LuaSyntaxDiagnostic } from './lua-syntax-diagnostics.js'
+import {
+  createLuaReceiverCheck,
+  luaNamespaceOwner,
+  luaAmbientGlobals,
+  luaHostVariables,
+  type LuaAmbientBinding,
+  type LuaReceiverDiagnostic,
+  type LuaReceiverFrame
+} from './lua-receiver-diagnostics.js'
 import { sourceNativeIterableOf } from './normalize/source-native-iterable.js'
 import { transformedAssignmentCaptureOf, transformedAssignmentCaptureRequirement } from './source-transform-capture.js'
 import type { NativeIterableProvider } from '../plugins/native-iterable-providers.js'
@@ -19,6 +33,17 @@ import type {
 import { censusNativeFunctionSignatures, type NativeFunctionSignatureCensus } from './native-function-signatures.js'
 import { anyKeyedWriteTypes, prototypeMutatedConstructorTypes, proxyFallbackTypes } from './dynamic-fallback.js'
 import ts from '#typescript'
+import {
+  luaOperatorAt,
+  luaModuleNameOf,
+  createLuaExtensionCheck,
+  luaIterationAt,
+  luaMultiPayload,
+  luaVarargPayload,
+  luaMultiAt,
+  luaTableNewAt,
+  type LuaExtensionDiagnostic
+} from './normalize/lua-operators.js'
 import { structuralShapeKey } from './model/structural-types.js'
 import { checkerUnionOf } from './checker-union.js'
 import { createPackageDeclarationNames, resolveHostMethod, type HostMethodBindingTable } from './host-methods.js'
@@ -31,9 +56,11 @@ import type { SemanticGraph } from './model/graph.js'
 import { createStructuralTypeTable } from './model/structural-type-table.js'
 import { censusProgram } from './normalize/census.js'
 import type { FamilyProducer } from './normalize/contribution.js'
+import { luaStatementObserver, type LuaStatementInputs } from './lua-statement-comments.js'
 import { createIdentityTable, rootSpecialization, walkOrdinals, type IdentityTable } from './normalize/identities.js'
 import { censusDeclaredFloats, censusDeclaredIntegers, type DeclaredIntegerWidth } from './declared-integers.js'
 import { gatingEdges } from './normalize/gating.js'
+import { intrinsicGuardPresence } from './normalize/producers/optional-chain.js'
 import { normalizeProgram } from './normalize/normalize.js'
 import type { ProducerContext } from './normalize/producer-context.js'
 import { sourcePrefixedPropertyKey, variableInitializationPrecedesRead } from './normalize/property-key-domain.js'
@@ -53,6 +80,7 @@ import { censusAssertedArgumentArms } from './normalize/asserted-argument-arms.j
 import { censusSymbolKeyedThisSlots } from './normalize/symbol-keyed-this-slots.js'
 import { censusSuppressedWriteArms } from './normalize/suppressed-write-arms.js'
 import { withOverrideFieldArms } from './normalize/override-field-arms.js'
+import { withDeletedArrayElementArms } from './normalize/deleted-array-element-arms.js'
 import { censusDeclaredMembers } from './normalize/structural-declarations.js'
 import { bodyReadsThis } from './normalize/structural-receiver.js'
 import { censusInstantiations } from './normalize/instantiation.js'
@@ -67,11 +95,12 @@ import {
 import { censusDeadTypeofGuards, type DeadTypeofGuardCensus } from './normalize/dead-typeof-guards.js'
 import { censusArgumentsObjects } from './normalize/arguments-objects.js'
 import { censusUnresolvableNames, isTypeofOperand, noHostProvidedNames } from './normalize/unresolvable-names.js'
-import { installedGlobalPropertiesOf } from './normalize/installed-global-properties.js'
+import { installedAugmentationsOf, installedGlobalPropertiesOf, realmBindingsOf } from './normalize/installed-global-properties.js'
 import { censusGlobalHostMutations } from './normalize/global-host-mutations.js'
 import { HostMutationTaint, type GlobalHostMutationTaint } from './normalize/host-mutation-keys.js'
 import { createCensusComputedKeysOf } from './normalize/host-mutation-computed-keys.js'
 import { closedArrayLengthComparisonIsFalse, closedCallableAuthorityOf } from './normalize/flow/callable-reach.js'
+import { directGlobalReceiverOf } from './normalize/flow/source-global-binding.js'
 import { sourceDescriptorOwnProtocolOf } from './normalize/flow/source-descriptor-protocol.js'
 import { sourceAccessorDescriptorOf, sourceAccessorDescriptorOwnNamesOf } from './normalize/flow/source-accessor-descriptor.js'
 import {
@@ -93,6 +122,7 @@ import { runtimeParametersOf } from './normalize/flow/targets.js'
 import { outermostErasureOf, unwrapErasedExpression } from './normalize/producers/erasure.js'
 import { isBitwiseOperator } from './normalize/flow/number-completion.js'
 import { sourceNativeClassAliasTypeAt } from './normalize/flow/source-native-class-alias.js'
+import { sourceNativeExplicitInvocationTypeAt } from './normalize/flow/source-native-explicit-invocation.js'
 import { createSpecializedSourceFrames } from './normalize/specialized-source-frames.js'
 import {
   attachDeferredIntrinsicProtocolLedger,
@@ -132,7 +162,7 @@ import { createReassignedBindingCensus } from './normalize/reassigned-bindings.j
 import { createCommonJsRequireCensus, staticRequireOutcomeOf } from './normalize/commonjs-require.js'
 import { censusCommonJsModuleRecords } from './normalize/commonjs-module-record.js'
 import { reportCommonJsActivation } from './normalize/commonjs-callable-activation.js'
-import { censusNamespacePaths } from './normalize/namespace-paths.js'
+import { censusNamespacePaths, isSourceNamespace } from './normalize/namespace-paths.js'
 import { arrayTypeWithElement, numericIndexAbsenceProven, closedLiteralMemberAbsenceProven } from './normalize/derived-expression-type.js'
 import { logicalLeftObjectTruthyAt } from './normalize/logical-object-truthiness.js'
 import { unreachableExpressionStatementsOf } from './normalize/return-paths.js'
@@ -174,13 +204,15 @@ import { settleBindingCensus, type RoundCensus } from './normalize/binding-fixpo
 import { withJsDocTypeNames } from './normalize/jsdoc-type-names.js'
 import {
   censusReachability,
+  hasDebugBinding,
   wholeProgram,
   fileEvaluates,
   moduleEvaluationOrder,
   nodeIsReachable,
   type ProgramReachability
 } from './normalize/reachability.js'
-import { createProgram, defaultCompilerOptions, type ResolutionProbe } from './program.js'
+import { luaExternalPosition, type LuaExternalOrigins } from './lua-external-modules.js'
+import { createProgram, defaultCompilerOptions, type ProgramInput, type ResolutionProbe } from './program.js'
 import { createJsxRuntimeModuleResolver } from './jsx-runtime-provider.js'
 import { createFrontendTiming, progress, progressed } from './frontend-timing.js'
 import type { DiagnosticSourcePreparationAudit } from './diagnostic-source-preparation.js'
@@ -213,7 +245,7 @@ import {
   functionDeclarationOf,
   generatorDeclarationOf,
   asyncGeneratorDeclarationOf,
-  mapIteratorDeclarationOf,
+  collectionIteratorDeclarationOf,
   arrayIteratorDeclarationOf,
   hostProtocolBindings,
   keyedCollectionDeclarationsOf,
@@ -241,6 +273,21 @@ import type { HostMethodBinding } from './host-methods.js'
  */
 
 export interface FrontendInput {
+  readonly experimentalDecorators?: boolean
+  /** Limit automatically visible @types packages for virtual projects. */
+  readonly ambientTypePackages?: readonly string[]
+  /** Override implicit strict mode for scripts in a virtual project without a tsconfig. */
+  readonly alwaysStrict?: boolean
+  readonly strictNullChecks?: boolean
+  readonly resolveJsonModule?: boolean
+  /** Report an empty JSON file at module evaluation time, as a loader would. */
+  readonly throwOnEmptyJson?: boolean
+  /** Hosts whose JSON loader binds a namespace import to the document itself. */
+  readonly jsonNamespaceAsDefault?: boolean
+  readonly commonJs?: boolean
+  readonly verbatimModuleSyntax?: boolean
+  readonly useDefineForClassFields?: boolean
+  readonly classicJsx?: { readonly jsxFactory?: string; readonly jsxFragmentFactory?: string }
   readonly nativeFunctionDeclarations?: readonly NativeHostFunctionDeclaration[]
   /** Package checkouts prepared by the project loader; the compiler discovers their implementation entries. */
   readonly packageSources?: readonly PackageSource[]
@@ -300,6 +347,28 @@ export interface FrontendInput {
    * them.
    */
   readonly reactiveReceiver?: (context: Omit<ProducerContext, 'ordinals' | 'evaluationOrdinals'>, type: ts.Type) => boolean
+  readonly exposeInstanceMembers?: boolean
+  readonly luaTstlSyntax?: boolean
+  readonly luaHostVariables?: boolean
+  readonly luaMergeScriptEnums?: boolean
+  readonly luaScriptGlobals?: boolean
+  readonly luaBundle?: boolean
+  readonly luaCustomNames?: boolean
+  readonly luaHostSourceMap?: boolean
+  readonly preserveEntryDeclarations?: boolean
+  readonly luaPreserveComments?: boolean
+  readonly luaStatementComments?: LuaStatementInputs
+  readonly luaExternalModules?: ReadonlySet<string>
+  readonly luaAllowedConstantDiagnostics?: readonly (2869 | 2871 | 2872)[]
+  readonly luaReceiverCheck?: { readonly noImplicitSelf: boolean }
+  readonly luaLanguageVersion?: string
+  readonly lua51AllowTryCatchInAsyncAwait?: boolean
+  readonly luaExtensions?: boolean
+  readonly luaModuleArguments?: ProgramInput['luaModuleArguments']
+  readonly luaDecoratorClassNames?: boolean
+  readonly luaSetmetatable?: true
+  readonly immediateImports?: boolean
+  readonly luaOperatorIssues?: Set<string>
   readonly hostReachedMemberKeys?: ReadonlySet<string>
   /**
    * Every name an installed host defines by linkage -- the keys of its
@@ -415,6 +484,7 @@ export interface FrontendInput {
   readonly statedModuleSet?: boolean
   /** Caller-stated classic-script lexical realm boundary; see `ProgramInput.closedScriptScope`. */
   readonly closedScriptScope?: boolean
+  readonly unboundScriptGlobals?: ReadonlySet<string>
   readonly closedSourceEventRegistry?: symbol
 }
 
@@ -504,6 +574,9 @@ export interface FrontendResult {
    * the SAME position index, never a second one.
    */
   readonly locationOfDeclaration: (declaration: DeclarationId) => DiagnosticLocation | null
+  /** Position of an identifier declared by this node, when it has one. */
+  readonly namedLocationOfNode: (node: NodeId) => (DiagnosticLocation & { readonly name: string }) | null
+  readonly namedLocationOfDeclaration: (declaration: DeclarationId) => (DiagnosticLocation & { readonly name: string }) | null
   /** The source text of a node identity, through the same walk as `locationOfNode`, for display only. */
   readonly textOfNode: (node: NodeId) => string | null
   /** The name a declaration is spelled with in the source, through the same walk, for display only. */
@@ -540,7 +613,31 @@ export interface FrontendResult {
    * runs the modules in order. Without one an emitted program is a set of
    * bodies nothing calls.
    */
+  readonly luaExtensionDiagnostics?: readonly LuaExtensionDiagnostic[]
+  readonly luaSyntaxDiagnostics?: readonly LuaSyntaxDiagnostic[]
+  readonly luaReceiverDiagnostics?: readonly LuaReceiverDiagnostic[]
+  readonly luaReceiverFrames?: ReadonlyMap<NodeId | DeclarationId, LuaReceiverFrame>
+  readonly luaConstructors?: ReadonlyMap<DeclarationId, string>
+  readonly debugCells?: readonly DeclarationId[]
+  readonly luaScriptBindings?: ReadonlyMap<DeclarationId, string>
+  readonly luaShebang?: string
+  readonly luaEnumExports?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>
+  readonly debugInitializers?: ReadonlyMap<NodeId, NodeId>
+  readonly debugHeritage?: ReadonlyMap<DeclarationId, NodeId>
+  readonly luaCustomNames?: ReadonlyMap<DeclarationId, string>
+  readonly luaStatements?: Pick<ReturnType<typeof luaStatementObserver>, 'comments' | 'owners'>
+  readonly luaDocumentation?: ReadonlyMap<DeclarationId, readonly (DiagnosticLocation & { readonly text: string })[]>
+  readonly luaModuleVarargs?: LuaModuleVarargs
+  readonly luaBundle?: LuaBundle
+  readonly luaAmbientBindings?: ReadonlyMap<DeclarationId, LuaAmbientBinding>
+  readonly luaAmbientMemberNames?: ReadonlyMap<NodeId, string>
+  readonly realmBindings?: ReadonlyMap<DeclarationId, string>
+  readonly uninitializedExports?: ReadonlySet<DeclarationId>
+  readonly entryExportAssignment?: DeclarationId
+  readonly entryNamespaces?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>
+  readonly entryExports?: ReadonlyMap<string, DeclarationId>
   readonly moduleOrder: readonly RegionId[]
+  readonly cyclicEsm?: true
   /**
    * The file each identity segment names, for every compiled (non-declaration)
    * source file: `f12` -> its `fileName`.
@@ -644,6 +741,7 @@ export interface FrontendResult {
   readonly asyncGeneratorDeclaration: DeclarationId | null
   /** The standard `MapIterator<T>` returned by `Map.prototype.entries()`. */
   readonly mapIteratorDeclaration: DeclarationId | null
+  readonly setIteratorDeclaration: DeclarationId | null
   /** The standard `ArrayIterator<T>` returned by `Array.prototype.entries()`/`keys()`/`values()`. */
   readonly arrayIteratorDeclaration: DeclarationId | null
   /**
@@ -1426,6 +1524,7 @@ const nativeConstructorCandidatesOf = (file: ts.SourceFile): readonly (ts.ClassD
  * same table.
  */
 interface LocatedFile {
+  readonly origins?: LuaExternalOrigins
   readonly fileName: string
   readonly text: string
   /** Filled on the first location asked of the file. */
@@ -1439,7 +1538,7 @@ interface LocatedFile {
   readonly spelledNames: ReadonlyMap<number, string>
 }
 
-const locateFile = (file: ts.SourceFile): LocatedFile => {
+const locateFile = (file: ts.SourceFile, origins?: LuaExternalOrigins): LocatedFile => {
   const ordinals = walkOrdinals(file)
   const count = ordinals.size
   const starts = new Int32Array(count).fill(-1)
@@ -1453,10 +1552,19 @@ const locateFile = (file: ts.SourceFile): LocatedFile => {
     if (!name || !ts.isIdentifier(name)) continue
     const at = ordinals.get(name)
     // An escape is always longer than what it spells, so equal length is equal text.
-    if (at !== undefined && name.end - name.getStart(file) === name.text.length) names[ordinal] = at
-    else spelledNames.set(ordinal, name.text)
+    if (at !== undefined) names[ordinal] = at
+    if (at === undefined || name.end - name.getStart(file) !== name.text.length) spelledNames.set(ordinal, name.text)
   }
-  return { fileName: file.fileName, text: file.text, lineStarts: null, starts, ends, names, spelledNames }
+  return {
+    fileName: file.fileName,
+    text: file.text,
+    lineStarts: null,
+    starts,
+    ends,
+    names,
+    spelledNames,
+    ...(origins?.generated === file.text ? { origins } : {})
+  }
 }
 
 /** TypeScript's own line breaks (`computeLineStarts`): CR LF, CR, LF, LS and PS. */
@@ -1471,7 +1579,7 @@ const lineStartsOf = (text: string): readonly number[] => {
 }
 
 const lineAndCharacterOf = (file: LocatedFile, position: number): { readonly line: number; readonly character: number } => {
-  const starts = (file.lineStarts ??= lineStartsOf(file.text))
+  const starts = (file.lineStarts ??= lineStartsOf(file.origins?.original ?? file.text))
   let low = 0
   let high = starts.length - 1
   while (low < high) {
@@ -1482,9 +1590,12 @@ const lineAndCharacterOf = (file: LocatedFile, position: number): { readonly lin
   return { line: low, character: position - starts[low]! }
 }
 
-const createSourceLocator = (files: readonly (readonly [identity: string, file: ts.SourceFile])[]) => {
+const createSourceLocator = (
+  files: readonly (readonly [identity: string, file: ts.SourceFile])[],
+  origins?: ReadonlyMap<string, LuaExternalOrigins>
+) => {
   const located = new Map<string, LocatedFile>()
-  for (const [identity, file] of files) if (!located.has(identity)) located.set(identity, locateFile(file))
+  for (const [identity, file] of files) if (!located.has(identity)) located.set(identity, locateFile(file, origins?.get(file.fileName)))
   const at = (key: string): { readonly file: LocatedFile; readonly ordinal: number } | null => {
     const split = key.lastIndexOf('|')
     const file = split < 0 ? undefined : located.get(key.slice(0, split))
@@ -1496,10 +1607,22 @@ const createSourceLocator = (files: readonly (readonly [identity: string, file: 
   }
   const locationOf = (found: ReturnType<typeof at>): DiagnosticLocation | null => {
     if (!found) return null
-    const { line, character } = lineAndCharacterOf(found.file, found.file.starts[found.ordinal]!)
+    const start = found.file.starts[found.ordinal]!
+    const original = found.file.origins ? luaExternalPosition(found.file.origins, start) : start
+    if (original === null) return null
+    const { line, character } = lineAndCharacterOf(found.file, original)
     return { file: found.file.fileName, line: line + 1, column: character + 1 }
   }
   const textAt = (file: LocatedFile, ordinal: number): string => file.text.substring(file.starts[ordinal]!, file.ends[ordinal]!)
+  const namedLocation = (key: string) => {
+    const found = at(key)
+    if (!found) return null
+    const { file, ordinal } = found
+    const identifier = file.names[ordinal]!
+    if (identifier < 0 || file.starts[identifier]! < 0) return null
+    const position = locationOf({ file, ordinal: identifier })
+    return position && { ...position, name: file.spelledNames.get(ordinal) ?? textAt(file, identifier) }
+  }
   return {
     locationOfNode: (node: NodeId): DiagnosticLocation | null => locationOf(at(positionKeyOfNode(node))),
     textOfNode: (node: NodeId): string | null => {
@@ -1507,6 +1630,8 @@ const createSourceLocator = (files: readonly (readonly [identity: string, file: 
       return found ? textAt(found.file, found.ordinal) : null
     },
     locationOfDeclaration: (declaration: DeclarationId): DiagnosticLocation | null => locationOf(at(positionKeyOfDeclaration(declaration))),
+    namedLocationOfNode: (node: NodeId) => namedLocation(positionKeyOfNode(node)),
+    namedLocationOfDeclaration: (id: DeclarationId) => namedLocation(positionKeyOfDeclaration(id)),
     nameOfDeclaration: (declaration: DeclarationId): string | null => {
       const found = at(positionKeyOfDeclaration(declaration))
       if (!found) return null
@@ -1559,21 +1684,31 @@ const runFrontendAttempt = (
 ): FrontendResult | FrontendRetry => {
   const timing = createFrontendTiming('phases')
   let input = stated
+  // Only hosts supplying Lua traceback maps provide this narrow debug API.
+  // Inject a separate declaration so user source offsets remain unchanged.
+  const debugFile = input.luaHostSourceMap ? fileURLToPath(new URL('./lua-traceback-host.d.ts', import.meta.url)) : undefined
+  const sourceOverlay = debugFile
+    ? new Map(input.sourceOverlay).set(debugFile, 'declare const debug: { readonly traceback: (this: void) => string }')
+    : input.sourceOverlay
   const compiled = createProgram({
     ...(input.packageSources ? { packageSources: input.packageSources } : {}),
     ...(input.declarationModules ? { declarationModules: input.declarationModules } : {}),
-    rootFileNames: input.rootFileNames,
-    options: input.javaScriptSources
-      ? // `maxNodeModuleJsDepth` alongside `allowJs` for the reason `program.ts`'s
-        // `javaScriptAdmission` states: its default is `0`, which refuses a vendor
-        // `.js` body one `node_modules` hop out from the compiled roots -- which is
-        // where every one of them is. The corpus's own generated projects have
-        // carried both for the same reason.
-        { ...defaultCompilerOptions, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 100 }
-      : defaultCompilerOptions,
+    rootFileNames: debugFile ? [...input.rootFileNames, debugFile] : input.rootFileNames,
+    options: {
+      ...defaultCompilerOptions,
+      ...(input.resolveJsonModule ? { resolveJsonModule: true, allowSyntheticDefaultImports: true } : {}),
+      ...(input.commonJs ? { module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.Node10 } : {}),
+      ...(input.classicJsx ? { jsx: ts.JsxEmit.React, ...input.classicJsx } : {}),
+      ...(input.experimentalDecorators === undefined ? {} : { experimentalDecorators: input.experimentalDecorators }),
+      ...(input.ambientTypePackages ? { types: [...input.ambientTypePackages] } : {}),
+      ...(input.alwaysStrict === undefined ? {} : { alwaysStrict: input.alwaysStrict }),
+      ...(input.strictNullChecks === undefined ? {} : { strictNullChecks: input.strictNullChecks }),
+      ...(input.verbatimModuleSyntax === undefined ? {} : { verbatimModuleSyntax: input.verbatimModuleSyntax }),
+      ...(input.useDefineForClassFields === undefined ? {} : { useDefineForClassFields: input.useDefineForClassFields })
+    },
     dynamicFallback: input.dynamicFallback ?? false,
     projectFileName: input.projectFileName ?? null,
-    ...(input.sourceOverlay ? { sourceOverlay: input.sourceOverlay } : {}),
+    ...(sourceOverlay ? { sourceOverlay } : {}),
     ...(input.resolutionProbe ? { resolutionProbe: input.resolutionProbe } : {}),
     ...(input.moduleResolution ? { moduleResolution: input.moduleResolution } : {}),
     ...(input.requireModuleResolution ? { requireModuleResolution: input.requireModuleResolution } : {}),
@@ -1584,7 +1719,32 @@ const runFrontendAttempt = (
     hostMethodBindings: input.hostMethodBindings ?? new Map<string, ReadonlyMap<string, HostMethodBinding>>(),
     ...(input.statedModuleSet ? { statedModuleSet: true } : {}),
     ...(input.closedScriptScope ? { closedScriptScope: true } : {}),
+    ...(input.immediateImports ? { immediateImports: true } : {}),
+    ...(input.luaDecoratorClassNames ? { luaDecoratorClassNames: true } : {}),
+    ...(input.throwOnEmptyJson || input.luaTstlSyntax ? { throwOnEmptyJson: true } : {}),
+    ...(input.luaTstlSyntax ? { preserveLuaDecoratorContext: true } : {}),
+    ...(input.luaTstlSyntax || input.luaMergeScriptEnums ? { mergeScriptEnums: true } : {}),
+    ...(input.luaScriptGlobals ? { observableScriptBindings: true } : {}),
+    ...(input.luaTstlSyntax && input.luaExternalModules?.size ? { luaExternalModules: input.luaExternalModules } : {}),
+    ...(input.luaSetmetatable ? { luaSetmetatable: true } : {}),
+    ...(!input.luaOperatorIssues ? { nativeInstanceHooks: true as const } : {}),
+    ...(input.jsonNamespaceAsDefault ? { jsonNamespaceAsDefault: true } : {}),
+    ...(input.luaOperatorIssues
+      ? { luaExtensions: 'private-tables' as const }
+      : input.luaExtensions
+        ? { luaExtensions: 'native' as const, ...(input.luaModuleArguments ? { luaModuleArguments: input.luaModuleArguments } : {}) }
+        : {}),
     sourceTransforms: input.sourceTransforms ?? [],
+    ...(input.luaOperatorIssues
+      ? {
+          onUnsupportedDecorator: (d: ts.Decorator) => {
+            const file = d.getSourceFile()
+            input.luaOperatorIssues!.add(
+              file.fileName + '(' + (file.getLineAndCharacterOfPosition(d.getStart(file)).line + 1) + '): unsupported decorator'
+            )
+          }
+        }
+      : {}),
     ...(acceptsIntrinsic
       ? {
           acceptSourceTransform: (file, protocols) =>
@@ -1633,7 +1793,49 @@ const runFrontendAttempt = (
   }
   timing.mark('program-and-diagnostics')
   const hostMethodBindings = input.hostMethodBindings ?? new Map<string, ReadonlyMap<string, HostMethodBinding>>()
-  const hostProvidedNames = input.hostProvidedNames ?? noHostProvidedNames
+  // An explicitly supplied global declaration script describes the Lua
+  // host even though it has no executable body. Keep package modules and
+  // automatically discovered platform typings outside this contract.
+  const receiverFiles =
+    input.luaTstlSyntax || input.luaHostVariables
+      ? [
+          ...compiled.sourceFiles,
+          ...input.rootFileNames.flatMap((name) => {
+            const file = compiled.program.getSourceFile(name)
+            return file?.isDeclarationFile && !ts.isExternalModule(file) && !compiled.program.isSourceFileDefaultLibrary(file) ? [file] : []
+          })
+        ]
+      : compiled.sourceFiles
+  const customName = (symbol: ts.Symbol) => {
+    const tag = symbol.getJsDocTags(compiled.checker).find((t) => t.name.toLowerCase() === 'customname')
+    return tag?.text?.[0]?.text.trim().split(/\s+/)[0]
+  }
+  const namespaceFields = new Map<string, Map<ts.Symbol, string>>()
+  const luaGlobals = input.luaTstlSyntax
+    ? luaAmbientGlobals(compiled.checker, receiverFiles, input.luaReceiverCheck?.noImplicitSelf, (owner, field) => {
+        const key = customName(field)
+        if (!key || key === field.name) return
+        let links = namespaceFields.get(field.name)
+        if (!links) namespaceFields.set(field.name, (links = new Map()))
+        links.set(owner, key)
+      })
+    : input.luaHostVariables
+      ? luaHostVariables(compiled.checker, receiverFiles)
+      : undefined
+  if (luaGlobals && debugFile) {
+    const host = compiled.program.getSourceFile(debugFile)?.statements[0]
+    const declaration = host && ts.isVariableStatement(host) && host.declarationList.declarations[0]
+    const symbol = declaration && compiled.checker.getSymbolAtLocation(declaration.name)
+    if (symbol && symbol.valueDeclaration === declaration && symbol.declarations?.length === 1) luaGlobals.set(symbol, 'traceback')
+  }
+  if (luaGlobals && input.unboundScriptGlobals?.size)
+    for (const symbol of luaGlobals.keys()) if (input.unboundScriptGlobals.has(symbol.name)) luaGlobals.delete(symbol)
+  const provided = luaGlobals?.size
+    ? new Set([...(input.hostProvidedNames ?? []), ...[...luaGlobals.keys()].map((s) => s.name)])
+    : (input.hostProvidedNames ?? noHostProvidedNames)
+  const hostProvidedNames = input.unboundScriptGlobals?.size
+    ? Object.assign(new Set(provided), { unboundScriptGlobals: input.unboundScriptGlobals })
+    : provided
   const packageDeclarationNameOf = createPackageDeclarationNames(ts.sys.fileExists, ts.sys.readFile)
   const table = createStructuralTypeTable()
   // What this compilation reaches from its own entry points, decided once and
@@ -1644,9 +1846,13 @@ const runFrontendAttempt = (
   // See `reachability.ts` for what it refuses to prune and why; nothing here
   // changes what a type *means*, only which declarations are censused.
   let constructionFlow: ReturnType<typeof indexValueFlow> | undefined
+  const settings = compiled.program.getCompilerOptions()
+  const assignClassFields = !(settings.useDefineForClassFields ?? (settings.target ?? ts.ScriptTarget.ES5) >= ts.ScriptTarget.ES2022)
   const reachabilityInput: Parameters<typeof censusReachability>[0] = {
+    assignClassFields,
     checker: compiled.checker,
     files: compiled.sourceFiles,
+    sideEffectScriptOf: (node) => sideEffectScriptOf(node, compiled),
     runtimeExportOf: (file, name) => compiled.runtimeExportOf(file.fileName, name),
     constructorTargetsOf: (expression) => {
       constructionFlow ??= indexValueFlow(compiled.checker, compiled.sourceFiles, wholeProgram)
@@ -1667,6 +1873,16 @@ const runFrontendAttempt = (
     // the Program boundary supplies these static targets separately.
     entries: [...compiled.entryFiles, ...compiled.commonJsSourceFiles],
     verbatimModuleSyntax: compiled.program.getCompilerOptions().verbatimModuleSyntax === true,
+    ...(input.exposeInstanceMembers ? { exposeInstanceMembers: true } : {}),
+    ...(input.preserveEntryDeclarations ? { preserveEntryDeclarations: true } : {}),
+    ...(input.luaScriptGlobals
+      ? {
+          exposedScripts: {
+            files: new Set(compiled.entryFiles.filter((file) => !file.isDeclarationFile && !ts.isExternalModule(file))),
+            hostProvidedNames
+          }
+        }
+      : {}),
     ...(input.hostReachedMemberKeys ? { hostReachedMemberKeys: input.hostReachedMemberKeys } : {})
   }
   const unreachableExpressions = unreachableExpressionStatementsOf(compiled.sourceFiles)
@@ -1849,6 +2065,295 @@ const runFrontendAttempt = (
   const intrinsicProtocols = createDeferredIntrinsicProtocolLedger(acceptsIntrinsic)
   const buildIsStrict = buildIsAlwaysStrict(compiled.program.getCompilerOptions())
   const identities = createIdentityTable(compiled.program, compiled.checker, specializations)
+  const varargBindings = new Set<DeclarationId>()
+  const varargModules = new Map<RegionId, string | null>()
+  const luaReceiverFrames = input.luaTstlSyntax && input.luaReceiverCheck ? new Map<NodeId | DeclarationId, LuaReceiverFrame>() : undefined
+  let hasLuaCallFrame = false
+  const receiverCheck = input.luaReceiverCheck
+    ? createLuaReceiverCheck(
+        compiled.checker,
+        receiverFiles,
+        input.luaReceiverCheck.noImplicitSelf,
+        luaReceiverFrames
+          ? (node, mode) => {
+              if (!identities.hasNodeIdentity(node)) return
+              if (mode !== 'implicit') hasLuaCallFrame = true
+              luaReceiverFrames.set(ts.isMethodDeclaration(node) ? identities.declarationIdOf(node) : identities.nodeIdOf(node), mode)
+            }
+          : undefined,
+        // The projectless TSTL script convention defaults to a global
+        // receiver. A project's explicit strictness still controls its calls.
+        !!input.projectFileName && buildIsStrict
+      )
+    : undefined
+  const extensionCheck = input.luaOperatorIssues
+    ? createLuaExtensionCheck(
+        compiled.checker,
+        input.luaLanguageVersion,
+        (file, symbol) => {
+          const id = identities.symbolValueDeclarationId(symbol, symbol.valueDeclaration)
+          const entry = compiled.entryFiles[0]
+          if (!id || !entry) {
+            input.luaOperatorIssues!.add('missing module vararg identity')
+            return
+          }
+          const name = compiled.entryFiles.includes(file) ? null : luaModuleNameOf(entry.fileName, file.fileName)
+          varargBindings.add(id)
+          varargModules.set(regionId(identities.nodeIdOf(file), 'module-body'), name)
+        },
+        receiverCheck?.observe
+      )
+    : undefined
+  const luaConstructors = input.luaTstlSyntax ? new Map<DeclarationId, string>() : undefined
+  const luaAmbientMemberNames = namespaceFields.size ? new Map<NodeId, string>() : undefined
+  const luaCustomNames = input.luaCustomNames ? new Map<DeclarationId, string>() : undefined
+  const debugHeritage = input.luaCustomNames ? new Map<DeclarationId, NodeId>() : undefined
+  const luaStatements = input.luaStatementComments?.size ? luaStatementObserver(input.luaStatementComments, identities) : undefined
+  const luaDocumentation = input.luaPreserveComments
+    ? new Map<DeclarationId, readonly (DiagnosticLocation & { readonly text: string })[]>()
+    : undefined
+  const syntaxDiagnostics =
+    input.luaTstlSyntax || extensionCheck
+      ? luaSourceDiagnostics(
+          compiled.checker,
+          compiled.sourceFiles,
+          input.luaTstlSyntax ? input.strictNullChecks === true : undefined,
+          luaConstructors
+            ? (node) => {
+                extensionCheck?.observe(node)
+                // TSTL renames a declared dot access, never a computed
+                // string key. Keep the public spelling local to this Get.
+                if (luaAmbientMemberNames && ts.isPropertyAccessExpression(node)) {
+                  const links = namespaceFields.get(node.name.text)
+                  if (links && identities.hasNodeIdentity(node)) {
+                    const owner = luaNamespaceOwner(compiled.checker, node.expression)
+                    const key = owner && luaGlobals?.has(owner) ? links.get(owner) : undefined
+                    if (key) luaAmbientMemberNames.set(identities.nodeIdOf(node), key)
+                  }
+                }
+                luaStatements?.observe(node)
+                if (luaDocumentation && (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isVariableStatement(node))) {
+                  const declaration = ts.isVariableStatement(node) ? node.declarationList.declarations[0] : node
+                  const docs = ts.getJSDocCommentsAndTags(node).filter(ts.isJSDoc)
+                  if (declaration && docs.length && identities.hasNodeIdentity(declaration)) {
+                    const file = node.getSourceFile()
+                    luaDocumentation.set(
+                      identities.declarationIdOf(declaration),
+                      docs.map((doc) => {
+                        const { line, character } = file.getLineAndCharacterOfPosition(doc.getStart(file))
+                        return { file: file.fileName, line: line + 1, column: character + 1, text: doc.getText(file) }
+                      })
+                    )
+                  }
+                }
+                if (debugHeritage && ts.isClassLike(node) && node.heritageClauses) {
+                  const clause = node.heritageClauses.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)
+                  if (clause && identities.hasNodeIdentity(node) && identities.hasNodeIdentity(clause))
+                    debugHeritage.set(identities.declarationIdOf(node), identities.nodeIdOf(clause))
+                }
+                if (!(ts.isClassDeclaration(node) || (luaCustomNames && ts.isFunctionDeclaration(node) && node.body)) || !node.name) return
+                for (const tag of ts.getJSDocTags(node)) {
+                  if (typeof tag.comment !== 'string') continue
+                  const text = tag.comment.trim()
+                  if (!text) continue
+                  const kind = tag.tagName.text.toLowerCase()
+                  if (kind === 'customname') luaCustomNames?.set(identities.declarationIdOf(node), text.split(/\s+/)[0]!)
+                  if (kind === 'customconstructor' && ts.isClassDeclaration(node))
+                    luaConstructors.set(identities.declarationIdOf(node), text)
+                }
+              }
+            : extensionCheck?.observe,
+          input.luaLanguageVersion,
+          input.lua51AllowTryCatchInAsyncAwait
+        )
+      : undefined
+  const luaAmbientBindings = new Map<DeclarationId, LuaAmbientBinding>()
+  for (const [symbol, convention] of luaGlobals ?? []) {
+    const id = identities.symbolValueDeclarationId(symbol, symbol.valueDeclaration)
+    if (id) {
+      const loader =
+        compiled.luaExternalLoaders &&
+        symbol.valueDeclaration &&
+        compiled.luaExternalLoaders.get(symbol.valueDeclaration.getSourceFile().fileName)
+      const mode = loader === symbol.name ? 'require' : convention
+      const linkage = !input.luaTstlSyntax || mode === 'require' || mode === 'traceback' ? undefined : customName(symbol)
+      luaAmbientBindings.set(id, linkage ? { mode, linkage } : { mode })
+    }
+  }
+  // Library consumers can observe these bindings even without a source read.
+  // Resolve aliases through the same module graph as the reachability census.
+  const debugCells: DeclarationId[] | undefined = input.preserveEntryDeclarations ? [] : undefined
+  const luaScriptBindings = input.luaScriptGlobals ? new Map<DeclarationId, string>() : undefined
+  const luaEnumExports = input.luaTstlSyntax ? new Map<DeclarationId, Map<string, DeclarationId>>() : undefined
+  const debugInitializers = input.preserveEntryDeclarations ? new Map<NodeId, NodeId>() : undefined
+  const entryExports = new Map<string, DeclarationId>()
+  const entryNamespaces = new Map<DeclarationId, Map<string, DeclarationId>>()
+  let entryExportAssignment: DeclarationId | undefined
+  const { realmBindings, realmDeclarations } = realmBindingsOf(
+    compiled.checker,
+    identities,
+    input.exposeInstanceMembers || input.closedScriptScope ? compiled.sourceFiles : []
+  )
+  const uninitializedExports = new Set<DeclarationId>()
+  if (input.exposeInstanceMembers) {
+    const collectExports = (file: ts.SourceFile | ts.ModuleDeclaration, destination: Map<string, DeclarationId>) => {
+      const module = compiled.checker.getSymbolAtLocation(ts.isSourceFile(file) ? file : file.name)
+      if (!module) return
+      for (const symbol of compiled.checker.getExportsOfModule(module)) {
+        const name = symbol.getName()
+        const resolved = ts.isSourceFile(file) ? compiled.runtimeExportOf(file.fileName, name) : { kind: 'binding' as const, symbol }
+        if (resolved.kind === 'missing') continue
+        const binding = resolved.kind === 'binding' ? resolved.symbol : symbol
+        const target = binding.flags & ts.SymbolFlags.Alias ? compiled.checker.getAliasedSymbol(binding) : binding
+        if (
+          !(target.flags & ts.SymbolFlags.Value) ||
+          (resolved.kind !== 'binding' &&
+            symbol.flags & ts.SymbolFlags.Alias &&
+            (
+              compiled.checker as ts.TypeChecker & { getTypeOnlyAliasDeclaration(symbol: ts.Symbol): ts.Declaration | undefined }
+            ).getTypeOnlyAliasDeclaration(symbol))
+        )
+          continue
+        const declaration = identities.valueDeclarationOfSymbol(binding)
+        if (declaration && identities.hasNodeIdentity(declaration)) {
+          const id = identities.declarationIdOf(declaration)
+          // A Lua export can have a public spelling distinct from its TS
+          // binding. Keep explicit re-export aliases and default exports.
+          let publicName = name
+          if (input.luaTstlSyntax && name === target.name && name !== 'default') {
+            const renamed = customName(target)
+            if (renamed) {
+              publicName = renamed
+              luaCustomNames?.set(id, renamed)
+            }
+          }
+          destination.set(publicName, id)
+          // @compileMembersOnly exports the named values at the enclosing
+          // namespace. Keep the enum as a root, since its initializer and
+          // reverse entries must still execute once in declaration order.
+          if (
+            luaEnumExports &&
+            ts.isEnumDeclaration(declaration) &&
+            name === target.name &&
+            !luaEnumExports.has(id) &&
+            ts.getJSDocTags(declaration).some((t) => t.tagName.text.toLowerCase() === 'compilemembersonly')
+          ) {
+            const fields = new Map<string, DeclarationId>()
+            for (const part of target.declarations ?? []) {
+              if (!ts.isEnumDeclaration(part)) continue
+              for (const member of part.members) {
+                if (!(ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) || !identities.hasNodeIdentity(member)) continue
+                fields.set(member.name.text, identities.declarationIdOf(member))
+              }
+            }
+            if (fields.size) luaEnumExports.set(id, fields)
+          }
+          // Namespace aliases of one source file share their live view.
+          // Publish the identity before descent for cyclic re-exports.
+          if (
+            (ts.isSourceFile(declaration) || (ts.isModuleDeclaration(declaration) && isSourceNamespace(compiled.checker, target))) &&
+            !entryNamespaces.has(id)
+          ) {
+            const members = new Map<string, DeclarationId>()
+            entryNamespaces.set(id, members)
+            collectExports(declaration, members)
+          }
+          if (
+            ts.isVariableDeclaration(declaration) &&
+            ts.isIdentifier(declaration.name) &&
+            !declaration.initializer &&
+            ts.isVariableDeclarationList(declaration.parent) &&
+            ts.isVariableStatement(declaration.parent.parent) &&
+            (ts.isSourceFile(declaration.parent.parent.parent) || ts.isModuleBlock(declaration.parent.parent.parent)) &&
+            !declaration.getSourceFile().isDeclarationFile &&
+            !declaration.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)
+          )
+            uninitializedExports.add(id)
+        }
+      }
+    }
+    for (const file of compiled.entryFiles) {
+      const assignment = file.statements.find(
+        (s): s is ts.ExportAssignment =>
+          ts.isExportAssignment(s) && (!!s.isExportEquals || (input.resolveJsonModule === true && file.fileName.endsWith('.json')))
+      )
+      if (assignment) entryExportAssignment = identities.declarationIdOf(assignment)
+      else collectExports(file, entryExports)
+      // The debugger can inspect private entry bindings, but they must
+      // never become properties of the public module namespace.
+      if (debugCells) {
+        const publish = luaScriptBindings && !file.isDeclarationFile && !ts.isExternalModule(file) ? luaScriptBindings : undefined
+        const keep = (node: ts.Declaration) => {
+          // A pattern has no binding of its own. Its leaf declarations are
+          // the live script cells seen by both the VM and source-level reads.
+          if (publish && (ts.isVariableDeclaration(node) || ts.isBindingElement(node)) && !ts.isIdentifier(node.name)) {
+            for (const element of node.name.elements) if (ts.isBindingElement(element)) keep(element)
+            return
+          }
+          if (!identities.hasNodeIdentity(node)) return
+          const id = identities.declarationIdOf(node)
+          debugCells.push(id)
+          if (publish && !isAmbientDeclaration(node)) {
+            const name = ts.getNameOfDeclaration(node)
+            if (name && ts.isIdentifier(name)) publish.set(id, luaCustomNames?.get(id) ?? luaScriptKey(name.text, input.luaLanguageVersion))
+          }
+        }
+        for (const statement of file.statements) {
+          if (!hasDebugBinding(statement)) continue
+          if (ts.isVariableStatement(statement)) {
+            for (const variable of statement.declarationList.declarations) {
+              keep(variable)
+              if (ts.isIdentifier(variable.name) && variable.initializer && identities.hasNodeIdentity(variable.initializer))
+                debugInitializers?.set(identities.nodeIdOf(variable), identities.nodeIdOf(variable.initializer))
+            }
+          } else if (ts.isModuleDeclaration(statement)) {
+            const symbol = compiled.checker.getSymbolAtLocation(statement.name)
+            if (!symbol) continue
+            // TS erases an empty namespace. The TSTL host can observe the
+            // namespace table even though no member has a value binding.
+            // Merged, ambient and type-only declarations retain TS semantics.
+            if (
+              input.luaTstlSyntax &&
+              ts.isIdentifier(statement.name) &&
+              statement.body &&
+              ts.isModuleBlock(statement.body) &&
+              !statement.body.statements.length &&
+              !isAmbientDeclaration(statement) &&
+              symbol.declarations?.length === 1 &&
+              symbol.declarations[0] === statement &&
+              symbol.flags & ts.SymbolFlags.NamespaceModule &&
+              identities.hasNodeIdentity(statement)
+            ) {
+              const id = identities.declarationIdOf(statement)
+              const key = customName(symbol) ?? statement.name.text
+              if (publish) publish.set(id, luaScriptKey(key, input.luaLanguageVersion))
+              else if (ts.isExternalModule(file) && statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))
+                entryExports.set(key, id)
+              else continue
+              entryNamespaces.set(id, new Map())
+              continue
+            }
+            if (!isSourceNamespace(compiled.checker, symbol)) continue
+            const declaration = identities.valueDeclarationOfSymbol(symbol)
+            if (!declaration || !ts.isModuleDeclaration(declaration) || !identities.hasNodeIdentity(declaration)) continue
+            const id = identities.declarationIdOf(declaration)
+            if (entryNamespaces.has(id)) continue
+            const members = new Map<string, DeclarationId>()
+            entryNamespaces.set(id, members)
+            collectExports(declaration, members)
+            if (luaCustomNames) {
+              const renamed = customName(symbol)
+              if (renamed) luaCustomNames.set(id, renamed)
+            }
+            if (publish && ts.isIdentifier(declaration.name) && !isAmbientDeclaration(declaration))
+              publish.set(id, luaCustomNames?.get(id) ?? luaScriptKey(declaration.name.text, input.luaLanguageVersion))
+          } else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement))
+            keep(statement)
+        }
+      }
+    }
+  }
+
   // Host-declared absence is available before parameter inference. Keep its
   // dead writes out of the source index as well as the lowering census.
   const declaredDeadGuards = censusDeadTypeofGuards(compiled.sourceFiles, absent, identities)
@@ -4398,7 +4903,11 @@ const runFrontendAttempt = (
     withOverrideFieldArms(
       compiled.checker,
       compiled.sourceFiles,
-      censusSuppressedWriteArms(compiled.checker, compiled.sourceFiles, reachable, valueFlow)
+      withDeletedArrayElementArms(
+        compiled.checker,
+        valueFlow,
+        censusSuppressedWriteArms(compiled.checker, compiled.sourceFiles, reachable, valueFlow)
+      )
     ),
     // A record an argument asserts through `unknown` into a union keeps its
     // own arm of that union -- see `asserted-argument-arms.ts`.
@@ -4437,7 +4946,11 @@ const runFrontendAttempt = (
       projectedGuardedNativeSnapshotTypeAt(node) ??
       projectedGuardedNativeHostArgumentTypeAt(node) ??
       nativeFixedScalarGetterTypeAt(node) ??
-      receiptUnderIntrinsicObligations(() => sourceNativeClassAliasTypeAt(compiled.checker, valueFlow, node)),
+      receiptUnderIntrinsicObligations(
+        () =>
+          sourceNativeClassAliasTypeAt(compiled.checker, valueFlow, node) ??
+          sourceNativeExplicitInvocationTypeAt(compiled.checker, valueFlow, node)
+      ),
     computedReadLayoutTypeAt,
     receiptUnderIntrinsicObligations,
     (node, read) => {
@@ -4473,7 +4986,12 @@ const runFrontendAttempt = (
         key
       )
       return results === null ? null : results.length === 1 ? results[0]! : table.intern({ kind: 'union', members: [...new Set(results)] })
-    }
+    },
+    input.luaOperatorIssues
+      ? (type) => luaMultiPayload(compiled.checker, type) ?? luaVarargPayload(compiled.checker, type)
+      : input.luaExtensions
+        ? (type) => (type.types.length === 2 ? luaMultiPayload(compiled.checker, type) : undefined)
+        : undefined
   )
   // The frontend's evidence-policy tables: built from the same
   // `identities`/`valueFlow`/`reachable` the fixpoint above already settled,
@@ -4551,7 +5069,29 @@ const runFrontendAttempt = (
     classCopyHeritage
   )
   progress('structural @1717 census')
-  const census = censusProgram(compiled.sourceFiles, identities, reachable, specializations, namespacePaths, deadMethodCopies)
+  const globalNames = {
+    isIntrinsicGlobalThis: unresolvableNames.isIntrinsicGlobalThis,
+    hostProvidedNames: new Set([...unresolvableNames.hostProvidedNames, ...(input.absentGlobals ?? [])])
+  }
+  const augmented = realmBindings.size
+    ? installedAugmentationsOf(compiled.checker, identities, compiled.sourceFiles, globalNames, realmBindings)
+    : null
+  // These classes describe externally supplied tables. Keep their static
+  // layout in the census without evaluating a local class over the host.
+  let hostClasses: Set<ts.ClassDeclaration> | undefined
+  if (luaGlobals)
+    for (const { valueDeclaration } of luaGlobals.keys())
+      if (valueDeclaration && ts.isClassDeclaration(valueDeclaration)) (hostClasses ??= new Set()).add(valueDeclaration)
+  const census = censusProgram(
+    compiled.sourceFiles,
+    identities,
+    reachable,
+    specializations,
+    namespacePaths,
+    deadMethodCopies,
+    new Set([...realmDeclarations].filter(([, id]) => augmented?.declarations.has(id)).map(([node]) => node)),
+    hostClasses
+  )
   if (input.closedSourceEventRegistry && input.statedModuleSet && !input.dynamicFallback && !census.byFamily.get('element')?.length) {
     // An equivalent inference round can supply the session used by this
     // flow. The compiled element inventory belongs to all those rounds.
@@ -4679,7 +5219,8 @@ const runFrontendAttempt = (
   progress('structural @1763 asyncGeneratorDeclarationEarly')
   const asyncGeneratorDeclarationEarly = asyncGeneratorDeclarationOf(compiled.checker, identities, compiled.sourceFiles)
   progress('structural @1764 mapIteratorDeclarationEarly')
-  const mapIteratorDeclarationEarly = mapIteratorDeclarationOf(compiled.checker, identities, compiled.sourceFiles)
+  const mapIteratorDeclarationEarly = collectionIteratorDeclarationOf('MapIterator', compiled.checker, identities, compiled.sourceFiles)
+  const setIteratorDeclaration = collectionIteratorDeclarationOf('SetIterator', compiled.checker, identities, compiled.sourceFiles)
   progress('structural @1765 arrayIteratorDeclarationEarly')
   const arrayIteratorDeclarationEarly = arrayIteratorDeclarationOf(compiled.checker, identities, compiled.sourceFiles)
   progress('structural @1766 standardBuffers')
@@ -5128,7 +5669,15 @@ const runFrontendAttempt = (
   // Declared ahead of the producer context, which shares it, and filled by the
   // host census below -- before `normalizeProgram` runs any producer.
   const typedArrayElements = new Map<DeclarationId, TypedArrayElementDomain>()
+  const globalReceiver =
+    !buildIsStrict && input.closedScriptScope && !input.luaOperatorIssues
+      ? directGlobalReceiverOf(compiled.checker, valueFlow, census.byFamily.get('reference') ?? [], globalNames.isIntrinsicGlobalThis)
+      : null
+  const intrinsicPresent = intrinsicGuardPresence(intrinsicPropertyContext)
+  const intrinsicGuardPresent = (base: ts.Expression) => hostMutationFactsSealed && intrinsicPresent(base)
   const context: Omit<ProducerContext, 'ordinals' | 'evaluationOrdinals'> = {
+    intrinsicGuardPresent,
+    assignClassFields,
     voidCallReturnsUndefinedAt,
     ...(input.hostScalarGetterResults === undefined ? {} : { hostScalarGetterResults: input.hostScalarGetterResults }),
     ...(input.hostOptionalStringGetterAbsences === undefined
@@ -5160,6 +5709,12 @@ const runFrontendAttempt = (
         consumer
       )
     },
+    ...(globalReceiver
+      ? {
+          globalReceiverAt: (node: ts.Node) =>
+            hostMutationFactsSealed && receiptUnderIntrinsicObligations(() => globalReceiver(node) || null) === true
+        }
+      : {}),
     installedGlobalPropertyBindingAt: (node) =>
       ts.isPropertyAccessExpression(node) ? (installedGlobalProperties.get(node) ?? null) : null,
     ownsInstalledGlobalProperty: (declaration) => ownedGlobalProperties.has(declaration),
@@ -5170,6 +5725,16 @@ const runFrontendAttempt = (
       ts.isPropertyAccessExpression(node) && projectedNativeMethodReceiverAt(node.expression)
         ? (projectedNativeLogicalMethodAt(node)?.binding ?? null)
         : resolveHostMethod(compiled.checker, hostMethodBindings, node, (receiver) => types.rawTypeAt(receiver), packageDeclarationNameOf),
+    ...(input.luaOperatorIssues
+      ? {
+          ...(luaReceiverFrames && receiverCheck ? { luaGuardedReceiverAt: receiverCheck.guardedReceiverAt } : {}),
+          luaMultiAt: (call: ts.CallExpression) => luaMultiAt(compiled.checker, call),
+          luaIterationAt: (node: ts.Expression) => luaIterationAt(compiled.checker, node),
+          luaTableNewAt: (node: ts.NewExpression) => luaTableNewAt(compiled.checker, node),
+          luaOperatorAt: (call: ts.CallExpression) => luaOperatorAt(compiled.checker, call, input.luaOperatorIssues!)
+        }
+      : {}),
+    implicitLuaReceivers: luaReceiverFrames !== undefined,
     nativeStringArgumentAt: (call) =>
       hostMutationFactsSealed && receiptUnderIntrinsicObligations(() => sourceValueSession.nativeStringArgumentOf(call)) === true,
     nativeStringSnapshotExcludesArrayAt: (call) =>
@@ -5247,6 +5812,39 @@ const runFrontendAttempt = (
       }) === true,
     pairedStoreAt: (access) =>
       hostMutationFactsSealed ? receiptUnderIntrinsicObligations(() => sourceValueSession.correlatedPropertyStoreValuesOf(access)) : null,
+    undefinedPromiseInputAt: (read) => {
+      const parameter = valueFlow.targetOf(read)?.declaration
+      if (!parameter || !ts.isParameter(parameter) || parameter.initializer || !ts.isIdentifier(parameter.name)) return false
+      const callback = parameter.parent
+      if (!ts.isArrowFunction(callback) || callback.parameters[0] !== parameter) return false
+      if (valueFlow.writesToDeclaration(parameter).some((write) => write.slot === 'whole' && write.edge !== 'call-argument')) return false
+      const nativeThen = (call: ts.Node): call is ts.CallExpression & { expression: ts.PropertyAccessExpression } => {
+        if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'then')
+          return false
+        const declaration = compiled.checker.getResolvedSignature(call)?.declaration
+        return (
+          !!declaration &&
+          ts.isInterfaceDeclaration(declaration.parent) &&
+          declaration.parent.name.text === 'Promise' &&
+          compiled.program.isSourceFileDefaultLibrary(declaration.getSourceFile())
+        )
+      }
+      const call = callback.parent
+      if (!nativeThen(call) || call.arguments[0] !== callback) return false
+      const previous = call.expression.expression
+      if (!nativeThen(previous) || previous.arguments.length === 0) return false
+      // Absent rejection handlers propagate a rejection, never a value.
+      // Require a direct fulfillment handler so the input cannot pass through.
+      return previous.arguments.every((handler) => {
+        if (!ts.isArrowFunction(handler) || ts.getModifiers(handler)?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword))
+          return false
+        if (ts.isBlock(handler.body)) return sourceTargetReturnsOnlyUndefined(handler)
+        const body = unwrapErasedExpression(handler.body)
+        if (ts.isVoidExpression(body)) return true
+        const symbol = ts.isIdentifier(body) && compiled.checker.getSymbolAtLocation(body)
+        return !!symbol && compiled.checker.isUndefinedSymbol(symbol)
+      })
+    },
     logicalLeftObjectTruthyAt: (left) =>
       hostMutationFactsSealed &&
       receiptUnderIntrinsicObligations(() => (logicalLeftObjectTruthyAt(compiled.checker, valueFlow, left) ? true : null)) === true,
@@ -5295,12 +5893,23 @@ const runFrontendAttempt = (
       return truth
     },
     logicalGuardTruthAt: (expression) => {
+      // Boolean literals carry their own proof before any host facts
+      // settle. Both the selected result type and its control edge need
+      // that answer, so a dead RHS never needs a conversion to false.
+      const guard = unwrapErasedExpression(expression)
+      let literal = guard
+      let negated = false
+      while (ts.isPrefixUnaryExpression(literal) && literal.operator === ts.SyntaxKind.ExclamationToken) {
+        negated = !negated
+        literal = unwrapErasedExpression(literal.operand)
+      }
+      if (literal.kind === ts.SyntaxKind.TrueKeyword || literal.kind === ts.SyntaxKind.FalseKeyword)
+        return (literal.kind === ts.SyntaxKind.TrueKeyword) !== negated
       if (requiresRuntimeGuard(expression)) return null
       if (!hostMutationFactsSealed) return null
       const cached = sealedLogicalGuardTruth.get(expression)
       if (cached !== undefined) return cached
       const parameterGuard = receiptUnderIntrinsicObligations(() => parameters.guardedParameterStoreTruthAt?.(expression) ?? null)
-      const guard = unwrapErasedExpression(expression)
       const snapshotTruth =
         parameterGuard === null && ts.isBinaryExpression(guard)
           ? receiptUnderIntrinsicObligations(() => sourceValueSession.privateOwnDataSnapshotTruthAt(guard))
@@ -5819,6 +6428,7 @@ const runFrontendAttempt = (
     generatorDeclaration: generatorDeclarationEarly,
     asyncGeneratorDeclaration: asyncGeneratorDeclarationEarly,
     mapIteratorDeclaration: mapIteratorDeclarationEarly,
+    setIteratorDeclaration,
     arrayIteratorDeclaration: arrayIteratorDeclarationEarly,
     ...(returns ? { returns } : {})
   }
@@ -5945,6 +6555,7 @@ const runFrontendAttempt = (
     namespacePaths,
     isIntrinsicGlobalThis: unresolvableNames.isIntrinsicGlobalThis,
     hostProvidedNames: unresolvableNames.hostProvidedNames,
+    structuralExternals: luaAmbientBindings.size ? new Set([...luaAmbientBindings.keys(), ...varargBindings]) : varargBindings,
     absent
   }
   progress('structural @2020 typedArrayElements')
@@ -6209,21 +6820,22 @@ const runFrontendAttempt = (
     compiled.checker,
     identities,
     compiled.sourceFiles,
-    {
-      isIntrinsicGlobalThis: unresolvableNames.isIntrinsicGlobalThis,
-      hostProvidedNames: new Set([...unresolvableNames.hostProvidedNames, ...(input.absentGlobals == null ? [] : [...input.absentGlobals])])
-    },
+    globalNames,
     input.closedScriptScope === true,
     !globalHostMutationTaint.hasEntry('*'),
     census.candidates
   )
-  progress('structural @2183 for')
-  for (const [access, declaration] of installedGlobals.accesses) installedGlobalProperties.set(access, declaration)
-  progress('structural @2184 for')
-  for (const declaration of installedGlobals.declarations) {
-    ownedGlobalProperties.add(declaration)
-    hosts.externals.delete(declaration)
-    hosts.externalFiles.delete(declaration)
+  const wildcardSites = globalHostMutationTaint.surfaceWildcardSites
+  const augmentationClosed =
+    !globalHostMutationTaint.hasEntry('*') ||
+    (wildcardSites?.size && augmented && [...wildcardSites].every((site) => augmented.lexicalReceiverCalls.has(site)))
+  for (const owned of [installedGlobals, ...(augmentationClosed && augmented ? [augmented] : [])]) {
+    for (const [access, declaration] of owned.accesses) installedGlobalProperties.set(access, declaration)
+    for (const declaration of owned.declarations) {
+      ownedGlobalProperties.add(declaration)
+      hosts.externals.delete(declaration)
+      hosts.externalFiles.delete(declaration)
+    }
   }
   progress('structural @2189 failedIntrinsicRequirements')
   const failedPrunedCommonJsStores = progressed('validate pruned CommonJS stores', () =>
@@ -6801,6 +7413,7 @@ const runFrontendAttempt = (
     },
     gates: (operations) =>
       gatingEdges({
+        intrinsicGuardPresent,
         files: compiled.sourceFiles,
         identities,
         operations,
@@ -6827,21 +7440,47 @@ const runFrontendAttempt = (
   // resolve a DeclarationId -- which never carries one -- through this SAME
   // index instead of a second one built to answer the identical question in a
   // different identity currency.
-  const { locationOfNode, textOfNode, locationOfDeclaration, nameOfDeclaration } = createSourceLocator(
-    compiled.sourceFiles.flatMap((file) => {
-      if (file.isDeclarationFile) return []
-      const identity = fileIdentities.get(file.fileName)
-      return identity === undefined ? [] : [[identity, file] as const]
-    })
-  )
+  const { locationOfNode, textOfNode, locationOfDeclaration, nameOfDeclaration, namedLocationOfNode, namedLocationOfDeclaration } =
+    createSourceLocator(
+      compiled.sourceFiles.flatMap((file) => {
+        if (file.isDeclarationFile) return []
+        const identity = fileIdentities.get(file.fileName)
+        return identity === undefined ? [] : [[identity, file] as const]
+      }),
+      compiled.luaExternalOrigins
+    )
 
   retireSourceValueSession(roundFlows[roundFlows.length - 1]!)
 
+  const bundleImports = input.luaBundle ? new Map<RegionId, RegionId[]>() : undefined
+  const luaShebang = input.luaOperatorIssues && compiled.entryFiles[0] && ts.getShebang(compiled.entryFiles[0].text)
+  let cyclicEsm = false
+  const moduleId = (file: ts.SourceFile) => regionId(identities.nodeIdOf(file), 'module-body')
   return {
     dynamicFallbackTypes,
     dynamicWrittenTypes,
     dynamicFallbackCallables: prototypeFallback.callables,
     graph: normalized.graph,
+    ...(input.exposeInstanceMembers
+      ? { entryExports, entryNamespaces, ...(entryExportAssignment ? { entryExportAssignment } : {}), uninitializedExports, realmBindings }
+      : {}),
+    ...(input.luaTstlSyntax && syntaxDiagnostics ? { luaSyntaxDiagnostics: syntaxDiagnostics } : {}),
+    ...(luaAmbientBindings.size ? { luaAmbientBindings } : {}),
+    ...(luaAmbientMemberNames?.size ? { luaAmbientMemberNames } : {}),
+    ...(extensionCheck ? { luaExtensionDiagnostics: extensionCheck.diagnostics } : {}),
+    ...(varargBindings.size ? { luaModuleVarargs: { bindings: varargBindings, modules: varargModules } } : {}),
+    ...(receiverCheck ? { luaReceiverDiagnostics: receiverCheck.diagnostics } : {}),
+    ...(hasLuaCallFrame && luaReceiverFrames ? { luaReceiverFrames } : {}),
+    ...(luaConstructors?.size ? { luaConstructors } : {}),
+    ...(debugCells?.length ? { debugCells } : {}),
+    ...(luaScriptBindings?.size ? { luaScriptBindings } : {}),
+    ...(luaShebang ? { luaShebang } : {}),
+    ...(luaEnumExports?.size ? { luaEnumExports } : {}),
+    ...(debugInitializers?.size ? { debugInitializers } : {}),
+    ...(debugHeritage?.size ? { debugHeritage } : {}),
+    ...(luaCustomNames?.size ? { luaCustomNames } : {}),
+    ...(luaStatements?.comments.size ? { luaStatements: { comments: luaStatements.comments, owners: luaStatements.owners } } : {}),
+    ...(luaDocumentation?.size ? { luaDocumentation } : {}),
     unenteredCallableBodies,
     unallocatedCallableBodies,
     unobservedClasses,
@@ -6859,6 +7498,8 @@ const runFrontendAttempt = (
     nativeFunctionSignatures,
     locationOfNode,
     locationOfDeclaration,
+    namedLocationOfNode,
+    namedLocationOfDeclaration,
     textOfNode,
     nameOfDeclaration,
     externalBindingFiles: hosts.externalFiles,
@@ -6869,15 +7510,34 @@ const runFrontendAttempt = (
     // a call to a function nothing defines.
     // `fileEvaluates` is the reached-statement half of that: a file kept only
     // for a layout-only class has a region and, by design, no body.
-    moduleOrder: moduleEvaluationOrder({
-      checker: compiled.checker,
-      files: compiled.sourceFiles,
-      entries: compiled.entryFiles,
-      verbatimModuleSyntax: compiled.program.getCompilerOptions().verbatimModuleSyntax === true
-    })
-      .filter((file) => fileEvaluates(reachable, file))
-      .map((file) => regionId(identities.nodeIdOf(file), 'module-body'))
+    moduleOrder: moduleEvaluationOrder(
+      {
+        checker: compiled.checker,
+        files: compiled.sourceFiles,
+        entries: compiled.entryFiles,
+        sideEffectScriptOf: reachabilityInput.sideEffectScriptOf!,
+        verbatimModuleSyntax: compiled.program.getCompilerOptions().verbatimModuleSyntax === true
+      },
+      (file) => normalized.linkRegions.has(moduleId(file)),
+      bundleImports
+        ? (file, dependency) => {
+            const id = moduleId(file)
+            const imports = bundleImports.get(id)
+            if (imports) imports.push(moduleId(dependency))
+            else bundleImports.set(id, [moduleId(dependency)])
+          }
+        : undefined,
+      input.commonJs || input.luaBundle || compiled.commonJsSourceFiles.length
+        ? undefined
+        : () => {
+            cyclicEsm = true
+          }
+    )
+      .filter((file) => fileEvaluates(reachable, file) || normalized.linkRegions.has(regionId(identities.nodeIdOf(file), 'module-body')))
+      .map(moduleId)
       .filter((region) => normalized.graph.regions.has(region)),
+    ...(cyclicEsm ? { cyclicEsm: true as const } : {}),
+    ...(bundleImports ? { luaBundle: { imports: bundleImports, entries: compiled.entryFiles.map(moduleId) } } : {}),
     sourceFileNames: identities.sourceFileNames,
     typedArrayElements,
     promiseDeclaration,
@@ -6896,6 +7556,7 @@ const runFrontendAttempt = (
     generatorDeclaration,
     asyncGeneratorDeclaration,
     mapIteratorDeclaration,
+    setIteratorDeclaration,
     arrayIteratorDeclaration: arrayIteratorDeclarationEarly,
     keyedCollections,
     readOnlyKeyedCollections: readOnlyKeyedCollectionDeclarationsOf(compiled.checker, identities, compiled.sourceFiles),
@@ -6906,55 +7567,79 @@ const runFrontendAttempt = (
     checkerDiagnostics: ((): readonly DiagnosticEvidence[] => {
       const compiledFiles = new Set(compiled.sourceFiles)
       const syntactic = new Set<ts.Diagnostic>(compiled.program.getSyntacticDiagnostics())
-      return compiled.diagnostics
-        .filter((diagnostic) => !diagnosticIsInPrunedCode(diagnostic, reachable, compiledFiles, syntactic))
-        .filter((diagnostic) => {
-          const { file, start } = diagnostic
-          return (
-            !file ||
-            !compiledFiles.has(file) ||
-            start === undefined ||
-            syntactic.has(diagnostic) ||
-            reachabilityPremiseDiagnosticCodes.has(diagnostic.code) ||
-            !deadTypeofGuards.isDeadNode(nodeAtPosition(file, start))
-          )
-        })
-        .filter((diagnostic) => !foreignStrictnessDiagnostic(diagnostic))
-        .filter((diagnostic) => !immediatelyGuardedNullRead(diagnostic, compiled.checker))
-        .filter((diagnostic) => !legacyTypeofComparisonDiagnostic(diagnostic))
-        .filter((diagnostic) => {
-          // JavaScript uses a bare typeof probe for optional globals. The
-          // reference already has a compiler proof that it will not throw.
-          // A host-declared absence can also be read unguarded: the native
-          // reference operation throws before any enclosing use can run.
-          const { code, file, start } = diagnostic
+      // TS reports the missing name of a non-default class declaration in
+      // its semantic pass. It is still invalid grammar in the TSTL source,
+      // even when an unused class is pruned from the runtime program.
+      // The module-only spread rule is syntactic. An unused nested function
+      // does not acquire access to its enclosing module's arguments.
+      // A range reference outside its numeric loop has no native binding.
+      if (input.luaModuleArguments || input.luaTstlSyntax || input.luaExtensions)
+        for (const diagnostic of compiled.diagnostics)
           if (
-            (code !== 2304 && code !== 2552 && code !== 2580 && code !== 2591) ||
-            !file ||
-            start === undefined ||
-            !isJavaScriptFile(file.fileName) ||
-            syntactic.has(diagnostic)
+            (input.luaTstlSyntax && diagnostic.code === 1211) ||
+            (input.luaExtensions && diagnostic.code === invalidRangeSyntax) ||
+            (input.luaModuleArguments && diagnostic.code === invalidModuleArgumentSyntax)
           )
-            return true
-          const name = nodeAtPosition(file, start)
-          return (
-            !ts.isIdentifier(name) ||
-            !unresolvableNames.hasNoCell(name) ||
-            (!isTypeofOperand(name) &&
-              absent.typeAt(name) === null &&
-              !unreachableOptionalGlobalRead(
-                name,
-                unresolvableNames.hasNoCell,
-                compiled.checker,
-                input.dynamicFallback ? null : globalHostMutationTaint
-              ))
+            syntactic.add(diagnostic)
+      return (
+        compiled.diagnostics
+          // Check the allowlist at runtime, too. A JS caller cannot use this
+          // option to bypass type errors or malformed syntax.
+          .filter(
+            (d) =>
+              (d.code !== 2869 && d.code !== 2871 && d.code !== 2872) ||
+              !input.luaAllowedConstantDiagnostics?.includes(d.code) ||
+              syntactic.has(d)
           )
-        })
-        .filter((diagnostic) => !implicitAnyTypedByCensus(diagnostic, parameters, compiled.checker))
-        .filter((diagnostic) => !localUnionAdmitsDiagnostic(diagnostic, parameters, compiled.checker, valueFlow))
-        .filter((diagnostic) => !inferredThrowingSlotReplacement(diagnostic, compiled.checker))
-        .filter((diagnostic) => !admittedJavaScriptDiagnostics.has(diagnostic))
-        .map(translateDiagnostic)
+          .filter((diagnostic) => !diagnosticIsInPrunedCode(diagnostic, reachable, compiledFiles, syntactic))
+          .filter((diagnostic) => {
+            const { file, start } = diagnostic
+            return (
+              !file ||
+              !compiledFiles.has(file) ||
+              start === undefined ||
+              syntactic.has(diagnostic) ||
+              reachabilityPremiseDiagnosticCodes.has(diagnostic.code) ||
+              !deadTypeofGuards.isDeadNode(nodeAtPosition(file, start))
+            )
+          })
+          .filter((diagnostic) => !foreignStrictnessDiagnostic(diagnostic))
+          .filter((diagnostic) => !immediatelyGuardedNullRead(diagnostic, compiled.checker))
+          .filter((diagnostic) => !legacyTypeofComparisonDiagnostic(diagnostic))
+          .filter((diagnostic) => {
+            // JavaScript uses a bare typeof probe for optional globals. The
+            // reference already has a compiler proof that it will not throw.
+            // A host-declared absence can also be read unguarded: the native
+            // reference operation throws before any enclosing use can run.
+            const { code, file, start } = diagnostic
+            if (
+              (code !== 2304 && code !== 2552 && code !== 2580 && code !== 2591) ||
+              !file ||
+              start === undefined ||
+              !isJavaScriptFile(file.fileName) ||
+              syntactic.has(diagnostic)
+            )
+              return true
+            const name = nodeAtPosition(file, start)
+            return (
+              !ts.isIdentifier(name) ||
+              !unresolvableNames.hasNoCell(name) ||
+              (!isTypeofOperand(name) &&
+                absent.typeAt(name) === null &&
+                !unreachableOptionalGlobalRead(
+                  name,
+                  unresolvableNames.hasNoCell,
+                  compiled.checker,
+                  input.dynamicFallback ? null : globalHostMutationTaint
+                ))
+            )
+          })
+          .filter((diagnostic) => !implicitAnyTypedByCensus(diagnostic, parameters, compiled.checker))
+          .filter((diagnostic) => !localUnionAdmitsDiagnostic(diagnostic, parameters, compiled.checker, valueFlow))
+          .filter((diagnostic) => !inferredThrowingSlotReplacement(diagnostic, compiled.checker))
+          .filter((diagnostic) => !admittedJavaScriptDiagnostics.has(diagnostic))
+          .map(translateDiagnostic)
+      )
     })(),
     intrinsicProtocolDiagnostics: [...hostNamespaceConflictDiagnostics, ...intrinsicProtocolDiagnostics],
     uninstalledFamilies: normalized.uninstalledFamilies,

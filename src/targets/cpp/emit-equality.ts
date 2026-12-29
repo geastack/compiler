@@ -448,6 +448,14 @@ export const strictEqualityText = (
   right: { readonly text: string; readonly representation: Representation },
   convert?: EqualityConversionRenderer
 ): string | null => {
+  if (
+    left.representation.kind === 'promise' &&
+    right.representation.kind === 'promise' &&
+    (operator === '===' || operator === '!==' || operator === '==' || operator === '!=')
+  ) {
+    const compare = operator.startsWith('!') ? '!=' : '=='
+    return `(${left.text}.settlementIdentity() ${compare} ${right.text}.settlementIdentity())`
+  }
   // Abstract equality agrees with strict equality for a string and
   // a possibly absent string. Neither null nor undefined equals a string.
   if (operator === '==' || operator === '!=') {

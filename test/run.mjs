@@ -1,6 +1,6 @@
 import '../scripts/host-toolchain.mjs'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { availableParallelism, freemem } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -9,16 +9,10 @@ const output = join(root, 'measurements')
 mkdirSync(join(output, 'cxx'), { recursive: true })
 // Native tests must not put their output below the compiler's dist directory.
 const env = { ...process.env, TMPDIR: output }
-// Two native checks build against @geastack/core's own sources (GEA_CORE, GEA_CORE_ROOT), as CI and the release
-// suite set them. Unset here, they name the core checkout under GEASTACK_ROOT (a release-setup workspace), or else the
-// one beside this checkout; the reflection check also needs that checkout's packages built (release-setup does both).
-if (!env.GEA_CORE_ROOT) {
-  const core = resolve(process.env.GEASTACK_ROOT ?? resolve(root, '..'), 'core')
-  if (existsSync(join(core, 'packages/core/include/gea/embedded.h'))) {
-    env.GEA_CORE_ROOT = core
-    env.GEA_CORE ??= join(core, 'packages/core')
-  }
-}
+const { framework, root: frameworkRoot } = await import('./support/framework.mjs')
+env.GEA_CORE_ROOT = frameworkRoot
+env.GEA_CORE ??= framework.core
+env.GEA_HOST_DIR ??= framework.host
 // Every command is its own process, so the suite is a pool. Size it by cores
 // and free memory (~1 GB per concurrent compile) rather than letting a serial
 // loop leave the machine idle. TEST_JOBS overrides.
@@ -148,14 +142,7 @@ const unitFiles = (directory) =>
     const file = join(directory, entry.name)
     return entry.isDirectory() ? unitFiles(file) : entry.name.endsWith('.test.js') ? [file] : []
   })
-const helpers = new Set([
-  'run.mjs',
-  'contracts.mjs',
-  'corpus-roots.mjs',
-  'executable-suffix.mjs',
-  'sanitizer.mjs',
-  'pebble-counter-size.mjs'
-])
+const helpers = new Set(['run.mjs', 'contracts.mjs', 'corpus-roots.mjs', 'executable-suffix.mjs', 'sanitizer.mjs'])
 const scripts = readdirSync(import.meta.dirname)
   .filter((file) => file.endsWith('.mjs') && !helpers.has(file))
   .sort()
@@ -165,7 +152,9 @@ const scripts = readdirSync(import.meta.dirname)
 const outputsOf = (file) => {
   const text = readFileSync(join(import.meta.dirname, file), 'utf8')
   const outputs = new Set([...text.matchAll(/measurements\/([\w.-]+)/g)].map((match) => match[1]))
-  if (/'cxx'/.test(text) || file === 'native-build-cache.mjs') outputs.add('cxx')
+  // Both static and dynamic imports of the upstream driver lock cxx for
+  // the lifetime of the test process, including every release-mode link.
+  if (/'cxx'/.test(text) || text.includes('/tstl-native.mjs') || file === 'native-build-cache.mjs') outputs.add('cxx')
   return outputs
 }
 const scriptLanes = []

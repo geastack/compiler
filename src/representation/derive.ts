@@ -1,3 +1,4 @@
+import { optionalOf } from './optional.js'
 import type { DeclarationId, FunctionId, StructuralTypeId } from '../identity/ids.js'
 import { instantiatedParameterTypes, type SelectedSignature } from '../semantics/model/selected-signature.js'
 import type { SignatureShape, StructuralMember, StructuralShape, StructuralType } from '../semantics/model/structural-types.js'
@@ -3055,12 +3056,18 @@ export const createRepresentationDeriver = (
               resume: nativeOrUndefined(shape.typeArguments[2])
             }
           }
+          // Closing a generator with return() and stepping an exhausted
+          // generator both produce undefined, even for an annotated scalar
+          // return. Keep that state distinct from 0, false and empty text.
+          const completion = nativeOrUndefined(shape.typeArguments[1])
+          const mayExhaust =
+            generator.isSequence?.(shape.declaration) !== true && (completion.kind === 'scalar' || completion.kind === 'string')
           return {
             kind: 'iterator',
             element: deriveStored(yielded),
-            completion: nativeOrUndefined(shape.typeArguments[1]),
+            completion: mayExhaust ? optionalOf(completion, 'undefined') : completion,
             resume: nativeOrUndefined(shape.typeArguments[2]),
-            source: 'generator'
+            source: generator.isSequence?.(shape.declaration) ? 'sequence' : 'generator'
           }
         }
         const family = collections.forDeclaration(shape.declaration)
@@ -3082,7 +3089,16 @@ export const createRepresentationDeriver = (
             )
           })
           if (twin !== undefined) return derive(twin)
-          return deriveKeyedCollection(family, shape, id, deriveStored, ownership, collections.isReadOnlyView?.(shape.declaration) === true)
+          return deriveKeyedCollection(
+            family,
+            shape,
+            id,
+            deriveStored,
+            ownership,
+            collections.isReadOnlyView?.(shape.declaration) === true,
+            collections.symbolReferenceIdentity === true ||
+              (collections.symbolReferenceIdentity === 'collection-keys' && (family === 'weak-set' || family === 'weak-map'))
+          )
         }
         // `Date`, checked here for the same two reasons `Promise<T>` and the
         // keyed collections are checked above it. Its ambient body survives

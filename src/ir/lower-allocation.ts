@@ -12,6 +12,7 @@ import {
   requireLineage,
   requireResultRepresentation,
   resolveRequiredOperand,
+  spreadCursorOf,
   type LoweringContext,
   convertTo,
   enterRequiredOperand
@@ -227,6 +228,7 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
       const elements: IrArrayElement[] = arrayLiteralSlotsOf(operation).map((slot): IrArrayElement => {
         if (slot.kind === 'spread') {
           let source = resolveRequiredOperand(ctx, block, lineage, slot.operand)
+          if (tuple.kind === 'array-object') source = spreadCursorOf(ctx, block, lineage, source, tuple.element)
           // `hasNativeIterationCursor` admits an optional native source through
           // its present payload. ArrayAccumulation still starts by calling
           // GetIterator, so an absent source throws; it is not an empty range.
@@ -315,7 +317,7 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
                 '"array-object", a typed array, a "Set", a "Map", a "string" and a cursor'
             )
           }
-          // An Array or Set whose element the census converts into this
+          // A sequence whose element the census converts into this
           // literal's own element -- `return [...list]` spreading a
           // `Set<string>` into the `unknown[]` its transform returns. The
           // literal is fresh, so each element is converted on
@@ -326,6 +328,7 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
             representationKey(spreadElement) !== representationKey(tuple.element) &&
             (source.representation.kind === 'array-object' ||
               source.representation.kind === 'typed-array' ||
+              source.representation.kind === 'string' ||
               collection?.family === 'set') &&
             ctx.program.conversions.nodeFor(spreadElement, tuple.element).capability.kind !== 'never'
           ) {

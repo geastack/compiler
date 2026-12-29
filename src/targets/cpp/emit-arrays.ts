@@ -414,13 +414,23 @@ export const emitAllocateArrayObject = (ctx: EmitContext, lines: string[], opera
         continue
       }
       if (spread.kind === 'string') {
-        if (representation.element.kind !== 'string' || slot.from !== 0) {
+        if (representation.element.kind === 'string' && slot.from === 0) {
+          lines.push(`gea::appendCodePointRange(*${name}, ${operandText(ctx, slot.value)});`)
+          continue
+        }
+        const converted =
+          slot.from === 0 && slot.element && representationKey(slot.element) === representationKey(representation.element)
+            ? alignedValueText(ctx, 'emit-arrays.ts:string-spread', spread, representation.element, 'gea_point')
+            : null
+        if (converted === null) {
           throw createCppEmitBlockedError(
             `conversion:code-point->${representationKey(representation.element)}`,
             `a string spread element yields code points, which this array's "${representationKey(representation.element)}" element carrier cannot hold`
           )
         }
-        lines.push(`gea::appendCodePointRange(*${name}, ${operandText(ctx, slot.value)});`)
+        lines.push(
+          `gea::forEachCodePoint(${operandText(ctx, slot.value)}, [&](const std::string& gea_point) { ${name}->push(${converted}); });`
+        )
         continue
       }
       // A cursor source -- a `Generator<T, ...>` carried as `iterator(T)`
@@ -698,7 +708,9 @@ export const collectCapacityHints = (ctx: EmitContext, prepass: EmitBodyPrepassF
     // straight through, because the constant's own operation is withheld by
     // the deferral census and has no variable at the allocation site.
     const literal = numericConstants.get(bound.value)
-    if (literal !== undefined) return { kind: 'literal', text: literal }
+    // Neither end of an infinite span states a usable allocation size.
+    // Preserve the actual loop, including evaluation of its starting index.
+    if (literal !== undefined) return Number.isFinite(Number(literal)) ? { kind: 'literal', text: literal } : null
     const declaration = bindingReads.get(bound.value)
     if (declaration === undefined) {
       if (ctx.deferrable.has(bound.value)) return null

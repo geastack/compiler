@@ -1,4 +1,4 @@
-import { operandOf, resultOf, type SemanticOperand } from '../semantics/model/operands.js'
+import { immutableBindingInitializerOf, operandOf, resultOf, type SemanticOperand } from '../semantics/model/operands.js'
 import type { InvocationOperation } from '../semantics/model/operations.js'
 import { nativeObjectDataSlotSchemasOf } from '../semantics/native-object-data-slots.js'
 import type { Representation } from '../representation/model.js'
@@ -7,6 +7,7 @@ import type { ConversionNode } from '../conversion/algebra.js'
 import { classFamilyOverridesOf } from '../projection/dispatch.js'
 import { representationKey } from '../representation/model.js'
 import { selectedHostConstructFrameOf } from '../representation/derive.js'
+import { nativeMapSeedFrameOf } from '../representation/collections.js'
 import { fixedDataDefinitionRecipeOf } from './fixed-data-definition.js'
 import { objectValueConversionsOf } from './object-value-conversions.js'
 import { pendingShortCircuitOf } from './lower-short-circuit.js'
@@ -83,6 +84,22 @@ const registerCallShortCircuit = (
   if (pending) ctx.shortCircuits.set(pending.result, pending)
 }
 
+// A const Function (or a rest-typed view) can hold an ordinary finite
+// closure. Only use the closure itself when the immutable initializer is
+// the authenticated allocation and its SSA definition dominates this bind.
+function finiteBindingSource(ctx: LoweringContext, block: IrBlockId, deferred: Pick<DeferredCallee, 'receiver' | 'functionId'>) {
+  if (!deferred.functionId || deferred.receiver.source.kind !== 'result') return null
+  const read = ctx.graph.operations.get(operationOfResult(deferred.receiver.source.result))
+  const initial = read && immutableBindingInitializerOf(ctx.graph, read)?.source
+  if (initial?.kind !== 'result') return null
+  const value = ctx.values.get(initial.result)
+  const allocation = ctx.builder.operationsOf(block).find((op) => op.kind === 'allocate-callable' && op.result.id === value)
+  if (allocation?.kind !== 'allocate-callable' || allocation.functionId !== deferred.functionId) return null
+  const representation = allocation.result.representation
+  if (representation.kind !== 'function-value-dispatch' || representation.abi.restFrom !== null) return null
+  return { value: allocation.result.id, representation }
+}
+
 /** `Function.prototype.bind` with a finite, statically proved prefix becomes one native callable allocation. */
 const lowerDeferredFunctionBind = (
   ctx: LoweringContext,
@@ -100,32 +117,52 @@ const lowerDeferredFunctionBind = (
     source = converted
   }
   const result = requireResultRepresentation(ctx, operation, 'value', 'a Function.prototype.bind result')
-  if (result.kind !== 'function-value-dispatch') {
+  const exact =
+    !deferred.appliedBindReceiver &&
+    !deferred.bindShadowGuard &&
+    !deferred.unboxedMethod &&
+    (deferred.abi.restFrom !== null || (source.representation.kind === 'dynamic' && source.representation.reason === 'untyped-callable'))
+      ? finiteBindingSource(ctx, block, deferred)
+      : null
+  const abi = exact?.representation.abi ?? deferred.abi
+  if (exact) source = exact
+  if (
+    result.kind !== 'function-value-dispatch' &&
+    !(exact && result.kind === 'dynamic' && (result.reason === 'declared-any-never-narrowed' || result.reason === 'untyped-callable'))
+  ) {
     throw new IrLoweringBlockedError('a Function.prototype.bind result has no evaluated function-value dispatch convention')
   }
   const slots = argumentSlotsOf(ctx, block, lineage, operation)
   if (slots.some((slot) => slot.kind === 'spread')) {
     throw new IrLoweringBlockedError('Function.prototype.bind with spread-bound arguments has no finite native prefix to capture')
   }
-  const values = slots.map((slot) => slot.value)
+  const values = slots.map((slot, index) => {
+    if (!exact) return slot.value
+    const actual = slot.actualValue ?? slot.value
+    const formal = index === 0 ? abi.receiver : abi.parameters[index - 1]?.value
+    if (!formal) return actual
+    const converted = convertTo(ctx, block, lineage, actual, formal)
+    if (!converted) throw new IrLoweringBlockedError('a bound argument cannot enter the exact source closure frame')
+    return converted
+  })
   const thisArgument = values.shift() ?? null
-  const receiver = deferred.abi.receiver === null ? null : thisArgument
-  if (deferred.abi.receiver !== null && receiver === null) {
+  const receiver = abi.receiver === null ? null : thisArgument
+  if (abi.receiver !== null && receiver === null) {
     throw new IrLoweringBlockedError('Function.prototype.bind omits the this-argument required by the source callable convention')
   }
-  if (deferred.abi.restFrom !== null) {
+  if (abi.restFrom !== null) {
     throw new IrLoweringBlockedError(
       'Function.prototype.bind between rest-taking native callable conventions is not yet a stated runtime protocol'
     )
   }
-  const parameterCount = deferred.abi.parameters.length
+  const parameterCount = abi.parameters.length
   // The arguments have already been evaluated. A fixed frame with no rest or
   // implicit arguments slot cannot observe surplus values when later invoked.
   const prefix = values.slice(0, parameterCount)
-  const remaining = deferred.abi.parameters.slice(prefix.length)
+  const remaining = abi.parameters.slice(prefix.length)
   const boundRepresentation: Representation = {
     kind: 'function-value-dispatch',
-    abi: { receiver: null, parameters: remaining, restFrom: null, result: deferred.abi.result }
+    abi: { receiver: null, parameters: remaining, restFrom: null, result: abi.result }
   }
   // The builtin creates the source's finite suffix frame. TypeScript can
   // publish that value under a rest signature even when the body receives no
@@ -142,7 +179,7 @@ const lowerDeferredFunctionBind = (
     lineage,
     source,
     deferred.functionId,
-    deferred.abi,
+    abi,
     thisArgument,
     receiver,
     prefix,
@@ -172,6 +209,22 @@ const explicitThisArgumentOf = (
   return { value: ctx.builder.constant(block, lineage, 'undefined', 'undefined', representation), representation }
 }
 
+// deferredCalleeOf proves that both the access and the call are guarded
+// on this exact operand. Project its payload in the present block only.
+const forwardedCallable = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  operation: InvocationOperation,
+  deferred: Pick<DeferredCallee, 'receiver'>
+): IrOperand => {
+  const source = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
+  if (!operation.optionalChain || source.representation.kind !== 'optional') return source
+  const live = convertTo(ctx, block, lineage, source, source.representation.payload)
+  if (!live) throw new IrLoweringBlockedError('the present Function receiver has no callable payload load')
+  return live
+}
+
 /** Enter the callable's own convention with the forwarded receiver and arguments. */
 const lowerDeferredFunctionCall = (
   ctx: LoweringContext,
@@ -180,7 +233,7 @@ const lowerDeferredFunctionCall = (
   operation: InvocationOperation,
   deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'frame' | 'shadowGuard'>
 ): void => {
-  const realCallee = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
+  const realCallee = forwardedCallable(ctx, block, lineage, operation, deferred)
   const evaluated = argumentSlotsOf(ctx, block, lineage, operation)
   const [thisArgSlot, ...tailSlots] = evaluated
   if (thisArgSlot?.kind === 'spread') {
@@ -232,7 +285,7 @@ const lowerDeferredFunctionCall = (
     undefined,
     undefined,
     undefined,
-    deferred.shadowGuard,
+    { member: 'call', shadowGuard: !!deferred.shadowGuard },
     thisArgument
   )
   registerResult(ctx, operation, returned)
@@ -258,9 +311,9 @@ const lowerDeferredFunctionApply = (
   block: IrBlockId,
   lineage: SemanticResultId,
   operation: InvocationOperation,
-  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'shadowGuard' | 'stockArrayPushApply'>
+  deferred: Pick<DeferredCallee, 'receiver' | 'abi' | 'frame' | 'shadowGuard' | 'stockArrayPushApply'>
 ): void => {
-  const realCallee = resolveRequiredOperand(ctx, block, lineage, deferred.receiver)
+  const realCallee = forwardedCallable(ctx, block, lineage, operation, deferred)
   const evaluated = argumentSlotsOf(ctx, block, lineage, operation)
   const [thisArgSlot, arrayArgument, ...overflow] = evaluated
   let argsArraySlot: ArgumentSlot | undefined = arrayArgument
@@ -311,6 +364,21 @@ const lowerDeferredFunctionApply = (
   const thisArgument = explicitThisArgumentOf(ctx, block, lineage, thisArgSlot, deferred.abi.receiver !== null)
   const receiver = deferred.abi.receiver !== null ? (thisArgument ?? null) : null
   const argsOperand = operandOf(operation, 'argument', 1)
+  // A direct, freshly allocated list cannot have changed length before
+  // apply reads it. Function's dynamic frame receives its flat elements,
+  // exactly as .call does. Holes, spreads and aliases keep the runtime path.
+  const listId = argsArraySlot?.value.value
+  const listAllocation =
+    deferred.frame === 'boxed' && listId
+      ? ctx.builder.operationsOf(block).find((op) => op.kind === 'allocate-array-object' && op.result.id === listId)
+      : undefined
+  const flat =
+    listAllocation?.kind === 'allocate-array-object' &&
+    argsOperand?.source.kind === 'result' &&
+    listAllocation.lineage === argsOperand.source.result &&
+    listAllocation.elements.every((e) => e.kind === 'element')
+      ? listAllocation.elements.map((e) => e.value)
+      : null
   const tupleFields =
     argsArraySlot && argsOperand
       ? fixedApplyArgumentFieldsOf(ctx.graph.structuralTypes, argsOperand.type, argsArraySlot.value.representation, ctx.constantDeriver)
@@ -331,7 +399,7 @@ const lowerDeferredFunctionApply = (
   // them as different layouts of `ArgumentSlot[]`, and the join's store into the
   // declared type selected one arm unchecked.
   const tailSlots: ArgumentSlot[] = []
-  if (argsArraySlot && tupleFields !== null) {
+  if (!flat && argsArraySlot && tupleFields !== null) {
     tailSlots.push(
       ...(runtimeTailFrom === null ? tupleFields : tupleFields.slice(0, runtimeTailFrom)).map((field, index): ArgumentSlot => {
         const keyRepresentation = { kind: 'string' } as const
@@ -355,8 +423,8 @@ const lowerDeferredFunctionApply = (
       })
     )
     if (runtimeTailFrom !== null) tailSlots.push({ kind: 'spread', value: argsArraySlot.value, from: runtimeTailFrom })
-  } else if (argsArraySlot) tailSlots.push({ kind: 'spread', value: argsArraySlot.value })
-  const args = packRestArguments(ctx, block, lineage, operation.id, deferred.abi, tailSlots)
+  } else if (!flat && argsArraySlot) tailSlots.push({ kind: 'spread', value: argsArraySlot.value })
+  const args = flat ?? packRestArguments(ctx, block, lineage, operation.id, deferred.abi, tailSlots)
   const representation = optionalResultRepresentation(ctx, operation, 'value')
   const returned = ctx.builder.call(
     block,
@@ -375,7 +443,7 @@ const lowerDeferredFunctionApply = (
     undefined,
     undefined,
     undefined,
-    deferred.shadowGuard,
+    { member: 'apply', shadowGuard: !!deferred.shadowGuard },
     thisArgument,
     undefined,
     undefined,
@@ -726,7 +794,25 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
     lowerDeferredFunctionBind(ctx, block, lineage, operation, deferred)
     return
   }
-  const callee = resolveRequiredOperand(ctx, block, lineage, namedOperand(operation, 'callee'))
+  const calleeOperand = namedOperand(operation, 'callee')
+  // An evaluated heritage expression is retained by the class. Its value
+  // belongs to the defining scope and cannot be evaluated again here.
+  if (operation.resultDivergence.kind === 'super-constructor-initialization' && calleeOperand.source.kind === 'absent') {
+    const base = ctx.constantDeriver.derive(calleeOperand.type)
+    const owner = ctx.abi?.receiver?.kind === 'class-ref' ? ctx.program.classes.get(ctx.abi.receiver.declaration) : undefined
+    if (
+      base.kind !== 'constructor-family' ||
+      base.members.length !== 1 ||
+      operation.caller.kind !== 'function' ||
+      owner?.constructor !== operation.caller.functionId ||
+      owner.base !== base.members[0]
+    )
+      throw new IrLoweringBlockedError('evaluated super requires one exact constructor convention')
+    const evaluated = argumentSlotsOf(ctx, block, lineage, operation, undefined)
+    ctx.builder.superInitialize(block, lineage, packRestArguments(ctx, block, lineage, operation.id, base.abi, evaluated))
+    return
+  }
+  const callee = resolveRequiredOperand(ctx, block, lineage, calleeOperand)
   const constructed = operation.internalMethod === 'construct' ? optionalResultRepresentation(ctx, operation, 'value') : null
   if (constructed?.kind === 'proxy-object') {
     registerResult(ctx, operation, lowerProxyConstruct(ctx, block, lineage, operation, constructed))
@@ -750,6 +836,17 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
     operation,
     nativeArrayRest?.kind === 'array-object' ? nativeArrayRest.element : undefined
   )
+  if (operation.projectedArgument !== undefined && callee.representation.kind === 'dynamic') {
+    const selected = evaluated[operation.projectedArgument]
+    const result = optionalResultRepresentation(ctx, operation, 'value')
+    if (selected?.kind === 'value' && result?.kind === 'dynamic') {
+      const projected = convertTo(ctx, block, lineage, selected.value, result)
+      if (projected) {
+        registerResult(ctx, operation, projected.value)
+        return
+      }
+    }
+  }
   if (operation.freshOrdinaryObject === true && evaluated.length === 0) {
     const representation = requireResultRepresentation(ctx, operation, 'value', 'a fresh ordinary Object result')
     if (
@@ -837,7 +934,10 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
       : null
   })()
   const restElement = calleeAbi?.restFrom === null || calleeAbi === null ? null : (calleeAbi.parameters[calleeAbi.restFrom]?.value ?? null)
-  const textJoined = restElement?.kind === 'array-object' && restElement.element.kind === 'dynamic'
+  // Array.of always consumes a fresh rest pack. Even a single spread
+  // must be copied, including an unknown[] whose payload is dynamic.
+  const textJoined =
+    restElement?.kind === 'array-object' && restElement.element.kind === 'dynamic' && hostTemplateOf(ctx, operation, callee) !== 'array-of'
   // Only numeric operands use the borrowed host frame. Unknown values still
   // enter the ordinary callable convention, and spread iteration stays on the
   // existing materialized path. All argument expressions were evaluated above.
@@ -911,35 +1011,46 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
     evaluated[0].value.representation.element.kind === 'dynamic'
       ? evaluated[0].value
       : null
+  // A Lua multiple return uses the actual evaluated values; no generic
+  // rest formal is materialized. Only a sole array spread can be expanded.
   const args =
-    numericRestHostCall !== null
-      ? (numericRestArguments ?? evaluated.map((slot) => slot.value))
-      : calleeReceiverIsNativeHandle(ctx, operation) && textJoined
-        ? wholeSpreadArgument !== null
-          ? [wholeSpreadArgument]
-          : evaluated.map((slot) => {
-              if (slot.kind === 'spread') {
-                // The text-joined native-handle path renders its call from the
-                // operands themselves, one rendered text per operand, so there is
-                // nothing for a range copy to expand INTO -- `console.log(...args)`
-                // would print the array where the language prints its elements.
-                throw new IrLoweringBlockedError(
-                  'a spread argument reaches a host member whose call is rendered from its operands as text; a range copy has no expansion there'
-                )
-              }
-              return slot.value
-            })
-        : calleeReceiverIsIteratorCarrier(ctx, operation)
-          ? evaluated.map((slot) => {
-              if (slot.kind === 'spread') {
-                throw new IrLoweringBlockedError(
-                  "a spread argument reaches a generator cursor's next()/return()/throw(), which reads its own resume/abrupt operand " +
-                    'directly and has no rest frame for a range copy to expand into'
-                )
-              }
-              return slot.value
-            })
-          : packRestArguments(ctx, block, lineage, operation.id, nativeArrayRestAbi ?? calleeAbi, evaluated)
+    operation.luaOperator?.name === 'MultiFunction'
+      ? evaluated.map((slot) => {
+          if (
+            (slot.kind === 'spread') !== !!operation.luaOperator?.spread ||
+            (slot.kind === 'spread' && slot.value.representation.kind !== 'array-object')
+          )
+            throw new IrLoweringBlockedError('Lua multi return needs positional arguments or one array spread')
+          return slot.value
+        })
+      : numericRestHostCall !== null
+        ? (numericRestArguments ?? evaluated.map((slot) => slot.value))
+        : calleeReceiverIsNativeHandle(ctx, operation) && textJoined
+          ? wholeSpreadArgument !== null
+            ? [wholeSpreadArgument]
+            : evaluated.map((slot) => {
+                if (slot.kind === 'spread') {
+                  // The text-joined native-handle path renders its call from the
+                  // operands themselves, one rendered text per operand, so there is
+                  // nothing for a range copy to expand INTO -- `console.log(...args)`
+                  // would print the array where the language prints its elements.
+                  throw new IrLoweringBlockedError(
+                    'a spread argument reaches a host member whose call is rendered from its operands as text; a range copy has no expansion there'
+                  )
+                }
+                return slot.value
+              })
+          : calleeReceiverIsIteratorCarrier(ctx, operation)
+            ? evaluated.map((slot) => {
+                if (slot.kind === 'spread') {
+                  throw new IrLoweringBlockedError(
+                    "a spread argument reaches a generator cursor's next()/return()/throw(), which reads its own resume/abrupt operand " +
+                      'directly and has no rest frame for a range copy to expand into'
+                  )
+                }
+                return slot.value
+              })
+            : packRestArguments(ctx, block, lineage, operation.id, nativeArrayRestAbi ?? calleeAbi, evaluated)
   // `operation.target` (the `SemanticTargetProof`) is never read here: `open`
   // is a complete answer that selects this same generic path, and a narrower
   // proof does not license skipping straight to a direct call this IR has no
@@ -1083,7 +1194,7 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
       namespaceShape === null ? yielded : { kind: 'dynamic', reason: 'commonjs-module-boundary' },
       undefined,
       operation.builtinModuleLookup,
-      wholeSpreadArgument !== null,
+      operation.luaOperator?.name === 'MultiFunction' ? operation.luaOperator.spread : wholeSpreadArgument !== null,
       operation.intrinsicOwnKeys && calleeRenderingOf(ctx.program.slots.input, operation) === 'template' ? true : undefined,
       fixedDataDefinition ?? undefined,
       numericRestHostCall ?? undefined,
@@ -1114,7 +1225,10 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
       calleeRenderingOf(ctx.program.slots.input, operation) === 'template' ? operation.borrowedOwnKeyCall : undefined,
       undefined,
       operation.resultDivergence.kind === 'json-parse-type-assertion' ? jsonDecodeKeysOf(ctx, operation) : undefined,
-      operation.methodOwnerCopy
+      operation.methodOwnerCopy,
+      operation.luaOperator,
+      operation.luaMultiResult,
+      hostTemplate === 'object-assign' && wholeSpreadArgument === null ? operation.arrayOwnAssignment : undefined
     )
     if (namespaceShape !== null && namespaceLookup !== null && representation !== null) {
       if (namespaceShape.accessors.length > 0) throw new IrLoweringBlockedError('a builtin module namespace type declares accessors')
@@ -1185,6 +1299,18 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
   registerResult(
     ctx,
     operation,
-    ctx.builder.construct(block, lineage, callee, newTarget, operation.target, args, representation, hostFrame ?? undefined)
+    ctx.builder.construct(
+      block,
+      lineage,
+      callee,
+      newTarget,
+      operation.target,
+      args,
+      representation,
+      (args.length === 1 ? nativeMapSeedFrameOf(callee.representation, hostFrame, args[0]?.representation) : hostFrame) ?? undefined,
+      undefined,
+      undefined,
+      operation.luaTableNew
+    )
   )
 }

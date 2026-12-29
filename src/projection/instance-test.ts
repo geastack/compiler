@@ -61,6 +61,10 @@ export interface ClassInstanceTestRecipe {
  * exactly when D strictly extends m (ECMA-262 7.3.22 OrdinaryHasInstance).
  */
 export interface ClassPrototypeFacts {
+  /** Literal origins survive a type assertion to any on either operand. */
+  readonly leftLiteral?: boolean
+  readonly rightLiteral?: NonObjectInstanceTarget
+  readonly ordinaryLiteral?: boolean
   /** The class whose prototype object this left operand is, when its producer says so. */
   readonly prototypeOf: DeclarationId | null
   /** Every class whose native prototype object the program can materialize. */
@@ -129,9 +133,15 @@ export const classInstanceTestOf = (
   prototypes: ClassPrototypeFacts
 ): ClassInstanceTestRecipe | undefined => {
   // The throw precedes every read of the left operand, whatever it carries.
-  const nonObject = nonObjectTargetOf(right)
+  const nonObject = prototypes.rightLiteral ?? nonObjectTargetOf(right)
   if (nonObject !== null) return { test: { kind: 'throws-non-object', target: nonObject }, nativeFieldProtocol: 'unused' }
   if (right.kind === 'native-handle') {
+    if (right.protocol === 'ObjectConstructor') {
+      if (prototypes.leftLiteral || nonObjectTargetOf(left) !== null)
+        return { test: { kind: 'constant', value: false }, nativeFieldProtocol: 'unused' }
+      if (prototypes.ordinaryLiteral || left.kind === 'function-value-dispatch' || left.kind === 'array-object')
+        return { test: { kind: 'constant', value: true }, nativeFieldProtocol: 'unused' }
+    }
     const domain = typedArrayConstructorDomains.get(right.protocol)
     if (domain !== undefined) return typedArrayInstanceTestOf(left, domain)
   }

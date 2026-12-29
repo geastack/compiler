@@ -1,5 +1,9 @@
 import { derivedRecordFieldsOf } from '../../projection/fields.js'
-import { nativeConstructorPropertyClassesOf, nativeConstructorPropertyMissing } from '../../ir/native-constructor-reads.js'
+import {
+  erasedConstructorClassesOf,
+  nativeConstructorPropertyClassesOf,
+  nativeConstructorPropertyMissing
+} from '../../ir/native-constructor-reads.js'
 import { nativePrototypeMethodOf } from '../../ir/native-prototype-calls.js'
 import type { Ownership, Representation } from '../../representation/model.js'
 import { representationKey } from '../../representation/model.js'
@@ -43,6 +47,7 @@ import { certifiedConversionText, operationConversionText } from './emit-certifi
 import { dictionaryTableOf } from './emit-properties.js'
 import { keyedTableKeyText, memberAccessOperator, recordIndexSidecarTableOf, recordIndexAttributeKeyText } from './emit-carrier-members.js'
 import {
+  cppRecordIndexSidecarNameFor,
   declaredRecordFieldOf,
   nativeFieldPolicyType,
   recordFieldsOfShape,
@@ -51,7 +56,11 @@ import {
 } from './records.js'
 import { classStaticFieldStorageKeysOf, classMemberOf } from './class-layout.js'
 import { dispatchedLeafExpression, unionPropertyLeaves } from './emit-union-properties.js'
-import { classConstructorStaticMemberTextFor, computedClassPrototypeMethodText } from './class-properties/emit-class-properties.js'
+import {
+  classConstructorStaticFieldStorage,
+  classConstructorStaticMemberTextFor,
+  computedClassPrototypeMethodText
+} from './class-properties/emit-class-properties.js'
 import { hostMemberOf } from './host/host-members.js'
 import { typedArrayConstructorProtocol, typedArrayConstructorStateText } from './typed-array-constructor-value.js'
 import { cppRegExpNativeTypes } from './regexp-types.js'
@@ -210,7 +219,7 @@ export const dynamicGetText = (ctx: EmitContext, operation: GetOperation): strin
   // value it walks for members its record types never declare.
   const read =
     staticKey !== undefined && !staticKey.includes('\u0000')
-      ? `gea::literalPropertyGet<${cppStringLiteral(staticKey)}>(${receiver})`
+      ? dynamicLiteralRead(ctx, staticKey, receiver)
       : `${receiver}.getProperty(${propertyKeyText(ctx, operation.key, 'a "get" on a dynamic receiver')})`
   const produced = operation.result.representation
   if (produced.kind === 'dynamic') return read
@@ -1093,6 +1102,37 @@ const finiteRecordUnionGetText = (ctx: EmitContext, operation: GetOperation, rec
 }
 
 /**
+ * A constructor passed to an any parameter retains its native payload.
+ * Its function table holds expando properties, while declared static
+ * fields live in the evaluation's typed views. Recover the exact ABI
+ * before consulting the same live slots used by a direct Class.key read.
+ * A declaration check distinguishes classes sharing a construct ABI.
+ */
+const dynamicLiteralRead = (ctx: EmitContext, key: string, receiver: string): string => {
+  const fallback = (value: string) => `gea::literalPropertyGet<${cppStringLiteral(key)}>(${value})`
+  const arms: string[] = []
+  const result: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  for (const layout of erasedConstructorClassesOf(ctx.classes, key)) {
+    if (!layout.construct) continue
+    const family: Representation = { kind: 'constructor-family', members: [layout.declaration], abi: layout.construct }
+    const intrinsic = (key === 'name' || key === 'length') && layout.name !== null
+    if (!classConstructorStaticFieldStorage(ctx, family, key) && !intrinsic) continue
+    const text = classConstructorStaticMemberTextFor(ctx, family, key, result, () => 'gea_ctor')
+    if (text === null) continue
+    const type = cppTypeOf(family)
+    arms.push(
+      `if(gea_value.payloadType() == gea::detail::payloadTypeTagFor<${type}>()) { ` +
+        `const auto& gea_ctor = gea_value.as<${type}>(); ` +
+        `if(gea_ctor.environment && gea::constructorClassDeclaration(gea_ctor) == &gea::nativeClassMethodDeclaration<${cppClassName(layout.declaration)}>) { ` +
+        `gea::Value gea_own; if(gea::constructorOwnProperty(gea_ctor, ${literalPropertyKeyText(key)}, gea_own)) return gea_own; ` +
+        `return ${text}; } } `
+    )
+  }
+  if (!arms.length) return fallback(receiver)
+  return `[](const gea::Value& gea_value) -> gea::Value { if(gea_value.tag() == gea::Value::Tag::Function) { ${arms.join('')} } return ${fallback('gea_value')}; }(${receiver})`
+}
+
+/**
  * Every own key a class constructor object has, along its base chain: the
  * statics each class declares, the assignment-only statics the whole-program
  * census gave storage to, and `name`/`length`. `Derived[k]` resolves through
@@ -1338,6 +1378,42 @@ const constructorFamilyComputedGetText = (ctx: EmitContext, operation: GetOperat
   return unboxedReadText(operation.result.representation, read, site)
 }
 
+// Class references reach this path after named fields have been resolved.
+// An exact leaf with one own string index can transport the declared payload
+// directly. The virtual field protocol still gets first refusal for a runtime
+// key. Retain the general lookup for missing entries and polymorphic layouts.
+const directClassIndex = (ctx: EmitContext, operation: GetOperation | SetOperation): string | null => {
+  const carrier = operation.receiver.representation
+  if (
+    carrier.kind !== 'class-ref' ||
+    carrier.ownership !== 'shared-refcount' ||
+    carrier.nativeBase ||
+    operation.key.representation.kind !== 'string' ||
+    !ctx.classIndexProtocols.get(carrier.declaration)
+  )
+    return null
+  const layout = ctx.classes.get(carrier.declaration)
+  if (layout?.instance?.kind !== 'class-ref' || layout.prototypeBase || layout.accessors.length || layout.methods.length) return null
+  const indexes = recordIndexesOfShape(ctx.deriver, layout.instance.shapeId)
+  const index = indexes[0]
+  if (indexes.length !== 1 || index?.key !== 'string') return null
+  const value = operation.kind === 'get' ? operation.result.representation : operation.value.representation
+  if ((value.kind !== 'string' && value.kind !== 'scalar') || representationKey(index.value) !== representationKey(value)) return null
+  for (const id of carrier.ancestors) {
+    const parent = ctx.classes.get(id)
+    if (
+      parent?.instance?.kind !== 'class-ref' ||
+      parent.prototypeBase ||
+      parent.accessors.length ||
+      parent.methods.length ||
+      recordIndexesOfShape(ctx.deriver, parent.instance.shapeId).length
+    )
+      return null
+  }
+  const family = ctx.layouts.classSubtreeOf?.(carrier.declaration)
+  return family?.length === 1 && family[0]!.declaration === carrier.declaration ? cppRecordIndexSidecarNameFor(index, indexes) : null
+}
+
 /** A sidecar read and its exact published native carrier spelling, when required. */
 export interface SidecarGetValue {
   readonly text: string
@@ -1442,10 +1518,13 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
   // Its native logical-this entry forwards the receiver supplied by each call.
   const result = prototypeMethod === null ? operation.result.representation : prototypeMethod.carrier
   const decoded = derivedRecordRead(ctx, operation.receiver.representation, staticKey, result, read, site)
+  const index = prototypeMethod === null ? directClassIndex(ctx, operation) : null
+  const indexed =
+    index === null ? '' : `if (${receiver} && ${receiver}->${index}.has(${key}.text())) return ${receiver}->${index}.read(${key}.text()); `
   const own =
     result.kind === 'dynamic' || isPatternSidecarReceiver(operation.receiver)
       ? decoded
-      : `gea::nativeFieldGet<${cppTypeOf(result)}>(${receiver}, ${key}, [&]() { return ${decoded}; })`
+      : `gea::nativeFieldGet<${cppTypeOf(result)}>(${receiver}, ${key}, [&]() { ${indexed}return ${decoded}; })`
   if (prototypeMethod === null) return { text: own, spelling: null }
   // OrdinaryGetOwnProperty runs before the prototype walk.  The native field
   // table and the identity-keyed expando are precisely this object's own
@@ -1571,13 +1650,16 @@ export const emitNativeSidecarSet = (ctx: EmitContext, lines: string[], operatio
   const receiver = nativeSidecarReceiver(ctx, operation.receiver, site)
   if (receiver === null) return false
   const key = propertyKeyText(ctx, operation.key, site)
-  const value = boxedValueText(ctx, operation.value, site)
+  const indexed = operation.kind === 'set' && directClassIndex(ctx, operation) !== null
+  const value = indexed ? operandText(ctx, operation.value) : boxedValueText(ctx, operation.value, site)
   const generated = generatedNativeSidecarReceiver(ctx, operation.receiver, site)
-  const write = isPatternSidecarReceiver(operation.receiver)
-    ? `gea::runtime::regex::dynamicSet(${receiver}, ${key}, ${value})`
-    : generated === null
-      ? `gea::nativeDynamicSet(${receiver}, ${key}, ${value})`
-      : generatedNativeWriteText(generated, key, value)
+  const write = indexed
+    ? `(${receiver} && ${receiver}->gea_writeOwnIndexNative(${key}, ${value}, gea::nativeIsExtensible(${receiver})))`
+    : isPatternSidecarReceiver(operation.receiver)
+      ? `gea::runtime::regex::dynamicSet(${receiver}, ${key}, ${value})`
+      : generated === null
+        ? `gea::nativeDynamicSet(${receiver}, ${key}, ${value})`
+        : generatedNativeWriteText(generated, key, value)
   if (operation.kind === 'set' && operation.strict) {
     lines.push(`if (!${write}) gea::host::throwRuntimeError("TypeError", "Cannot assign to read-only property");`)
   } else {

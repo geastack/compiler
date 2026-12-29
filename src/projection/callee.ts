@@ -12,6 +12,7 @@ import type { BindingPlacement } from './bindings.js'
 import type { ClassLayout } from './classes.js'
 import { classMemberOf, classMethodOverrideOf, classStaticMemberOf } from './fields.js'
 import {
+  guardedCallableInvocation,
   callableBindResolution,
   callableInvokeResolution,
   callableMutationFactsOf,
@@ -304,7 +305,7 @@ const bindAbiOfCallableReceiver = (representation: Representation): CallableAbi 
 const memberNames = ['call', 'apply', 'bind'] as const
 
 export const deferredCalleeOf = (input: DeferredCalleeInput, operation: InvocationOperation): DeferredCallee | null => {
-  if (operation.internalMethod !== 'call' || operation.optionalChain) return null
+  if (operation.internalMethod !== 'call') return null
   const callee = operandOf(operation, 'callee')
   if (!callee || callee.source.kind !== 'result') return null
   const producerId = input.graph.results.get(callee.source.result)
@@ -317,8 +318,10 @@ export const deferredCalleeOf = (input: DeferredCalleeInput, operation: Invocati
   if (!member) return null
   const receiver = operandOf(producer, 'receiver')
   if (!receiver || receiver.source.kind !== 'result') return null
-  const representation = input.plan.selected.get(receiver.source.result)
-  if (!representation) return null
+  const held = input.plan.selected.get(receiver.source.result)
+  if (!held) return null
+  if (operation.optionalChain && !guardedCallableInvocation(input.plan, producer, operation, member)) return null
+  const representation = operation.optionalChain && held.kind === 'optional' ? held.payload : held
   if (member === 'bind' && operation.finiteAppliedBindReceiver !== undefined) {
     const applied = input.deriver?.derive(operation.finiteAppliedBindReceiver)
     if (

@@ -248,6 +248,7 @@ export interface FlowControllerDeps {
   readonly membership: ConditionalMembership
   /** Resolves a guard's own published result to the operand its branch tests. Throws to block when the guard cannot supply one. */
   readonly resolveGuardOperand: (guard: SemanticResultId) => IrOperand
+  readonly guardIsAlwaysPresent: (guard: SemanticResultId) => boolean
   readonly provenBooleanGuards: ReadonlyMap<SemanticResultId, boolean>
   /**
    * Appends the loop's per-iteration renewals (`BindingRenewOperation`) to
@@ -293,6 +294,12 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
    */
   const requireBooleanGuardOperand = (guard: SemanticResultId, block: IrBlockId, predicate: TestPredicate): IrOperand => {
     const operand = resolveGuardOperand(guard)
+    // Keep the Get, argument gating and call in their original order. Only
+    // the presence test is constant, so a fused method need not escape.
+    if (predicate === 'is-present' && deps.guardIsAlwaysPresent(guard)) {
+      const representation = { kind: 'scalar', domain: 'boolean' } as const
+      return { value: builder.constant(block, guard, 'true', 'boolean', representation), representation }
+    }
     // Only a `to-boolean` guard can already be in the form it needs. A boolean
     // is present whatever its value, so a presence test over one is the
     // constant `true` -- and skipping the test would hand the branch the
@@ -426,7 +433,11 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
       // re-enters the header, so the header renews for the entry and each
       // repetition at once.
       if (!cached && info.latch !== null && !isTerminated()) renewPerIterationBindings(ref.loop, currentBlock)
-      if (!isTerminated()) builder.jump(currentBlock, null, info.header)
+      // The initializer ran in the enclosing frame. A constant-false
+      // head test bypasses both body and incrementor on the entry edge.
+      // Keep lowering their isolated blocks for source and scope identity.
+      const entry = membership.skipsBody(ref.loop) ? (info.exit ??= builder.openBlock()) : info.header
+      if (!isTerminated()) builder.jump(currentBlock, null, entry)
       currentBlock = info.header
       if (!cached && info.latch === null) renewPerIterationBindings(ref.loop, info.header)
       // The cached record itself, not a copy: `exit` is filled in later, by
@@ -450,14 +461,6 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
       return
     }
     if (ref.kind === 'region') {
-      // `finally` is refused before any operation of its own ever requests
-      // this scope: `lowerControl`'s `'try'` case reads the try's own
-      // evaluation edges and blocks the whole owner the moment it sees one
-      // reaching a finally-region operation, well before the ordering could
-      // ever schedule anything gated on it. Reaching here regardless is a
-      // lowering invariant broken, not a source-program shape -- reported the
-      // same way rather than silently opening a scope the emitter has no
-      // rendering for.
       const cached = regionCache.get(ref.region)
       const info: RegionBlocks = cached ?? {
         tryEntry: builder.openBlock(),
@@ -468,7 +471,18 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
         enclosingLoops: stack.flatMap((frame) => (frame.kind === 'loop' ? [frame.loop] : [])),
         externalStatementExits: new Set()
       }
-      if (!cached) regionCache.set(ref.region, info)
+      if (!cached) {
+        regionCache.set(ref.region, info)
+        // An empty try has no operation to open its scope. The first
+        // handler or finally operation still needs a normal entry edge
+        // and a concrete fallthrough destination for the empty part.
+        if (ref.part !== 'try') {
+          if (!isTerminated()) builder.jump(currentBlock, null, info.tryEntry)
+          info.join = builder.openBlock()
+          builder.jump(info.tryEntry, null, info.join)
+          currentBlock = info.join
+        }
+      }
       if (ref.part === 'try') {
         // The one transition a `goto`+label pair cannot render: C++ forbids
         // jumping into a `try` block from outside it. The jump is still built
@@ -543,6 +557,10 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
     }
     const exit = loopExitOf(loop)
     if (exit === null) throw new IrLoweringBlockedError('a tail-tested loop closed its iteration before its own blocks were reserved')
+    if (tail === false) {
+      builder.jump(currentBlock, null, exit)
+      return
+    }
     const condition = requireBooleanGuardOperand(tail, currentBlock, membership.predicateOf(tail))
     builder.branch(currentBlock, tail, condition, header, exit)
   }
@@ -565,7 +583,7 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
       // unterminated, because every IR block has a terminator by construction
       // -- and a block of its own, rather than reusing a `return` terminator
       // here, because a `return` written inside the clause by the SOURCE is a
-      // different fact that must still refuse by name.
+      // different transfer that replaces the pending completion.
       if (!isTerminated()) {
         const exit = frame.info.finallyExit ?? builder.openBlock()
         frame.info.finallyExit = exit
@@ -922,7 +940,7 @@ export const createFlowController = (deps: FlowControllerDeps): FlowController =
     provenMergeSource,
     isGuardOpen,
     loopHeaderOf: (loop) => loopCache.get(loop)?.header ?? null,
-    loopLatchOf: (loop) => loopCache.get(loop)?.latch ?? null,
+    loopLatchOf: (loop) => loopCache.get(loop)?.latch ?? (membership.tailTestOf(loop) === false ? loopExitOf(loop) : null),
     loopNormalExitOf: (loop) => {
       const guard = membership.guardOfLoop(loop)
       return guard === null ? null : (guardCache.get(guard)?.armFalse ?? null)

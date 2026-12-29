@@ -4,6 +4,7 @@ import type { StructuralAccessor } from '../model/structural-types.js'
 import { censusedTypeAt, isStandardInterfaceType } from './derived-expression-type.js'
 import { emptyParameterBindingCensus, type ParameterBindingCensus } from './parameter-bindings.js'
 import { forEachReachableStatement, type ProgramReachability } from './reachability.js'
+import { mergedMethodBodyOf } from './merged-declaration.js'
 
 /**
  * The type of the value a declaration binds, asked of the declaration's own
@@ -44,6 +45,12 @@ import { forEachReachableStatement, type ProgramReachability } from './reachabil
  */
 export const declaredValueTypeOf = (checker: ts.TypeChecker, node: ts.Declaration): ts.Type | null => {
   if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return null
+  // An anonymous default class introduces the module's default symbol
+  // without a name token. Its instance type still names that declaration.
+  if (ts.isClassDeclaration(node) && !node.name && node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) {
+    const symbol = checker.getTypeAtLocation(node).getSymbol()
+    if (symbol?.valueDeclaration === node) return checker.getTypeOfSymbolAtLocation(symbol, node)
+  }
   const name = ts.getNameOfDeclaration(node)
   const symbol = name ? checker.getSymbolAtLocation(name) : undefined
   // STATED, not held: this function's whole job (see the header comment) is
@@ -659,6 +666,8 @@ export const implementationSignatureOf = (checker: ts.TypeChecker, node: ts.Decl
   const name = ts.getNameOfDeclaration(node)
   const symbol = name ? checker.getSymbolAtLocation(name) : undefined
   const declarations = symbol?.getDeclarations() ?? []
+  const merged = symbol && mergedMethodBodyOf(symbol)
+  if (merged) return checker.getSignatureFromDeclaration(merged) ?? null
   const overloaded = declarations.some(
     (declaration) => (ts.isMethodDeclaration(declaration) || ts.isFunctionDeclaration(declaration)) && declaration.body === undefined
   )

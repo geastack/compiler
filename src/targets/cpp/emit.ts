@@ -12,7 +12,7 @@ import type { NativeSelectionHelper } from './native-selection-helpers.js'
 import { stableBorrowActualsOf } from '../../ir/borrowed-call-arguments.js'
 import { lazySplitsOf } from '../../ir/lazy-splits.js'
 import { borrowedArmProjectionsOf } from './borrowed-arm-projections.js'
-import { redundantPureConversionsOf } from '../../ir/pure-conversion-reuse.js'
+import { pureNativeConversion, redundantPureConversionsOf } from '../../ir/pure-conversion-reuse.js'
 import { owningConversionInputText } from './owning-conversion-input.js'
 import type { StableBorrowEntry } from './borrowed-call-entry.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
@@ -42,7 +42,9 @@ import type { FunctionId, DeclarationId, IrValueId } from '../../identity/ids.js
 import type { CallableFlowCandidate } from '../../ir/callable-flow-candidates.js'
 import type { BindingPlacement } from '../../projection/bindings.js'
 import { classLayoutsConstructedBy, constructedBaseOf, type ClassLayout } from '../../projection/classes.js'
-import { recordFieldsOfShape } from '../../projection/fields.js'
+import { declaredFieldRepresentationOf, recordFieldsOfShape } from '../../projection/fields.js'
+import type { RecordReuse } from '../../ir/reusable-records.js'
+import { tailAwareFieldWriteText } from './records.js'
 import type {
   AwaitOperation,
   ComputeOperation,
@@ -71,7 +73,7 @@ import { deferredMethodValuesOf } from '../../ir/native-method-frames.js'
 import { namesMoreThanOnce } from './evaluated-once.js'
 import type { CallableAbi, Representation } from '../../representation/model.js'
 import { carriesNativeUndefined, isOpenDocument, representationKey } from '../../representation/model.js'
-import { classFamilyMayAllocate } from '../../projection/dispatch.js'
+import { classFamilyMayAllocate, classFieldAccessorArmsOf } from '../../projection/dispatch.js'
 import type { RepresentationDeriver } from '../../representation/derive.js'
 import type { CppArtifact, CppFacts, CppSectionOwner } from './document.js'
 import type { HostSpellings } from './host/host-members.js'
@@ -201,6 +203,7 @@ import {
   emitAllocateRecord,
   emitAllocateRegExp,
   emitAllocateTemplateObject,
+  emitObjectRest,
   emitToNumericCoercion,
   emitSpreadCopy
 } from './emit-allocation.js'
@@ -212,8 +215,10 @@ import {
   emitCall,
   emitConstruct,
   emitSuperInitialize,
+  emitInstanceFields,
   staticPrefixCallableText
 } from './emit-callable.js'
+import { classRefTransportKind } from './class-ref-transport.js'
 import { nativeSumWidenable } from './emit-sum-widening.js'
 import {
   cppBodyName,
@@ -221,6 +226,7 @@ import {
   cppCommonJsModuleName,
   cppCommonJsRecordName,
   cppConstantLiteral,
+  cppRecordFieldPresenceName,
   cppStringLiteral,
   cppScalarType,
   cppTypeOf,
@@ -849,6 +855,8 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   if (!first)
     throw createCppEmitBlockedError('runtime-helper:computation:no-operands', 'a computation with no operands has no C++ spelling')
 
+  if (operation.form === 'object-rest') return emitObjectRest(ctx, lines, operation)
+
   if (operation.form === 'require-object-coercible') {
     // An authenticated host namespace, singleton or method is a present identity
     // the target fuses into its member path and never materializes (see
@@ -1086,6 +1094,15 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   // the number that gets stored, so it never appears as a C++ `++`.
   if (operation.form === 'update') {
     const step = updateStepOperators.get(operation.operator)
+    const result = operation.result.representation
+    // A numeric prefix update folds the coercion into its sole read.
+    if (step && first.representation.kind === 'dynamic' && result.kind === 'scalar' && result.domain === 'number') {
+      const number = toNumberText(operandText(ctx, first), first.representation)
+      if (number !== null) {
+        lines.push(`${defineValue(ctx, operation.result)} = ${number} ${step} 1.0;`)
+        return
+      }
+    }
     if (!step || !binaryOperatorFor(step, first.representation)) {
       throw createCppEmitBlockedError(
         `runtime-helper:computation:update:${operation.operator}:${first.representation.kind}`,
@@ -1844,8 +1861,13 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
   // a static `fromOptions` factory widened each of its option records this way.
   // A presence-checked load stays as it is: `presentOrThrow` hands the cell
   // back by reference, and the widening then copies from that reference.
+  const sourceCarrier = operation.source.representation
+  const movingUpcast =
+    sourceCarrier.kind === 'class-ref' &&
+    sourceCarrier.ownership === 'shared-refcount' &&
+    classRefTransportKind(sourceCarrier, operation.result.representation) === 'upcast'
   const input =
-    operation.presence !== 'checked' && nativeSumWidenable(operation.source.representation, operation.result.representation)
+    operation.presence !== 'checked' && (movingUpcast || nativeSumWidenable(sourceCarrier, operation.result.representation))
       ? movedValueText(ctx, operation.source, operation.source.representation, rawInput)
       : rawInput
   // A load no program fact proves present (`ir/presence-proof.ts`) tests the
@@ -1923,7 +1945,11 @@ const emitConvert = (ctx: EmitContext, lines: string[], operation: ConvertOperat
     named.target.kind === 'scalar' &&
     named.target.integerWidth === 'int32' &&
     ctx.float32.arithmetic.has(operation.source.value)
-  const numeric = named === null || consumedEmpty !== null ? null : namedConversionText(ctx, 'emit.ts:conversion', named, sourceText)
+  // GetIterator already fetched next. Its cursor conversion must use that
+  // exact callable even if a step replaces the object's next property.
+  const savedNext = operation.result.representation.kind === 'iterator' ? ctx.protocolNextMethods.get(operation.source.value) : undefined
+  const site = savedNext === undefined ? ctx : { ...ctx, iteratorNextMethod: { conversion: operation.conversionUse, name: savedNext } }
+  const numeric = named === null || consumedEmpty !== null ? null : namedConversionText(site, 'emit.ts:conversion', named, sourceText)
   const text =
     consumedEmpty ??
     (narrowFloat && numeric !== null
@@ -2191,10 +2217,15 @@ const emitGlobalThis = (ctx: EmitContext, lines: string[], operation: GlobalThis
  * templated on this result's declared type, so it type-checks without
  * producing one -- the `[[noreturn]] void` idiom generalized to a value spot.
  */
+const earlyReadError = 'gea::host::throwRuntimeError("ReferenceError", "Cannot access binding before initialization");'
 const emitUnresolvableReference = (ctx: EmitContext, lines: string[], operation: UnresolvableReferenceOperation): void => {
   const name = defineValue(ctx, operation.result)
   const type = storageTypeOf(ctx, operation.result.id, operation.result.representation)
-  lines.push(`${name} = gea::host::detail::throwReferenceError<${type}>();`)
+  lines.push(
+    operation.temporalDeadZone
+      ? `${name} = []() -> ${type} { ${earlyReadError} }();`
+      : `${name} = gea::host::detail::throwReferenceError<${type}>();`
+  )
 }
 
 /** Every non-terminator kind this file lowers. Anything else falls to the `default` and refuses, including kinds added after this file was written. */
@@ -2314,6 +2345,7 @@ const emitOperationStatements = (
     }
     case 'set':
       emitFieldStore(ctx, classTableLines(ctx, lines, operation.receiver.value), operation, 'set')
+      if (ctx.constructorOf?.layout.fieldsAfter === operation.lineage) emitInstanceFields(ctx, lines, ctx.constructorOf.layout)
       // A keyed arm keeping a component that must be built again when a prop changes -- see `componentArmReset`.
       lines.push(...componentArmReset(ctx, operation))
       return
@@ -2518,6 +2550,13 @@ const spelledExitsOf = (
   ]
 }
 
+// A JS empty infinite loop must not fall through. C++20 permits optimizers
+// to assume forward progress, so a bare self-goto needs an observable step.
+const preserveEmptyLoop = (lines: string[], block: IrBlock | undefined): void => {
+  if (block?.terminator.kind === 'jump' && block.terminator.target === block.id && !block.operations.length)
+    lines.push('{ volatile unsigned char progress = 0; (void)progress; }')
+}
+
 const emitTerminator = (
   ctx: EmitContext,
   lines: string[],
@@ -2686,7 +2725,13 @@ const noSunkStores: ReadonlyMap<IrValueId, SunkStore> = new Map<IrValueId, SunkS
 /** Sunk stores the block loop is emitting at their new position right now. */
 const emittingSunkStore = new WeakSet<object>()
 
-const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTerminatorOperation, emitReturn?: EmitReturnAtYield): void => {
+const emitOperation = (
+  ctx: EmitContext,
+  lines: string[],
+  operation: IrNonTerminatorOperation,
+  emitReturn?: EmitReturnAtYield,
+  straightLine = false
+): void => {
   const debugStart = lines.length
   // A store whose formal was proven dying only because the store moved behind its
   // reads would empty the formal under them if rendered where it is written.
@@ -2698,7 +2743,13 @@ const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTermin
       settleDeadCalleeSideEffects(ctx, operation)
       return
     }
-    if (result === null || !ctx.deferrable.has(result.id)) {
+    const rep = result?.representation
+    const direct =
+      straightLine &&
+      (operation.kind === 'call' || operation.kind === 'construct') &&
+      (rep?.kind === 'class-ref' || rep?.kind === 'record') &&
+      rep.ownership === 'shared-refcount'
+    if (result === null || (!direct && !ctx.deferrable.has(result.id))) {
       const lineMark = lines.length
       emitOperationStatements(ctx, lines, operation, emitReturn)
       bindPastedOperandsOnce(ctx, lines, lineMark, operation)
@@ -2721,6 +2772,14 @@ const emitOperation = (ctx: EmitContext, lines: string[], operation: IrNonTermin
     const statement = lines[lineMark] ?? ''
     const prefix = `${name} = `
     if (!statement.startsWith(prefix) || !statement.endsWith(';')) return
+    // A straight-line producer can initialize its handle in place, avoiding
+    // an empty handle and cleanup on every preceding throw path. Reuse the
+    // same single-assignment check as deferral AFTER pasted operands bind:
+    // an operation wrapped in a private scope must keep its outer slot.
+    if (!ctx.deferrable.has(result.id)) {
+      if (ctx.ownedValues.has(result.id)) lines[lineMark] = `${ctx.declarations.pop()!.type} ${statement}`
+      return
+    }
     const held = ctx.declarations.pop()
     lines.pop()
     const text = statement.slice(prefix.length, statement.length - 1)
@@ -3404,7 +3463,9 @@ export const emitBody = (
   codeFreeFieldRead: CodeFreeFieldRead = () => false,
   // The stores moved behind the reads of `dyingArguments` (`EmitContext.sunkStores`).
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
-  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set()
+  safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
+  recordReuse: ReadonlyMap<IrValueId, RecordReuse> | null = new Map(),
+  transferFreshFields = true
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3445,6 +3506,16 @@ export const emitBody = (
         ].filter(([later, earlier]) => !borrowedArmProjections.has(later) && !borrowedArmProjections.has(earlier))
   )
   const pinnedConversions = new Set([...repeatedConversions.keys(), ...repeatedConversions.values()])
+  const receiverRenames = receiverRenamesOf(body)
+  // The final property definition aliases the original allocation. Keep
+  // both handles live through the last constructor using this slot.
+  if (recordReuse?.size) {
+    for (const id of body.values.keys()) {
+      const owner = recordReuse.get(id)?.owner
+      if (owner !== undefined) pinnedConversions.add(owner)
+    }
+    for (const [alias, root] of receiverRenames) if (pinnedConversions.has(root)) pinnedConversions.add(alias)
+  }
   const pinnedOut = <T extends IrValueId>(values: readonly T[]): T[] => values.filter((value) => !pinnedConversions.has(value))
   // The sunk stores stay whole: a pinned read stops moving, but its store has
   // already been placed behind it.
@@ -3560,7 +3631,7 @@ export const emitBody = (
     constructorOf,
     ownedDyingValues,
     transferDyingValues,
-    receiverRenames: receiverRenamesOf(body),
+    receiverRenames,
     sunkStores,
     consumingFormalConversions: formalInputs.conversions,
     classTableRoots: classTableRootsOf(body),
@@ -3575,6 +3646,7 @@ export const emitBody = (
     callCallees: origins.callCallees,
     objectPrototypeTests: origins.objectPrototypeTests,
     calleeOnlyValues: origins.calleeOnlyValues,
+    emptyOrdinaryLiterals: origins.emptyOrdinaryLiterals,
     recordFieldSources: origins.recordFieldSources,
     componentCalls: new Map(
       [...body.blocks.values()].flatMap((block) =>
@@ -3775,6 +3847,71 @@ export const emitBody = (
       return struct === null || ctx.hosts.reactive.celled.get(struct)?.has(key) !== true
     },
     forwarding: {
+      forwardsField: (store, conversion, producer) => {
+        if (recordReuse === null) return false
+        const receiver = store.receiver.representation
+        const key = keyTexts.get(store.key.value)
+        if (
+          receiver.kind !== 'class-ref' ||
+          key === undefined ||
+          !codeFreeStore(store) ||
+          store.nativeObjectDataSlot ||
+          store.nativeCallableReadonlySet ||
+          ctx.sunkStores.has(store.value.value) ||
+          ctx.nativeIntegrityRestricted.restricts(receiver, key) ||
+          classMemberOf(classes, receiver.declaration, key)?.kind !== 'field' ||
+          classFieldAccessorArmsOf(classes, receiver.declaration, key).length !== 0 ||
+          !conversions ||
+          !pureNativeConversion(conversion, conversions) ||
+          !nativeSumWidenable(conversion.source.representation, store.value.representation)
+        )
+          return false
+        const field = declaredFieldRepresentationOf(ctx.deriver, receiver, key, classes)
+        if (field === null || representationKey(field) !== representationKey(store.value.representation)) return false
+        // A successful ordinary class allocation is present. Calls and reflected
+        // constructors may instead return a sentinel that needs sum widening.
+        const source = conversion.source.representation
+        if (
+          transferFreshFields &&
+          producer.kind === 'construct' &&
+          producer.entry === undefined &&
+          producer.callee.value === producer.newTarget.value &&
+          producer.target.kind === 'exact' &&
+          producer.callee.representation.kind === 'constructor-family' &&
+          producer.callee.representation.members.length === 1 &&
+          source.kind === 'class-ref' &&
+          source.ownership === 'shared-refcount' &&
+          producer.callee.representation.members[0] === source.declaration &&
+          (producer.target.target.kind === 'function' || producer.target.target.classDeclaration === source.declaration) &&
+          representationKey(producer.callee.representation.abi.result) === representationKey(source) &&
+          field.kind === 'optional' &&
+          representationKey(field.payload) === representationKey(source)
+        )
+          prepass.freshFieldSources.set(conversion.result.id, conversion.source)
+        return true
+      },
+      forwardsUpcast: (operation) => {
+        const source = operation.source.representation
+        if (source.kind !== 'class-ref' || source.ownership !== 'shared-refcount') return false
+        const capability = conversions?.nodeById(operation.conversionUse)?.capability
+        return (
+          operation.presence === undefined &&
+          operation.rebuild === undefined &&
+          operation.releasesSource === undefined &&
+          classRefTransportKind(source, operation.result.representation) === 'upcast' &&
+          (capability?.kind === 'atom' || capability?.kind === 'static') &&
+          capability.materializer.id === 'gea::Ref::converting-ctor'
+        )
+      },
+      forwardsInjection: (operation) => {
+        const source = operation.source.representation
+        return (
+          source.kind === 'class-ref' &&
+          conversions !== null &&
+          pureNativeConversion(operation, conversions) &&
+          nativeSumWidenable(source, operation.result.representation)
+        )
+      },
       // Only the renderers that pass every argument through `argumentText`
       // once: a call by program body or through a `CallableObject`, and a
       // construct of a program class. A host or prototype fusion spells its
@@ -4278,6 +4415,7 @@ export const emitBody = (
           for (const operation of hoists.into.get(partBlock) ?? []) emitOperation(partCtx, partLines, operation)
         },
         emitBlockTail: (partCtx, partLines, partBlock, partLabels) => {
+          preserveEmptyLoop(partLines, body.blocks.get(partBlock))
           emitGemvEntries(partCtx, partLines, partBlock, partLabels)
           emitDenseSetup(partCtx, partLines, partBlock)
           const partFill = partCtx.fillLoops.get(partBlock)
@@ -4319,7 +4457,45 @@ export const emitBody = (
       if (label !== null && plan === null) lines.push(`${label}:`)
       const sunkStores = sunkStoresOf(ctx)
       const heldStores = new Map<number, IrNonTerminatorOperation[]>()
+      let endsInReferenceError = false
       for (const [index, operation] of block.operations.entries()) {
+        // GetValue of an unresolvable reference always throws. In a single
+        // straight-line body there is no successor, catch or suspended frame
+        // that could observe its result. Do not demand a native class (or
+        // any of its members) for the name that failed to resolve.
+        if (
+          operation.kind === 'unresolvable-reference' &&
+          isSingleBlock &&
+          block.terminator.kind === 'return' &&
+          !body.tryRegions.length &&
+          !body.iteratorCloseRegions?.length &&
+          !body.async &&
+          !ctx.generatorBody &&
+          !heldStores.size &&
+          !hoists.into.has(blockId) &&
+          !ctx.deadValues.has(operation.result.id)
+        ) {
+          const start = lines.length
+          lines.push(operation.temporalDeadZone ? earlyReadError : 'gea::host::detail::throwReferenceError<void>();')
+          ctx.debugSource?.decorate(operation.lineage, lines, start)
+          endsInReferenceError = true
+          break
+        }
+        if (operation.kind === 'allocate-record') {
+          const reuse = recordReuse?.get(operation.result.id)
+          if (reuse !== undefined) {
+            const slot = nameOfValue(ctx, reuse.owner)
+            defineValueAlias(ctx, operation.result, slot)
+            const rep = operation.result.representation
+            const fields = rep.kind === 'native-record-ref' ? recordFieldsOfShape(deriver, rep.shapeId) : null
+            if (!fields) throw new Error('a reused literal requires its declared scalar fields')
+            for (const key of reuse.clear) {
+              const target = `${slot}->${tailAwareFieldWriteText(fields, key)}`
+              lines.push(`${target} = decltype(${target}){}; ${slot}->${cppRecordFieldPresenceName(key)} = false;`)
+            }
+            continue
+          }
+        }
         const sunk = operation.kind === 'set' ? sunkStores.get(operation.value.value) : undefined
         if (sunk !== undefined && sunk.block === blockId) {
           heldStores.set(sunk.anchor, [...(heldStores.get(sunk.anchor) ?? []), operation])
@@ -4327,8 +4503,12 @@ export const emitBody = (
         }
         const result = 'result' in operation ? operation.result : null
         if (!(result && hoists.relocated.has(result.id))) {
-          emitOperation(ctx, lines, operation, (targetLines, terminator) =>
-            emitTerminator(ctx, targetLines, labels, isSingleBlock, terminator)
+          emitOperation(
+            ctx,
+            lines,
+            operation,
+            (targetLines, terminator) => emitTerminator(ctx, targetLines, labels, isSingleBlock, terminator),
+            isSingleBlock && !ctx.debugSource && !body.tryRegions.length && !body.iteratorCloseRegions?.length && !ctx.generatorBody
           )
         }
         for (const held of heldStores.get(index) ?? []) {
@@ -4380,8 +4560,9 @@ export const emitBody = (
       emitDenseSetup(ctx, lines, blockId)
       // A counted `push` loop's header does not branch: it appends (`emit-arrays.ts`).
       const fill = ctx.fillLoops.get(blockId)
+      preserveEmptyLoop(lines, block)
       if (fill) emitFillLoop(ctx, lines, fill, requireBlockLabel(labels, fill.exit))
-      if (!fill || fill.kind !== 'append')
+      if (!endsInReferenceError && (!fill || fill.kind !== 'append'))
         emitTerminator(ctx, lines, labels, isSingleBlock, block.terminator, layout.nextLabel.get(blockId) ?? null)
 
       const artifact: CppArtifact = {

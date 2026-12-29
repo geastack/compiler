@@ -11,7 +11,7 @@ import type { SemanticOperation } from '../semantics/model/operations.js'
 import { nativeCallableSourceAliasesOf } from './native-callable-argument.js'
 import { authenticatedNativeHostMethodReadOf, intrinsicCallArgumentMatches } from './intrinsic-call-facts.js'
 import { allOperationsOf, type CallOperation, type IrBody, type IrOperand, type IrOperation } from './model.js'
-import { bodyOperationIndexOf } from './body-operation-index.js'
+import { bodyOperationIndexOf, localDefinitionsOf } from './body-operation-index.js'
 import type { NativeCallableDataSlotInput } from './native-callable-data-slots.js'
 import { resultOfIrOperation } from './queries.js'
 
@@ -173,47 +173,46 @@ export const nativeCallablePrototypeReadsOf = (input: NativeCallableDataSlotInpu
   const receipts = new Map<IrOperation, NativeCallablePrototype>()
   const sourceOf = nativeCallablePrototypeSourceAuthorityOf(input)
   for (const body of input.bodies.values()) {
-    const operations = [...body.blocks.values()].flatMap(allOperationsOf)
-    const definitions = new Map<IrValueId, IrOperation>()
-    for (const operation of operations) {
-      const result = resultOfIrOperation(operation)
-      if (result) definitions.set(result.id, operation)
-    }
-    for (const operation of operations) {
-      if (operation.kind !== 'get' || !isNativeCallableCarrier(operation.receiver.representation.kind)) continue
-      const key = definitions.get(operation.key.value)
-      if (key?.kind !== 'constant' || key.literal !== 'string' || key.text !== 'prototype') continue
-      const semanticId = input.graph.results.get(operation.lineage)
-      const semantic = semanticId === undefined ? undefined : input.graph.operations.get(semanticId)
-      // A constructor carrier's `prototype` is fixed by the carrier itself
-      // (`GetOperation.callableOwnPrototype`): being constructable is the
-      // proof, and the printer reads it from inside the runtime. Lowering
-      // carries no verdict for it, so demanding one here refused every such
-      // read with no receipt it could ever earn.
-      if (
-        operation.callableOwnPrototype !== true &&
-        (operation.receiver.representation.kind === 'function-and-constructor' ||
-          !semantic ||
-          callableOwnPrototypeAt(input.graph, semantic) !== true)
-      )
-        continue
-      required.add(operation)
-      const sourceKey = semantic && operandOf(semantic, 'key')
-      if (
-        operation.callableOwnPrototype !== true ||
-        semantic?.family !== 'property' ||
-        semantic.internalMethod !== 'get' ||
-        sourceKey?.source.kind !== 'constant' ||
-        sourceKey.source.literal !== 'string' ||
-        sourceKey.source.text !== key.text
-      )
-        continue
-      const proof = sourceOf(operation, operation.receiver, semantic, 'receiver')
-      if (!proof || operation.result.representation.kind !== 'dynamic') continue
-      const node = input.conversions.nodeFor(operation.receiver.representation, { kind: 'dynamic', reason: 'declared-any-never-narrowed' })
-      if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) continue
-      receipts.set(operation, { ...proof, materialization: node.id })
-    }
+    for (const block of body.blocks.values())
+      for (const operation of block.operations) {
+        if (operation.kind !== 'get' || !isNativeCallableCarrier(operation.receiver.representation.kind)) continue
+        const definitions = localDefinitionsOf(body)
+        const key = definitions.get(operation.key.value)
+        if (key?.kind !== 'constant' || key.literal !== 'string' || key.text !== 'prototype') continue
+        const semanticId = input.graph.results.get(operation.lineage)
+        const semantic = semanticId === undefined ? undefined : input.graph.operations.get(semanticId)
+        // A constructor carrier's `prototype` is fixed by the carrier itself
+        // (`GetOperation.callableOwnPrototype`): being constructable is the
+        // proof, and the printer reads it from inside the runtime. Lowering
+        // carries no verdict for it, so demanding one here refused every such
+        // read with no receipt it could ever earn.
+        if (
+          operation.callableOwnPrototype !== true &&
+          (operation.receiver.representation.kind === 'function-and-constructor' ||
+            !semantic ||
+            callableOwnPrototypeAt(input.graph, semantic) !== true)
+        )
+          continue
+        required.add(operation)
+        const sourceKey = semantic && operandOf(semantic, 'key')
+        if (
+          operation.callableOwnPrototype !== true ||
+          semantic?.family !== 'property' ||
+          semantic.internalMethod !== 'get' ||
+          sourceKey?.source.kind !== 'constant' ||
+          sourceKey.source.literal !== 'string' ||
+          sourceKey.source.text !== key.text
+        )
+          continue
+        const proof = sourceOf(operation, operation.receiver, semantic, 'receiver')
+        if (!proof || operation.result.representation.kind !== 'dynamic') continue
+        const node = input.conversions.nodeFor(operation.receiver.representation, {
+          kind: 'dynamic',
+          reason: 'declared-any-never-narrowed'
+        })
+        if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) continue
+        receipts.set(operation, { ...proof, materialization: node.id })
+      }
   }
   return { required, receipts }
 }
@@ -265,61 +264,57 @@ export const nativeCallablePrototypeDescriptorsOf = (input: NativeCallableDataSl
   const receipts = new Map<IrOperation, NativeCallablePrototype>()
   const sourceOf = nativeCallablePrototypeSourceAuthorityOf(input)
   for (const body of input.bodies.values()) {
-    const operations = [...body.blocks.values()].flatMap(allOperationsOf)
-    const definitions = new Map<IrValueId, IrOperation>()
-    for (const operation of operations) {
-      const result = resultOfIrOperation(operation)
-      if (result) definitions.set(result.id, operation)
-    }
-    for (const operation of operations) {
-      if (operation.kind !== 'call') continue
-      const receiver = operation.arguments[0]
-      const key = operation.arguments[1]
-      if (!receiver || !key || !isNativeCallableCarrier(receiver.representation.kind) || key.representation.kind === 'symbol') continue
-      const literal = definitions.get(key.value)
-      const semanticId = input.graph.results.get(operation.lineage)
-      const semantic = semanticId === undefined ? null : (input.graph.operations.get(semanticId) ?? null)
-      const entry = authenticatedNativeHostMethodReadOf(
-        operation,
-        semantic,
-        input.calleeRendering,
-        (value) => definitions.get(value) ?? null
-      )
-      if (
-        !entry ||
-        !['ObjectConstructor', 'gea::ReflectNamespace'].includes(entry.receipt.protocol) ||
-        entry.receipt.member !== 'getOwnPropertyDescriptor'
-      )
-        continue
-      const frameMatches =
-        semantic?.family === 'invocation' &&
-        operation.arguments.length === 2 &&
-        [0, 1].every((ordinal) => intrinsicCallArgumentMatches(operation, semantic, ordinal, (value) => definitions.get(value) ?? null))
-      if (frameMatches && literal?.kind === 'constant' && literal.literal === 'string' && literal.text !== 'prototype') continue
-      const domain = semantic?.family === 'invocation' ? semantic.intrinsicDescriptorKeys : undefined
-      const sourceKey = semantic && operandOf(semantic, 'argument', 1)
-      if (
-        semantic?.family === 'invocation' &&
-        semantic.intrinsicReflection === 'getOwnPropertyDescriptor' &&
-        domain !== undefined &&
-        sourceKey?.source.kind === 'result' &&
-        domain.key === sourceKey.source.result &&
-        domain.names.length > 0 &&
-        domain.names.every((name) => name !== 'prototype') &&
-        frameMatches &&
-        descriptorKeyTransportMatches(operation, input, definitions)
-      )
-        continue
-      const owners = input.callableFlow.callableIdentityOrigins.get(receiver.value)
-      if (owners?.length && owners.every((owner) => callableOwnPrototypeOf(input.graph, owner) === false)) continue
-      required.add(operation)
-      if (semantic?.family !== 'invocation' || !frameMatches) continue
-      const proof = sourceOf(operation, receiver, semantic, 'argument')
-      if (!proof) continue
-      const node = input.conversions.nodeFor(receiver.representation, { kind: 'dynamic', reason: 'declared-any-never-narrowed' })
-      if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) continue
-      receipts.set(operation, { ...proof, materialization: node.id })
-    }
+    for (const block of body.blocks.values())
+      for (const operation of block.operations) {
+        if (operation.kind !== 'call') continue
+        const receiver = operation.arguments[0]
+        const key = operation.arguments[1]
+        if (!receiver || !key || !isNativeCallableCarrier(receiver.representation.kind) || key.representation.kind === 'symbol') continue
+        const definitions = localDefinitionsOf(body)
+        const literal = definitions.get(key.value)
+        const semanticId = input.graph.results.get(operation.lineage)
+        const semantic = semanticId === undefined ? null : (input.graph.operations.get(semanticId) ?? null)
+        const entry = authenticatedNativeHostMethodReadOf(
+          operation,
+          semantic,
+          input.calleeRendering,
+          (value) => definitions.get(value) ?? null
+        )
+        if (
+          !entry ||
+          !['ObjectConstructor', 'gea::ReflectNamespace'].includes(entry.receipt.protocol) ||
+          entry.receipt.member !== 'getOwnPropertyDescriptor'
+        )
+          continue
+        const frameMatches =
+          semantic?.family === 'invocation' &&
+          operation.arguments.length === 2 &&
+          [0, 1].every((ordinal) => intrinsicCallArgumentMatches(operation, semantic, ordinal, (value) => definitions.get(value) ?? null))
+        if (frameMatches && literal?.kind === 'constant' && literal.literal === 'string' && literal.text !== 'prototype') continue
+        const domain = semantic?.family === 'invocation' ? semantic.intrinsicDescriptorKeys : undefined
+        const sourceKey = semantic && operandOf(semantic, 'argument', 1)
+        if (
+          semantic?.family === 'invocation' &&
+          semantic.intrinsicReflection === 'getOwnPropertyDescriptor' &&
+          domain !== undefined &&
+          sourceKey?.source.kind === 'result' &&
+          domain.key === sourceKey.source.result &&
+          domain.names.length > 0 &&
+          domain.names.every((name) => name !== 'prototype') &&
+          frameMatches &&
+          descriptorKeyTransportMatches(operation, input, definitions)
+        )
+          continue
+        const owners = input.callableFlow.callableIdentityOrigins.get(receiver.value)
+        if (owners?.length && owners.every((owner) => callableOwnPrototypeOf(input.graph, owner) === false)) continue
+        required.add(operation)
+        if (semantic?.family !== 'invocation' || !frameMatches) continue
+        const proof = sourceOf(operation, receiver, semantic, 'argument')
+        if (!proof) continue
+        const node = input.conversions.nodeFor(receiver.representation, { kind: 'dynamic', reason: 'declared-any-never-narrowed' })
+        if (!recipeIsMaterializableWithoutPriorSourceGuard(node, input.conversions.nodeById)) continue
+        receipts.set(operation, { ...proof, materialization: node.id })
+      }
   }
   return { required, receipts }
 }

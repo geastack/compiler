@@ -4604,6 +4604,12 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
         if (arm.kind !== 'dictionary' || arm.key !== 'string' || arm.value.kind === 'dynamic') continue
         result = `(gea::detail::dynamicDictionaryEntriesAccept<${cppTypeOf(arm.value)}>(${text}) ? ${armText(typed[position]!)} : ${result})`
       }
+    // A resolver's T | Promise<T> slot also accepts Promise<never>.
+    // Its erased storage is Promise<void>, so exact payload tags differ.
+    // Adopt only a registered native promise, through the checked reader of
+    // the unique promise arm. All exact arm classifiers take precedence.
+    const promises = typed.filter((index) => target.arms[index]!.value.kind === 'promise')
+    if (catchAll < 0 && promises.length === 1) result = `(gea::detail::isBoxedPromise(${text}) ? ${armText(promises[0]!)} : ${result})`
     for (let position = typed.length - 1; position >= 0; position--) {
       const index = typed[position]!
       result =
@@ -5719,6 +5725,8 @@ export interface PrinterDrift {
  * `translation-unit.ts`) build one over the same census.
  */
 export interface ConversionSite {
+  /** The next method captured by GetIterator for this one conversion. */
+  readonly iteratorNextMethod?: { readonly conversion: string; readonly name: string }
   readonly programConversionRecipes?: readonly ProgramConversionRecipe[] | undefined
   readonly conversionIsCertified?: ((id: string) => boolean) | undefined
   readonly conversions: ConversionCensus
@@ -5736,7 +5744,7 @@ export interface ConversionSite {
   readonly knownCallableEntry?: (text: string) => FunctionId | null
   readonly abiOfCallable?: EmitContext['abiOfCallable']
   /** A scope-aware read of the method body's native lexical environment. */
-  readonly methodEnvironment?: (callable: FunctionId, what: string) => string
+  readonly methodEnvironment?: EmitContext['methodEnvironment']
 }
 
 export const alignedValueText = (
@@ -6224,7 +6232,13 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
     if (materializer.callablePayload) return callablePayloadText(ctx, materializer.callablePayload, text)
     if (materializer.iteratorObjectView) return certifiedIteratorObjectViewText(ctx, materializer.iteratorObjectView, text)
     if (materializer.iterableObjectView) return certifiedIterableObjectViewText(ctx, materializer.iterableObjectView, text)
-    if (materializer.protocolIterator) return certifiedProtocolIteratorText(ctx, materializer.protocolIterator, text)
+    if (materializer.protocolIterator)
+      return certifiedProtocolIteratorText(
+        ctx,
+        materializer.protocolIterator,
+        text,
+        ctx.iteratorNextMethod?.conversion === node.id ? ctx.iteratorNextMethod.name : undefined
+      )
     if (materializer.nativeMethod)
       return nativeUnboundMethodText(materializer.nativeMethod, text, (child, value) => recipeText(ctx, child, value))
     if (materializer.nativeMethodResult && node.source.kind === 'class-ref' && node.target.kind === 'class-ref') {

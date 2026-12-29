@@ -44,6 +44,8 @@ import ts from '#typescript'
  * which `host-protocols.ts` owns.
  */
 export interface NamespacePathCensus {
+  /** A qualified reference to an ambient const enum has no runtime object. */
+  readonly ambientEnumValue?: (node: ts.Node) => number | string | undefined
   /** Whether this expression names a source namespace, i.e. is a path and never a value. */
   readonly isPath: (node: ts.Node) => boolean
   /**
@@ -84,7 +86,7 @@ const isAmbient = (declaration: ts.Declaration): boolean => {
  * `State` a value here, and a value nothing ever produces is the `Debug`
  * failure above -- every `State.enter` read refused as `binding-external`.
  */
-const isSourceNamespace = (checker: ts.TypeChecker, symbol: ts.Symbol): boolean => {
+export const isSourceNamespace = (checker: ts.TypeChecker, symbol: ts.Symbol): boolean => {
   const resolved = resolveAlias(checker, symbol)
   if ((resolved.flags & ts.SymbolFlags.ValueModule) === 0) return false
   if ((resolved.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Function | ts.SymbolFlags.Enum | ts.SymbolFlags.Variable)) !== 0)
@@ -163,5 +165,19 @@ export const censusNamespacePaths = (checker: ts.TypeChecker): NamespacePathCens
     return symbol
   }
 
-  return { isPath, memberSymbolOf }
+  const ambientEnumValue = (node: ts.Node): number | string | undefined => {
+    if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || !ts.isIdentifier(node.expression)) return
+    if (ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(node.argumentExpression)) return
+    const symbol = checker.getSymbolAtLocation(node.expression)
+    if (!symbol || !(symbol.flags & ts.SymbolFlags.ConstEnum)) return
+    const declaration = symbol.valueDeclaration
+    if (
+      !declaration ||
+      !ts.isEnumDeclaration(declaration) ||
+      !(declaration.getSourceFile().isDeclarationFile || ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient)
+    )
+      return
+    return checker.getConstantValue(node)
+  }
+  return { isPath, memberSymbolOf, ambientEnumValue }
 }

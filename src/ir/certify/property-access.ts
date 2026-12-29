@@ -823,6 +823,26 @@ const accessDemandOf = (operation: AccessOperation, ctx: CertifyContext): readon
             : 'property-access:tagged-union(numeric-index-arms):get:true'
       }
     ]
+  // A genuinely dynamic read with a runtime string can name either
+  // a declared field or a numeric index. Its native field dispatcher
+  // consults both tables. This is not a typed subscript into the index
+  // alone, which still owes the domain proof in receiverKeyOf.
+  if (
+    operation.kind === 'get' &&
+    computed &&
+    keyText === null &&
+    operation.key.representation.kind === 'string' &&
+    operation.result.representation.kind === 'dynamic' &&
+    operation.result.representation.reason === 'declared-any-never-narrowed' &&
+    representation.kind === 'native-record-ref' &&
+    representation.native === null &&
+    representation.ownership === 'shared-refcount' &&
+    semanticOp?.family === 'property' &&
+    semanticOp.internalMethod === 'get'
+  ) {
+    const indexes = recordIndexesOf(representation, ctx.deriver)
+    if (indexes.length === 1 && indexes[0]?.key === 'number') return [{ key: 'property-access:native-record-ref(dynamic-string):get:true' }]
+  }
   const access: Access = { receiver: representation.kind, method: operation.kind, computed }
   const receiverKey = receiverKeyOf(ctx, access, representation, key, keyText, semanticOp)
   const normalAbsence =

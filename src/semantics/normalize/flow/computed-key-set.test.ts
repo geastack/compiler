@@ -311,6 +311,28 @@ test('a key the checker and the flow disagree on, or one the flow cannot bound, 
   assert.equal(keySet(`target[String(1)] = 1;`), 'refused:key-origin-unsupported')
 })
 
+test('computed pattern keys retain a direct local call only for proved primitive completions', () => {
+  const keys = (body: string) => {
+    const { checker, flow, file } = programOf(
+      resolve('test/fixtures/computed-key-set.ts'),
+      PRELUDE + `function copy(){ ${body}; const { [key()]: result } = target; return result } copy()`,
+      false
+    )
+    let key: ts.Expression | undefined
+    const visit = (node: ts.Node): void => {
+      if (ts.isComputedPropertyName(node)) key = node.expression
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
+    assert.ok(key)
+    return shown(computedKeySetVerdictOf(checker, flow, key, originAuthorityOf(checker, flow)))
+  }
+  assert.deepEqual(keys('function key():any{return undefined}'), ['undefined'])
+  assert.deepEqual(keys('function key():any{return "text"}'), ['text'])
+  assert.equal(keys('function key(undefined="other"):any{return undefined}'), 'refused:key-origin-unsupported')
+  assert.equal(keys('function key():any{return undefined};key=()=>dynamicKey'), 'refused:key-origin-unsupported')
+})
+
 test('strict function-local var enumeration keys are written before their in-body use', () => {
   assert.deepEqual(keySet(`function copy() { "use strict"; for (var key in { a: 1 }) target[key] = 1 } copy();`), ['a'])
   assert.deepEqual(

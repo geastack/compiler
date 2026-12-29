@@ -17,7 +17,22 @@ export type NativeCallableSourceProof = {
   readonly origin: SemanticResultId
   readonly role: string
   readonly ordinal: number
-} & ({ readonly callable: FunctionId; readonly methodRead?: never } | { readonly methodRead: SemanticResultId; readonly callable?: never })
+} & (
+  | { readonly callable: FunctionId; readonly methodRead?: never; readonly closedRead?: never }
+  | { readonly methodRead: SemanticResultId; readonly callable?: never; readonly closedRead?: never }
+  | { readonly closedRead: SemanticResultId; readonly callable?: never; readonly methodRead?: never }
+)
+
+// An arrow stored in a receiver-bearing slot already has a public
+// receiver adapter. Detaching that same Function can remove the added
+// receiver without changing any argument, result or rest slot.
+const detachableSlot = ({ receiver }: CallableAbi): boolean =>
+  (receiver?.kind === 'dynamic' && receiver.reason === 'declared-any-never-narrowed') ||
+  (receiver?.kind === 'native-record-ref' && receiver.native === null && receiver.ownership === 'shared-refcount')
+
+const exactBodyFrame = (held: CallableAbi, physical: CallableAbi): boolean =>
+  abiKey(held) === abiKey(physical) ||
+  (detachableSlot(held) && physical.receiver === null && abiKey({ ...held, receiver: null }) === abiKey(physical))
 
 const nativeCallableValueBoundary = (operation: SemanticOperation, operand: SemanticOperand): boolean => {
   switch (operation.family) {
@@ -50,7 +65,8 @@ export const nativeCallableSourceOf = (
   target: Representation,
   origins: ReadonlyMap<SemanticResultId, FunctionId>,
   abis: ReadonlyMap<FunctionId, CallableAbi>,
-  reads?: NativeMethodReadAuthority
+  reads?: NativeMethodReadAuthority,
+  conversions?: Pick<ConversionCensus, 'nodeFor'>
 ): NativeCallableSourceProof | null => {
   if (!nativeCallableValueBoundary(operation, operand) || operand.source.kind !== 'result') return null
   const origin = operand.source.result
@@ -68,10 +84,31 @@ export const nativeCallableSourceOf = (
   const physical = callable === undefined ? undefined : abis.get(callable)
   const held = abiOfCallee(source)
   if (nativeUnboundMethodContractOf(source, target) === null) return null
-  if (callable !== undefined && physical !== undefined && held !== null && abiKey(held) === abiKey(physical))
+  if (callable !== undefined && physical !== undefined && held !== null && exactBodyFrame(held, physical))
     return { origin, callable, role: operand.role, ordinal: operand.ordinal }
   const methodRead = reads === undefined ? null : nativeMethodReadSourceOf(origin, source, reads)
-  return methodRead === null ? null : { origin, methodRead, role: operand.role, ordinal: operand.ordinal }
+  if (methodRead !== null) return { origin, methodRead, role: operand.role, ordinal: operand.ordinal }
+  // The class and data-slot flow pass resolves a Get only after lowering.
+  // Request its proof here, but do not grant the frame to an unknown source.
+  const into = abiOfCallee(target)
+  if (reads && held && detachableSlot(held) && into?.receiver === null && abiKey({ ...held, receiver: null }) === abiKey(into)) {
+    // A runtime with a direct receiver view (the Lua receiver registry)
+    // already transports the original Function. It needs no second native
+    // entry and therefore has no obligation to prove a selected native body.
+    if (conversions && conversions.nodeFor(source, target).capability.kind !== 'never') return null
+    // A simple assignment publishes the RHS again under the computation's
+    // lineage. Keep the actual read as the required SSA definition.
+    for (const closedRead of nativeCallableSourceAliasesOf(reads.graph, origin)) {
+      const producer = reads.graph.results.get(closedRead)
+      const get = producer === undefined ? undefined : reads.graph.operations.get(producer)
+      if ((get?.family !== 'property' || get.internalMethod !== 'get') && (get?.family !== 'binding' || get.action !== 'read')) continue
+      const selected = reads.representations.get(closedRead)
+      const published = selected && abiOfCallee(selected)
+      if (published && abiKey(published) === abiKey(held)) return { origin, closedRead, role: operand.role, ordinal: operand.ordinal }
+      return null
+    }
+  }
+  return null
 }
 
 export const nativeCallableSourceAliasesOf = (
@@ -97,7 +134,7 @@ export const nativeCallableSourceMatches = (
   definition: IrOperation | null,
   origins: ReadonlyMap<SemanticResultId, FunctionId>,
   abis: ReadonlyMap<FunctionId, CallableAbi>,
-  conversions: Pick<ConversionCensus, 'nodeById' | 'nativeMethodFor'>,
+  conversions: Pick<ConversionCensus, 'nodeById' | 'nativeMethodFor' | 'nodeFor'>,
   graph?: Pick<SemanticGraph, 'results' | 'operations'>,
   reads?: NativeMethodReadAuthority
 ): boolean => {
@@ -120,13 +157,15 @@ export const nativeCallableSourceMatches = (
     operation.result.representation,
     origins,
     abis,
-    reads
+    reads,
+    conversions
   )
   if (
     expected === null ||
     expected.origin !== proof.origin ||
     expected.callable !== proof.callable ||
-    expected.methodRead !== proof.methodRead
+    expected.methodRead !== proof.methodRead ||
+    expected.closedRead !== proof.closedRead
   )
     return false
   if (proof.methodRead !== undefined) {
@@ -151,7 +190,26 @@ export const nativeCallableSourceMatches = (
       : definition?.lineage === null || definition?.lineage === undefined
         ? null
         : (origins.get(definition.lineage) ?? null)
-  if (proof.methodRead === undefined && actualOrigin !== proof.callable) return false
+  if (proof.closedRead) {
+    if (
+      (definition.kind !== 'get' && definition.kind !== 'binding-read') ||
+      definition.lineage !== proof.closedRead ||
+      definition.closedCallable?.kind !== 'exact'
+    )
+      return false
+    const operationId = graph?.results.get(proof.closedRead)
+    const producer = operationId === undefined ? undefined : graph?.operations.get(operationId)
+    if (
+      definition.kind === 'get'
+        ? producer?.family !== 'property'
+        : producer?.family !== 'binding' || producer.declaration !== definition.declaration
+    )
+      return false
+    const physical = abis.get(definition.closedCallable.functionId)
+    const held = abiOfCallee(operation.source.representation)
+    const obtained = abiOfCallee(definition.result.representation)
+    if (!physical || !held || !obtained || abiKey(held) !== abiKey(obtained) || !exactBodyFrame(held, physical)) return false
+  } else if (proof.methodRead === undefined && actualOrigin !== proof.callable) return false
   const canonical = conversions.nativeMethodFor(operation.source.representation, operation.result.representation)
   return canonical !== null && canonical === conversions.nodeById(operation.conversionUse)
 }

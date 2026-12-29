@@ -4,7 +4,7 @@ import type { CensusCandidate } from '../census.js'
 import type { CandidateContribution, FamilyProducer } from '../contribution.js'
 import type { ProducerContext } from '../producer-context.js'
 import { bindingKindOf } from './binding-kind.js'
-import { logicalMergeTypeOf } from './logical-merge-type.js'
+import { logicalMergeTypeOf, nullishPresenceOf } from './logical-merge-type.js'
 import { blocked, mintOperationId, mintResult, operand } from './mint.js'
 import {
   isAssignmentOperatorKind,
@@ -260,14 +260,22 @@ const contributeLogical = (
   node: ts.BinaryExpression,
   kind: ts.SyntaxKind
 ): CandidateContribution => {
-  const leftSource = sourceForValue(context, node.left)
+  const rawLeft = sourceForValue(context, node.left)
+  const leftType = citedValueTypeAt(context, node.left)
+  // A literal has no producer. Give the gate walk a result to cite, retaining
+  // the literal's value for the kept arm (including false and 0 under ??).
+  const literalGuard =
+    rawLeft.kind === 'constant'
+      ? materializeConditionGuard(context, candidate, constantConditionalGuardId(node.left, context), rawLeft, leftType, null)
+      : null
+  const leftSource = literalGuard ? { kind: 'result' as const, result: literalGuard.results[0]!.id } : rawLeft
   if (leftSource.kind !== 'result') {
     return {
       kind: 'blocked',
       blocker: blocked(
         candidate.id,
         'computation',
-        'a logical short-circuit guard needs a producible left-hand result; a constant, this, or super guard is not modelled',
+        'a logical short-circuit guard needs a producible left-hand result; this or super is not modelled',
         'P0'
       )
     }
@@ -275,8 +283,9 @@ const contributeLogical = (
   const takenWhen: 'truthy' | 'falsy' | 'nullish' =
     kind === ts.SyntaxKind.AmpersandAmpersandToken ? 'truthy' : kind === ts.SyntaxKind.BarBarToken ? 'falsy' : 'nullish'
 
-  const left = operand('left', 0, leftSource, citedValueTypeAt(context, node.left))
-  const truth = takenWhen === 'nullish' ? null : (context.logicalGuardTruthAt?.(node.left) ?? null)
+  const left = operand('left', 0, leftSource, leftType)
+  const truth =
+    takenWhen === 'nullish' ? nullishPresenceOf(context, node.left, leftType) : (context.logicalGuardTruthAt?.(node.left) ?? null)
   const provedGuard =
     truth === null
       ? null
@@ -285,7 +294,7 @@ const contributeLogical = (
   const right = operand('right', 0, sourceForValue(context, node.right), citedValueTypeAt(context, node.right), {
     kind: 'conditional',
     guard: condition,
-    takenWhen
+    takenWhen: provedGuard && takenWhen === 'nullish' ? 'falsy' : takenWhen
   })
   const operands =
     provedGuard === null
@@ -296,11 +305,12 @@ const contributeLogical = (
   // normalization gating pass does, and two producers of the same relation
   // would order one operation's scope chain two ways.
   const contribution = finishComputation(context, candidate, node, 'logical', tokenText(kind), operands, normalCompletion, pureEffects)
-  if (!provedGuard || contribution.kind !== 'operations') return contribution
+  const guards = [literalGuard, provedGuard].filter((guard) => guard !== null)
+  if (!guards.length || contribution.kind !== 'operations') return contribution
   return {
     ...contribution,
-    operations: [provedGuard, ...contribution.operations],
-    edges: [...valueEdgesInto(provedGuard.id, provedGuard.operands), ...contribution.edges]
+    operations: [...guards, ...contribution.operations],
+    edges: [...guards.flatMap((guard) => valueEdgesInto(guard.id, guard.operands)), ...contribution.edges]
   }
 }
 

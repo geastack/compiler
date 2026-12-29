@@ -176,6 +176,7 @@ test('attribute-only presence cannot be borrowed from an annotation, prior delet
     'delete (owner as any).amount',
     'publish(owner)',
     'publishNative(owner)',
+    'retain(owner)',
     'Object.defineProperty(owner, "amount", { get() { return 1 } })'
   ]) {
     const result = compile({
@@ -185,19 +186,107 @@ test('attribute-only presence cannot be borrowed from an annotation, prior delet
       sourceOverlay: new Map([
         [
           entry,
-          `export {}\ndeclare function publish(value: unknown): void
-        declare function publishNative(value: Owner): void
+          `export {}
+        declare global {
+          const publish: (value: unknown) => void
+          const publishNative: (value: Owner) => void
+        }
         class Owner { amount = 1 }
+        export let escaped: Owner
+        function retain(value: Owner) { escaped = value }
         const owner = new Owner()
         ${change}
         Object.defineProperty(owner, 'amount', { writable: false })`
         ]
       ])
     })
-    const attributes = (result.irBodies ?? [])
+    assert.equal(result.diagnostics.clean, true, change)
+    const calls = (result.irBodies ?? [])
       .flatMap((body) => [...body.blocks.values()].flatMap(allOperationsOf))
-      .filter((operation) => operation.kind === 'call' && operation.fixedDataDefinition?.attributesOnly !== undefined)
+      .filter((operation) => operation.kind === 'call')
+    assert.ok(
+      calls.some((call) => call.arguments[0]?.representation.kind === 'class-ref' && call.arguments.length === 3),
+      change
+    )
+    if (change === 'retain(owner)') {
+      assert.ok(
+        calls.some((call) => call.intrinsicDataDefinition),
+        change
+      )
+      assert.ok(
+        calls.some((call) => call.arguments.length === 1 && call.arguments[0]?.representation.kind === 'class-ref'),
+        change
+      )
+    }
+    const attributes = calls.filter((operation) => operation.fixedDataDefinition?.attributesOnly !== undefined)
     assert.equal(attributes.length, 0, change)
     assert.equal(result.source, null, change)
   }
+})
+
+test('a module-local ambient function without a provider throws before receiver publication', () => {
+  const entry = resolve('test/runtime/native-field-descriptor.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    sourceOverlay: new Map([
+      [
+        entry,
+        `export {}
+        declare function publish(value: Owner): void
+        class Owner { amount = 1 }
+        const owner = new Owner()
+        publish(owner)
+        Object.defineProperty(owner, 'amount', { writable: false })`
+      ]
+    ])
+  })
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.match(result.source!, /gea::host::detail::throwReferenceError<void>\(\)/)
+})
+
+test('a later catch cannot invalidate fresh local presence, but prior publication or deletion can', () => {
+  const entry = resolve('test/runtime/local-record-definition-attributes.ts')
+  const result = compile({
+    rootFileNames: [entry],
+    projectFileName: resolve('test/runtime/tsconfig.json'),
+    includeIr: true,
+    sourceOverlay: new Map([
+      [
+        entry,
+        `
+      function publish(obj: { amount?:number }){ delete obj.amount }
+      export function before() {
+        const item:{amount?:number}={amount:1}
+        Object.defineProperty(item,'amount',{configurable:true})
+        try { delete item.amount } catch {}
+        return item.amount
+      }
+      export function afterDelete() {
+        const item:{amount?:number}={amount:1}
+        delete item.amount
+        Object.defineProperty(item,'amount',{configurable:true})
+        return item.amount
+      }
+      export function afterPublication() {
+        const item:{amount?:number}={amount:1}
+        publish(item)
+        Object.defineProperty(item,'amount',{configurable:true})
+        return item.amount
+      }
+      console.log(before(),afterDelete(),afterPublication())`
+      ]
+    ])
+  })
+  assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))
+  const bodies = (result.irBodies ?? []).filter((body) => body.abi)
+  const definitions = bodies.flatMap((body) =>
+    [...body.blocks.values()]
+      .flatMap(allOperationsOf)
+      .filter((op) => op.kind === 'call' && op.intrinsicDataDefinition)
+      .map((op) => ({ body, op }))
+  )
+  assert.equal(definitions.length, 3)
+  for (const { body, op } of definitions)
+    assert.equal(op.kind === 'call' && !!op.fixedDataDefinition?.attributesOnly, body.tryRegions.length === 1)
 })

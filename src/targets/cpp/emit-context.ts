@@ -302,6 +302,8 @@ export interface CaptureIndex {
    * sites (`emit-allocation.ts`, `emit-callable.ts`) and this answer always
    * agree about which one owner's environment came from.
    */
+  readonly classMethodOwner: (owner: FunctionId | RegionId) => DeclarationId | null
+  readonly classReceiverBodyOwner: (owner: FunctionId | RegionId) => DeclarationId | null
   readonly isAccessorEnvironment: (owner: FunctionId | RegionId) => boolean
   /**
    * Whether this `allocate-callable` result's environment may be built as a
@@ -341,6 +343,8 @@ export const emptyCaptureIndex: CaptureIndex = {
   isSettledBox: () => false,
   readsReceiver: () => false,
   groupOf: () => null,
+  classMethodOwner: () => null,
+  classReceiverBodyOwner: () => null,
   isAccessorEnvironment: () => false,
   borrowedExecutorEnvironment: () => false,
   frameOf: () => null,
@@ -531,9 +535,11 @@ export interface UnionMemberTypeofRead {
  * spells it.
  */
 export interface PrototypeMethodRead {
+  readonly stockArrayMethodPresent?: true
   /** Read own membership through the live view's physical owner. */
   readonly nativeOwnMembership?: true
   readonly receiverKind:
+    | 'symbol'
     | 'string'
     | 'number'
     | 'bigint'
@@ -671,6 +677,8 @@ export interface PrototypeMethodRead {
    * receiver's representation, only its rendered text.
    */
   readonly objectShapeFields?: readonly RecordField[]
+  /** Exact runtime layouts which override an inherited Object.prototype.toString. */
+  readonly classStringMethods?: readonly { allocation: DeclarationId; callable: FunctionId }[]
   readonly objectShapeAccessor?: string
   readonly objectShapeOwnExtension?: true
   /**
@@ -917,6 +925,7 @@ export interface EmitBodyFacts {
   /** See `EmitContext.calleeOnlyValues`. */
   readonly calleeOnlyValues: ReadonlySet<IrValueId>
   /** See `EmitContext.recordFieldSources`. */
+  readonly emptyOrdinaryLiterals: ReadonlySet<IrValueId>
   readonly recordFieldSources: ReadonlyMap<IrValueId, ReadonlyMap<string, IrOperand>>
   /**
    * The calls of this body that build a node -- component invocations -- by result, so a keyed arm storing one
@@ -1071,7 +1080,7 @@ export interface EmitContext {
   readonly deferredMethodValues: ReadonlySet<IrValueId>
   /** The conventions of emitted bodies, shared with their signature renderer. */
   readonly abiOfCallable: (callable: FunctionId) => CallableAbi | null
-  readonly methodEnvironment: (callable: FunctionId, what: string) => string
+  readonly methodEnvironment: (callable: FunctionId, what: string, state: string) => string
   /**
    * The `name`/`length`/source text each function object must be able to
    * answer, keyed by the body -- empty when the program never reads any of
@@ -1574,6 +1583,7 @@ export interface EmitContext {
    * of the `constant` operation the printer's own table was filled from,
    * rather than of the table.
    */
+  readonly emptyOrdinaryLiterals: ReadonlySet<IrValueId>
   readonly recordFieldSources: ReadonlyMap<IrValueId, ReadonlyMap<string, IrOperand>>
   /**
    * Values that came OUT of a reactive field whose own carrier cannot be a
@@ -2080,6 +2090,8 @@ export interface EmitContext {
    * `formalCells`.
    */
   readonly directBindingSinks: ReadonlyMap<IrValueId, DeclarationId>
+  /** Single-use optional injections fed by ordinary class allocations. */
+  readonly freshFieldSources: ReadonlyMap<IrValueId, IrOperand>
   /**
    * Cells this body never materializes: written once, read once in the same
    * effect-free window, and private to this frame, so the write renders
@@ -2230,6 +2242,7 @@ export interface EmitBodyPrepassFacts {
   readonly formalCells: Map<DeclarationId, string>
   readonly narrowedFormalValues: Set<IrValueId>
   readonly directBindingSinks: Map<IrValueId, DeclarationId>
+  readonly freshFieldSources: Map<IrValueId, IrOperand>
   readonly forwardedBindings: Map<DeclarationId, ForwardedBinding>
   readonly capacityHints: Map<IrValueId, CapacitySource>
   readonly outOfLineLiteralPushes: Set<IrValueId>
@@ -2416,6 +2429,7 @@ export const createEmitContext = (
   const callableEntryTexts = new Map<string, FunctionId>()
   const narrowedFormalValues = new Set<IrValueId>()
   const directBindingSinks = new Map<IrValueId, DeclarationId>()
+  const freshFieldSources = new Map<IrValueId, IrOperand>()
   const forwardedBindings = new Map<DeclarationId, ForwardedBinding>()
   const capacityHints = new Map<IrValueId, CapacitySource>()
   const outOfLineLiteralPushes = new Set<IrValueId>()
@@ -2450,7 +2464,7 @@ export const createEmitContext = (
   const ctx: EmitContext = {
     abi: effectiveAbiOf(abi, admission),
     abiOfCallable,
-    methodEnvironment: (callable, what) => methodEnvironmentText(ctx, callable, what),
+    methodEnvironment: (callable, what, state) => methodEnvironmentText(ctx, callable, what, state),
     functionFacts,
     constructEntries,
     owner,
@@ -2535,6 +2549,7 @@ export const createEmitContext = (
     calleeOnlyValues: bodyFacts.calleeOnlyValues,
     conversionSources: bodyFacts.conversionSources,
     conversionUses: bodyFacts.conversionUses,
+    emptyOrdinaryLiterals: bodyFacts.emptyOrdinaryLiterals,
     recordFieldSources: bodyFacts.recordFieldSources,
     reactiveOrigins,
     reactiveBindingOrigins,
@@ -2622,6 +2637,7 @@ export const createEmitContext = (
     valueCellReads: bodyFacts.valueCellReads,
     declaredBindings: new Set(),
     directBindingSinks,
+    freshFieldSources,
     forwardedBindings,
     declarations: [],
     symbolKeys,
@@ -2671,6 +2687,7 @@ export const createEmitContext = (
       formalCells,
       narrowedFormalValues,
       directBindingSinks,
+      freshFieldSources,
       forwardedBindings,
       capacityHints,
       outOfLineLiteralPushes,
@@ -3017,6 +3034,41 @@ export const operandText = (ctx: EmitContext, operand: IrOperand): string => {
   }
   const prototypeMethod = ctx.prototypeMethodReads.get(operand.value)
   if (prototypeMethod) {
+    if (
+      prototypeMethod.stockArrayMethodPresent &&
+      prototypeMethod.receiverKind === 'array-object' &&
+      prototypeMethod.member === 'forEach' &&
+      prototypeMethod.arrayCarrier &&
+      operand.representation.kind === 'function-value-dispatch'
+    ) {
+      const array = prototypeMethod.arrayCarrier
+      const frame = operand.representation.abi
+      const callback = frame.parameters[0]?.value
+      const signature = callback?.kind === 'function-value-dispatch' ? callback.abi : null
+      const [element, index, owner] = signature?.parameters ?? []
+      if (
+        !array.extension &&
+        !array.recursive &&
+        array.ownership === 'shared-refcount' &&
+        frame.result.kind === 'void' &&
+        !frame.receiver &&
+        frame.restFrom === null &&
+        frame.parameters.length === 2 &&
+        frame.parameters[1]?.value.kind === 'dynamic' &&
+        signature?.result.kind === 'void' &&
+        !signature.receiver &&
+        signature.restFrom === null &&
+        signature.parameters.length === 3 &&
+        element &&
+        representationKey(element.value) === representationKey(array.element) &&
+        index?.value.kind === 'scalar' &&
+        index.value.domain === 'number' &&
+        owner &&
+        representationKey(owner.value) === representationKey(array)
+      ) {
+        return `gea::runtime::array::ForEachMethod<${cppTypeOf(array.element)}>::value()`
+      }
+    }
     throw createCppEmitBlockedError(
       `property-access:${prototypeMethod.receiverKind}:get:false:value`,
       `"${prototypeMethod.member}" is a String/Number/Array/Promise.prototype method used as a value; this backend fuses it with its call and never materializes it as a first-class function`

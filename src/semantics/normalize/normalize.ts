@@ -1,5 +1,5 @@
 import type { OperationFamily, OperationId, RegionId, SemanticResultId } from '../../identity/ids.js'
-import { operationFamilies } from '../../identity/ids.js'
+import { nodeOfOperation, operationFamilies } from '../../identity/ids.js'
 import { operationOfResult } from '../../identity/ids.js'
 import { progressed } from '../frontend-timing.js'
 import type { GatedOperations, GateLink, GateScope, SemanticEdge, StatedEdge } from '../model/edges.js'
@@ -80,6 +80,8 @@ export interface NormalizationInput {
 }
 
 export interface NormalizationResult {
+  /** Includes re-export links and dependency evaluation markers, even when the file has no local executable statements. */
+  readonly linkRegions: ReadonlySet<RegionId>
   readonly graph: SemanticGraph
   /** Families with no producer, reported rather than omitted. */
   readonly uninstalledFamilies: readonly OperationFamily[]
@@ -131,6 +133,9 @@ export const normalizeProgram = (input: NormalizationInput): NormalizationResult
   minting = null
   input.produced()
 
+  const regions = new Map<RegionId, SemanticRegion>()
+  for (const region of input.census.regions.values()) regions.set(region.id, region)
+  const linkRegions = new Set<RegionId>()
   const operations = new Map<OperationId, SemanticOperation>()
   // Only a result whose identity does not name its own operation needs an
   // entry of its own; every other one is answered by the operation table.
@@ -141,6 +146,19 @@ export const normalizeProgram = (input: NormalizationInput): NormalizationResult
       throw new Error(`operation ${operation.id} was published twice; one source operation must mint one identity`)
     }
     operations.set(operation.id, operation)
+    if (
+      operation.family === 'declaration-lifecycle' &&
+      (operation.event === 'module-link' || operation.event === 'module-evaluate') &&
+      operation.caller.kind === 'region'
+    ) {
+      const id = operation.caller.regionId
+      linkRegions.add(id)
+      // The import contributed this operation, but it runs in the
+      // dependency. If the dependency has no other live statements its
+      // region has no local census candidate to register it.
+      if (operation.event === 'module-evaluate' && !regions.has(id))
+        regions.set(id, { id, role: 'module-body', bodyNode: nodeOfOperation(operation.id), caller: null })
+    }
   }
   for (const operation of operations.values()) {
     const { results } = operation
@@ -162,9 +180,6 @@ export const normalizeProgram = (input: NormalizationInput): NormalizationResult
     }
   }
   const results = new PublishedResults(operations, foreignResults, resultCount)
-
-  const regions = new Map<RegionId, SemanticRegion>()
-  for (const region of input.census.regions.values()) regions.set(region.id, region)
 
   // An edge whose endpoints were withheld would dangle. Dropping it here keeps
   // the sealed graph internally consistent instead of leaving validation to
@@ -245,6 +260,7 @@ export const normalizeProgram = (input: NormalizationInput): NormalizationResult
   validateGraph(graph)
   return {
     graph,
+    linkRegions,
     uninstalledFamilies
   }
 }

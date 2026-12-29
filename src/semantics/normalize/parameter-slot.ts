@@ -436,8 +436,15 @@ export const restParameterArrayElementAt = (
   return restParameterArrayTypeOf(checker, declaration, layoutTypeAt)
 }
 
+// TypeScript accepts a bare any (including aliases) as a rest type.
+// FunctionDeclarationInstantiation still creates an Array. Only its
+// elements are dynamic. The ABI and all body references must agree even
+// when no call-site evidence is available.
+export const restStorageElementTypeOf = (checker: ts.TypeChecker, declared: ts.Type): ts.Type | null =>
+  declared.flags & ts.TypeFlags.Any ? declared : restParameterUnionOfTuplesElementTypeOf(checker, declared)
+
 /**
- * The body-side entry to `restParameterUnionOfTuplesElementTypeOf` above --
+ * The body-side entry to `restStorageElementTypeOf` above --
  * the same collapse `structural-parts.ts`'s `parameterOf` applies to the ABI
  * slot, reached from either shape a node names (`restParameterDeclarationAt`).
  *
@@ -456,7 +463,7 @@ export const restParameterArrayElementAt = (
  * fresh Array whatever static shapes describe it, and `packRestArguments`
  * has no convention for a discriminated rest slot.
  */
-export const restParameterUnionOfTuplesElementAt = (
+export const restStorageElementAt = (
   checker: ts.TypeChecker,
   identities: IdentityTable,
   node: ts.Node,
@@ -475,7 +482,7 @@ export const restParameterUnionOfTuplesElementAt = (
   // copy's instantiated signature (`Input[] | [Named]`). The copy's image is
   // what the frame slot holds, so both sides collapse the same union.
   const declared = checker.getTypeAtLocation(declaration)
-  return restParameterUnionOfTuplesElementTypeOf(checker, imageOf(declared) ?? declared)
+  return restStorageElementTypeOf(checker, imageOf(declared) ?? declared)
 }
 
 /**

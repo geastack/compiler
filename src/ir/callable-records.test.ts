@@ -149,6 +149,64 @@ test('a loop read sees the preheader and backedge stores until a new write repla
   assert.deepEqual(writes(false).get('exit-read' as never), ['final'])
 })
 
+test('a body reuses local reads across unrelated edits and drops renamed reads', () => {
+  const local = new Map(placements)
+  const run = (name: string, extra: IrNonTerminatorOperation[]) =>
+    exactReachingBindingWritesOf([bodyOf([write('alias', operand('initial')), ...extra, bindingRead('alias', name)])], local)
+  const first = run('read', [])
+  assert.deepEqual(first.get('read' as never), ['initial'])
+  assert.equal(run('read', [key]).get('read' as never), first.get('read' as never))
+  const renamed = run('renamed', [key])
+  assert.equal(renamed.has('read' as never), false)
+  assert.deepEqual(renamed.get('renamed' as never), ['initial'])
+  assert.deepEqual(run('renamed', [write('alias', operand('next'))]).get('renamed' as never), ['next'])
+})
+
+test('entry queries survive unrelated edits, but follow changed edges, stores and ownership', () => {
+  const body = bodyOf([])
+  const mid = 'mid' as IrBlockId
+  const end = 'end' as IrBlockId
+  const lineage = 'entry-reuse' as never
+  const local = new Map(placements)
+  const run = (value: string, bypass = false, shared = false) => {
+    const revision: IrBody = {
+      ...body,
+      blockOrder: [body.entry, mid, end],
+      blocks: new Map([
+        [
+          body.entry,
+          {
+            id: body.entry,
+            operations: [write('alias', operand(value))],
+            terminator: { kind: 'jump', target: bypass ? end : mid, lineage }
+          }
+        ],
+        [
+          mid,
+          {
+            id: mid,
+            operations: [bindingRead('alias', 'before'), write('alias', operand('replacement'))],
+            terminator: { kind: 'jump', target: end, lineage }
+          }
+        ],
+        [end, { id: end, operations: [bindingRead('alias', 'after')], terminator: { kind: 'return', value: null, lineage } }]
+      ])
+    }
+    const bodies = shared ? [revision, bodyOf([bindingRead('alias', 'other')], 'other')] : [revision]
+    const answers = exactReachingBindingWritesOf(bodies, local)
+    assert.deepEqual(answers, exactReachingBindingWritesOf(bodies, new Map(local)))
+    return answers
+  }
+  const first = run('initial')
+  const edited = run('changed')
+  assert.deepEqual(edited.get('before' as never), ['changed'])
+  assert.deepEqual(edited.get('after' as never), ['replacement'])
+  assert.equal(edited.get('after' as never), first.get('after' as never))
+  assert.deepEqual(run('changed', true).get('after' as never), ['changed'])
+  assert.equal(run('changed', true, true).size, 0)
+  assert.deepEqual(run('changed').get('after' as never), ['replacement'])
+})
+
 test('an immutable own field carries implementation identity without direct dispatch', () => {
   const body = bodyOf([...initial(), read(), call()])
   const filled = fillCallDispatchTargets(

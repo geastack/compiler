@@ -134,6 +134,8 @@ test('a later terminal bind keeps the task callback in its native nullable slot'
 
 test('a rebound inferred local sizes a published queue slot from its exact native writer', () => {
   const entry = resolve('test/fixtures/binding-composition.js')
+  // Keep the initial value genuinely unknown and publish the queue before
+  // installing dispatch. Unbound stand-ins would throw before the store.
   const build = (annotation = '', beforeStore = '', afterStore = '') =>
     compile({
       rootFileNames: [entry],
@@ -145,6 +147,10 @@ test('a rebound inferred local sizes a published queue slot from its exact nativ
           entry,
           `// @ts-nocheck
           export {};
+          function unknownValue() { return JSON.parse('null'); }
+          let exposed;
+          function expose(value) { exposed = value; }
+          /** @param {number} input */
           function complete(queue, input) { queue.pending = input; }
           function make() {
             ${annotation} let scratch = unknownValue();
@@ -156,13 +162,14 @@ test('a rebound inferred local sizes a published queue slot from its exact nativ
             ${afterStore}
             return scratch;
           }
-          make().dispatch(1);`
+          make().dispatch(1);
+          console.log(exposed.pending);`
         ]
       ])
     })
   const inferred = build()
   assert.ok(inferred.certificate, JSON.stringify(inferred.refusals))
-  assert.match(inferred.source ?? '', /gea::Optional<gea::CallableObject<[^\n]+> dispatch;/)
+  assert.match(inferred.source ?? '', /gea::Optional<gea::CallableObject<void\(double\)>> dispatch;/)
   assert.match(inferred.source ?? '', /writeLiveField\([^\n]*LiteralFieldKey\{"dispatch"/)
   const stated = build('/** @type {{ pending: null, dispatch: null } | undefined} */')
   assert.equal(stated.source, null)

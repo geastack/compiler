@@ -24,6 +24,7 @@ import type { IrOperand } from './model.js'
  * exactly the moment the flow controller closes the arms anyway.
  */
 export interface PendingShortCircuit {
+  readonly absent: 'true' | 'undefined'
   readonly guard: SemanticResultId
   /** The access or call that short-circuits, for the drift row a merge arm the census cannot convert records. */
   readonly operation: OperationId
@@ -51,6 +52,7 @@ export const pendingShortCircuitOf = (
     throw new IrLoweringBlockedError('an optional chain short-circuits on a guard that produced no result to test')
   }
   return {
+    absent: operation.family === 'property' && operation.internalMethod === 'delete' ? 'true' : 'undefined',
     guard: guard.source.result,
     operation: operation.id,
     result: published.id,
@@ -96,11 +98,16 @@ export const settleShortCircuits = (
       entry.representation,
       'guard'
     )
-    // The other branch is the operator's own answer, `undefined`, in that same
-    // carrier -- written as the language's literal and converted, rather than
-    // as an absent optional conjured directly, so the value the program sees
-    // and the value this emits have one origin.
-    const absent = ctx.builder.constant(sources.falsy, entry.result, 'undefined', 'undefined', { kind: 'undefined' })
+    // Deleting through a nullish base succeeds without touching a property.
+    // Other optional chains evaluate to undefined on that branch.
+    const absence: Representation = entry.absent === 'true' ? { kind: 'scalar', domain: 'boolean' } : { kind: 'undefined' }
+    const absent = ctx.builder.constant(
+      sources.falsy,
+      entry.result,
+      entry.absent,
+      entry.absent === 'true' ? 'boolean' : 'undefined',
+      absence
+    )
     const converted = convertOrDrift(
       ctx,
       sources.falsy,
@@ -108,7 +115,7 @@ export const settleShortCircuits = (
       entry.operation,
       'absent',
       0,
-      { value: absent, representation: { kind: 'undefined' } },
+      { value: absent, representation: absence },
       entry.representation
     )
     ctx.values.set(

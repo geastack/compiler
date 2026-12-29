@@ -1,3 +1,4 @@
+import { arrayConstructionForm } from './array-construction.js'
 import type { FunctionId, IrValueId } from '../identity/ids.js'
 import { abiOfCallee } from '../projection/callee.js'
 import { recordAccessorsOfShape, recordFieldsOfShape } from '../projection/fields.js'
@@ -61,6 +62,15 @@ export const internalOperationConversionInputsOf = (
     if (abi?.receiver) add('iterator-value', value, abi.receiver)
     return abi?.result ?? null
   }
+  if (
+    (operation.kind === 'construct' || operation.kind === 'call') &&
+    operation.callee.representation.kind === 'native-handle' &&
+    operation.callee.representation.protocol === 'ArrayConstructor' &&
+    operation.result?.representation.kind === 'array-object' &&
+    arrayConstructionForm(operation) === 'items'
+  ) {
+    for (const arg of operation.arguments) add('array-element', arg.representation, operation.result.representation.element)
+  }
   if (operation.kind === 'allocate-array-object' && operation.result.representation.kind === 'array-object') {
     const target = operation.result.representation.element
     for (const slot of operation.elements) {
@@ -68,6 +78,7 @@ export const internalOperationConversionInputsOf = (
       else if (slot.kind === 'spread' && slot.element !== undefined) {
         const source = slot.value.representation
         if (source.kind === 'array-object') add('array-element', source.element, target)
+        else if (source.kind === 'string') add('array-element', source, target)
         else if (source.kind === 'keyed-collection' && source.family === 'set') add('array-element', source.key, target)
         else if (source.kind === 'typed-array') add('array-element', { kind: 'scalar', domain: 'number' }, target)
       }

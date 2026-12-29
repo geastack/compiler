@@ -43,7 +43,9 @@ export const internedText = <T extends string>(text: T): T => {
   // Keyed through a plain `string`: a branded id fills `T` with an
   // intersection, which has no property-key conversion of its own.
   const key: string = text
-  return (Object.keys({ [key]: 0 })[0] ?? text) as T
+  // A null prototype keeps these one-use keys in dictionary storage on V8,
+  // avoiding a distinct object shape for every new identity.
+  return (Object.keys({ __proto__: null, [key]: 0 })[0] ?? text) as T
 }
 
 /** String-valued identity fields of an operation, interned in place. */

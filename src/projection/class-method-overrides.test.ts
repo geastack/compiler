@@ -11,6 +11,24 @@ const compileFixture = (source: string, projectFileName: string | null = null) =
   return compile({ rootFileNames: [entry], projectFileName, sourceOverlay: new Map([[entry, source]]), includeIr: true })
 }
 
+test('a computed write on a child may shadow Object.prototype.toString through a base reference', () => {
+  const result = compileFixture(`
+    class Base {}
+    class Child extends Base {}
+    function write(target: Child, key: string) {
+      // @ts-expect-error -- a runtime-keyed write
+      target[key] = () => 'own'
+    }
+    function describe(target: Base) { return target.toString() }
+    const object = new Child()
+    write(object, String(Math.random()))
+    console.log(describe(object))
+  `)
+  const base = [...result.projection.classes.values()].find((layout) => layout.name === 'Base')
+  assert.equal(base?.objectStringMayChange, true)
+  assert.equal(result.source, null)
+})
+
 test('an inherited method assignment reserves one receiverless native Function slot', () => {
   const result = compileFixture(`
     class Base { hook(): number { return 1 } stable(): number { return 3 } }

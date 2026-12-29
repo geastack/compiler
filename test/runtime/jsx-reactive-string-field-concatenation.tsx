@@ -7,7 +7,7 @@
 // concatenation passed it straight into `gea::concatStrings({...})`. Its
 // pieces are `string_view`s, which a Signal reaches only through two user
 // conversions -- one more than an initializer list allows -- so the C++ did
-// not compile. Home's install notices (`app.name + " cannot open"`) stopped
+// not compile. Sample install notices (`app.name + " cannot open"`) stopped
 // its ESP32 build.
 //
 // Not run: JSX needs the engine's node type and a live document.
@@ -61,5 +61,5 @@ const tree: JSX.Element = (
   </view>
 )
 void tree
-shelf.apps = [{ id: 'a', name: 'Ember', trust: 'revoked', developer: 'dev' }]
+shelf.apps = [{ id: 'a', name: 'Alpha', trust: 'revoked', developer: 'dev' }]
 launch(shelf.apps[0]!)

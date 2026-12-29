@@ -509,7 +509,7 @@ export const prototypeReadHooks = (
     layout.methods.flatMap((method) => {
       if (method.callable === null || !capturesNothing(method.callable)) return []
       const abi = abiOf(method.callable)
-      if (abi === null || abi.receiver === null) return []
+      if (abi === null) return []
       const callable = method.callable
       const owner = [...classes.values()].find((candidate) =>
         candidate.methods.some((entry) => entry.callable === callable && entry.key === method.key)
@@ -517,12 +517,16 @@ export const prototypeReadHooks = (
       if (owner === undefined) return []
       const value: Representation = { kind: 'function-value-dispatch', abi }
       const receiver = abi.receiver
+      // The physical frame may omit an unused receiver. The method is
+      // still an own property of the prototype, and writes through a
+      // dynamic read must reach the same Function as a typed read.
       const formals = [
-        `${cppTypeOf(receiver)} gea_receiver`,
+        'void*',
+        ...(receiver === null ? [] : [`${cppTypeOf(receiver)} gea_receiver`]),
         ...abi.parameters.map((p, i) => `${cppAbiParameterType(p)} ${cppFormalName(i)}`)
       ]
-      const actuals = ['gea_receiver', ...abi.parameters.map((_, i) => cppFormalName(i))]
-      const thunk = `+[](void*, ${formals.join(', ')}) -> ${cppResultTypeOf(abi.result)} { return ${cppBodyName(method.callable)}(${actuals.join(', ')}); }`
+      const actuals = [...(receiver === null ? [] : ['gea_receiver']), ...abi.parameters.map((_, i) => cppFormalName(i))]
+      const thunk = `+[](${formals.join(', ')}) -> ${cppResultTypeOf(abi.result)} { return ${cppBodyName(method.callable)}(${actuals.join(', ')}); }`
       const identified =
         `gea::nativeClassMethodValue<${cppClassName(owner.declaration)}, &${cppCallableDeclarationTagName(callable)}>` +
         `(this->gea_method_state, ${cppTypeOf(value)}{${thunk}, nullptr})`

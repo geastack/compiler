@@ -1,4 +1,5 @@
 import type { DeclarationId, FunctionId, IrValueId, RegionId } from '../identity/ids.js'
+import { dynamicConstructorCandidate } from './dynamic-constructor-conversions.js'
 import type { IrBody, IrNonTerminatorOperation, IrOperand } from './model.js'
 import { operandsOfIrOperation } from './queries.js'
 
@@ -23,6 +24,8 @@ export interface ClassConstruction {
  * callee it was manufactured for ignores it.
  */
 export interface InstantiationFacts {
+  /** Evaluating the class only supplies state for a derived class. */
+  readonly heritageOnly?: ReadonlySet<DeclarationId>
   readonly receiverIgnoringFunctions: ReadonlySet<FunctionId | RegionId>
   readonly unobservableConstructions: ReadonlySet<DeclarationId>
 }
@@ -162,4 +165,59 @@ export const classesConstructedUnobservably = (
   const unobservable = new Set<DeclarationId>()
   for (const declaration of classes.keys()) if (isQuiet(declaration)) unobservable.add(declaration)
   return unobservable
+}
+
+/**
+ * A base initializer runs on the derived allocation. Its separate allocation
+ * entry is dead if the only use of its exact constructor cell is to supply
+ * heritage. Keep the environment, declaration identity and initializer.
+ * A family conversion, a capture, an alias or any other use keeps the entry.
+ */
+export const heritageOnlyConstructors = (
+  bodies: readonly IrBody[],
+  classes: ReadonlyMap<DeclarationId, Pick<ClassConstruction, 'base'>>
+): ReadonlySet<DeclarationId> => {
+  const bases = new Set<DeclarationId>()
+  const needed = new Set<DeclarationId>()
+  const dispatchRoots = new Set<DeclarationId>()
+  for (const body of bodies) {
+    const allocations = new Map<IrValueId, DeclarationId>()
+    for (const block of body.blocks.values()) {
+      for (const op of [...block.operations, block.terminator]) {
+        // An erased constructor read may synthesize a concrete entry for
+        // any compatible class, even without reading its declaration cell.
+        if (op.kind === 'get' && op.receiver.representation.kind === 'constructor-value-dispatch') return new Set()
+        // In `this.constructor` the instance is the receiver and the
+        // dispatching constructor is the RESULT. Its generated thunks call
+        // the allocation entry of every candidate, including the base.
+        if (op.kind === 'get' && op.result.representation.kind === 'constructor-value-dispatch') {
+          if (op.receiver.representation.kind !== 'class-ref') return new Set()
+          dispatchRoots.add(op.receiver.representation.declaration)
+        }
+        if (op.kind === 'allocate-constructor') {
+          const result = op.result.representation
+          if (result.kind === 'constructor-family' && result.members.length === 1 && result.members[0] === op.declaration)
+            allocations.set(op.result.id, op.declaration)
+          else needed.add(op.declaration)
+        }
+        for (const operand of operandsOfIrOperation(op)) {
+          const carrier = operand.representation
+          if (carrier.kind !== 'constructor-family') continue
+          if (carrier.members.length === 1) {
+            const owner = carrier.members[0]!
+            if (op.kind === 'allocate-constructor' && op.heritage === operand) {
+              bases.add(owner)
+              continue
+            }
+            if (op.kind === 'binding-write' && op.declaration === owner && allocations.get(operand.value) === owner) continue
+          }
+          for (const member of carrier.members) needed.add(member)
+        }
+      }
+    }
+  }
+  for (const declaration of needed) bases.delete(declaration)
+  if (dispatchRoots.size)
+    for (const declaration of bases) if (dynamicConstructorCandidate(classes, declaration, dispatchRoots)) bases.delete(declaration)
+  return bases
 }

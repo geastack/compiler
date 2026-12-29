@@ -102,7 +102,7 @@ worked, not that its cost was justified. They had no output-size assertion;
 the emitted-set gate detects changed output but supplies no profitability
 criterion. That is why correctness checks did not prevent the expansion.
 
-Read-only inspection of a three.js game's retained Mosaico build on October 6
+Read-only inspection of a three.js game's retained firmware build on October 6
 found 91
 unique generated integer copies and 90 retained `_integral` code symbols totaling
 175,156 bytes. The largest copy was 22,530 bytes. The binary was 8,669,712 bytes,

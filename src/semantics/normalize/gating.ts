@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { isObjectAssignmentElement, isArrayAssignmentPatternElement, objectAssignmentDefault } from './assignment-patterns.js'
 import type { NamespacePathCensus } from './namespace-paths.js'
 import {
   operationFamilies,
@@ -17,10 +18,10 @@ import type { ArgumentsObjectCensus } from './arguments-objects.js'
 import type { UnresolvableNameCensus } from './unresolvable-names.js'
 import { rootSpecialization, type IdentityTable, type SpecializationPath } from './identities.js'
 import { parameterValueResultOf } from './producers/bindings.js'
-import { citeBranchCondition, citeSwitchCaseTest, citeSwitchGroupTest, clauseTerminates } from './producers/control.js'
+import { citeBranchCondition, citeSwitchCaseTest, citeSwitchGroupTest, clauseTerminates, switchSelectionOf } from './producers/control.js'
 import { citeExpressionResult, type CitationFacts } from './producers/references.js'
 import { constantConditionalGuardResult, provenConditionalGuardId } from './producers/conditional-guard.js'
-import { optionalChainGuardOf, optionalCallGuardOf } from './producers/optional-chain.js'
+import { optionalChainGuardOf, optionalCallGuardOf, type OptionalGuardFacts } from './producers/optional-chain.js'
 import type { ProgramReachability } from './reachability.js'
 import { citeExtractedElementValue } from './producers/destructuring.js'
 import type { SpecializationCensus } from './specialization.js'
@@ -40,7 +41,7 @@ import type { SpecializationCensus } from './specialization.js'
  * citation every other consumer of that condition gets.
  */
 
-export interface GatingInput {
+export interface GatingInput extends OptionalGuardFacts {
   readonly files: readonly ts.SourceFile[]
   readonly identities: IdentityTable
   /**
@@ -220,6 +221,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       identities,
       argumentsObjects: input.argumentsObjects,
       unresolvableNames: input.unresolvableNames,
+      ...(input.intrinsicGuardPresent ? { intrinsicGuardPresent: input.intrinsicGuardPresent } : {}),
       namespacePaths: input.namespacePaths
     }
 
@@ -428,6 +430,22 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       // Without this the initializer's operations sit ungated in the straight
       // line, so `{ canvas = createCanvasElement() }` would CALL the factory
       // whether or not a canvas was supplied.
+      if (
+        isObjectAssignmentElement(node) ||
+        (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && isArrayAssignmentPatternElement(node))
+      ) {
+        const initializer = ts.isBinaryExpression(node) ? node.right : objectAssignmentDefault(node)
+        if (initializer) {
+          const guard = semanticResultId(operationId(identities.nodeIdOf(node), 'destructuring', 0), 'value')
+          if (ts.isPropertyAssignment(node) && ts.isBinaryExpression(node.initializer)) {
+            visit(node.name, gates)
+            visit(node.initializer.left, gates)
+          } else if (ts.isBinaryExpression(node)) visit(node.left, gates)
+          else visit(node.name, gates)
+          visit(initializer, [...gates, { kind: 'guard', guard, takenWhen: 'nullish' }])
+          return
+        }
+      }
       if (ts.isBindingElement(node) && node.initializer) {
         forEachEvaluationChild(node, (child) => {
           if (child === node.initializer) return
@@ -448,10 +466,8 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       // A `switch` is an `if`/`else if` chain over one discriminant, and it is
       // gated as one: clause `i` runs when its own test held and every earlier
       // test did not. `producers/control.ts` mints those tests -- one strict
-      // equality per `case`, keyed on the clause -- and refuses the one shape a
-      // chain cannot say (a `default` that is not last), so what reaches here
-      // is exactly the shape these gates describe. The `default` clause has no
-      // test of its own; its gate is every case ON THE CHAIN having failed.
+      // equality per `case`, keyed on the clause. A trailing `default` has no
+      // test; an earlier one tests its position after selection completes.
       //
       // A clause that can fall through (`control.ts`'s `clauseTerminates`)
       // hands its guard forward exactly as an empty clause does: its body sits
@@ -463,12 +479,27 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       // on the chain held, and the guard handed forward is not on it.
       if (ts.isSwitchStatement(node)) {
         visit(node.expression, gates)
+        // Function declarations belong to the whole case block, not
+        // to the arm containing their source text.
+        forEachEvaluationChild(node.caseBlock, (child) => {
+          if (ts.isFunctionDeclaration(child)) visit(child, gates)
+        })
+        const selection = switchSelectionOf(node, identities)
+        if (selection) {
+          let search: readonly Gate[] = gates
+          for (const label of selection.labels) {
+            visit(label.clause.expression, search)
+            pushGateEdgesFor(label.match, search)
+            pushGateEdgesFor(label.select, search)
+            search = [...search, { kind: 'guard', guard: semanticResultId(label.match, 'value'), takenWhen: 'falsy' }]
+          }
+        }
         // Extended by replacement, never in place: earlier clauses' operations
         // were recorded against the chain as it stood when they were visited.
         let chain: readonly Gate[] = gates
         let running: SemanticResultId | null = null
         for (const clause of node.caseBlock.clauses) {
-          if (!ts.isCaseClause(clause)) {
+          if (!selection && !ts.isCaseClause(clause)) {
             // Falling into `default` puts it on no arm of the guard handed
             // forward, so nothing in the chain orders it after that guard's
             // test -- and the tests carry the switch's own evaluation ordinal,
@@ -477,7 +508,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
             // from, and the lowering re-entered an arm it had already closed.
             const enclosing = fellFrom
             fellFrom = running === null ? null : (operations.get(operationOfResult(running)) ?? null)
-            for (const statement of clause.statements) visit(statement, chain)
+            forEachEvaluationChild(clause, (statement) => visit(statement, chain))
             fellFrom = enclosing
             running = null
             continue
@@ -487,7 +518,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
           // if the accumulated match failed. The group's || merge itself lives
           // outside that arm, so the existing logical lowering can join it.
           const labelGates: readonly Gate[] = running === null ? chain : [...chain, { kind: 'guard', guard: running, takenWhen: 'falsy' }]
-          visit(clause.expression, labelGates)
+          if (!selection && ts.isCaseClause(clause)) visit(clause.expression, labelGates)
           pushGateEdgesFor(operationOfResult(test), labelGates)
           const guard: SemanticResultId = running === null ? test : citeSwitchGroupTest(clause, identities)
           if (running !== null) pushGateEdgesFor(operationOfResult(guard), chain)
@@ -495,7 +526,9 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
             running = guard
             continue
           }
-          for (const statement of clause.statements) visit(statement, [...chain, { kind: 'guard', guard, takenWhen: 'truthy' }])
+          forEachEvaluationChild(clause, (statement) => {
+            if (ts.isStatement(statement)) visit(statement, [...chain, { kind: 'guard', guard, takenWhen: 'truthy' }])
+          })
           if (!clauseTerminates(clause)) {
             running = guard
             continue
@@ -526,7 +559,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       // only a walk that knows which syntax they belong to can put them inside
       // the guard. Without it every argument was hoisted above the presence test
       // -- a call the source program never makes.
-      const chain = optionalChainSubtree(node)
+      const chain = optionalChainSubtree(node, facts)
       if (chain) {
         visit(chain.evaluated, gates)
         const guard = guardOf(chain.guard, facts)
@@ -568,8 +601,12 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
 
       if (ts.isBinaryExpression(node) && shortCircuitTakenWhen(node.operatorToken.kind) !== null) {
         visit(node.left, gates)
-        const guard = operations.get(provenConditionalGuardId(node, facts))?.results[0]?.id ?? guardOf(node.left, facts)
-        const takenWhen = shortCircuitTakenWhen(node.operatorToken.kind)
+        // A proven presence test gates on a boolean, while an ordinary ??
+        // gates on the original value. Follow the producer's exact predicate.
+        const logical = operations.get(operationId(identities.nodeIdOf(node), 'computation', 0))
+        const right = logical && operandOf(logical, 'right')?.evaluation
+        const guard = right?.kind === 'conditional' ? right.guard : guardOf(node.left, facts)
+        const takenWhen = right?.kind === 'conditional' ? right.takenWhen : shortCircuitTakenWhen(node.operatorToken.kind)
         visit(node.right, guard === null || takenWhen === null ? gates : [...gates, { kind: 'guard', guard, takenWhen }])
         return
       }
@@ -698,13 +735,13 @@ interface OptionalChainSubtree {
   readonly gated: readonly ts.Node[]
 }
 
-const optionalChainSubtree = (node: ts.Node): OptionalChainSubtree | null => {
+const optionalChainSubtree = (node: ts.Node, facts: CitationFacts): OptionalChainSubtree | null => {
   if (ts.isCallExpression(node) && ts.isOptionalChain(node)) {
-    const guard = optionalCallGuardOf(node)
+    const guard = optionalCallGuardOf(node, facts)
     return guard ? { evaluated: node.expression, guard, gated: node.arguments } : null
   }
   if (ts.isElementAccessExpression(node) && ts.isOptionalChain(node)) {
-    const guard = optionalChainGuardOf(node)
+    const guard = optionalChainGuardOf(node, facts)
     return guard ? { evaluated: node.expression, guard, gated: [node.argumentExpression] } : null
   }
   return null

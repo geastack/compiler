@@ -22,6 +22,10 @@ export const arrayPrototypeMethods: ReadonlySet<string> = new Set([
   'reduce',
   'reduceRight',
   'splice',
+  'toSpliced',
+  'toReversed',
+  'toSorted',
+  'with',
   'sort',
   'join',
   'toString',
@@ -50,8 +54,10 @@ export interface StringMethodShape {
 export const stringMethodShapes: ReadonlyMap<string, StringMethodShape> = new Map<string, StringMethodShape>([
   ['substring', { clause: '22.1.3.24', arities: [1, 2], carriers: ['number', 'number'] }],
   ['substr', { clause: 'B.2.3.1', arities: [1, 2], carriers: ['number', 'number'] }],
-  ['slice', { clause: '22.1.3.22', arities: [1, 2], carriers: ['number', 'number'] }],
+  ['slice', { clause: '22.1.3.22', arities: [0, 1, 2], carriers: ['number', 'number'] }],
   ['trim', { clause: '22.1.3.32', arities: [0], carriers: [] }],
+  ['trimLeft', { clause: '22.1.3.34', arities: [0], carriers: [], spelling: 'trimStart' }],
+  ['trimRight', { clause: '22.1.3.33', arities: [0], carriers: [], spelling: 'trimEnd' }],
   ['trimStart', { clause: '22.1.3.34', arities: [0], carriers: [] }],
   ['trimEnd', { clause: '22.1.3.33', arities: [0], carriers: [] }],
   ['toLowerCase', { clause: '22.1.3.29', arities: [0], carriers: [] }],
@@ -104,6 +110,8 @@ export const stringPrototypeStringResults: ReadonlySet<string> = new Set([
   'toString',
   'toUpperCase',
   'trim',
+  'trimLeft',
+  'trimRight',
   'trimStart',
   'trimEnd',
   'valueOf'
@@ -114,8 +122,6 @@ export const declaredStringPrototypeMemberNames: ReadonlySet<string> = new Set([
   ...stringPrototypeMethods,
   'constructor',
   'length',
-  'trimLeft',
-  'trimRight',
   'matchAll',
   'toLocaleLowerCase',
   'toLocaleUpperCase',
@@ -253,7 +259,26 @@ export const dataViewPrototypeMethods: ReadonlySet<string> = new Set([
 ])
 
 const strongMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete', 'clear', 'entries', 'keys', 'values', 'forEach'])
-const strongSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete', 'clear', 'forEach'])
+export const setAlgebraMethods: ReadonlySet<string> = new Set([
+  'union',
+  'intersection',
+  'difference',
+  'symmetricDifference',
+  'isSubsetOf',
+  'isSupersetOf',
+  'isDisjointFrom'
+])
+const strongSetMethods: ReadonlySet<string> = new Set([
+  'add',
+  'has',
+  'delete',
+  'clear',
+  'forEach',
+  'keys',
+  'values',
+  'entries',
+  ...setAlgebraMethods
+])
 const weakMapMethods: ReadonlySet<string> = new Set(['get', 'set', 'has', 'delete'])
 const weakSetMethods: ReadonlySet<string> = new Set(['add', 'has', 'delete'])
 const weakRefMethods: ReadonlySet<string> = new Set(['deref'])
@@ -319,10 +344,19 @@ export const nativeInheritedMemberOf = (value: Representation, key: string): boo
   return native.kind === 'promise' && promisePrototypeMethods.has(key)
 }
 
+// Prototype membership is a language fact. A target that cannot render a
+// copying array method must reject it as such, never read an expando instead.
+const intrinsicArrayNames = new Set([...arrayPrototypeMethods, 'copyWithin'])
+
 /** Native own layout and prototype names served before ordinary expandos. */
 export const nativeIntrinsicMemberOf = (value: Representation, key: string): boolean => {
   if (nativeInheritedMemberOf(value, key)) return true
-  if (value.kind === 'array-object') return key === 'length' || canonicalIndexLiteral(key) !== null || arrayPrototypeMethods.has(key)
+  if (value.kind === 'array-object')
+    return (
+      key === 'length' ||
+      canonicalIndexLiteral(key) !== null ||
+      (intrinsicArrayNames.has(key) && !value.extension?.some((f) => f.key === key))
+    )
   if (value.kind === 'typed-array')
     return canonicalIndexLiteral(key) !== null || ['buffer', 'byteLength', 'byteOffset', 'length', 'BYTES_PER_ELEMENT'].includes(key)
   if (value.kind === 'array-buffer' || value.kind === 'shared-array-buffer')

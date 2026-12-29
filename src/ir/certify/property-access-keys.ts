@@ -9,6 +9,7 @@ import { operandOf } from '../../semantics/model/operands.js'
 import type { SemanticOperation } from '../../semantics/model/operations.js'
 import { directCallMemberUsersOf } from './function-source.js'
 import {
+  guardedCallableInvocation,
   callableBuiltinResolution,
   callableMutationFactsOf,
   callableOriginsOf,
@@ -258,6 +259,7 @@ export const taggedUnionArmsAreDictionariesOrNativeSidecar = (representation: Re
 
 /** A Function builtin member is deferred only when every use immediately invokes that exact read. */
 export const isDirectCallableBuiltinRead = (
+  plan: SealedRepresentationPlan,
   graph: SemanticGraph,
   operation: SemanticOperation,
   member: 'call' | 'apply' | 'bind'
@@ -270,7 +272,13 @@ export const isDirectCallableBuiltinRead = (
   let calls = 0
   for (const edge of directCallMemberUsersOf(graph, result.id)) {
     const user = graph.operations.get(edge.to)
-    if (edge.role !== 'callee' || user?.family !== 'invocation' || user.internalMethod !== 'call' || user.optionalChain) return false
+    if (
+      edge.role !== 'callee' ||
+      user?.family !== 'invocation' ||
+      user.internalMethod !== 'call' ||
+      (user.optionalChain && !guardedCallableInvocation(plan, operation, user, member))
+    )
+      return false
     if (member === 'bind' && user.operands.some((operand) => operand.role === 'spread-argument')) return false
     calls++
   }
@@ -322,7 +330,7 @@ export const callableBuiltinRecipeKey = (
   const resolution = callableBuiltinResolutionAt(graph, plan, operation, member)
   if (resolution === null || resolution === 'prototype-mutated') return null
   if (resolution === 'ordinary-property') return `${access.receiver}(prototype-dynamic)`
-  if (!isDirectCallableBuiltinRead(graph, operation, member)) return `${access.receiver}(prototype-dynamic)`
+  if (!isDirectCallableBuiltinRead(plan, graph, operation, member)) return `${access.receiver}(prototype-dynamic)`
   if (member === 'bind' && access.receiver === 'function-and-constructor') return null
   return `${access.receiver}(${member === 'bind' ? 'bind-direct' : member})`
 }

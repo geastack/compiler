@@ -1,7 +1,8 @@
 import { usesRealmStorage } from './realm-storage.js'
-import { boxedValueText } from './emit-dynamic-properties.js'
+import { boxedValueText, propertyKeyText } from './emit-dynamic-properties.js'
 import type {
   AllocateRecordOperation,
+  ComputeOperation,
   AllocateRegExpOperation,
   AllocateTemplateObjectOperation,
   IrRecordFieldInit,
@@ -681,6 +682,51 @@ const spreadConversionText = (
 const spreadWalkEnabled = (ctx: EmitContext, source: Representation): boolean =>
   (ctx as SpreadContext).spreadPlan.walks.has(representationKey(source))
 
+/** CopyDataProperties excludes destructured keys before a descriptor lookup
+ * or Get, so even an excluded accessor cannot run a second time. */
+const emitDynamicCopy = (lines: string[], receiverText: string, sourceText: string, excluded: readonly string[] = []): void => {
+  lines.push('{')
+  lines.push(`const auto& __gea_spread_source = ${sourceText};`)
+  lines.push('if (__gea_spread_source.tag() != gea::Value::Tag::Null && __gea_spread_source.tag() != gea::Value::Tag::Undefined) {')
+  lines.push('for (const gea::PropertyKey& __gea_spread_key : __gea_spread_source.ownPropertyKeys()) {')
+  if (excluded.length) lines.push(`if (${excluded.map((key) => '__gea_spread_key == ' + key).join(' || ')}) continue;`)
+  lines.push('gea::PropertyDescriptor __gea_spread_descriptor;')
+  lines.push(
+    'if (!__gea_spread_source.ownDescriptor(__gea_spread_key, __gea_spread_descriptor) || !__gea_spread_descriptor.enumerable) continue;'
+  )
+  lines.push(
+    `if (!${receiverText}.defineProperty(__gea_spread_key, gea::PropertyDescriptor::assignment(__gea_spread_source.getProperty(__gea_spread_key)))) {`
+  )
+  lines.push('gea::host::throwRuntimeError("TypeError", "object spread target rejected a property");')
+  lines.push('}')
+  lines.push('}')
+  lines.push('}')
+  lines.push('}')
+}
+
+export const emitObjectRest = (ctx: EmitContext, lines: string[], operation: ComputeOperation): void => {
+  const [source, ...keys] = operation.operands
+  const result = operation.result.representation
+  if (
+    source?.representation.kind !== 'dynamic' ||
+    source.representation.reason !== 'declared-any-never-narrowed' ||
+    result.kind !== 'dynamic' ||
+    result.reason !== 'declared-any-never-narrowed'
+  )
+    throw createCppEmitBlockedError(
+      'runtime-helper:destructuring:rest-element:object-pattern:dynamic',
+      'dynamic object rest needs a declared dynamic source and result'
+    )
+  const excluded = keys.map((key) => propertyKeyText(ctx, key, 'an object rest exclusion'))
+  const from = operandText(ctx, source)
+  const name = defineValue(ctx, operation.result)
+  lines.push(
+    `if (${from}.tag() == gea::Value::Tag::Null || ${from}.tag() == gea::Value::Tag::Undefined) gea::host::throwGetPropertyOfNullish<void>();`
+  )
+  lines.push(`${name} = gea::Value::object();`)
+  emitDynamicCopy(lines, name, from, excluded)
+}
+
 export const emitSpreadCopy = (ctx: EmitContext, lines: string[], operation: SpreadCopyOperation): void => {
   if (operation.spreadConversionPlan === undefined) throw new Error('spread copy has no certified conversion plan')
   ctx = { ...ctx, spreadPlan: operation.spreadConversionPlan } as SpreadContext
@@ -706,22 +752,7 @@ export const emitSpreadCopy = (ctx: EmitContext, lines: string[], operation: Spr
     }
     const receiverText = operandText(ctx, operation.receiver)
     const sourceText = operandText(ctx, operation.source)
-    lines.push('{')
-    lines.push(`const auto& __gea_spread_source = ${sourceText};`)
-    lines.push('if (__gea_spread_source.tag() != gea::Value::Tag::Null && __gea_spread_source.tag() != gea::Value::Tag::Undefined) {')
-    lines.push('for (const gea::PropertyKey& __gea_spread_key : __gea_spread_source.ownPropertyKeys()) {')
-    lines.push('gea::PropertyDescriptor __gea_spread_descriptor;')
-    lines.push(
-      'if (!__gea_spread_source.ownDescriptor(__gea_spread_key, __gea_spread_descriptor) || !__gea_spread_descriptor.enumerable) continue;'
-    )
-    lines.push(
-      `if (!${receiverText}.defineProperty(__gea_spread_key, gea::PropertyDescriptor::assignment(__gea_spread_source.getProperty(__gea_spread_key)))) {`
-    )
-    lines.push('gea::host::throwRuntimeError("TypeError", "object spread target rejected a property");')
-    lines.push('}')
-    lines.push('}')
-    lines.push('}')
-    lines.push('}')
+    emitDynamicCopy(lines, receiverText, sourceText)
     return
   }
   // The keys the literal created before this spread come first; a key the

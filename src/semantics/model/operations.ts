@@ -114,6 +114,8 @@ export interface NamespaceKeyedBinding {
  * their own native carriers.
  */
 export interface PropertyOperation extends SemanticOperationBase {
+  /** Assignment-mode class fields run immediately after this parameter property store. */
+  readonly initializeFieldsOf?: DeclarationId
   /** An explicit source `any` receiver assertion (or one to a type whose
    * any/unknown string index is the only declaration of this key) requests
    * dynamic read observation while its native allocation and slot storage
@@ -132,6 +134,8 @@ export interface PropertyOperation extends SemanticOperationBase {
   /** The authenticated ordinary prototype lacks this exact static key. Own
    * descriptor absence still requires the original native allocation proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
+  /** Fresh array receiver whose exact inherited method is intact at this Get. */
+  readonly stockArrayMethodPresent?: true
   /** Immediate call of an authenticated inherited own-property lookup. */
   readonly inheritedOwnMembership?: true
   /** Immediate stock bind lookup on this exact closed source Function object. */
@@ -337,6 +341,11 @@ export interface CallBuiltinModuleLookup {
 
 /** Evaluated `[[Call]]` and `[[Construct]]`, plus tagged-template application. */
 export interface InvocationOperation extends SemanticOperationBase {
+  /** Result aliases this evaluated actual in a transparent forwarding call. */
+  readonly projectedArgument?: number
+  readonly luaTableNew?: true
+  readonly luaMultiResult?: import('./lua-operators.js').LuaMultiResult
+  readonly luaOperator?: import('./lua-operators.js').LuaOperator
   /** Exact host declaration and evaluated argument carriers accepted by its runtime validator. */
   readonly methodOwnerCopy?: DeclarationId
   readonly checkedNativeArguments?: CheckedNativeArguments
@@ -375,6 +384,8 @@ export interface InvocationOperation extends SemanticOperationBase {
   readonly builtinModuleLookup?: CallBuiltinModuleLookup
   /** A checker-authenticated intrinsic that mutates its first argument. */
   readonly intrinsicMutation?: 'object-assign' | 'reflect-set' | 'object-define-property' | 'object-define-properties'
+  /** Fresh array plus a literal donor. Source proof excludes inherited setters, aliases and shape changes. */
+  readonly arrayOwnAssignment?: true
   /** Exact allocation/slot families consumed by the native bulk assignment authority. */
   readonly nativeOwnAssignment?: import('../native-own-assignment.js').NativeOwnAssignment
   /** A checker-authenticated intrinsic that only queries its first argument's own keys. */
@@ -707,6 +718,8 @@ export interface ClassLifecycleOperation extends SemanticOperationBase {
    * instead. Placement here is what lets a private member be static.
    */
   readonly placement: 'own' | 'prototype' | 'static' | null
+  /** An assignment-mode field invokes an inherited setter instead of installing an own field. */
+  readonly inheritedStaticSetter?: boolean
   /** True only for a field synthesized onto an ancestor by the subclass-member overlay. */
   readonly syntheticSubclassMemberOverlay?: boolean
   /**
@@ -813,6 +826,9 @@ export interface ControlOperation extends SemanticOperationBase {
  * needs both: the source to walk and the receiver to write into.
  */
 export interface ProtocolOperation extends SemanticOperationBase {
+  /** A declared @@iterator read, separate from direct Lua cursor brands. */
+  readonly luaIteratorMethod?: { readonly method: SemanticResultId; readonly element: StructuralTypeId }
+  readonly luaIteration?: { readonly kind: import('./lua-operators.js').LuaIteration; readonly element: StructuralTypeId }
   /** Present only with independently retained source iteration authority. */
   readonly nativeIterable?: NativeIterableReceipt
   readonly family: 'protocol'
@@ -857,6 +873,10 @@ export interface DestructuringOperation extends SemanticOperationBase {
   readonly form: 'object-source' | 'object-pattern' | 'array-pattern' | 'array-pattern-close' | 'rest-element' | 'default-value'
   /** Static object-binding key over a module namespace, read at this extraction step. */
   readonly resolvedBinding?: DeclarationId
+  /** A directly destructured ordinary data literal has no own descriptor for this key. */
+  readonly freshLiteralKeyAbsent?: true
+  /** One proven ToPropertyKey text. The computed operand still evaluates. */
+  readonly computedKeyText?: string
   /** The intact ordinary prototype lacks the exact extracted key. Own descriptor absence remains a separate allocation proof. */
   readonly ordinaryObjectPrototypeKeyAbsent?: true
 }

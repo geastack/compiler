@@ -29,6 +29,7 @@ import {
   asBlocked,
   resultEdge,
   uniqueSymbolKeyTextOf,
+  constantClassKey,
   staticFunctionNameOf,
   staticClassNameOf,
   staticClassLengthOf,
@@ -195,7 +196,7 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
       // `this[S]` read had no member to find. `properties.ts` resolves the
       // read's key through the same `uniqueSymbolKeyTextOf`, so the two
       // sides name one member.
-      const symbolKey = uniqueSymbolKeyTextOf(context, context.types.typeAt(name.expression))
+      const symbolKey = constantClassKey(context, name.expression) ?? uniqueSymbolKeyTextOf(context, context.types.typeAt(name.expression))
       if (symbolKey !== null) {
         return { operands: [operand('key', 0, { kind: 'constant', text: symbolKey, literal: 'string' }, staticKeyType)] }
       }
@@ -769,6 +770,15 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
     const storeId = mintOperationId(context.ordinals, candidate.id, 'property')
     const store: PropertyOperation = {
       id: storeId,
+      // TypeScript's assignment emit puts initializer expressions after all
+      // parameter properties. Native define semantics initialize them before.
+      ...(context.assignClassFields &&
+      constructorNode.parameters.filter(declaresParameterProperty).at(-1) === node &&
+      classNode.members.some(
+        (m) => ts.isPropertyDeclaration(m) && m.initializer && !m.modifiers?.some((t) => t.kind === ts.SyntaxKind.StaticKeyword)
+      )
+        ? { initializeFieldsOf: context.identities.declarationIdOf(classNode) }
+        : {}),
       family: 'property',
       internalMethod: 'set',
       strict: true,
@@ -1085,7 +1095,15 @@ export const createClassLifecycleProducer = (context: ProducerContext): FamilyPr
     // constructor's invocation graph; this producer has no channel to that
     // family's operation ids (see report on the `this`-not-bound-before-`super`
     // requirement, which needs a binding event this event vocabulary lacks).
+    const base =
+      isStatic && node.initializer && context.assignClassFields
+        ? classNode.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression
+        : undefined
+    const name = keyOperands[0]?.source
+    const inherited =
+      base && name?.kind === 'constant' && context.checker.getPropertyOfType(context.checker.getTypeAtLocation(base), name.text)
     const defineOperation: ClassLifecycleOperation = {
+      ...(inherited && inherited.declarations?.some(ts.isSetAccessorDeclaration) ? { inheritedStaticSetter: true } : {}),
       ...buildOperation(
         defineId,
         candidate.caller,

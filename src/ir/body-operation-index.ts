@@ -1,10 +1,10 @@
 import type { DeclarationId, IrValueId, PhysicalBodyId } from '../identity/ids.js'
-import { allOperationsOf, type IrBody, type IrOperation } from './model.js'
+import { allOperationsOf, type IrBody, type IrBlock, type IrOperation } from './model.js'
 import { resultOfIrOperation } from './queries.js'
 
 export interface BodyOperationPosition {
   readonly body: IrBody
-  readonly block: object
+  readonly block: IrBlock
   readonly index: number
 }
 
@@ -46,4 +46,22 @@ export const bodyOperationIndexOf = (bodies: ReadonlyMap<PhysicalBodyId, IrBody>
   const built: BodyOperationIndex = { operations, definitions, positions, writes }
   indexes.set(bodies, built)
   return built
+}
+
+// A prototype or integrity proof may only follow definitions in its own body.
+// Build this narrower index only after a candidate read or call is found.
+// Reusing the program-wide definitions would admit a reference to another body.
+const localDefinitions = new WeakMap<IrBody, ReadonlyMap<IrValueId, IrOperation>>()
+
+export const localDefinitionsOf = (body: IrBody): ReadonlyMap<IrValueId, IrOperation> => {
+  const known = localDefinitions.get(body)
+  if (known !== undefined) return known
+  const definitions = new Map<IrValueId, IrOperation>()
+  for (const block of body.blocks.values())
+    for (const operation of block.operations) {
+      const result = resultOfIrOperation(operation)
+      if (result) definitions.set(result.id, operation)
+    }
+  localDefinitions.set(body, definitions)
+  return definitions
 }

@@ -4,6 +4,8 @@ import { cppRecordFieldName, cppScalarType, cppTypeOf } from '../types.js'
 import { createCppEmitBlockedError, nameOfValue, operandText, type EmitContext, type HostMemberRead } from '../emit-context.js'
 import { fillHostTemplate, hostCallName, hostMemberOf, type HostCallSpelling } from './host-members.js'
 import { unboxedReadText } from '../emit-dynamic-properties.js'
+import { typeofAnswersFor } from '../emit-typeof.js'
+import { dispatchedLeafExpression, unionPropertyLeaves } from '../emit-union-properties.js'
 
 /**
  * A host call whose trailing arguments the program may omit.
@@ -97,6 +99,31 @@ export const hostArgumentText = (representation: Representation, text: string, a
   // never the pointer -- see `gea::detail::hostTypedArrayArgument`.
   if (representation.kind === 'typed-array') return `gea::detail::hostTypedArrayArgument(${text})`
   return text
+}
+
+/** Number predicates inspect the original value, before any host conversions.
+ * A deferred expression must still run once even when its type settles the
+ * answer. Integer literals and narrow integer expressions need an explicit
+ * Number ABI because the runtime deliberately deletes its bool overload. */
+export const numberPredicateText = (template: string, carrier: Representation, text: string, exactNumber = false): string => {
+  const test = (value: Representation, input: string): string | null => {
+    const answers = typeofAnswersFor(value)
+    if (answers && !answers.includes('number')) return null
+    if (value.kind !== 'scalar' && value.kind !== 'dynamic')
+      throw createCppEmitBlockedError('host-member-call:NumberConstructor', `cannot classify a ${value.kind} as a Number`)
+    const argument = value.kind === 'scalar' && !exactNumber ? `static_cast<double>(${input})` : input
+    const filled = fillHostTemplate(template, null, [argument])
+    if (filled === null) throw new Error('a Number predicate requires one argument')
+    return filled
+  }
+  if (carrier.kind !== 'optional' && carrier.kind !== 'tagged-union') return test(carrier, text) ?? `(static_cast<void>(${text}), false)`
+  const leaves = unionPropertyLeaves(carrier, 'gea_number_argument')
+  const answer = dispatchedLeafExpression(
+    leaves,
+    leaves.map((leaf) => test(leaf.representation, leaf.text) ?? 'false')
+  )
+  if (answer === null) throw new Error('a Number predicate received an empty union')
+  return `([](const ${cppTypeOf(carrier)}& gea_number_argument) -> bool { return ${answer}; }(${text}))`
 }
 
 /**

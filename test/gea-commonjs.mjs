@@ -1,3 +1,4 @@
+import { framework } from './support/framework.mjs'
 import { executableSuffix } from './executable-suffix.mjs'
 import { nativeOptimization } from '../scripts/native-optimization.mjs'
 import assert from 'node:assert/strict'
@@ -7,7 +8,7 @@ import { compile } from '../dist/compiler.js'
 import { adoptGeaPackage, geaCommonJsGlobals } from '../dist/plugins/gea/host.js'
 
 const root = resolve(import.meta.dirname, '..')
-const plugin = resolve(root, '../core/packages/geatsc-plugin-gea')
+const plugin = framework.plugin
 adoptGeaPackage(resolve(plugin, 'dist/index.js'))
 assert.equal(geaCommonJsGlobals().size, 3)
 const result = compile({

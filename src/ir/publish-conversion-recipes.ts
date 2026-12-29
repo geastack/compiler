@@ -18,13 +18,19 @@ import { operationConversionInputsOf, operationConversionsOf } from './operation
 import { deferredMethodValuesOf, nativeMethodSourceInputsOf, prototypeMethodCarrierOf } from './native-method-frames.js'
 import { spreadCopyConversionPlanOf } from './spread-conversions.js'
 import { settledVirtualCallFramesOf } from './virtual-call-frames.js'
-import { hostObjectWalkPlanOf, typedArrayFromLengthOnly } from './host-template-conversions.js'
+import {
+  hostObjectWalkPlanOf,
+  emptyPromiseInput,
+  flatEmptyChildren,
+  typedArrayFromLengthOnly,
+  arrayLikeInputOf
+} from './host-template-conversions.js'
 import { buildHostMethodAliasIndex } from './host-method-aliases.js'
 import { createReadOnlyDictionaryAuthority } from './read-only-dictionary.js'
 import { mergeConversionPlanOf } from './merge-conversions.js'
 import { operationOfResult } from '../identity/ids.js'
 import { nativeCallableFlowOf } from './callable-class-flow.js'
-import { nonNormalReceiverProofOf } from './non-normal-receiver.js'
+import { nonNormalReceiverArmsOf, nonNormalReceiverProofOf } from './non-normal-receiver.js'
 import { genericNativeLogicalReceiverOf } from './call-entry.js'
 import { nativeLogicalReceiverProtocolOf, nativeLogicalReceiverProtocolSupported } from '../representation/native-logical-receiver.js'
 import { publishNativeHostMethodReads } from './native-host-method-reads.js'
@@ -169,16 +175,18 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
   // asked lazily, the solve ran beside the half-built output generation, the
   // largest thing alive in this pass.
   const nativeBodyList = [...nativeBodies.values()]
-  const asksCallableFlow = nativeBodyList.some((body) =>
-    [...body.blocks.values()].some((block) =>
-      allOperationsOf(block).some((operation) => {
-        if (operation.kind !== 'call') return false
-        const receiver = genericNativeLogicalReceiverOf(operation)
-        return receiver !== null && !nativeLogicalReceiverProtocolSupported(nativeLogicalReceiverProtocolOf(receiver.representation))
-      })
+  const asksCallableFlow =
+    input.calleeRendering !== undefined &&
+    nativeBodyList.some((body) =>
+      [...body.blocks.values()].some((block) =>
+        allOperationsOf(block).some((operation) => {
+          if (operation.kind !== 'call') return false
+          const receiver = genericNativeLogicalReceiverOf(operation)
+          return receiver !== null && nonNormalReceiverArmsOf(receiver.representation) !== null
+        })
+      )
     )
-  )
-  let callableFlow: ReturnType<typeof nativeCallableFlowOf> | undefined = asksCallableFlow
+  const callableFlow = asksCallableFlow
     ? nativeCallableFlowOf(nativeBodyList, input.placements, input.classes, input.conversions, undefined, input.deriver)
     : undefined
   const virtualFrames = settledVirtualCallFramesOf([...input.bodies.values()], input.classes, input.conversions)
@@ -246,24 +254,20 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         const receiver = genericNativeLogicalReceiverOf(operation)
         const graph = input.calleeRendering?.graph
         const nonNormalReceiverProof =
-          receiver === null || nativeLogicalReceiverProtocolSupported(nativeLogicalReceiverProtocolOf(receiver.representation))
+          !callableFlow ||
+          receiver === null ||
+          nativeLogicalReceiverProtocolSupported(nativeLogicalReceiverProtocolOf(receiver.representation))
             ? undefined
             : nonNormalReceiverProofOf(operation, {
                 body,
                 bodies: nativeBodyList,
                 conversions: input.conversions,
-                callables: (callableFlow ??= nativeCallableFlowOf(
-                  nativeBodyList,
-                  input.placements,
-                  input.classes,
-                  input.conversions,
-                  undefined,
-                  input.deriver
-                )).callables,
+                callables: callableFlow.callables,
                 definitionOf: (value) => definitions.get(value) ?? null,
                 semantic: graph?.operations.get(operationOfResult(operation.lineage)) ?? null,
                 semanticOperationOf: (lineage) => graph?.operations.get(operationOfResult(lineage)) ?? null
               })
+        const arrayLikeInput = arrayLikeInputOf(operation, (value) => definitions.get(value) ?? null, body)
         const hostObjectWalkPlan = hostObjectWalkPlanOf(
           operation,
           (value) => definitions.get(value) ?? null,
@@ -275,6 +279,9 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
         return {
           ...operation,
           conversionRecipes,
+          ...(arrayLikeInput === undefined ? {} : { arrayLikeInput }),
+          ...(emptyPromiseInput(operation, (value) => definitions.get(value) ?? null, body) ? { emptyPromiseInput: true as const } : {}),
+          ...(flatEmptyChildren(operation, (value) => definitions.get(value) ?? null, body) ? { flatEmptyChildren: true as const } : {}),
           ...(typedArrayFromLengthOnly(operation, (value) => definitions.get(value) ?? null, body, hostMethodAliases)
             ? { typedArrayFromLengthOnly: true as const }
             : {}),

@@ -1,3 +1,4 @@
+import { luaOperatorReferences } from './lua-operator-references.js'
 import type { ConversionNode, ConversionNodeId } from '../conversion/algebra.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
 import { nativeBufferMethodDescriptorOf } from '../conversion/native-buffer-method.js'
@@ -6,6 +7,7 @@ import type { ClassLayout } from '../projection/classes.js'
 import { abiOfCallee, constructAbiOfCallee } from '../projection/callee.js'
 import { nativeExpandoSidecarOf } from '../projection/native-expando.js'
 import { regexpDynamicSetValueOf, regexpFieldStorageOf } from '../projection/regexp-fields.js'
+import { hasWeakKeyIdentity } from '../representation/collections.js'
 import { canonicalIndexLiteral } from '../representation/array-index.js'
 import {
   classMemberOf,
@@ -16,7 +18,7 @@ import {
   virtualSetterDispatchOf
 } from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
-import { isNativeCallableCarrier } from '../representation/callable-object.js'
+import { dynamicCallValue, isNativeCallableCarrier } from '../representation/callable-object.js'
 import {
   abiKey,
   absenceCarrier,
@@ -169,6 +171,20 @@ export const operationConversionInputsOf = (
     )
       return
     if (operation.kind === 'set' && operation.nativeObjectDataSlot?.writesByKey !== undefined && role === 'dynamic-write') return
+    // A branded tuple call returns separate values. The Lua backend
+    // materializes the array itself after checking each result, so the
+    // dynamic boundary is the individual slot, never an unknown array.
+    if (
+      operation.kind === 'call' &&
+      role === 'call-result' &&
+      operation.luaMultiResult &&
+      operation.luaMultiResult.arity !== null &&
+      source.kind === 'dynamic' &&
+      target.kind === 'array-object' &&
+      !target.extension &&
+      !target.recursive
+    )
+      target = target.element
     if (representationKey(source) === representationKey(target)) return
     const key = `${role}:${representationKey(source)}->${representationKey(target)}`
     if (role === 'prototype-argument' && operation.kind === 'call' && definitionOf && abis) {
@@ -220,6 +236,13 @@ export const operationConversionInputsOf = (
     )
       for (const operand of operation.operands) add('dynamic-write', operand.representation, dynamic)
   }
+  if (
+    operation.kind === 'get' &&
+    operation.result.representation.kind === 'function-value-dispatch' &&
+    body?.hasLuaOperatorReferences &&
+    luaOperatorReferences(body).has(operation.result.id)
+  )
+    return []
   if (operation.kind === 'get') {
     for (const conversion of propertyReadConversionInputsOf(operation, keyText, deriver, classes, abis, virtualFrames, wellKnownSymbols))
       add(conversion.role, conversion.source, conversion.target)
@@ -254,6 +277,15 @@ export const operationConversionInputsOf = (
         add('index-read', receiver.value, present)
         if (operation.receiver.representation.kind !== 'tagged-union') add('index-read', receiver.value, result)
       }
+      if (
+        receiver.kind === 'string' &&
+        operation.receiver.representation.kind === 'tagged-union' &&
+        present.kind === 'tagged-union' &&
+        keyText !== null &&
+        canonicalIndexLiteral(keyText) !== null &&
+        present.arms.some((arm) => arm.value.kind === 'string')
+      )
+        add('index-read', receiver, present)
       if (receiver.kind === 'array-object' && (keyText === null || canonicalIndexLiteral(keyText) !== null)) {
         add('index-read', receiver.element, present)
         // A hole or out-of-range index reads as the result's own `undefined`
@@ -344,7 +376,18 @@ export const operationConversionInputsOf = (
         receiver.kind === 'dynamic' ||
         receiver.kind === 'native-handle' ||
         isNativeCallableCarrier(receiver.kind) ||
-        (nativeExpandoSidecarOf(receiver) && !declared && !accessor && !indexed && !numericIndex)
+        (nativeExpandoSidecarOf(receiver) &&
+          !declared &&
+          !accessor &&
+          !indexed &&
+          !numericIndex &&
+          !(
+            operation.kind === 'set' &&
+            receiver.kind === 'array-object' &&
+            keyText === 'length' &&
+            operation.value.representation.kind === 'scalar' &&
+            operation.value.representation.domain === 'number'
+          ))
       )
         add('dynamic-write', operation.value.representation, dynamic)
       if (
@@ -387,7 +430,7 @@ export const operationConversionInputsOf = (
       if (operation.receiver) add('dynamic-write', operation.receiver.representation, dynamic)
       for (const argument of operation.arguments) add('dynamic-write', argument.representation, dynamic)
       if (operation.result && operation.result.representation.kind !== 'void')
-        add('call-result', operation.callee.representation, operation.result.representation)
+        add('call-result', dynamicCallValue(operation.callee.representation), operation.result.representation)
     }
     const reflectedRecord = reflectedCallableRecordOf(operation)
     if (reflectedRecord !== null) add('call-result', dynamic, reflectedRecord)
@@ -451,6 +494,7 @@ export const operationConversionInputsOf = (
       frame(operation.closedCallee?.nativeEntryAbi)
     }
     const nativeHostMethod =
+      operation.luaOperator !== undefined ||
       (read?.kind === 'get' && (read.hostMethod !== undefined || read.receiver.representation.kind === 'native-handle')) ||
       hostAlias !== undefined
     if (
@@ -508,12 +552,12 @@ export const operationConversionInputsOf = (
           else if (source.kind === 'keyed-collection' && source.family === 'set') add('collection-seed', source.key, target.key)
         } else if (target.value !== null) {
           if (source.kind === 'keyed-collection' && source.family === 'map' && source.value !== null) {
-            add('collection-seed', source.key, target.key)
+            if (target.family !== 'weak-map' || !hasWeakKeyIdentity(source.key)) add('collection-seed', source.key, target.key)
             add('collection-seed', source.value, target.value)
           } else if (source.kind === 'array-object' && source.element.kind === 'record') {
             const [key, value] = source.element.fields
             if (source.element.fields.length === 2 && key?.key === '0' && value?.key === '1' && key.required && value.required) {
-              add('collection-seed', key.value, target.key)
+              if (target.family !== 'weak-map' || !hasWeakKeyIdentity(key.value)) add('collection-seed', key.value, target.key)
               add('collection-seed', value.value, target.value)
             }
           }

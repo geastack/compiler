@@ -86,6 +86,8 @@ const ownKindDemandsOf = (operation: IrOperation, ctx: CertifyContext): readonly
         // by the property-access family -- raising a second obligation here
         // would ask the target for a primitive it never calls.
         if (semantic.form === 'object-pattern') return []
+        if (semantic.form === 'rest-element' && operandOf(semantic, 'iterator'))
+          return [helper(`destructuring:rest-element:${operation.receiver.representation.kind}`)]
         if (semantic.form === 'rest-element')
           return [helper(`destructuring:rest-element:object-pattern:${operation.receiver.representation.kind}`)]
         if (semantic.form === 'array-pattern') return [helper(`destructuring:array-pattern:${operation.receiver.representation.kind}`)]
@@ -97,6 +99,12 @@ const ownKindDemandsOf = (operation: IrOperation, ctx: CertifyContext): readonly
       if (semantic?.family === 'protocol') {
         const receiver = operation.receiver.representation
         const result = operation.result.representation
+        // A Lua state triple is stepped by its first slot, never visited as
+        // three tuple values. Keep all checker-selected iteration protocols
+        // distinct from ordinary @@iterator lookup on the same carrier.
+        if (semantic.luaIteratorMethod) return [helper(`protocol:${operation.protocol}:get-iterator:lua-SymbolIterator:${receiver.kind}`)]
+        if (semantic.luaIteration)
+          return [helper(`protocol:${operation.protocol}:get-iterator:lua-${semantic.luaIteration.kind}:${receiver.kind}`)]
         const carrier =
           operation.protocol === 'enumerate'
             ? enumerateGetIteratorCarrierKeyOf(receiver.kind, receiver)
@@ -157,6 +165,10 @@ const ownKindDemandsOf = (operation: IrOperation, ctx: CertifyContext): readonly
     // -----------------------------------------------------------------------
     case 'compute': {
       if (operation.nativeEquality) return [helper(`computation:strict-equality:dynamic-${operation.nativeEquality.primitive}`)]
+      if (operation.form === 'object-rest') {
+        const source = operation.operands[0]?.representation.kind
+        return [helper(`destructuring:rest-element:object-pattern:${source === 'dynamic' ? source : source + '-to-dynamic'}`)]
+      }
       if (operation.form === 'require-object-coercible') return [helper('destructuring:RequireObjectCoercible')]
       // An intrinsic accessor getter's value is claimed by the carrier it is
       // rendered into: the backend spells exactly one convention for it.
@@ -226,6 +238,22 @@ const ownKindDemandsOf = (operation: IrOperation, ctx: CertifyContext): readonly
       // `allocation:array-literal`'s -- see `runtime-helper-key.ts`'s own
       // doc on why the two forms must not share a key.
       if (semantic?.family === 'destructuring' && semantic.form === 'rest-element') {
+        // A proven exhausted literal has no range left to copy and hence
+        // no source operand. Only the empty tuple allocation is required.
+        const result = operation.result.representation
+        if (operation.elements.length === 0 && result.kind === 'array-object' && result.element.kind === 'undefined')
+          return [helper('destructuring:rest-element:empty-tuple')]
+        // A fixed tuple was already read position by position. Its
+        // individual gets own the tuple capability above, and the fresh
+        // destination uses the ordinary array-literal writer.
+        if (
+          result.kind === 'array-object' &&
+          operation.elements.length &&
+          operation.elements.every(
+            (e) => e.kind === 'element' && representationKey(e.value.representation) === representationKey(result.element)
+          )
+        )
+          return [helper('allocation:array-literal:array-object')]
         const element = operation.elements[0]
         const carrier =
           element?.kind === 'gather'

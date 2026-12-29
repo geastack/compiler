@@ -209,3 +209,28 @@ test('generic class copies authenticate their derived physical constructor rathe
   assert.ok(allocations.length > 0)
   assert.ok(allocations.every((operation) => operation.constructionDeferred === undefined))
 })
+
+const hierarchy =
+  'class Base { x=2; constructor(){ console.log("base"); } } class Derived extends Base {y=1;} const d = new Derived(); console.log(d.x+d.y);'
+
+test('heritage retains the base initializer and state without an independent allocation entry', () => {
+  const { result } = allocationsOf(hierarchy)
+  const source = result.source!
+  assert.equal(source.match(/\{nullptr, gea::allocateNativeClassMethodEnvironment</g)?.length, 1)
+  assert.match(source, /gea_initialize_decl_/)
+  assert.doesNotMatch(source, /gea_(?:freezeOwnFields|sealOwnFields|ownFieldsFrozen|ownFieldsSealed)\(/)
+})
+
+test('direct and escaped bases retain their standalone allocations', () => {
+  for (const extra of ['console.log(new Base().x)', 'function create(C:typeof Base){return new C()} console.log(create(Base).x)']) {
+    const { result } = allocationsOf(hierarchy + extra)
+    assert.doesNotMatch(result.source!, /\{nullptr, gea::allocateNativeClassMethodEnvironment</)
+  }
+})
+
+test('an integrity query retains the virtual operation on the full hierarchy independently of mutators', () => {
+  const { result } = allocationsOf(hierarchy + 'console.log(Object.isSealed(d))')
+  assert.match(result.source!, /virtual bool gea_ownFieldsSealed/)
+  assert.match(result.source!, /gea_ownFieldsSealed\(\) const override/)
+  assert.doesNotMatch(result.source!, /gea_(?:freezeOwnFields|sealOwnFields|ownFieldsFrozen)\(/)
+})

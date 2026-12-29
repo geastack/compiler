@@ -8,6 +8,8 @@ import { layoutRelevantParameterIndices, parametersInInstanceStorage, storedData
 import { isAmbientDeclaration } from '../ambient.js'
 import { mergedDeclarationOf } from './merged-declaration.js'
 import { declaredNameOf } from './declared-name.js'
+import { isValueInstantiation } from './producers/erasure.js'
+import { isEmptyObjectType } from './derived-expression-type.js'
 
 /**
  * Monomorphization: one copy of a generic body per distinct instantiation.
@@ -562,6 +564,26 @@ const unify = (
   // A composite with a hole inside, beside the closed type the checker built
   // for it: the pair a copy answers `fillingOf` from.
   if (recordPair && containsHoleIn(checker, generic)) recordPair(generic, concrete)
+  // The checker collapses T & {} to the instantiated object itself. If
+  // T's constraint already excludes nullish values, the empty anonymous
+  // member removes nothing. Keep named or nonempty intersections intact.
+  if (generic.isIntersection() && generic.types.length === 2 && concrete.flags & ts.TypeFlags.Object) {
+    const [a, b] = generic.types
+    const hole = isHole(a!) ? a! : b!
+    const marker = hole === a ? b! : a!
+    if (
+      isHole(hole) &&
+      marker.getSymbol()?.getName() === '__type' &&
+      isEmptyObjectType(marker) &&
+      !checker.getIndexInfosOfType(marker).length
+    ) {
+      const constraint = checker.getBaseConstraintOfType(hole)
+      if (constraint && constraint.flags & ts.TypeFlags.Object && checker.isTypeAssignableTo(concrete, constraint)) {
+        record(hole, concrete)
+        return
+      }
+    }
+  }
   // An OPTIONALITY MARKER is not content. `status?: U` is read as `U |
   // undefined` and its instantiation as `StatusCode | undefined`:
   // one arm on the left, many on the right, so the positional union walk
@@ -1923,6 +1945,7 @@ export const censusSpecializations = (
     if (ts.isTypeOfExpression(parent) || ts.isDecorator(parent) || ts.isJsxOpeningLikeElement(parent) || ts.isJsxClosingElement(parent))
       return null
     for (let ancestor: ts.Node | undefined = parent; ancestor !== undefined; ancestor = ancestor.parent) {
+      if (ancestor === parent && isValueInstantiation(ancestor) && ancestor.expression === node) continue
       if (ts.isTypeNode(ancestor) || ts.isTypeQueryNode(ancestor)) return null
       if (ts.isStatement(ancestor) || ts.isSourceFile(ancestor)) break
     }
@@ -1978,7 +2001,11 @@ export const censusSpecializations = (
     if (!subject) return
     const open = checker.getSignatureFromDeclaration(subject as ts.SignatureDeclaration)
     if (!open) return
-    const signatures = checker.getTypeAtLocation(node).getCallSignatures()
+    // In `const fn = generic<number>` the inner name still denotes the
+    // open signature. The checker closed the enclosing instantiation.
+    // Record that signature at the runtime name that useSitePath resolves.
+    const use = isValueInstantiation(node.parent) && node.parent.expression === node ? node.parent : node
+    const signatures = checker.getTypeAtLocation(use).getCallSignatures()
     const instantiated = signatures.length === 1 ? signatures[0] : undefined
     if (instantiated && instantiated !== open && (instantiated.getTypeParameters()?.length ?? 0) === 0) {
       const bound = new Map<ts.Symbol, ts.Type>()

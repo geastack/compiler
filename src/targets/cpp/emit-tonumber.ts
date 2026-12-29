@@ -127,7 +127,7 @@ const directPrimitiveMethodOf = (
 }
 
 /** Whether any class on the chain declares a member keyed by the well-known symbol; `null` when a layout is missing. */
-const chainDeclaresWellKnown = (ctx: EmitContext, declaration: DeclarationId, symbol: string): boolean | null => {
+export const chainDeclaresWellKnown = (ctx: EmitContext, declaration: DeclarationId, symbol: string): boolean | null => {
   const seen = new Set<DeclarationId>()
   for (let current: DeclarationId | null = declaration; current !== null && !seen.has(current);) {
     seen.add(current)

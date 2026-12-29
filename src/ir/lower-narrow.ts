@@ -286,7 +286,8 @@ export const mergeIncoming = (
       representation,
       ctx.program.callableOrigins,
       ctx.program.abis,
-      { graph: ctx.graph, classes: ctx.program.classes, representations: ctx.plan.selected, abis: ctx.program.abis }
+      { graph: ctx.graph, classes: ctx.program.classes, representations: ctx.plan.selected, abis: ctx.program.abis },
+      ctx.program.conversions
     )
     const node = nativeSource === null ? null : ctx.program.conversions.nativeMethodFor(incoming.representation, representation)
     if (node !== null)

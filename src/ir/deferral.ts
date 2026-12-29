@@ -6,6 +6,7 @@ import type {
   BindingWriteOperation,
   CallOperation,
   ConstructOperation,
+  ConvertOperation,
   GetOperation,
   IrBlockId,
   IrBody,
@@ -95,6 +96,12 @@ export type CallSink = CallOperation | ConstructOperation | SetOperation | Bindi
  * spell an operand exactly once, and which cells are private enough to lose.
  */
 export interface ForwardingPolicy {
+  /** A plain field store that always consumes the widened result exactly once. */
+  readonly forwardsField?: (store: SetOperation, conversion: ConvertOperation, producer: ConstructOperation | CallOperation) => boolean
+  /** One shared handle upcast, spelled once without any property access. */
+  readonly forwardsUpcast?: (operation: ConvertOperation) => boolean
+  /** A non-branching injection of a reference into a native sum. */
+  readonly forwardsInjection?: (operation: ConvertOperation) => boolean
   /**
    * Whether the target's rendering of `consumer` spells `value` exactly once
    * on every path, with no conversion that could spell it again. The census
@@ -302,7 +309,7 @@ export const deferrableValuesOf = (
   }
   // A block that writes merges renders statements between its last operation
   // and its terminator, so a call there is not adjacent to a `return` after it.
-  const mergeBlocks = new Set<IrBlockId>()
+  const mergeInputs = new Map<IrBlockId, Set<IrValueId>>()
   const producers = new Map<IrValueId, IrNonTerminatorOperation>()
   const bindingWriteCounts = new Map<DeclarationId, number>()
   const bindingReads = new Map<DeclarationId, { block: IrBlockId; index: number; operation: BindingReadOperation }[]>()
@@ -312,7 +319,9 @@ export const deferrableValuesOf = (
     block.operations.forEach((operation, index) => {
       if (operation.kind === 'phi') {
         for (const edge of operation.incoming) {
-          mergeBlocks.add(edge.block)
+          let inputs = mergeInputs.get(edge.block)
+          if (!inputs) mergeInputs.set(edge.block, (inputs = new Set()))
+          inputs.add(edge.value.value)
           record(edge.value.value, edge.block, body.blocks.get(edge.block)?.operations.length ?? 0)
         }
         return
@@ -354,6 +363,7 @@ export const deferrableValuesOf = (
     // Descending, because whether an operation may be deferred depends on
     // whether every LATER operation up to its use already was.
     const withheld = new Set<number>()
+    const edgeValues = mergeInputs.get(blockId)
     for (let index = block.operations.length - 1; index >= 0; index -= 1) {
       const operation = block.operations[index]
       if (!operation) continue
@@ -363,7 +373,9 @@ export const deferrableValuesOf = (
         withheld.add(index)
         continue
       }
-      if (forwardableProducerKinds.has(operation.kind)) {
+      const injection =
+        operation.kind === 'convert' && operation.result.representation.kind === 'tagged-union' && forwarding.forwardsInjection?.(operation)
+      if (injection || forwardableProducerKinds.has(operation.kind)) {
         const result = resultOfIrOperation(operation)
         const sites = result === null ? undefined : uses.get(result.id)
         const site = sites?.length === 1 ? sites[0] : undefined
@@ -373,10 +385,64 @@ export const deferrableValuesOf = (
         const consumer =
           site.index === index + 1 && site.index < block.operations.length
             ? block.operations[site.index]
-            : index === block.operations.length - 1 && site.index === block.operations.length + 1 && !mergeBlocks.has(blockId)
+            : index === block.operations.length - 1 && site.index === block.operations.length + 1 && !edgeValues
               ? block.terminator
               : undefined
+        // A named property assignment evaluates its receiver before the
+        // RHS. Only its literal key and the optional injection may intervene.
+        // The producing operation stays a barrier, preserving the receiver
+        // snapshot even when the producer changes the field it came from.
+        if (
+          (operation.kind === 'construct' || operation.kind === 'call') &&
+          result.representation.kind === 'class-ref' &&
+          site.index === index + 2
+        ) {
+          const key = block.operations[index + 1]
+          const conversion = block.operations[index + 2]
+          const store = block.operations[index + 3]
+          if (
+            key?.kind === 'constant' &&
+            key.literal === 'string' &&
+            conversion?.kind === 'convert' &&
+            conversion.source.value === result.id &&
+            conversion.result.representation.kind === 'optional' &&
+            uses.get(conversion.result.id)?.length === 1 &&
+            store?.kind === 'set' &&
+            store.key.value === key.result.id &&
+            store.value.value === conversion.result.id &&
+            forwarding.forwardsField?.(store, conversion, operation)
+          )
+            deferrable.add(result.id)
+          continue
+        }
         if (consumer === undefined) continue
+        // new Derived() -> Ref<Base> -> argument. The conversion can
+        // disappear too, so audit its final reader before moving the call.
+        // Only a second, independent receiver upcast may sit in between.
+        // Keep the producer as a barrier to all earlier reads.
+        if (consumer.kind === 'convert' && operation.kind === 'construct' && forwarding.forwardsUpcast?.(consumer)) {
+          const readers = uses.get(consumer.result.id)
+          const reader = readers?.length === 1 ? readers[0] : undefined
+          if (!reader || reader.block !== blockId || consumer.source.value !== result.id) continue
+          const terminal = block.operations[reader.index]
+          if (!terminal || (terminal.kind !== 'call' && terminal.kind !== 'construct')) continue
+          if (reader.index !== index + 2) {
+            const view = block.operations[index + 2]
+            if (
+              reader.index !== index + 3 ||
+              view?.kind !== 'convert' ||
+              terminal.kind !== 'call' ||
+              terminal.receiver?.value !== view.result.id ||
+              !deferrable.has(view.result.id) ||
+              !forwarding.forwardsUpcast(view)
+            )
+              continue
+          }
+          const argument = callSinkOf(terminal, consumer.result.id)
+          if (argument && forwarding.forwardsCallInto(argument.sink, argument.operand)) deferrable.add(result.id)
+          continue
+        }
+        if (injection && (consumer.kind !== 'call' || consumer.target?.kind !== 'direct')) continue
         const sink = callSinkOf(consumer, result.id)
         if (sink === null || !forwarding.forwardsCallInto(sink.sink, sink.operand)) continue
         deferrable.add(result.id)
@@ -438,6 +504,16 @@ export const deferrableValuesOf = (
       let clear = true
       for (let between = index + 1; between < limit; between += 1) if (!withheld.has(between)) clear = false
       if (!clear) continue
+      // Merge assignments can move their inputs. A read before the last
+      // transfer in IR must not slide into a later merge assignment (or
+      // the terminator) and observe moved-from storage. Follow deferred
+      // expressions backwards too: the receiver may be moved by an
+      // optional conversion that itself renders inside the first merge.
+      if (edgeValues && (site.index >= block.operations.length || edgeValues.has(result.id))) {
+        const operands = operandsOfIrOperation(operation)
+        if (operands.some((operand) => edgeValues.has(operand.value))) continue
+        for (const operand of operands) edgeValues.add(operand.value)
+      }
       withheld.add(index)
       deferrable.add(result.id)
       const reader = block.operations[site.index]

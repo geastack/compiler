@@ -2,7 +2,7 @@ import ts from '#typescript'
 import type { StructuralTypeId } from '../../identity/ids.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
 import type { ProducerContext } from './producer-context.js'
-import { intactIntrinsicPrototypeKeysType } from './intrinsic-prototype.js'
+import { intactIntrinsicPrototypeKeysType, intrinsicPrototypeKeyIsAbsent } from './intrinsic-prototype.js'
 
 type AbsenceContext = Pick<ProducerContext, 'checker' | 'identities' | 'table' | 'globalHostMutationTaint' | 'isStandardLibraryDeclaration'>
 
@@ -61,5 +61,27 @@ export const primitivePropertyIsAbsent = (
     // wrapper. Read the prototype of the authenticated VALUE declaration.
     const prototype = intactPrototypeType(intrinsic)
     return prototype !== null && !checker.getPropertyOfType(prototype, name)
+  })
+}
+
+/** A just-constructed empty weak collection has no public own fields and
+ * cannot have escaped to user code. Missing keys still consult both
+ * prototypes, so any unaccounted mutation prevents this proof. */
+export const freshWeakCollectionMemberIsAbsent = (receiver: ts.Expression, name: string, context: AbsenceContext): boolean => {
+  if (
+    !ts.isNewExpression(receiver) ||
+    !ts.isIdentifier(receiver.expression) ||
+    receiver.arguments?.length ||
+    !context.isStandardLibraryDeclaration
+  )
+    return false
+  const constructor = receiver.expression
+  const intrinsic = constructor.text
+  if (intrinsic !== 'WeakMap' && intrinsic !== 'WeakSet') return false
+  const declaration = context.checker.getSymbolAtLocation(constructor)?.valueDeclaration
+  if (!declaration || !context.isStandardLibraryDeclaration(declaration)) return false
+  return [intrinsic, 'Object'].every((family) => {
+    const prototype = intactIntrinsicPrototypeKeysType(context, family, { names: [name] }, receiver)
+    return prototype !== null && intrinsicPrototypeKeyIsAbsent(context.checker, family, prototype, name)
   })
 }

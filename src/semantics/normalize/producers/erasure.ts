@@ -1,7 +1,19 @@
 import ts from '#typescript'
 
 // Keep the classification loop off the TypeScript module's property lookups.
-const { ParenthesizedExpression, NonNullExpression, AsExpression, SatisfiesExpression, TypeAssertionExpression } = ts.SyntaxKind
+const {
+  ExpressionWithTypeArguments,
+  ParenthesizedExpression,
+  NonNullExpression,
+  AsExpression,
+  SatisfiesExpression,
+  TypeAssertionExpression
+} = ts.SyntaxKind
+
+// TypeScript models both standalone instantiations and heritage clauses
+// as type nodes. Only the former erase to a first-class expression.
+export const isValueInstantiation = (node: ts.Node): node is ts.ExpressionWithTypeArguments =>
+  ts.isExpressionWithTypeArguments(node) && !(node.parent && ts.isHeritageClause(node.parent))
 
 /**
  * The wrappers that erase at compile time.
@@ -20,12 +32,18 @@ const { ParenthesizedExpression, NonNullExpression, AsExpression, SatisfiesExpre
  * silent -- so there is one, and it is the only one.
  */
 export const unwrapErased = (node: ts.Node): ts.Node => {
-  // One switch on the kind rather than five `ts.is*` calls: the value-flow
+  // One switch on the kind rather than repeated `ts.is*` calls: the value-flow
   // solver unwraps every expression it interns, hundreds of millions of times
   // on a large program, and almost none of them are wrapped.
   let current = node
   for (;;) {
     switch (current.kind) {
+      case ExpressionWithTypeArguments:
+        // A value instantiation (fn<T>) keeps the same runtime function.
+        // Leave extends/implements references to the heritage resolver.
+        if (!isValueInstantiation(current)) return current
+        current = current.expression
+        continue
       case ParenthesizedExpression:
       case NonNullExpression:
       case AsExpression:
@@ -47,6 +65,7 @@ export const assertsPresence = (node: ts.Node): boolean => {
   let current = node
   while (
     ts.isParenthesizedExpression(current) ||
+    isValueInstantiation(current) ||
     ts.isNonNullExpression(current) ||
     ts.isAsExpression(current) ||
     ts.isSatisfiesExpression(current) ||
@@ -69,7 +88,12 @@ export const assertsType = (expression: ts.Expression, checker: ts.TypeChecker):
   for (;;) {
     if (ts.isAsExpression(current) || ts.isTypeAssertionExpression(current)) {
       if ((checker.getTypeFromTypeNode(current.type).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return true
-    } else if (!ts.isParenthesizedExpression(current) && !ts.isNonNullExpression(current) && !ts.isSatisfiesExpression(current)) {
+    } else if (
+      !ts.isParenthesizedExpression(current) &&
+      !ts.isNonNullExpression(current) &&
+      !ts.isSatisfiesExpression(current) &&
+      !isValueInstantiation(current)
+    ) {
       return false
     }
     current = current.expression
@@ -133,7 +157,7 @@ export const flowNarrowsType = (expression: ts.Expression, checker: ts.TypeCheck
  * dropped write is not a diagnostic, it is a wrong answer.
  *
  * The walk is the exact inverse of `unwrapErased`'s, and stops at the same
- * five wrappers, so the two can never disagree about which nodes erase.
+ * wrappers, so the two can never disagree about which nodes erase.
  */
 export const outermostErasureOf = (node: ts.Node): ts.Node => {
   let current = node
@@ -142,6 +166,7 @@ export const outermostErasureOf = (node: ts.Node): ts.Node => {
     if (
       parent !== undefined &&
       (ts.isParenthesizedExpression(parent) ||
+        isValueInstantiation(parent) ||
         ts.isNonNullExpression(parent) ||
         ts.isAsExpression(parent) ||
         ts.isSatisfiesExpression(parent) ||

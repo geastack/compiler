@@ -72,7 +72,8 @@ export const contributePlainLoop = (
     form: 'loop',
     ...(perIterationBindings.length > 0 ? { perIterationBindings } : {}),
     caller: candidate.caller,
-    operands: resolvedCondition.operand ? [resolvedCondition.operand] : [],
+    // As for the tail test, only a truthy constant is unconditional.
+    operands: resolvedCondition.operand && !isTruthyConstant(resolvedCondition.operand.source) ? [resolvedCondition.operand] : [],
     results: [],
     completion: normalCompletion,
     effects: pureEffects,
@@ -112,7 +113,7 @@ const isTruthyConstant = (source: OperandSource): boolean => {
  * A condition that is a compile-time constant publishes no result to cite, so
  * there is nothing for the back edge's branch to test. A truthy literal has
  * an unconditional back edge, exactly as `while (true)` does. A falsy
- * literal needs a folded exit, which this loop shape does not yet build.
+ * literal stays on the loop as an explicit folded exit.
  */
 export const contributeTailTestedLoop = (
   context: ProducerContext,
@@ -122,8 +123,8 @@ export const contributeTailTestedLoop = (
   const resolvedCondition = contributeLoopCondition(context, candidate, condition)
   if ('kind' in resolvedCondition) return resolvedCondition
   const conditionOperand = resolvedCondition.operand
-  if (conditionOperand && conditionOperand.source.kind !== 'result' && !isTruthyConstant(conditionOperand.source)) {
-    return blockedContribution(candidate, 'a do-while test needs a citable value or a truthy constant for its back edge')
+  if (conditionOperand && conditionOperand.source.kind !== 'result' && conditionOperand.source.kind !== 'constant') {
+    return blockedContribution(candidate, 'a do-while test needs a citable value or a constant for its back edge')
   }
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
   const operation: ControlOperation = {
@@ -133,7 +134,7 @@ export const contributeTailTestedLoop = (
     caller: candidate.caller,
     // A truthy constant carries no operand, so the back edge stays
     // unconditional -- the same shape `while (true)` already lowers to.
-    operands: conditionOperand && conditionOperand.source.kind === 'result' ? [conditionOperand] : [],
+    operands: conditionOperand && !isTruthyConstant(conditionOperand.source) ? [conditionOperand] : [],
     results: [],
     completion: normalCompletion,
     effects: pureEffects,

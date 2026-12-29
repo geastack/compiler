@@ -68,7 +68,8 @@ export const prototypeMethodReadsOf = (ctx: EmitContext, body: IrBody): Readonly
         }
       }
       const claim = claimOf(ctx, receiver, operation) ?? mixedUnionClaimOf(ctx, receiver, operation)
-      if (claim !== null) reads.set(operation.result.id, claim)
+      if (claim !== null)
+        reads.set(operation.result.id, operation.stockArrayMethodPresent ? { ...claim, stockArrayMethodPresent: true } : claim)
     }
   }
   return reads
@@ -84,7 +85,7 @@ const claimOf = (ctx: EmitContext, receiver: IrOperand, operation: GetOperation)
     deferredArrayMethodClaim(texts, receiver, key) ??
     deferredTypedArrayMethodClaim(texts, receiver, key) ??
     deferredDataViewMethodClaim(texts, receiver, key) ??
-    deferredStringMethodClaim(texts, receiver, key) ??
+    deferredStringMethodClaim(ctx, receiver, key, operation.result) ??
     deferredScalarMethodClaim(texts, receiver, key) ??
     deferredRegexpMethodClaim(texts, receiver, key) ??
     deferredPromiseMethodClaim(texts, receiver, key) ??

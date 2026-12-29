@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { compile } from '../../compiler.js'
 
 // The web framework test app's installed packages are corpus, from a checkout
 // this repo does not own; the location is supplied rather than guessed and the
 // tests skip without it.
 const nodeCompatRoot = process.env.GEA_NODE_COMPAT_ROOT ?? ''
-const corpusPackages = nodeCompatRoot ? resolve(nodeCompatRoot, 'apps/fastify-hello/node_modules') : ''
+const corpusPackages = (() => {
+  if (!nodeCompatRoot) return ''
+  const entries = JSON.parse(readFileSync(resolve(nodeCompatRoot, 'scripts/compiler-corpus.json'), 'utf8')) as Record<string, string>
+  if (!entries.fastify) throw new Error('Missing web framework corpus entry')
+  return resolve(nodeCompatRoot, dirname(entries.fastify), 'node_modules')
+})()
 const skipWithoutCorpus = corpusPackages ? false : 'set GEA_NODE_COMPAT_ROOT to a checkout of geastack/node-compat'
 
 const propertyRootsOf = (source: string): readonly string[] => {

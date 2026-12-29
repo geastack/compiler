@@ -1,6 +1,6 @@
 import { abiOfCallee } from '../projection/callee.js'
-import { hasReferenceIdentity } from '../representation/collections.js'
-import { keyedCollectionForEachArguments } from '../representation/prototype-domains.js'
+import { hasWeakKeyIdentity } from '../representation/collections.js'
+import { keyedCollectionForEachArguments, setAlgebraMethods } from '../representation/prototype-domains.js'
 import type { Representation } from '../representation/model.js'
 import type { CallOperation } from './model.js'
 import type { NativePrototypeCallClaim } from './native-prototype-calls.js'
@@ -19,6 +19,9 @@ export const nativePrototypeConversionInputsOf = (
     const carrier = claim.carrier
     if (claim.nativeReceiver) add('native-base-view', claim.nativeReceiver, carrier)
     if (carrier.kind !== 'keyed-collection') continue
+    // Set algebra receives the other collection itself, never a key to
+    // convert into the receiver's element slot.
+    if (carrier.family === 'set' && setAlgebraMethods.has(claim.member)) continue
     if (claim.member === 'forEach') {
       const callback = operation.arguments[0]
       const abi = callback && abiOfCallee(callback.representation)
@@ -43,7 +46,7 @@ export const nativePrototypeConversionInputsOf = (
     const expected = claim.member === 'set' ? 2 : ['clear', 'entries', 'keys', 'values'].includes(claim.member) ? 0 : 1
     if (operation.arguments.length !== expected) continue
     for (const [index, argument] of operation.arguments.entries()) {
-      if (index === 0 && (carrier.family === 'weak-map' || carrier.family === 'weak-set') && hasReferenceIdentity(argument.representation))
+      if (index === 0 && (carrier.family === 'weak-map' || carrier.family === 'weak-set') && hasWeakKeyIdentity(argument.representation))
         continue
       if (
         carrier.family === 'set' &&

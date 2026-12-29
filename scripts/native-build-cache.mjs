@@ -257,6 +257,22 @@ const runtimeArtifact = ({ cxx, flags, includes, header, runtime, cacheDirectory
   return result ?? runtimeArtifact({ cxx, flags, includes, header, runtime, cacheDirectory })
 }
 
+// A forced runtime include is safe only when the unit reaches it through a
+// prefix of standard-library includes. Host programs declare native types and
+// macros BEFORE the runtime; hoisting it across that prelude changes its ABI.
+// Indirect includes (including per-file application headers) retain their
+// original order and still benefit from object caching.
+export function runtimePchExcluded(source) {
+  const runtimeInclude = source.indexOf('#include "gea_runtime.h"')
+  return (
+    runtimeInclude < 0 ||
+    source
+      .slice(0, runtimeInclude)
+      .split('\n')
+      .some((line) => line.trim() !== '' && !/^#include <[^>]+>$/.test(line.trim()))
+  )
+}
+
 /** Build objects separately so ccache can cache them; linking is never cached.
  * Artifacts live in the caller's existing output directory. Callers must keep
  * that directory exclusive, just as they must for compiler emission.
@@ -280,6 +296,7 @@ export function buildNative({
   flags = ['-std=c++20', ...(nativeRelease ? [] : ['-g']), ...nativeOptimization('correctness')],
   runtime = nativeRuntimeLayout(),
   cacheDirectory = process.env.GEA_NATIVE_RUNTIME_CACHE ?? defaultCacheDirectory,
+  libraries = [],
   pchExcludedUnits = []
 }) {
   const started = performance.now()
@@ -338,6 +355,14 @@ export function buildNative({
   const lld = process.platform === 'linux' ? run(cxx, ['-print-prog-name=ld.lld']).trim() : ''
   const linker = isAbsolute(lld) && existsSync(lld) ? ['-fuse-ld=lld'] : []
   const linkFlags = flags.filter((flag) => /^-O|^-g$|^-fsanitize/.test(flag))
-  run(cxx, [...linkFlags, ...linker, ...objects, ...(runtimeObject ? [runtimeObject] : []), '-o', join(out, nativeProgramName)])
+  run(cxx, [
+    ...linkFlags,
+    ...linker,
+    ...objects,
+    ...(runtimeObject ? [runtimeObject] : []),
+    ...libraries,
+    '-o',
+    join(out, nativeProgramName)
+  ])
   return timing(compileMs, performance.now() - linkStarted)
 }

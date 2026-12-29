@@ -1,3 +1,4 @@
+import type ts from '#typescript'
 /** A text rewrite may remove the original intrinsic reads. These are
  * mandatory assumptions to discharge on the final source mutation ledger,
  * never permissions inferred from the replacement spelling. */
@@ -43,6 +44,7 @@ export interface SourceTransformExport {
 export type SourceTransformResolver = (specifier: string) => SourceTransformModule | null
 
 export type SourceTransform = (input: {
+  readonly sourceFile?: ts.SourceFile
   readonly fileName: string
   readonly text: string
   readonly declarationFileName?: string

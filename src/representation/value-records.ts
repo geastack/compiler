@@ -562,6 +562,23 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
       for (const result of operation.results) objectCoresOf(graph, result.type, disqualified)
       continue
     }
+    // A missing key is not proof of absence. HasProperty also sees the
+    // expando table and prototype, which require the receiver's identity.
+    // Known declared fields retain their ordinary by-value presence bits.
+    if (operation.family === 'computation' && operation.form === 'in') {
+      const key = operation.operands.find((o) => o.role === 'left')?.source
+      const receiver = operation.operands.find((o) => o.role === 'right')
+      if (receiver)
+        for (const core of objectHoldersOf(graph, receiver.type)) {
+          const shape = graph.structuralTypes.get(core)?.shape
+          if (
+            shape?.kind === 'object' &&
+            !(key?.kind === 'constant' && shape.members.some((m) => m.key.kind === 'string' && m.key.value === key.text))
+          )
+            disqualified.add(core)
+        }
+      continue
+    }
     // An identity test, and every boundary an object can leave this compiler's
     // view through: a dynamic-language operation and a protocol step can both
     // retain what they were handed, and a retained copy is a second object.

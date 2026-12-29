@@ -247,6 +247,7 @@ test('native accessor receipts reject changed owner, key, source Function and ob
   assert.ok(observation)
   const recipe = definition.nativeAccessorDefinition!
   const reflection = observation.nativeAccessorObservation!
+  assert.equal(nativeAccessorDefinitionMatches(recipe, { ...recipe, invalidMixed: true }), false)
   assert.equal(nativeAccessorDefinitionMatches(recipe, { ...recipe, receiver: 'unrelated-owner' as IrValueId }), false)
   assert.equal(nativeAccessorDefinitionMatches(recipe, { ...recipe, keyText: 'other' }), false)
   assert.equal(
@@ -562,4 +563,23 @@ test('typed data descriptor specialization does not borrow arbitrary dictionary 
   )
   const value = descriptor.fields.find((field) => field.key === 'value')?.value
   assert.deepEqual(value, { kind: 'scalar', domain: 'number' })
+})
+
+test('mixed descriptor receipts authenticate the throw and retain no installation conversions', () => {
+  const result = compileSource(readFileSync(resolve('test/runtime/invalid-mixed-descriptor.ts'), 'utf8'))
+  assert.notEqual(result.source, null, JSON.stringify(result.refusals))
+  const context = receiptContext(result)
+  const definitions = context.operations.filter(
+    (operation): operation is CallOperation => operation.kind === 'call' && operation.nativeAccessorDefinition?.invalidMixed === true
+  )
+  assert.equal(definitions.length, 3)
+  for (const definition of definitions) {
+    const expected = nativeAccessorDefinitionOf(definition, context.semanticOf(definition), context.input, context.definitionOf)
+    const actual = definition.nativeAccessorDefinition!
+    assert.ok(nativeAccessorDefinitionMatches(expected, actual))
+    assert.deepEqual(actual.halves, [])
+    assert.deepEqual(definition.objectValueConversions, [])
+    const { invalidMixed: _throw, ...installation } = actual
+    assert.equal(nativeAccessorDefinitionMatches(expected, installation), false)
+  }
 })

@@ -37,7 +37,7 @@ const topLevelStatementOf = (node: ts.Node): ts.Statement | null => {
   return ts.isStatement(current) ? current : null
 }
 
-const plainReadOf = (node: ts.PropertyAccessExpression): boolean => {
+const plainReadOf = (node: ts.PropertyAccessExpression | ts.Identifier): boolean => {
   const placed = outermostErasureOf(node)
   const parent = placed.parent
   if (arrayAssignmentWriteTargetOf(placed) !== null || objectAssignmentElementOfTarget(placed) !== null) return false
@@ -237,4 +237,141 @@ export const installedGlobalPropertiesOf = (
     for (const access of candidate.accesses) accesses.set(access, candidate.id)
   }
   return { declarations, accesses }
+}
+
+export const realmBindingsOf = (
+  checker: ts.TypeChecker,
+  identities: Pick<IdentityTable, 'symbolValueDeclarationId'>,
+  files: readonly ts.SourceFile[]
+) => {
+  // A global augmentation names a realm property even though the ambient
+  // declaration itself emits no binding initialization. Resolve by symbol,
+  // so a block-local binding with the same spelling stays independent.
+  const realmBindings = new Map<DeclarationId, string>()
+  const realmDeclarations = new Map<ts.VariableDeclaration, DeclarationId>()
+  for (const file of files) {
+    for (const statement of file.statements) {
+      if (
+        !ts.isModuleDeclaration(statement) ||
+        !(statement.flags & ts.NodeFlags.GlobalAugmentation) ||
+        !statement.body ||
+        !ts.isModuleBlock(statement.body)
+      )
+        continue
+      for (const member of statement.body.statements) {
+        if (!ts.isVariableStatement(member) || member.declarationList.flags & ts.NodeFlags.BlockScoped) continue
+        for (const variable of member.declarationList.declarations) {
+          if (!ts.isIdentifier(variable.name)) continue
+          const symbol = checker.getSymbolAtLocation(variable.name)
+          const id = symbol && identities.symbolValueDeclarationId(symbol, variable)
+          if (id) {
+            realmBindings.set(id, variable.name.text)
+            realmDeclarations.set(variable, id)
+          }
+        }
+      }
+    }
+  }
+  return { realmBindings, realmDeclarations }
+}
+
+/** In a global augmentation the var has no initializer of its own. An
+ * unconditional installation in the observing block can supply it instead.
+ * Reject alternate ways to inspect the realm and declarations whose
+ * observers could run before that installation, including hoisted functions. */
+export const installedAugmentationsOf = (
+  checker: ts.TypeChecker,
+  identities: Pick<IdentityTable, 'symbolValueDeclarationId'>,
+  files: readonly ts.SourceFile[],
+  names: Pick<UnresolvableNameCensus, 'isIntrinsicGlobalThis' | 'hostProvidedNames'>,
+  realmBindings: ReadonlyMap<DeclarationId, string>
+): InstalledGlobalProperties & { readonly lexicalReceiverCalls: ReadonlySet<ts.Node> } => {
+  const lexicalReceiverCalls = new Set<ts.Node>()
+  const declarations = new Set<DeclarationId>()
+  const accesses = new Map<ts.PropertyAccessExpression, DeclarationId>()
+  const candidates = new Map<DeclarationId, (ts.Identifier | ts.PropertyAccessExpression)[]>()
+  const keys = new Set(realmBindings.values())
+  let escapes = false
+  const visit = (node: ts.Node): void => {
+    if (escapes || ts.isTypeNode(node)) return
+    if (ts.isIdentifier(node)) {
+      if (names.isIntrinsicGlobalThis(node)) {
+        const receiver = outermostErasureOf(node)
+        const access = receiver.parent
+        if (
+          !ts.isPropertyAccessExpression(access) ||
+          access.expression !== receiver ||
+          access.questionDotToken ||
+          !keys.has(access.name.text)
+        )
+          escapes = true
+      }
+      if (
+        keys.has(node.text) &&
+        !names.hostProvidedNames.has(node.text) &&
+        !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
+      ) {
+        const property = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : null
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent)
+          : checker.getSymbolAtLocation(node)
+        if (symbol?.declarations?.length === 1) {
+          const id = identities.symbolValueDeclarationId(symbol, node)
+          if (id && realmBindings.has(id)) {
+            if (property && !names.isIntrinsicGlobalThis(unwrapErasedExpression(property.expression))) escapes = true
+            const uses = candidates.get(id) ?? []
+            uses.push(property ?? node)
+            candidates.set(id, uses)
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  for (const file of files) if (!file.isDeclarationFile) visit(file)
+  if (escapes) return { declarations, accesses, lexicalReceiverCalls }
+  for (const [id, uses] of candidates) {
+    const first = uses[0]
+    if (!first) continue
+    const target = outermostErasureOf(first)
+    const assignment = target.parent
+    if (
+      !ts.isBinaryExpression(assignment) ||
+      assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      assignment.left !== target ||
+      !ts.isExpressionStatement(assignment.parent)
+    )
+      continue
+    const block = assignment.parent.parent
+    if (!ts.isBlock(block) && !ts.isSourceFile(block)) continue
+    if (
+      !uses.slice(1).every((use) => {
+        if (!plainReadOf(use)) return false
+        let statement: ts.Node = use
+        while (statement.parent !== block) {
+          if (ts.isSourceFile(statement) || ts.isFunctionDeclaration(statement)) return false
+          statement = statement.parent
+        }
+        return !ts.isFunctionDeclaration(statement) && statement.pos >= assignment.parent.end
+      })
+    )
+      continue
+    declarations.add(id)
+    for (const use of uses) {
+      if (!ts.isPropertyAccessExpression(use)) continue
+      accesses.set(use, id)
+      // A call through an augmented property normally exposes the global
+      // object as this. An installed arrow ignores it. With zero arguments
+      // no other value can carry the receiver into the call.
+      const call = use.parent
+      if (
+        ts.isCallExpression(call) &&
+        call.expression === use &&
+        !call.arguments.length &&
+        ts.isArrowFunction(unwrapErasedExpression(assignment.right))
+      )
+        lexicalReceiverCalls.add(call)
+    }
+  }
+  return { declarations, accesses, lexicalReceiverCalls }
 }

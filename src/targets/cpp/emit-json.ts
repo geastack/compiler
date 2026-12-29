@@ -1,4 +1,4 @@
-import { nullableUnionArmsOf } from '../../representation/json-nullable.js'
+import { nullableUnionArmsOf, taggedRecordWriter } from '../../representation/json-nullable.js'
 import type { IrBody, IrOperand, CallOperation } from '../../ir/model.js'
 import { allOperationsOf } from '../../ir/model.js'
 import { hostTemplateFrameOf } from '../../ir/call-entry.js'
@@ -140,6 +140,7 @@ type JsonValueKind = 'string' | 'number' | 'boolean' | 'null' | 'array' | 'objec
  * arm; read by the token at the cursor.
  */
 interface JsonValueUnionEntry {
+  readonly writeOnly?: true
   readonly typeName: string
   readonly arms: readonly { readonly index: number; readonly kind: JsonValueKind; readonly type: string }[]
 }
@@ -360,6 +361,11 @@ const classJsonUnsupportedReason = (
   return null
 }
 
+/** SerializeJSONProperty omits these dynamic values on an object. An explicit
+ * null is still a member. Array slots follow the separate null-filling rule. */
+const dynamicMemberWritten = (tag: string): string =>
+  `${tag} != gea::Value::Tag::Undefined && ${tag} != gea::Value::Tag::Function && ${tag} != gea::Value::Tag::Symbol`
+
 /**
  * Runtime key ordering selects a field, while its value retains its native carrier.
  * Generic in the field so each caller's own field array is read as itself, never
@@ -382,6 +388,7 @@ const renderJsonMemberWriter = <F extends { readonly key: string; readonly value
       continue
     }
     const arms = nullableUnionArmsOf(field.value)
+    if (field.value.kind === 'dynamic') lines.push(`    if (!(${dynamicMemberWritten(`${member}.tag()`)})) return true;`)
     if (field.value.kind === 'optional' && field.value.absence === 'undefined') lines.push(`    if (!${member}.has_value()) return true;`)
     if (arms !== null && arms.undefinedIndex !== -1) lines.push(`    if (${member}.is<${arms.undefinedIndex}>()) return true;`)
     lines.push(`    if (!first) out += ',';`, `    out += ${jsonKeyLiteral(field.key)};`)
@@ -418,9 +425,11 @@ const renderJsonClassOverload = (entry: JsonClassEntry): string => {
     const guard =
       member.value.kind === 'optional' && member.value.absence === 'undefined'
         ? ` && ${field}.has_value()`
-        : arms !== null && arms.undefinedIndex !== -1
-          ? ` && !${field}.is<${arms.undefinedIndex}>()`
-          : ''
+        : member.value.kind === 'dynamic'
+          ? ` && ${dynamicMemberWritten(`${field}.tag()`)}`
+          : arms !== null && arms.undefinedIndex !== -1
+            ? ` && !${field}.is<${arms.undefinedIndex}>()`
+            : ''
     const written =
       member.value.kind === 'optional' && member.value.absence === 'undefined'
         ? `*${field}`
@@ -499,6 +508,7 @@ const jsonValueUnionReason = (
     if (reason !== null) return `arm ${index} of a JSON value union: ${reason}`
   }
   collected.valueUnions.set(typeName, {
+    ...(taggedRecordWriter(representation) ? { writeOnly: true } : {}),
     typeName,
     arms: representation.arms.map((arm, index) => ({ index, kind: kinds[index] as JsonValueKind, type: cppTypeOf(arm.value) }))
   })
@@ -605,7 +615,19 @@ const jsonUnsupportedReason = (
           direction
         )
       }
-      return jsonUnsupportedReason(world, representation.element, collected, visiting, direction, inRecordPair)
+      // SerializeJSONArray writes null for an absent element. The native
+      // Optional writer does exactly that. Only peel here, since an absent
+      // record field must be omitted and a top-level undefined has no text.
+      return jsonUnsupportedReason(
+        world,
+        direction === 'write' && representation.element.kind === 'optional' && representation.element.absence === 'undefined'
+          ? representation.element.payload
+          : representation.element,
+        collected,
+        visiting,
+        direction,
+        inRecordPair
+      )
     case 'record':
     case 'native-record-ref': {
       // A recursive container's back edge: its overloads are the definition's,
@@ -732,6 +754,15 @@ const jsonUnsupportedReason = (
     }
     case 'tagged-union': {
       const arms = nullableUnionArmsOf(representation)
+      if (direction === 'write' && taggedRecordWriter(representation))
+        return jsonValueUnionReason(
+          world,
+          representation,
+          representation.arms.map(() => 'object'),
+          collected,
+          visiting,
+          direction
+        )
       const valueArms = arms === null ? jsonValueArmsOf(representation) : null
       if (valueArms !== null) return jsonValueUnionReason(world, representation, valueArms, collected, visiting, direction)
       if (arms === null) {
@@ -818,6 +849,16 @@ const renderJsonValueUnionOverloads = (entry: JsonValueUnionEntry): string => {
     if (arm.kind !== 'null') write.push(`  if (value.is<${arm.index}>()) { gea_json_write(out, value.get<${arm.index}>()); return; }`)
   }
   write.push(`  out += "null";`, `}`)
+  // Generated record and tuple readers name every member's overload,
+  // even in stringify-only programs. A parse site must pass the separate
+  // read-direction proof above. Never select an arbitrary record arm.
+  if (entry.writeOnly)
+    return [
+      ...write,
+      `inline void gea_json_read(gea::json::Reader&, ${entry.typeName}&) {`,
+      '  gea::host::throwRuntimeError("TypeError", "JSON has no discriminator for this record union");',
+      '}'
+    ].join('\n')
   const decode = (arm: JsonValueUnionEntry['arms'][number]): string =>
     arm.kind === 'null'
       ? `reader.consumeNull(); out = ${entry.typeName}::ofArm<${arm.index}>(${entry.typeName}::ArmType<${arm.index}>{}); return;`
@@ -987,7 +1028,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   // with no such field (every record in the corpus) the whole `gea_json_first`
   // bookkeeping disappears and each separator is folded into the key literal.
   const omittable = (field: JsonStructEntry['fields'][number]): boolean => {
-    if (!field.required) return true
+    if (!field.required || field.value.kind === 'dynamic') return true
     const arms = nullableUnionArmsOf(field.value)
     if (arms !== null && arms.undefinedIndex !== -1) return true
     return field.value.kind === 'optional' && field.value.absence === 'undefined'
@@ -1085,7 +1126,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
       )
       writeLines.push(
         `    const auto gea_json_member_tag = gea_json_member.tag();`,
-        `    if (gea_json_member_tag != gea::Value::Tag::Undefined && gea_json_member_tag != gea::Value::Tag::Function && gea_json_member_tag != gea::Value::Tag::Symbol) {`,
+        `    if (${dynamicMemberWritten('gea_json_member_tag')}) {`,
         `      if (!gea_json_first) out += ',';`,
         `      out += ${jsonKeyLiteral(accessor.key)};`,
         `      gea_json_write(out, gea_json_member);`,
@@ -1135,8 +1176,9 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
     if (alwaysWritten && staticFirst !== null) staticFirst = false
     else if (alwaysWritten) writeLines.push(`  if (!gea_json_first) out += ',';`)
     if (!field.required) writeLines.push(`  if (value.${cppRecordFieldPresenceName(field.key)}) {`)
-    if (undefinedArmIndex !== null) {
-      writeLines.push(`  if (!${member}.is<${undefinedArmIndex}>()) {`)
+    if (undefinedArmIndex !== null || field.value.kind === 'dynamic') {
+      const guard = undefinedArmIndex !== null ? `!${member}.is<${undefinedArmIndex}>()` : dynamicMemberWritten(`${member}.tag()`)
+      writeLines.push(`  if (${guard}) {`)
       writeLines.push(`    if (!gea_json_first) out += ',';`)
       writeLines.push(`    out += ${keyLiteral};`)
       writeLines.push(`    gea_json_write(out, ${member});`)
@@ -1476,11 +1518,72 @@ const boxedJsonArgumentText = (ctx: EmitContext, argument: IrOperand): string | 
  * a defect to refuse, never one to paper over with a box.
  */
 const refuseBoxingProvenDataTree = (ctx: EmitContext, operation: CallOperation, reason: string): void => {
-  if (hostTemplateFrameOf(operation, undefined, ctx.deriver, ctx.classes) !== true) return
+  if (hostTemplateFrameOf(operation, undefined, ctx.deriver, ctx.classes, 'native-field-protocol') !== true) return
   throw createCppEmitBlockedError(
     'host-member-call:JSON.stringify',
     `JSON.stringify's argument was proven a native data tree but has no native writer: ${reason}`
   )
+}
+
+// Optional<T> erases the distinction between null and undefined in the
+// C++ spelling. For a dictionary, only the latter omits a key. Retain the
+// representation at the call site instead of selecting a shared overload
+// by C++ type. Keep scalar-only containers on their native storage path.
+const optionalDictionaryJson = (ctx: EmitContext, argument: IrOperand): string | null => {
+  let omitted = false
+  const scalar = (rep: Representation) =>
+    rep.kind === 'string' || (rep.kind === 'scalar' && (rep.domain === 'boolean' || rep.domain === 'number'))
+  const write = (rep: Representation, value: string, depth: number): string | null => {
+    if (scalar(rep) || rep.kind === 'null') return `gea_json_write(out, ${value});`
+    if (rep.kind === 'dictionary' && rep.key === 'string' && !rep.recursive && rep.ownership === 'shared-refcount') {
+      if (scalar(rep.value)) return `gea_json_write(out, ${value});`
+      if (rep.value.kind !== 'optional' || !scalar(rep.value.payload)) return null
+      if (rep.value.absence === 'null') return `gea_json_write(out, ${value});`
+      omitted = true
+      return `{
+        const auto& table = ${value};
+        out += '{';
+        bool first = true;
+        for (const auto& key : table->enumerableKeys()) {
+          const auto entry = table->read(key);
+          if (!entry.has_value()) continue;
+          if (!first) out += ',';
+          first = false;
+          gea_json_write(out, key);
+          out += ':';
+          gea_json_write(out, *entry);
+        }
+        out += '}';
+      }`
+    }
+    if (rep.kind === 'array-object' && !rep.recursive && rep.ownership === 'shared-refcount') {
+      const item = `item${depth}`
+      const body = write(rep.element, item, depth + 1)
+      if (!body) return null
+      return `{
+        const auto& array = ${value};
+        out += '[';
+        for (std::size_t i = 0, count = array->size(); i < count; ++i) {
+          if (i) out += ',';
+          if (!array->present(i) || array->elementIsUndefined(i)) out += "null";
+          else array->withElement(i, [&](const ${cppTypeOf(rep.element)}& ${item}) { ${body} });
+        }
+        out += ']';
+      }`
+    }
+    if (rep.kind === 'tagged-union') {
+      const branches: string[] = []
+      for (const [i, arm] of rep.arms.entries()) {
+        const body = write(arm.value, armAt(value, i), depth + 1)
+        if (!body) return null
+        branches.push(`if (${armIs(value, i)}) { ${body} }`)
+      }
+      return branches.join(' else ')
+    }
+    return null
+  }
+  const body = write(argument.representation, 'root', 0)
+  return body && omitted ? `[&]() { const auto& root = ${operandText(ctx, argument)}; std::string out; ${body} return out; }()` : null
 }
 
 /**
@@ -1511,7 +1614,11 @@ const absentWhenUnserializableText = (ctx: EmitContext, operation: CallOperation
     representation.kind === 'dynamic'
       ? null
       : jsonUnsupportedReason(jsonWorldOf(ctx), representation, emptyJsonCollected(), new Set(), 'write')
-  if (unsupported !== null) refuseBoxingProvenDataTree(ctx, operation, unsupported)
+  if (unsupported !== null) {
+    const native = optionalDictionaryJson(ctx, argument)
+    if (native) return `${resultType}(${native})`
+    refuseBoxingProvenDataTree(ctx, operation, unsupported)
+  }
   const dynamicText =
     representation.kind === 'dynamic' ? operandText(ctx, argument) : unsupported !== null ? boxedJsonArgumentText(ctx, argument) : null
   if (dynamicText !== null) {
@@ -1591,6 +1698,8 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
     }
     const reason = jsonUnsupportedReason(jsonWorldOf(ctx), argument.representation, emptyJsonCollected(), new Set(), 'write')
     if (reason !== null) {
+      const native = operation.arguments.length === 1 && optionalDictionaryJson(ctx, argument)
+      if (native) return native
       refuseBoxingProvenDataTree(ctx, operation, reason)
       const boxed = operation.arguments.length === 1 ? boxedJsonArgumentText(ctx, argument) : null
       if (boxed !== null) return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${boxed}); return gea_json_out; }()`
@@ -1876,6 +1985,7 @@ export const jsonStringifyFillLines = (ctx: EmitContext, operation: CallOperatio
   const argument = operation.arguments[0] as IrOperand
   const reason = jsonUnsupportedReason(jsonWorldOf(ctx), argument.representation, emptyJsonCollected(), new Set(), 'write')
   if (reason !== null) {
+    if (optionalDictionaryJson(ctx, argument)) return null
     // The expression form serializes the boxed value instead (`jsonCallText`).
     if (boxedJsonArgumentText(ctx, argument) !== null) return null
     throw createCppEmitBlockedError('host-member-call:JSON.stringify', `JSON.stringify cannot serialize this argument natively: ${reason}`)

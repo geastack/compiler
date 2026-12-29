@@ -48,6 +48,8 @@ interface EmitRequest {
   readonly entrySymbol: string | null
   readonly releaseGlobalsSymbol: string | null
   readonly target: string
+  readonly luaTstlPromises: boolean
+  readonly luaTstl: boolean
   readonly entry: string | null
   readonly stage: string
   readonly plugins: readonly string[]
@@ -101,6 +103,8 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
   let entrySymbol: string | null = null
   let releaseGlobalsSymbol: string | null = null
   let target = 'cpp'
+  let luaTstlPromises = false
+  let luaTstl = false
   let entry: string | null = null
   let stage = 'hybrid'
   let projectFileName: string | null = null
@@ -133,6 +137,10 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
     } else if (argument === '--release-globals-symbol') {
       releaseGlobalsSymbol = argv[index + 1] ?? null
       index += 1
+    } else if (argument === '--lua-tstl') {
+      luaTstl = true
+    } else if (argument === '--lua-tstl-promises') {
+      luaTstlPromises = true
     } else if (argument === '--target') {
       target = argv[index + 1] ?? target
       index += 1
@@ -187,6 +195,8 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
   }
   // Two answers to the one question discovery would otherwise guess at; either
   // winning silently compiles a program the caller did not ask for.
+  if (luaTstl && target !== 'lua') return 'compile: --lua-tstl requires --target lua'
+  if (luaTstlPromises && target !== 'lua') return 'compile: --lua-tstl-promises requires --target lua'
   if (noProject && projectFileName !== null) return 'compile: --project and --no-project cannot both be given'
   const input = positional[0]
   if (input === undefined) return 'compile: no input file'
@@ -200,6 +210,8 @@ const parseEmitArguments = (argv: readonly string[]): EmitRequest | string => {
     entrySymbol,
     releaseGlobalsSymbol,
     target,
+    luaTstlPromises,
+    luaTstl,
     entry,
     stage,
     plugins,
@@ -244,8 +256,23 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
     process.stderr.write(`${parsed}\n`)
     return 1
   }
-  if (parsed.target !== 'cpp') {
-    process.stderr.write(`compile: --target ${parsed.target} is not a target this compiler emits; only "cpp" is built\n`)
+  if (
+    parsed.target === 'lua' &&
+    (moduleGraph ||
+      parsed.dynamicFallback ||
+      parsed.plugins.length ||
+      parsed.debugSource ||
+      parsed.isolateSymbols ||
+      parsed.realmStorage ||
+      parsed.entrySymbol ||
+      parsed.releaseGlobalsSymbol ||
+      parsed.translationUnits !== 'single')
+  ) {
+    process.stderr.write('compile: Lua requires a standalone class module without native options or plugins\n')
+    return 1
+  }
+  if (parsed.target !== 'cpp' && parsed.target !== 'lua') {
+    process.stderr.write(`compile: --target ${parsed.target} is not a target this compiler emits; expected "cpp" or "lua"\n`)
     return 1
   }
   for (const option of parsed.unhonored) {
@@ -270,6 +297,9 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
   // belongs to has answered the question this command would otherwise guess at.
   const projectFileName = parsed.noProject ? null : (parsed.projectFileName ?? (bundled ? null : findProjectFile(dirname(input))))
   const result = compile({
+    target: parsed.target,
+    ...(parsed.luaTstl ? { globalThisAliases: ['_G'], luaTstlSyntax: true, luaTstlTables: true, luaReceiverCheck: {} } : {}),
+    ...(parsed.luaTstlPromises || parsed.luaTstl ? { luaPromiseMode: 'tstl' as const } : {}),
     rootFileNames: [input],
     projectFileName,
     javaScriptSources: bundled,
@@ -289,6 +319,12 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
     ...(parsed.releaseGlobalsSymbol === null ? {} : { releaseGlobalsSymbol: parsed.releaseGlobalsSymbol })
   })
 
+  if (result.luaSource !== undefined) {
+    mkdirSync(parsed.outDir, { recursive: true })
+    const header = result.luaShebang ? result.luaShebang + '\n' : ''
+    writeIfChanged(join(parsed.outDir, unitStemOf(parsed.input) + '.lua'), header + result.luaSource)
+    return 0
+  }
   return report(result, parsed.outDir)
 }
 

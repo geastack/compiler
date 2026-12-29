@@ -1,5 +1,6 @@
 import { dirname, relative, resolve } from 'node:path'
 import ts from '#typescript'
+import { uncheckedArraySpread } from './unchecked-array-spread.js'
 import { interfaceFlowImplementorsOf } from './interface-implementors.js'
 
 /**
@@ -117,7 +118,20 @@ export const uncheckedWriteMemberDeclarations = (program: ts.Program, checker: t
     }
     return members.length > 1 ? keys : undefined
   }
+  type SpreadStorage = NonNullable<ReturnType<typeof uncheckedArraySpread>>
+  const spreadArrays = new Map<ts.SourceFile, Map<string, Set<SpreadStorage>>>()
   const visit = (node: ts.Node): void => {
+    if (ts.isSpreadElement(node)) {
+      const storage = uncheckedArraySpread(checker, node)
+      if (storage) {
+        const file = storage.element.getSourceFile()
+        const names = spreadArrays.get(file) ?? new Map<string, Set<SpreadStorage>>()
+        const entries = names.get(storage.name) ?? new Set<SpreadStorage>()
+        entries.add(storage)
+        names.set(storage.name, entries)
+        spreadArrays.set(file, names)
+      }
+    }
     if (
       nullChecked &&
       ts.isBinaryExpression(node) &&
@@ -228,7 +242,12 @@ export const uncheckedWriteMemberDeclarations = (program: ts.Program, checker: t
     return (primitive) => tests.every((test) => test(primitive))
   }
   const neverOccurrences = new Map<ts.TypeNode, { file: ts.SourceFile; occurrences: NeverOccurrence[] }>()
+  let spreadNames: Map<string, Set<SpreadStorage>> | undefined
   const collectNever = (node: ts.Node): void => {
+    if (spreadNames && ts.isIdentifier(node)) {
+      const entries = spreadNames.get(node.text)
+      if (entries) for (const entry of entries) if (!entry.allowed(node)) entries.delete(entry)
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const signature = checker.getResolvedSignature(node)
       for (const [index, argument] of (node.arguments ?? []).entries()) {
@@ -251,7 +270,23 @@ export const uncheckedWriteMemberDeclarations = (program: ts.Program, checker: t
     }
     ts.forEachChild(node, collectNever)
   }
-  for (const file of program.getSourceFiles()) if (!file.isDeclarationFile) collectNever(file)
+  for (const file of program.getSourceFiles()) {
+    if (file.isDeclarationFile) continue
+    spreadNames = spreadArrays.get(file)
+    collectNever(file)
+  }
+  // Retain original checker errors: broadening a returned array must not
+  // silence a diagnostic at a later consumer. The new checker then also
+  // enforces narrowing of every read from the unknown element storage.
+  // The return can cross modules through inferred types even when the
+  // function itself is private. Ask only if a candidate survived both walks.
+  let checked: boolean | undefined
+  for (const [file, names] of spreadArrays)
+    for (const entries of names.values())
+      for (const { element } of entries) {
+        checked ??= !program.getSemanticDiagnostics().some((d) => d.category === ts.DiagnosticCategory.Error)
+        if (checked) widenTypeNode(element, file, () => false, 'unknown')
+      }
   for (const [typeNode, { file, occurrences }] of neverOccurrences) {
     const declared = checker.getTypeFromTypeNode(typeNode)
     const candidates = new Set(occurrences.map((occurrence) => occurrence.spelling))
@@ -333,7 +368,8 @@ export const uncheckedWriteMemberDeclarations = (program: ts.Program, checker: t
     const ordered = [...typeNodes].sort(([left], [right]) => right.getStart(file) - left.getStart(file))
     for (const [typeNode, spellings] of ordered) {
       const start = typeNode.getStart(file)
-      text = `${text.slice(0, start)}(${text.slice(start, typeNode.end)}) | ${[...spellings].sort().join(' | ')}${text.slice(typeNode.end)}`
+      const union = `(${text.slice(start, typeNode.end)}) | ${[...spellings].sort().join(' | ')}`
+      text = `${text.slice(0, start)}${ts.isArrayTypeNode(typeNode.parent) ? '(' + union + ')' : union}${text.slice(typeNode.end)}`
     }
     sourceText.set(resolve(file.fileName), text)
   }

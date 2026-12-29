@@ -31,7 +31,9 @@ import {
 import { ordinaryFunctionStoreResultMatches } from './native-callable-own-property.js'
 import { nativeCallableFlowOf, type NativeCallableFlow } from './callable-class-flow.js'
 import type { ProgramConversionRecipe } from './program-conversions.js'
-import { bodyOperationIndexOf } from './body-operation-index.js'
+import { bodyOperationIndexOf, type BodyOperationPosition } from './body-operation-index.js'
+import { controlFlowGraphOf, dominatorTreeOf } from './dominance.js'
+import { implicitSuccessorsOf } from './exception-edges.js'
 import { nativeCallableDataWritesOf } from './native-callable-data-write.js'
 import { nativeCallableIntegrityAuthorityOf } from './native-callable-integrity.js'
 import { nativeCallableOptionalDataReadsOf, nativeCallableUninstalledKeyOf } from './native-callable-data-reads.js'
@@ -119,6 +121,18 @@ const argumentsOf = (
   return { receiver, key, value: operation.intrinsicReflection === 'set' ? operation.arguments[2]! : null }
 }
 
+// A store completed in the entry block can dominate a later loop's
+// reads. Abrupt exits out of that block (including IteratorClose) could
+// bypass the installation, so require only normal exits there. Keep the
+// owner allocation and the actual installation together in one frame.
+function completedBefore(before: BodyOperationPosition, after: BodyOperationPosition): boolean {
+  if (before.body !== after.body) return false
+  if (before.block === after.block) return before.index < after.index
+  const body = before.body
+  if (before.block !== body.blocks.get(body.entry) || !dominatorTreeOf(body).dominates(body.entry, after.block.id)) return false
+  return !implicitSuccessorsOf(body, controlFlowGraphOf(body)).has(body.entry)
+}
+
 /** Discover from actual SSA aliases and dominating stores, never from public nil ABI or structural signature equality. */
 export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): ReadonlyMap<IrOperation, NativeCallableDataSlot> => {
   const { definitions, positions, writes, operations } = bodyOperationIndexOf(input.bodies)
@@ -188,7 +202,7 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
       const actual = writes.get(producer.declaration)?.filter((write) => positions.get(write)?.body === at?.body)
       const write = actual?.length === 1 ? actual[0] : undefined
       const before = write === undefined ? undefined : positions.get(write)
-      if (write && at && before && at.block === before.block && before.index < at.index) root = rootOf(write.value.value)
+      if (write && at && before && completedBefore(before, at)) root = rootOf(write.value.value)
     } else if (producer?.kind === 'set' && ordinaryFunctionStoreResultMatches(producer, semanticOf(input.graph, producer.lineage)))
       root = rootOf(producer.receiver.value)
     roots.set(value, root)
@@ -254,7 +268,13 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
     const position = positions.get(operation)!
     const installation = installations.get(writer.mutation.operation.id)?.find((candidate) => {
       const actual = argumentsOf(candidate)
-      return positions.get(candidate)?.block === position.block && actual !== null && rootOf(actual.receiver.value) === ownerAllocation
+      const at = positions.get(candidate)
+      return (
+        at &&
+        (candidate === operation || completedBefore(at, position)) &&
+        actual !== null &&
+        rootOf(actual.receiver.value) === ownerAllocation
+      )
     })
     if (!installation) continue
     const installed = argumentsOf(installation)
@@ -273,11 +293,9 @@ export const nativeCallableDataSlotsOf = (input: NativeCallableDataSlotInput): R
     const installedPosition = positions.get(installation)!
     const ownerPosition = positions.get(owner)!
     if (
-      position.block !== installedPosition.block ||
       ownerPosition.block !== installedPosition.block ||
       ownerPosition.index >= installedPosition.index ||
-      position.index < installedPosition.index ||
-      (args.value === null && position.index === installedPosition.index)
+      (args.value === null && !completedBefore(installedPosition, position))
     )
       continue
     if (

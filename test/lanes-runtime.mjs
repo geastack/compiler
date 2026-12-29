@@ -263,6 +263,71 @@ for (let n = 0; n < 24; n++) {
   })
 }
 
+// Sums left in a table of pairs wherever a lane says, one half or both. Turns
+// that name the same pair add up, and a sum stops at the ends of 16 bits.
+const scatter = (a, b, c, table, most) => ({ op: 'scatter', a, b, c, value: table + 16 * most })
+for (let n = 0; n < 12; n++) {
+  // Few pairs make many turns meet in one.
+  const last = [3, 63, 1023][n % 3]
+  const nodes = [load(0), load(1), constant(last), two('bitAnd', 0, 2), two('bitAnd', 1, 2), load(2), constant(n % 2 ? 5 : 77)]
+  nodes.push(two('product', 5, 6, n % 2 ? 3 : 7))
+  nodes.push(scatter(3, 5, 7, 0, last))
+  if (n % 4 > 1) nodes.push(scatter(4, n % 4 === 2 ? -1 : 7, n % 4 === 2 ? 5 : -1, 0, last))
+  if (n >= 6) nodes.push(scatter(4, 7, 7, 1, last), scatter(3, 3, -1, 1, last))
+  // What a turn adds is wanted again afterwards, and so is where.
+  if (n % 3 === 0) nodes.push(two('add', 7, 3), store(3, nodes.length))
+  programs.push({
+    name: `sums${n}`,
+    nodes,
+    streams: [i16(8 + (n % 5)), i16(1000), i16(2000), stream('i16', 5000, true)].slice(0, n % 3 === 0 ? 4 : 3),
+    scalars: [],
+    tables: [
+      { element: 'i16', start: 6000, size: 2 * last + 2 },
+      { element: 'i16', start: 9000, size: 2 * last + 2 }
+    ].slice(0, n >= 6 ? 2 : 1),
+    count: 8 + random(300)
+  })
+}
+
+// The corners around a cell: four tables in one array, one lane for all of them.
+// With rows of no cells two of the tables are one, and that takes the long way.
+for (const [row, last] of [
+  [40, 255],
+  [1, 255],
+  [0, 63],
+  [40, 3]
+]) {
+  const nodes = [load(0), constant(last), two('bitAnd', 0, 1), load(1), load(2), constant(7), two('product', 3, 5, 3)]
+  nodes.push(scatter(2, 6, 4, 0, last), scatter(2, 4, 3, 1, last), scatter(2, 3, 6, 2, last), scatter(2, 6, 6, 3, last))
+  programs.push({
+    name: `corners of rows of ${row}, ${last + 1} cells`,
+    nodes,
+    streams: [i16(8), i16(1000), i16(2003)],
+    scalars: [],
+    tables: [0, 1, row, row + 1].map((cell) => ({ element: 'i16', start: 6000 + cell * 2, size: 2 * last + 2 })),
+    count: 8 + random(300)
+  })
+}
+
+// And as water does it: eight sums of weights first, so that every register is
+// in use where the corners are reached.
+{
+  const nodes = [load(0), constant(255), two('bitAnd', 0, 1), load(1), constant(7), two('bitAnd', 3, 4), two('bitAnd', 0, 4), load(2)]
+  // 8: r * s, then what the other three corners weigh.
+  nodes.push(sum(0, [5, 6, 1]), sum(0, [5, -1, 8], [8, -1, -1]), sum(0, [6, -1, 8], [8, -1, -1]))
+  nodes.push(sum(0, [5, -1, -8], [10, -1, -1]), constant(64), two('add', 11, 12))
+  for (const weight of [13, 9, 10, 8]) nodes.push(sum(5, [7, weight, 1]))
+  nodes.push(scatter(2, 13, 14, 0, 255), scatter(2, 9, 15, 1, 255), scatter(2, 10, 16, 2, 255), scatter(2, 8, 17, 3, 255))
+  programs.push({
+    name: 'corners with weights of their own',
+    nodes,
+    streams: [i16(8), i16(1000), i16(2003)],
+    scalars: [],
+    tables: [0, 1, 40, 41].map((cell) => ({ element: 'i16', start: 6000 + cell * 2, size: 512 })),
+    count: 8 + random(300)
+  })
+}
+
 // Streams of one element share a base in every other program: how far apart they
 // are is a constant then, and only known on the way in otherwise.
 const basesOf = ({ streams, together = false }) => {
@@ -345,7 +410,13 @@ function reference(p, memory) {
       else if (op === 'product') v.push((x * y) >> value)
       else if (op === 'select') v.push(x ? y : v[c])
       else if (op === 'gather') v.push(at[p.tables[value].element][p.tables[value].start + x])
-      else if (op === 'sum') v.push(saturate(Math.floor(terms.reduce((all, [s, t, w]) => all + v[s] * (t < 0 ? w : v[t]), 0) / 2 ** value)))
+      else if (op === 'scatter') {
+        const pair = p.tables[value & 15].start + x * 2
+        if (b >= 0) at.i16[pair] = saturate(at.i16[pair] + y)
+        if (c >= 0) at.i16[pair + 1] = saturate(at.i16[pair + 1] + v[c])
+        v.push(0)
+      } else if (op === 'sum')
+        v.push(saturate(Math.floor(terms.reduce((all, [s, t, w]) => all + v[s] * (t < 0 ? w : v[t]), 0) / 2 ** value)))
       else {
         at[p.streams[value].element][place] = x
         v.push(0)
@@ -369,7 +440,7 @@ const expected = programs.map((p) => {
   return Buffer.from(memory)
 })
 
-const build = path.join(here, '../../core/packages/core/test/.build')
+const build = path.join(here, '../measurements')
 // One name per run: two runs at once would delete each other's program.
 const host = path.join(build, `lanes-runtime-${process.pid}`)
 fs.mkdirSync(build, { recursive: true })
@@ -411,7 +482,12 @@ fs.rmSync(host, { force: true })
 assert.equal(answers.status, 0, String(answers.stderr))
 const compare = (got, p, n, how) => {
   const wrong = got.findIndex((byte, i) => byte !== expected[n][i])
-  assert.equal(wrong, -1, `${how} ${p.name}: byte ${wrong} is ${got[wrong]}, not ${expected[n][wrong]}\n${JSON.stringify(p)}`)
+  const all = [...got.keys()].filter((i) => got[i] !== expected[n][i])
+  assert.equal(
+    wrong,
+    -1,
+    `${how} ${p.name}: byte ${wrong} is ${got[wrong]}, not ${expected[n][wrong]}; ${all.length} differ: ${all.slice(0, 12)}\n${JSON.stringify(p)}`
+  )
 }
 programs.forEach((p, n) => compare(answers.stdout.subarray(n * SIZE, (n + 1) * SIZE), p, n, 'scalar'))
 console.log(`${programs.length} programs agree with the reference as scalar code`)

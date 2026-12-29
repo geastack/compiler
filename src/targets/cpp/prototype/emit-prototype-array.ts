@@ -1,3 +1,4 @@
+import { flatteningOf } from '../../../ir/array-flattening.js'
 import { arrayBulkAppendMethodName } from '../../../representation/prototype-domains.js'
 export { arrayBulkAppendMethodName, arrayPrototypeMethods } from '../../../representation/prototype-domains.js'
 import type { CallOperation, IrOperand, IrResult } from '../../../ir/model.js'
@@ -8,6 +9,7 @@ import { absenceCarrier, representationKey } from '../../../representation/model
 import { createCppEmitBlockedError, cppThunkName, operandText, type EmitContext } from '../emit-context.js'
 import { alignedValueText, type ConversionSite } from '../emit-narrowing.js'
 import { toStringRefusal, toStringText } from '../emit-tostring.js'
+import { toNumberText } from '../emit-tonumber.js'
 import { cppConstantLiteral, cppRecordFieldName, cppRecordStructName, cppTypeOf } from '../types.js'
 import { memberAccessOperator } from '../emit-carrier-members.js'
 import type { StructuralTypeId } from '../../../identity/ids.js'
@@ -183,6 +185,17 @@ const bulkInsertText =
     const withheld = ctx.pendingPacks.get(packed.value)
     const packedElement = packed.representation.element
     if (elementKey(packedElement) === elementKey(element)) {
+      // The Lua compatibility host takes push's variadic arguments as a
+      // sequence. Trailing nil entries have no table slots. Standard JS
+      // hosts retain undefined entries and their contribution to length.
+      if (member === 'push' && ctx.hosts.tstlTables && packedElement.kind === 'dynamic') {
+        const items = withheld ? `gea::arrayOf<gea::Value>({${withheld.elements.join(', ')}})` : operandText(ctx, packed)
+        return (
+          `([&](const auto& dest, const auto& items) { auto n = items->size(); ` +
+          `while (n && items->readElement(n - 1).tag() == gea::Value::Tag::Undefined) --n; ` +
+          `for (std::size_t i = 0; i < n; ++i) dest->push(items->readElement(i)); return dest->length(); })(${receiverText}, ${items})`
+        )
+      }
       if (withheld) return `gea::runtime::array::${member}(${[receiverText, ...withheld.elements].join(', ')})`
       return `(${receiverText}->${spelling}(*${operandText(ctx, packed)}, 0), ${receiverText}->length())`
     }
@@ -335,8 +348,11 @@ const flatMapConvertedCarrier = (callback: IrOperand, result: IrResult | null | 
  *
  * Untouched when the first parameter already carries the element -- the text
  * is exactly what it was, so nothing that emitted before moves -- and untouched
- * for a callable that is not a `function-value-dispatch` or that declares a
- * receiver, which the runtime passes `Undefined{}` for ahead of the element.
+ * for a callable that is not a `function-value-dispatch`. An explicit
+ * dynamic receiver needs an adapter even with an exact element. With
+ * no thisArg, its first physical slot receives JS undefined. The runtime
+ * cannot infer this from arity: (this: any, value: number) and
+ * (value: any, index: number) have identical C++ signatures.
  * Refused BY NAME when the pair has no conversion, when the index or array
  * parameter is not the one the runtime hands over, or when the callback is
  * variadic: a refusal at emission is the fail-closed answer the C++ error was
@@ -357,7 +373,9 @@ export const elementAdaptedCallbackText = (
   handsArray = true
 ): string => {
   const { text, carrier } = presentCallback(ctx, callback)
-  if (carrier.kind !== 'function-value-dispatch' || carrier.abi.receiver !== null) return text
+  if (carrier.kind !== 'function-value-dispatch') return text
+  const dynamicReceiver = carrier.abi.receiver?.kind === 'dynamic'
+  if (carrier.abi.receiver !== null && !dynamicReceiver) return text
   const [first, index, array, ...beyond] = carrier.abi.parameters
   const adaptsElement = first !== undefined && representationKey(first.value) !== representationKey(element)
   const produced = storedCarrier(carrier.abi.result)
@@ -370,7 +388,7 @@ export const elementAdaptedCallbackText = (
   const flattens = flattening !== null && !flattening.stated && !flattening.deduced ? flattening : null
   const adaptsResult =
     (predicateMembers.has(member) && representationKey(carrier.abi.result) !== 'scalar(boolean)') || mapped !== null || flattens !== null
-  if (!adaptsElement && !adaptsResult) return text
+  if (!dynamicReceiver && !adaptsElement && !adaptsResult) return text
   const refuse = (detail: string): never => {
     throw createCppEmitBlockedError(
       `runtime-helper:callback:${member}:${elementKey(element)}`,
@@ -394,7 +412,7 @@ export const elementAdaptedCallbackText = (
   if (array && (array.value.kind !== 'array-object' || representationKey(array.value.element) !== representationKey(element)))
     refuse(`its array parameter carries "${representationKey(array.value)}", and the runtime passes the receiver itself`)
   const formals: string[] = []
-  const actuals: string[] = []
+  const actuals: string[] = dynamicReceiver ? ['gea::Value{}'] : []
   if (first) {
     formals.push(`const ${cppTypeOf(element)}& __gea_element`)
     actuals.push(converted as string)
@@ -511,6 +529,22 @@ const optionalElementResultText = (
   )
 }
 
+const requireCopyResult = (member: string, element: Representation, result: IrResult | null): void => {
+  const carrier = result?.representation
+  if (
+    carrier &&
+    (carrier.kind !== 'array-object' ||
+      carrier.ownership !== 'shared-refcount' ||
+      carrier.extension !== null ||
+      elementKey(carrier.element) !== elementKey(element))
+  ) {
+    throw createCppEmitBlockedError(
+      `runtime-helper:element:${member}`,
+      `Array.prototype.${member} requires a fresh array of the receiver's elements`
+    )
+  }
+}
+
 /**
  * ECMA-262 23.1.3.31 splice(start, deleteCount, ...items)` -- the member that
  * both mutates in place AND returns the removed elements, which is what makes
@@ -522,26 +556,44 @@ const optionalElementResultText = (
  * `splice(start, deleteCount)`, and `splice(start, deleteCount, ...items)`
  * where the third operand is the packed rest.
  */
-const spliceText: ArrayCallRenderer = (ctx, receiverText, element, args, result) => {
-  requireArity('splice', '23.1.3.30', [1, 2, 3], args)
-  requireNumber('splice', 0, args)
-  if (args.length >= 2) requireNumber('splice', 1, args)
-  if (args.length === 3) {
-    const packed = args[2]
-    if (!packed || packed.representation.kind !== 'array-object' || elementKey(packed.representation.element) !== elementKey(element)) {
-      throw createCppEmitBlockedError(
-        `runtime-helper:element:splice:${elementKey(element)}`,
-        `"Array.prototype.splice"'s packed rest argument carries "${packed ? representationKey(packed.representation) : 'nothing'}", not an array-object of ` +
-          `the receiver's own element "${elementKey(element)}"`
-      )
+const spliceText =
+  (member: 'splice' | 'toSpliced'): ArrayCallRenderer =>
+  (ctx, receiverText, element, args, result) => {
+    if (member === 'toSpliced') requireCopyResult(member, element, result)
+    requireArity(member, member === 'splice' ? '23.1.3.31' : '23.1.3.35', [1, 2, 3], args)
+    requireNumber(member, 0, args)
+    // An explicit deleteCount goes through ToNumber before the runtime's
+    // ToIntegerOrInfinity. In particular undefined means zero removals, while
+    // omitting it removes the whole tail. Only primitive conversions may run
+    // before the runtime snapshots length. An arbitrary dynamic value may
+    // run user code through valueOf.
+    const count = args[1]
+    let convertedCount: string | null = null
+    if (count && !isNumber(count)) {
+      const carrier = count.representation
+      if (carrier.kind === 'undefined' || carrier.kind === 'null' || carrier.kind === 'string' || carrier.kind === 'scalar')
+        convertedCount = toNumberText(operandText(ctx, count), carrier)
+      if (convertedCount === null) requireNumber(member, 1, args)
     }
+    if (args.length === 3) {
+      const packed = args[2]
+      if (!packed || packed.representation.kind !== 'array-object' || elementKey(packed.representation.element) !== elementKey(element)) {
+        throw createCppEmitBlockedError(
+          `runtime-helper:element:${member}:${elementKey(element)}`,
+          `"Array.prototype.${member}"'s packed rest argument carries "${packed ? representationKey(packed.representation) : 'nothing'}", not an array-object of ` +
+            `the receiver's own element "${elementKey(element)}"`
+        )
+      }
+    }
+    // `list.splice(i, 1);` in statement position is an erase: the removed
+    // elements are copied into a fresh array nobody reads, and an event
+    // emitter that keeps three parallel entry lists paid that allocation three
+    // times per listener removed.
+    const method = member === 'toSpliced' ? member : result === null ? 'spliceDiscarded' : 'splice'
+    if (convertedCount === null) return call(ctx, method, receiverText, args)
+    const operands = args.map((arg, index) => (index === 1 ? convertedCount : operandText(ctx, arg)))
+    return `gea::runtime::array::${method}(${[receiverText, ...operands].join(', ')})`
   }
-  // `list.splice(i, 1);` in statement position is an erase: the removed
-  // elements are copied into a fresh array nobody reads, and an event
-  // emitter that keeps three parallel entry lists paid that allocation three
-  // times per listener removed.
-  return call(ctx, result === null ? 'spliceDiscarded' : 'splice', receiverText, args)
-}
 
 /**
  * ECMA-262 23.1.3.30 sort(comparefn)`.
@@ -644,14 +696,15 @@ const sortText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
  */
 const joinText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
   requireArity('join', '23.1.3.18', [0, 1], args)
-  const separator = args[0]
+  // Step 2 selects the default for both omission and explicit undefined.
+  const separator = args[0]?.representation.kind === 'undefined' ? undefined : args[0]
   if (separator && separator.representation.kind !== 'string') {
     throw createCppEmitBlockedError(
       `runtime-helper:element:join:${elementKey(element)}`,
       `"Array.prototype.join"'s separator carries a "${representationKey(separator.representation)}" carrier, not a string`
     )
   }
-  if (element.kind === 'string' || element.kind === 'scalar') return call(ctx, 'join', receiverText, args)
+  if (element.kind === 'string' || element.kind === 'scalar') return call(ctx, 'join', receiverText, separator ? [separator] : [])
   // `nullishJoinsEmpty`: step 3.d's own rule, not the general ToString every
   // other caller of this table needs -- see `toStringText`'s own header.
   // `symbolThrows`: step 3.d ToStrings a symbol element, which is a TypeError.
@@ -694,7 +747,13 @@ const joinText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
  * (an array-like record, whose spreadability hangs on a runtime
  * `Symbol.isConcatSpreadable` this carrier cannot hold) answers `null`.
  */
-const mixedConcatText = (ctx: EmitContext, receiverText: string, element: Representation, packed: IrOperand): string | null => {
+const mixedConcatText = (
+  ctx: EmitContext,
+  receiverText: string,
+  element: Representation,
+  packed: IrOperand,
+  operation?: CallOperation
+): string | null => {
   const carrier = packed.representation
   if (carrier.kind !== 'array-object' || carrier.element.kind !== 'tagged-union') return null
   const item = carrier.element
@@ -706,6 +765,12 @@ const mixedConcatText = (ctx: EmitContext, receiverText: string, element: Repres
       branches.push(
         `if (${armIs('gea_item', index)}) { const auto& gea_spread = ${value}; if (gea_spread) gea_out.appendRange(*gea_spread, 0); }`
       )
+    } else if (element.kind === 'tagged-union' && element.arms.some((target) => elementKey(target.value) === elementKey(arm.value))) {
+      // The rest pack flattens the element's scalar union alongside the
+      // spread-array arm. Inject the selected value into the output union.
+      const injected = operation ? operationConversionText(ctx, operation, 'prototype-argument', arm.value, element, value) : null
+      if (injected === null) return null
+      branches.push(`if (${armIs('gea_item', index)}) gea_out.push(${injected});`)
     } else return null
   }
   return (
@@ -714,7 +779,7 @@ const mixedConcatText = (ctx: EmitContext, receiverText: string, element: Repres
   )
 }
 
-const concatText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
+const concatText: ArrayCallRenderer = (ctx, receiverText, element, args, _result, operation) => {
   const packed = args[0]
   if (args.length !== 1 || !packed) {
     throw createCppEmitBlockedError(
@@ -729,7 +794,7 @@ const concatText: ArrayCallRenderer = (ctx, receiverText, element, args) => {
     carrier.element.kind === 'array-object' &&
     elementKey(carrier.element.element) === elementKey(element)
   const appends = carrier.kind === 'array-object' && elementKey(carrier.element) === elementKey(element)
-  const mixed = !spreads && !appends ? mixedConcatText(ctx, receiverText, element, packed) : null
+  const mixed = !spreads && !appends ? mixedConcatText(ctx, receiverText, element, packed, operation) : null
   if (mixed !== null) return mixed
   // One array the checker typed present but whose carrier may be absent --
   // `const hole = holes[ i ]; vertices = vertices.concat( hole )` in an untyped
@@ -860,9 +925,42 @@ const flatTupleText = (ctx: EmitContext, receiverText: string, element: Represen
   )
 }
 
-const flatText: ArrayCallRenderer = (ctx, receiverText, element, args, result) => {
+const flatText: ArrayCallRenderer = (ctx, receiverText, element, args, result, operation) => {
   requireArity('flat', '23.1.3.14', [0, 1], args)
   const depth = args[0]
+  const target = result?.representation
+  if (operation && target?.kind === 'array-object') {
+    if (operation.flatEmptyChildren) return `gea::makeRef<${cppTypeOf(target)}::element_type>()`
+    const plan = flatteningOf(operation, element, ctx.deriver, depth && ctx.staticKeyTexts.get(depth.value))
+    if (plan) {
+      // Exactly one unconditional array layer and an identity store can
+      // reserve once and copy dense runs. The helper also skips sparse holes.
+      if (
+        plan.kind === 'array' &&
+        plan.retained === null &&
+        plan.element.kind === 'append' &&
+        elementKey(plan.element.value) === elementKey(target.element)
+      )
+        return `gea::runtime::array::flat(${receiverText})`
+      const append = (from: Representation, text: string) => {
+        const converted = operationConversionText(ctx, operation, 'prototype-result', from, target.element, text)
+        if (!converted)
+          throw createCppEmitBlockedError(`runtime-helper:element:flat:${elementKey(element)}`, 'flat element has no certified store')
+        return `gea_flat->push(${converted});`
+      }
+      const render = (part: NonNullable<typeof plan>, text: string, level: number): string => {
+        if (part.kind === 'append') return append(part.value, text)
+        if (part.kind === 'union')
+          return part.arms.map((arm, i) => `if (${armIs(text, i)}) { ${render(arm, armAt(text, i), level)} }`).join(' else ')
+        const slot = 'gea_slot_' + level
+        const loop = `for (const auto& ${slot} : (${text})->readSlots()) { if (!${slot}.present) continue; ${render(part.element, slot + '.value', level + 1)} }`
+        return part.retained ? `if (gea_depth >= ${level + 1}.0) { ${loop} } else { ${append(part.retained, text)} }` : loop
+      }
+      const limit =
+        depth && depth.representation.kind !== 'undefined' ? `[[maybe_unused]] const double gea_depth = ${operandText(ctx, depth)}; ` : ''
+      return `([&]() { ${limit}auto gea_flat = gea::makeRef<${cppTypeOf(target)}::element_type>(); for (const auto& gea_slot : (${receiverText})->readSlots()) { if (!gea_slot.present) continue; ${render(plan, 'gea_slot.value', 0)} } return gea_flat; }())`
+    }
+  }
   if (depth) {
     const constant = ctx.constantTexts.get(depth.value)
     if (constant !== '1') {
@@ -1423,7 +1521,33 @@ export const arrayMethods: ReadonlyMap<string, ArrayCallRenderer> = new Map<stri
   ['shift', optionalNullaryText('shift', '23.1.3.27')],
   ['reduce', reduceText('reduce', '23.1.3.24')],
   ['reduceRight', reduceText('reduceRight', '23.1.3.25')],
-  ['splice', spliceText],
+  ['splice', spliceText('splice')],
+  ['toSpliced', spliceText('toSpliced')],
+  [
+    'toSorted',
+    (ctx, receiverText, element, args, result) => {
+      requireCopyResult('toSorted', element, result)
+      return sortText(ctx, `gea::runtime::array::copyValues(${receiverText})`, element, args, result)
+    }
+  ],
+  [
+    'toReversed',
+    (_ctx, receiverText, element, args, result) => {
+      requireArity('toReversed', '23.1.3.33', [0], args)
+      requireCopyResult('toReversed', element, result)
+      return `gea::runtime::array::copyValues(${receiverText}, true)`
+    }
+  ],
+  [
+    'with',
+    (ctx, receiverText, element, args, result) => {
+      requireArity('with', '23.1.3.39', [2], args)
+      requireNumber('with', 0, args)
+      requireElement('with', 1, element, args)
+      requireCopyResult('with', element, result)
+      return call(ctx, 'with', receiverText, args)
+    }
+  ],
   ['sort', sortText],
   ['join', joinText],
   // ECMA-262 23.1.3.36 `toString()`: `Let func be ? Get(array, "join"). If
@@ -1496,11 +1620,6 @@ export const arrayMemberRefusals: ReadonlyMap<string, string> = new Map([
   [
     'copyWithin',
     "ECMA-262 23.1.3.4 copyWithin(target, start, end) is unbuilt here, not blocked -- it is `fill`'s ranged shape over a self-copy"
-  ],
-  [
-    'toSorted',
-    'ECMA-262 23.1.3.34 toSorted / toReversed / toSpliced / with are the ES2023 non-mutating twins; each needs the same copy-then-mutate shape ' +
-      '`slice` already has and is unbuilt here, not blocked'
   ],
   [
     'toLocaleString',

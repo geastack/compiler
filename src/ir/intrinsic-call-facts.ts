@@ -232,6 +232,28 @@ export const intrinsicCallFlagsMatch = (
     (definitionOf === undefined || !authenticatedTemplateCallEntry(operation, semantic, rendering, definitionOf))
   )
     return false
+  // The target identity alone does not license assigning into its typed
+  // extension. Both operands must still be the fresh source literals.
+  if (
+    (operation.arrayOwnAssignment || (semantic?.family === 'invocation' && semantic.arrayOwnAssignment)) &&
+    (operation.hostTemplate !== 'object-assign' ||
+      !operation.arrayOwnAssignment ||
+      semantic?.family !== 'invocation' ||
+      !semantic.arrayOwnAssignment ||
+      definitionOf === undefined ||
+      operation.arguments.length !== 2 ||
+      !intrinsicCallArgumentMatches(operation, semantic, 0, definitionOf) ||
+      !intrinsicCallArgumentMatches(operation, semantic, 1, definitionOf))
+  )
+    return false
+  if (
+    operation.hostTemplate === 'object-descriptors' &&
+    (semantic?.family !== 'invocation' ||
+      definitionOf === undefined ||
+      !authenticatedTemplateCallEntry(operation, semantic, rendering, definitionOf) ||
+      !intrinsicCallArgumentMatches(operation, semantic, 0, definitionOf))
+  )
+    return false
   if (operation.intrinsicCarrierPredicate !== undefined && !authenticatedArrayIsArrayCall(operation, semantic, rendering, definitionOf))
     return false
   if (

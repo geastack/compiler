@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Representation } from '../representation/model.js'
-import { declaredStringPrototypeMemberNames } from '../representation/prototype-domains.js'
+import { declaredStringPrototypeMemberNames, stringMethodShapes } from '../representation/prototype-domains.js'
 import {
   mixedPrototypeCallArmsOf,
   nativePrototypeMethodOf,
@@ -71,21 +71,22 @@ test('native handles, borrowed Functions and callable Proxy targets cannot be cl
 })
 
 test('unimplemented String prototype members are present and never substitute a guaranteed TypeError', () => {
-  for (const key of [
-    'anchor',
-    'bold',
-    'isWellFormed',
-    'toWellFormed',
-    'matchAll',
-    'toLocaleLowerCase',
-    'toLocaleUpperCase',
-    'trimLeft',
-    'trimRight'
-  ]) {
+  for (const key of ['anchor', 'bold', 'isWellFormed', 'toWellFormed', 'matchAll', 'toLocaleLowerCase', 'toLocaleUpperCase']) {
     assert.equal(prototypeArmHasNoCallableMember({ kind: 'string' }, key), false, key)
     assert.equal(nativePrototypeMethodOf({ kind: 'string' }, key), null, key)
   }
   assert.equal(prototypeArmHasNoCallableMember({ kind: 'string' }, 'join'), true)
+})
+
+test('legacy trim names dispatch to the native String method for the correct end', () => {
+  for (const [key, spelling] of [
+    ['trimLeft', 'trimStart'],
+    ['trimRight', 'trimEnd']
+  ] as const) {
+    assert.equal(prototypeArmHasNoCallableMember({ kind: 'string' }, key), false, key)
+    assert.equal(nativePrototypeMethodOf({ kind: 'string' }, key), 'string', key)
+    assert.equal(stringMethodShapes.get(key)?.spelling, spelling)
+  }
 })
 
 test('the declared String domain includes every own callable member of the execution host', () => {

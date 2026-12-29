@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import ts from 'typescript'
 import { createReceiverResolver } from './structural-receiver.js'
+import { indexValueFlow } from './flow/value-flow.js'
+import { wholeProgram } from './reachability.js'
 
 const source = ts.createSourceFile(
   'static-receivers.ts',
@@ -50,4 +52,36 @@ test('an absent static implementation cannot prove its receiver unused', () => {
   const overload = members.find((node) => ts.isMethodDeclaration(node) && node.name.getText(source) === 'declared' && !node.body)
   assert.ok(overload && ts.isMethodDeclaration(overload))
   assert.notEqual(resolver.implicitReceiverOf(overload), null)
+})
+
+test('only independent extracted methods on closed classes drop their physical receiver', () => {
+  const file = ts.createSourceFile(
+    'detached.ts',
+    `class Service {
+      label = 'service'
+      detached(value: string) { return value }
+      directOnly(value: string) { return value }
+      lexical() { return () => this.label }
+      defaulted(value = this.label) { return value }
+      explicit(this: Service, value: string) { return value }
+    }
+    class Base { inherited(): number { return 1 } }
+    class Derived extends Base {}
+    const obj = new Service()
+    obj.directOnly('a')
+    const values = [obj.detached, obj.lexical, obj.defaulted, obj.explicit, new Base().inherited]`,
+    ts.ScriptTarget.Latest,
+    true
+  )
+  const compilerHost = ts.createCompilerHost({ noLib: true })
+  compilerHost.getSourceFile = (name) => (resolve(name) === resolve(file.fileName) ? file : undefined)
+  const types = ts.createProgram([file.fileName], { noLib: true }, compilerHost).getTypeChecker()
+  const flow = indexValueFlow(types, [file], wholeProgram)
+  const receiver = createReceiverResolver(types, (node) => types.getTypeAtLocation(node), undefined, flow)
+  const methods = file.statements.filter(ts.isClassDeclaration).flatMap((node) => node.members.filter(ts.isMethodDeclaration))
+  assert.equal(methods.length, 6)
+  for (const method of methods) {
+    const name = method.name.getText(file)
+    assert.equal(receiver.implicitReceiverOf(method) === null, name === 'detached', name)
+  }
 })

@@ -8,10 +8,15 @@ export interface DynamicConstructorConversion {
   readonly target: Representation
 }
 
-const descendsFrom = (classes: ReadonlyMap<DeclarationId, ClassLayout>, declaration: DeclarationId, base: DeclarationId): boolean => {
+/** Both the dispatch conversion and constructor liveness include the receiver's own class. */
+export const dynamicConstructorCandidate = (
+  classes: ReadonlyMap<DeclarationId, Pick<ClassLayout, 'base'>>,
+  declaration: DeclarationId,
+  base: DeclarationId | ReadonlySet<DeclarationId>
+): boolean => {
   const seen = new Set<DeclarationId>()
   for (let current: DeclarationId | null = declaration; current !== null && !seen.has(current);) {
-    if (current === base) return true
+    if (typeof base === 'string' ? current === base : base.has(current)) return true
     seen.add(current)
     current = classes.get(current)?.base ?? null
   }
@@ -35,7 +40,7 @@ export const dynamicConstructorConversionsOf = (
   const target = result.abi
   const conversions: DynamicConstructorConversion[] = []
   for (const layout of runtimeClassLayoutsOf(classes)) {
-    if (!descendsFrom(classes, layout.declaration, receiver.declaration)) continue
+    if (!dynamicConstructorCandidate(classes, layout.declaration, receiver.declaration)) continue
     const actual = layout.construct
     const instance = layout.instance
     if (actual == null || instance == null || instance.kind !== 'class-ref') continue

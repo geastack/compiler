@@ -1,6 +1,6 @@
 {
   "name": "@geastack/compiler",
-  "version": "1.0.103",
+  "version": "1.0.104",
   "description": "The geastack TypeScript-to-C++ compiler: one semantic spine, no source-shaped authority, no boxing of statically typed values.",
   "license": "Apache-2.0",
   "repository": {
@@ -50,6 +50,8 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
+    "ci:setup": "node scripts/prepare-host.mjs",
+    "ci:test": "node test/run.mjs",
     "test:cli-plugins": "node --test test/cli-plugins.mjs",
     "test:gea-host-namespace-members": "node --test test/gea-host-namespace-members.mjs test/host-member-namespace-receiver.mjs",
     "test:allocation-runtime": "node test/allocation-runtime.mjs",
@@ -75,7 +77,7 @@
     "build": "npm run lint && npm run architecture && tsc -p tsconfig.json && node scripts/mark-bins-executable.mjs && node scripts/build-checks.mjs",
     "gate": "node scripts/emitted-gate.mjs",
     "test:release": "node scripts/release-suite.mjs",
-    "release:check": "npm run check && npm run build && npm run gate && npm run test:release",
+    "release:check": "node scripts/release-check.mjs",
     "release:gate": "bash scripts/release-gate.sh",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

@@ -1,6 +1,7 @@
 import type { Ownership, RecordAccessor, RecordField, Representation } from '../../representation/model.js'
 import { domSidecarReceiverCarriersOf } from '../../representation/native-data-properties.js'
 import { nativeAbsentPropertyReadOf } from '../../ir/native-absent-property.js'
+import { primitive } from '../../ir/write-effects.js'
 import { hostComputedCallbackGettersOf } from '../../ir/host-template-conversions.js'
 import { errorConstructorGetText, errorConstructorMemberText } from './emit-error-constructor.js'
 import { dictionaryKeyDomainOf, isOpenDocument, ownershipOf, representationKey } from '../../representation/model.js'
@@ -16,6 +17,7 @@ import { nativeObjectDataGetText, nativeObjectDataSetText } from './emit-native-
 import { nativeDocumentEntryText } from './emit-native-document-entry.js'
 import { nativeCallableOptionalDataReadText } from './emit-native-callable-data.js'
 import { bindingReference } from './emit-binding-reference.js'
+import { toNumberRefusal, toNumberText } from './emit-tonumber.js'
 import type { DefineOwnPropertyOperation, GetOperation, IrOperand, SetOperation } from '../../ir/model.js'
 import { staticNullishPropertyReceiverOf } from '../../ir/native-property-coercibility.js'
 import type { DeclarationId, FunctionId, IrValueId } from '../../identity/ids.js'
@@ -49,6 +51,7 @@ import { fillHostTemplate, hostNumericIndexReadOf } from './host/host-members.js
 import { hostResultText } from './host/emit-host-arity.js'
 import {
   classFamilyOverridesOf,
+  classStaticMemberOf,
   classMemberOf,
   dispatchesStatically,
   fieldDeclaringStructOf,
@@ -102,6 +105,7 @@ import { structuralRecordViewText } from './emit-record-view.js'
 import {
   classMemberText,
   classConstructorStaticFieldStorage,
+  staticAccessorReceiverText,
   constructorStaticStateText,
   constructorViewFieldFor,
   classConstructorStaticMemberText,
@@ -476,7 +480,7 @@ export const accessorEnvironmentArguments = (
   half: 'getter' | 'setter',
   receiverText: string
 ): readonly string[] => {
-  if (body === null || ctx.captures.of(body).kind !== 'ok') return []
+  if (body === null || ctx.captures.classReceiverBodyOwner(body) !== null || ctx.captures.of(body).kind !== 'ok') return []
   const member = `${receiverText}${ownershipOf(receiver) === 'owned' ? '.' : '->'}${cppRecordAccessorEnvironmentName(key, half)}`
   return [storedEnvironmentText(body, member)]
 }
@@ -1184,6 +1188,7 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
   }
   const symbolMember = symbolMemberText(ctx, operation.receiver, operation.key, operation.result)
   if (symbolMember !== null) {
+    if (symbolMember === '') return
     const name = defineValue(ctx, operation.result)
     lines.push(`${name} = ${symbolMember};`)
     return
@@ -2310,6 +2315,43 @@ const emitFieldStoreLines = (
   // this site reconciles one. A key it declines falls through to the same
   // refusal it reached before.
   const staticFieldKey = ctx.staticKeyTexts.get(operation.key.value)
+  // Ordinary [[Set]] searches the constructor chain before creating an
+  // own data property. An inherited setter receives the evaluated subclass,
+  // even when its implementation lives on the base.
+  const constructor = operation.receiver.representation
+  if (
+    operation.kind === 'set' &&
+    staticFieldKey !== undefined &&
+    constructor.kind === 'constructor-family' &&
+    constructor.members.length === 1
+  ) {
+    const site = classStaticMemberOf(ctx.classes, constructor.members[0]!, staticFieldKey)
+    if (site?.kind === 'accessor') {
+      const setter = site.accessor.setter
+      const abi = setter && ctx.abiOfCallable(setter)
+      if (!setter || !abi || abi.parameters.length !== 1 || ctx.captures.of(setter).kind === 'ok')
+        throw createCppEmitBlockedError(
+          'property-access:constructor-family:setter',
+          'Static setter requires a directly callable one-argument frame'
+        )
+      const target = abi.parameters[0]!.value
+      const converted = alignedValueText(
+        ctx,
+        'emit-properties.ts:static-setter',
+        operation.value.representation,
+        target,
+        operandText(ctx, operation.value)
+      )
+      if (converted === null)
+        throw createCppEmitBlockedError('property-access:constructor-family:setter', 'Static setter argument has no certified conversion')
+      const args = abi.receiver
+        ? [staticAccessorReceiverText(constructor, abi.receiver, operandText(ctx, operation.receiver)), converted]
+        : [converted]
+      lines.push(`${cppBodyName(setter)}(${args.join(', ')});`)
+      if (operation.result) defineValueAlias(ctx, operation.result, operandText(ctx, operation.receiver))
+      return
+    }
+  }
   const viewedStatic =
     staticFieldKey === undefined ? null : constructorViewStaticStoreText(ctx, operation.receiver, staticFieldKey, operation.value)
   if (viewedStatic !== null) {
@@ -2398,7 +2440,18 @@ const emitFieldStoreLines = (
       // `arr.length = n` is the Array exotic object's own truncate/extend
       // rule, not a field write: `setLength` in the runtime header is where
       // that rule lives, so nothing here decides truncation-vs-extension.
-      lines.push(`${arrayReceiver}->setLength(${operandText(ctx, operation.value)});`)
+      // An array-pattern read can finish before this position. Convert the
+      // optional value with its own absence tag: undefined becomes NaN (and
+      // setLength throws RangeError), whereas null becomes zero.
+      const carrier = operation.value.representation
+      const value = operandText(ctx, operation.value)
+      // ArraySetLength asks for both ToUint32 and ToNumber. Only a
+      // primitive can share the conversion without missing observable calls.
+      if (carrier.kind === 'optional' && !primitive(carrier))
+        throw createCppEmitBlockedError('property-access:array-object:set:false', 'array length needs a primitive optional payload')
+      const length = carrier.kind === 'optional' ? toNumberText(value, carrier) : value
+      if (length === null) throw createCppEmitBlockedError('property-access:array-object:set:false', toNumberRefusal(carrier))
+      lines.push(`${arrayReceiver}->setLength(${length});`)
       finishArrayStore()
       return
     }
@@ -2941,7 +2994,12 @@ const emitFieldStoreLines = (
     const target = `${receiverText}${accessor}${fieldMemberText(ctx, operation.receiver.representation, fieldName)}`
     const append = held?.kind === 'string' ? propertyAppendLines(ctx, operation, fieldName, target) : null
     const field = declaredRecordFieldOf(ctx.deriver, operation.receiver.representation, fieldName, ctx.classes)
-    const stores = append === null ? [`${target} = ${valueText};`] : [...append]
+    // Use Optional<Ref<T>>::operator=(Ref<T>&&) only while both expressions
+    // are still deferred. A materialized conversion already owns the handle.
+    const fresh = ctx.freshFieldSources.get(operation.value.value)
+    const assigned =
+      fresh && ctx.deferredTexts.has(operation.value.value) && ctx.deferredTexts.has(fresh.value) ? operandText(ctx, fresh) : valueText
+    const stores = append === null ? [`${target} = ${assigned};`] : [...append]
     // A member the NATIVE base owns (`name` on `gea::runtime::Error`) has the
     // one member and nothing beside it: no presence bit, no attribute triple,
     // and no way to be absent or read-only. Emitting the generated-struct

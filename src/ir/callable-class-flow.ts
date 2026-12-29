@@ -1,3 +1,4 @@
+import { propagateIgnoredReceivers } from './callable-receiver-flow.js'
 import { getHeapStatistics } from 'node:v8'
 import { nativeBodyIgnoresLogicalReceiver } from './native-logical-receiver-body.js'
 import {
@@ -8,8 +9,8 @@ import {
 import type { DeclarationId, FunctionId, IrValueId, PhysicalBodyId, StructuralTypeId } from '../identity/ids.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import type { BindingPlacement } from '../projection/bindings.js'
-import { classLayoutOfCopy, classLayoutsConstructedBy, constructedBaseOf, type ClassLayout } from '../projection/classes.js'
-import { extendsClass } from '../projection/dispatch.js'
+import { classLayoutOfCopy, classLayoutsConstructedBy, type ClassLayout } from '../projection/classes.js'
+import { classEffectsOf } from './callable-class-effects.js'
 import { abiOfCallee } from '../projection/callee.js'
 import { classMemberOf, classMethodOverrideOf, classPrototypeMethodMutableOf } from '../projection/fields.js'
 import type { ConversionCensus } from '../conversion/nodes.js'
@@ -22,7 +23,6 @@ import {
   nativeCallableEntryReceiverOf,
   nativeCallableDynamicIdentityTransportMatches,
   nativeCallableIdentityTransportMatches,
-  nativeCallableLogicalReceiverTransportMatches,
   type NativeCallableEntryReceiver
 } from '../conversion/native-callable-adapter.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
@@ -516,8 +516,10 @@ const IGNORES_LOGICAL_RECEIVER = 128
 const UNRESTRICTED_UNKNOWN_HEAPS = 256
 /** A call site or heap effect is revisited when this cell changes (`DirtyQueue`). */
 const WATCHED = 512
+// Backward publication can queue a cell without changing its forward facts.
+const FORWARD_PENDING = 1024
 /** `OriginCell.state` keeps the flags below this and the version above it. */
-const FLAG_SPAN = 1024
+const FLAG_SPAN = 2048
 
 /** What few cells ever hold: under one cell in thirty gets any of these. */
 interface OriginCellRare {
@@ -606,6 +608,12 @@ class OriginCell {
   }
   set queued(on: boolean) {
     this.setFlag(QUEUED, on)
+  }
+  get forwardPending(): boolean {
+    return this.flag(FORWARD_PENDING)
+  }
+  set forwardPending(on: boolean) {
+    this.setFlag(FORWARD_PENDING, on)
   }
   get documentInstalled(): boolean {
     return this.flag(DOCUMENT_INSTALLED)
@@ -873,6 +881,70 @@ const ownedOperationKinds: ReadonlySet<IrOperation['kind']> = new Set<IrOperatio
   'super-initialize'
 ])
 
+type EntryWrites = Map<IrBlockId, Map<DeclarationId, readonly IrValueId[] | null>>
+interface BindingRevision {
+  entry: IrBlockId
+  inputs: (DeclarationId | IrBlockId | IrValueId | boolean | number)[]
+  reads: Map<IrValueId, readonly IrValueId[]>
+  predecessors: Map<IrBlockId, IrBlockId[]>
+  stores: Map<IrBlockId, Map<DeclarationId, IrValueId>>
+  answers: EntryWrites
+}
+const bindingRevisions = new WeakMap<ReadonlyMap<DeclarationId, BindingPlacement>, Map<PhysicalBodyId, BindingRevision>>()
+
+// An unchanged entry and successor sequence imply the same reachable blocks
+// in the same order. Boolean operation tags and numeric successor counts
+// delimit the ID stream, including blocks with no tracked operations.
+const sameBindingInputs = (body: IrBody, prior: BindingRevision, tracked: (id: DeclarationId) => boolean): boolean => {
+  const { inputs } = prior
+  let index = 0
+  for (const id of prior.stores.keys()) {
+    const block = body.blocks.get(id)
+    if (!block) return false
+    for (const op of block.operations) {
+      if ((op.kind !== 'binding-read' && op.kind !== 'binding-write') || !tracked(op.declaration)) continue
+      if (inputs[index++] !== (op.kind === 'binding-read') || inputs[index++] !== op.declaration) return false
+      if (inputs[index++] !== (op.kind === 'binding-read' ? op.result.id : op.value.value)) return false
+    }
+    const next = successorsOfTerminator(block.terminator)
+    if (inputs[index++] !== next.length) return false
+    for (const successor of next) if (inputs[index++] !== successor) return false
+  }
+  return index === inputs.length
+}
+
+// Only the ordered incoming edges and last store on each path can affect
+// an entry query. Keep IDs only, and publish just the queries still in use.
+const invalidateBindingEntries = (body: IrBody, prior: BindingRevision, next: BindingRevision): void => {
+  const changedEdges = new Set<IrBlockId>()
+  const changedStores = new Map<DeclarationId, Set<IrBlockId>>()
+  const change = (block: IrBlockId, declaration: DeclarationId): void => {
+    let pending = changedStores.get(declaration)
+    if (!pending) changedStores.set(declaration, (pending = new Set()))
+    for (const id of successorsOfTerminator(body.blocks.get(block)!.terminator)) pending.add(id)
+  }
+  for (const [id, stores] of next.stores) {
+    const before = prior.predecessors.get(id) ?? []
+    const after = next.predecessors.get(id) ?? []
+    if (before.length !== after.length || before.some((p, i) => p !== after[i])) changedEdges.add(id)
+    const old = prior.stores.get(id)
+    for (const [key, value] of stores) if (old?.get(key) !== value) change(id, key)
+    if (old) for (const key of old.keys()) if (!stores.has(key)) change(id, key)
+  }
+  for (const id of changedEdges) {
+    prior.answers.delete(id)
+    for (const child of successorsOfTerminator(body.blocks.get(id)!.terminator)) changedEdges.add(child)
+  }
+  for (const [key, pending] of changedStores) {
+    for (const id of pending) {
+      prior.answers.get(id)?.delete(key)
+      // The entry can change even when a write kills the change on exit.
+      if (next.stores.get(id)?.has(key) || id === body.entry || changedEdges.has(id)) continue
+      for (const child of successorsOfTerminator(body.blocks.get(id)!.terminator)) pending.add(child)
+    }
+  }
+}
+
 /**
  * Reaching definitions for private lexical cells, keyed by the read result.
  * An ordinary CFG edge carries the current store around a loop just as it
@@ -897,6 +969,9 @@ export const exactReachingBindingWritesOf = (
         else if (owner !== body) owners.set(operation.declaration, null)
       }
   }
+  const previous = bindingRevisions.get(placements)
+  const revisions = new Map<PhysicalBodyId, BindingRevision>()
+  bindingRevisions.set(placements, revisions)
   const exact = new Map<IrValueId, readonly IrValueId[]>()
   bodyLoop: for (const body of bodies) {
     if (body.tryRegions.length > 0 || (body.iteratorCloseRegions?.length ?? 0) > 0) continue
@@ -905,6 +980,14 @@ export const exactReachingBindingWritesOf = (
       const storage = placements.get(declaration)?.storage.kind
       return (storage === 'local' || storage === 'region') && owners.get(declaration) === body && !shared.has(declaration)
     }
+    const prior = previous?.get(body.owner)
+    const reusable = prior?.entry === body.entry ? prior : undefined
+    if (reusable && sameBindingInputs(body, reusable, tracked)) {
+      revisions.set(body.owner, reusable)
+      for (const [id, writes] of reusable.reads) exact.set(id, writes)
+      continue
+    }
+    const inputs: BindingRevision['inputs'] = []
     const reachable = new Set([body.entry])
     const predecessors = new Map<IrBlockId, IrBlockId[]>()
     const stores = new Map<IrBlockId, Map<DeclarationId, IrValueId>>()
@@ -912,35 +995,47 @@ export const exactReachingBindingWritesOf = (
       const block = body.blocks.get(id)
       if (!block) continue bodyLoop
       const last = new Map<DeclarationId, IrValueId>()
-      for (const operation of block.operations)
-        if (operation.kind === 'binding-write' && tracked(operation.declaration)) last.set(operation.declaration, operation.value.value)
+      for (const operation of block.operations) {
+        if (operation.kind === 'binding-write' && tracked(operation.declaration)) {
+          last.set(operation.declaration, operation.value.value)
+          inputs.push(false, operation.declaration, operation.value.value)
+        } else if (operation.kind === 'binding-read' && tracked(operation.declaration))
+          inputs.push(true, operation.declaration, operation.result.id)
+      }
       stores.set(id, last)
-      for (const next of successorsOfTerminator(block.terminator)) {
+      const successors = successorsOfTerminator(block.terminator)
+      inputs.push(successors.length)
+      for (const next of successors) {
+        inputs.push(next)
         reachable.add(next)
         const incoming = predecessors.get(next)
         if (incoming) incoming.push(id)
         else predecessors.set(next, [id])
       }
     }
-    const entryCache = new Map<IrBlockId, Map<DeclarationId, readonly IrValueId[] | null>>()
-    const reachingAtEntry = (block: IrBlockId, declaration: DeclarationId): readonly IrValueId[] | null => {
-      if (block === body.entry) return null
-      let cache = entryCache.get(block)
-      if (!cache) entryCache.set(block, (cache = new Map()))
-      if (cache.has(declaration)) return cache.get(declaration) ?? null
+    const revision: BindingRevision = { entry: body.entry, inputs, reads: new Map(), predecessors, stores, answers: new Map() }
+    revisions.set(body.owner, revision)
+    const solveReachingWrites = (block: IrBlockId, declaration: DeclarationId): readonly IrValueId[] | null => {
       const pending = new Set(predecessors.get(block))
       const writes = new Set<IrValueId>()
       for (const predecessor of pending) {
         const held = stores.get(predecessor)?.get(declaration)
         if (held !== undefined) writes.add(held)
-        else if (predecessor === body.entry) {
-          cache.set(declaration, null)
-          return null
-        } else {
+        else if (predecessor === body.entry) return null
+        else {
           for (const previous of predecessors.get(predecessor) ?? []) pending.add(previous)
         }
       }
-      const result = writes.size === 0 ? null : [...writes]
+      return writes.size === 0 ? null : [...writes]
+    }
+    const reachingAtEntry = (block: IrBlockId, declaration: DeclarationId): readonly IrValueId[] | null => {
+      if (block === body.entry) return null
+      if (!revision.answers.size && reusable) invalidateBindingEntries(body, reusable, revision)
+      let cache = revision.answers.get(block)
+      if (!cache) revision.answers.set(block, (cache = new Map()))
+      if (cache.has(declaration)) return cache.get(declaration) ?? null
+      const saved = reusable?.answers.get(block)?.get(declaration)
+      const result = saved === undefined ? solveReachingWrites(block, declaration) : saved
       cache.set(declaration, result)
       return result
     }
@@ -951,7 +1046,10 @@ export const exactReachingBindingWritesOf = (
         else if (operation.kind === 'binding-read' && tracked(operation.declaration)) {
           const local = latest.get(operation.declaration)
           const reaching = local === undefined ? reachingAtEntry(id, operation.declaration) : [local]
-          if (reaching !== null) exact.set(operation.result.id, reaching)
+          if (reaching !== null) {
+            revision.reads.set(operation.result.id, reaching)
+            exact.set(operation.result.id, reaching)
+          }
         }
       }
     }
@@ -1096,13 +1194,16 @@ const solveNativeCallableFlow = (
     }
     return watchers
   }
-  const changed = (cell: OriginCell): void => {
+  const changed = (cell: OriginCell, change: 'payload' | 'callee' | 'escape' = 'payload'): void => {
     revision++
     cell.version++
+    if (change !== 'escape') cell.forwardPending = true
     schedule(cell)
     if (cell.watched) {
       const watchers = cellWatchers.get(cell)!
-      for (const index of watchers.calls) callQueue.mark(index)
+      // Invocations observe only the function set and the first unknown
+      // origin. Heap stores and publications travel over installed links.
+      if (change === 'callee') for (const index of watchers.calls) callQueue.mark(index)
       for (const index of watchers.effects) effectQueue.mark(index)
     }
   }
@@ -1116,7 +1217,7 @@ const solveNativeCallableFlow = (
     blockDocument(cell)
     if (cell.functions.has(id)) return
     ownCellSet(cell.functions, emptyFunctionCells, (own) => (cell.functions = own)).add(id)
-    changed(cell)
+    changed(cell, 'callee')
   }
   // How many of a cell's functions and heaps each of its edges has already
   // handed on (`settle`), kept only for a cell whose sets reach
@@ -1148,7 +1249,7 @@ const solveNativeCallableFlow = (
     if (!cell.unknown) {
       cell.unknown = true
       cell.unknownHeaps = admitted === undefined ? null : new Set(admitted)
-      changed(cell)
+      changed(cell, 'callee')
     } else if (cell.unknownHeaps !== null) {
       if (admitted === undefined) {
         cell.unknownHeaps = null
@@ -1173,7 +1274,7 @@ const solveNativeCallableFlow = (
         grew = true
       }
     if (grew) {
-      changed(cell)
+      changed(cell, 'escape')
       incomingEach(cell, schedule)
     }
     if (trace && reason !== undefined) cell.escapeReason ??= reason
@@ -1190,7 +1291,7 @@ const solveNativeCallableFlow = (
     if (cell.functions.size === 0) {
       if (!cell.escaped) {
         cell.escaped = true
-        changed(cell)
+        changed(cell, 'escape')
         incomingEach(cell, schedule)
       }
       if (trace && target.escapeReason !== undefined) cell.escapeReason ??= target.escapeReason
@@ -1226,7 +1327,7 @@ const solveNativeCallableFlow = (
         }
       }
     if (grew) {
-      changed(cell)
+      changed(cell, 'escape')
       incomingEach(cell, schedule)
     }
     if (trace && target.escapeReason !== undefined) cell.escapeReason ??= target.escapeReason
@@ -1578,33 +1679,16 @@ const solveNativeCallableFlow = (
       ? { heaps: [heap], complete: heap.valid }
       : { heaps: [], complete: representation.kind === 'null' || representation.kind === 'undefined' }
   }
-  const related = (a: DeclarationId, b: DeclarationId): boolean => a === b || extendsClass(classes, a, b) || extendsClass(classes, b, a)
-  // The class map is fixed before solving, and this answer depends on nothing
-  // else, but it is asked once per published heap per family candidate -- each
-  // time a walk of every class and its ancestry.
-  const methodLayoutsByDeclaration = new Map<DeclarationId, readonly ClassLayout[]>()
-  const methodLayoutsOf = (declaration: DeclarationId): readonly ClassLayout[] => {
-    let held = methodLayoutsByDeclaration.get(declaration)
-    if (!held) {
-      held = [...classes.values()].filter(
-        (layout) => layout.declaration === declaration || extendsClass(classes, declaration, layout.declaration)
-      )
-      methodLayoutsByDeclaration.set(declaration, held)
-    }
-    return held
-  }
+  const effects = classEffectsOf(placements, classes)
   const families = new WeakMap<NativeHeap, readonly NativeHeap[]>()
   const familyOf = (heap: NativeHeap): readonly NativeHeap[] => {
     const known = families.get(heap)
     if (known) return known
-    // All class summaries are installed before solving. Field validity may
-    // change, but class ancestry and allocation identity do not.
+    // Each solve binds stable declaration IDs to this generation's cells.
     const family =
       heap.template !== undefined || heap.declaration === null
         ? [heap]
-        : [...classHeaps.values()].filter(
-            (candidate) => candidate.declaration !== null && related(heap.declaration!, candidate.declaration)
-          )
+        : effects.get(heap.declaration)!.family.map((id) => classHeaps.get(id)!)
     families.set(heap, family)
     return family
   }
@@ -1808,9 +1892,7 @@ const solveNativeCallableFlow = (
     return allowed.some(
       (target) =>
         template === target ||
-        (heap.declaration !== null &&
-          target.declaration !== null &&
-          (heap.declaration === target.declaration || extendsClass(classes, heap.declaration, target.declaration)))
+        (heap.declaration !== null && target.declaration !== null && effects.get(heap.declaration)!.ancestors.includes(target.declaration))
     )
   }
   const allocations = new Map<IrValueId, readonly NativeHeap[]>()
@@ -1833,13 +1915,7 @@ const solveNativeCallableFlow = (
     const heaps = [...new Set(templatesOfAllocation)].map((template): NativeHeap => {
       const fields = new Map<string, { readonly cell: OriginCell; readonly representation: Representation }>()
       const templates =
-        template.declaration === null
-          ? [template]
-          : familyOf(template).filter(
-              (candidate) =>
-                candidate.declaration !== null &&
-                (candidate.declaration === template.declaration || extendsClass(classes, template.declaration!, candidate.declaration))
-            )
+        template.declaration === null ? [template] : effects.get(template.declaration)!.ancestors.map((id) => classHeaps.get(id)!)
       for (const parent of [...templates].reverse())
         for (const [key, slot] of parent.fields) fields.set(key, { cell: fresh(), representation: slot.representation })
       for (const [key, slot] of template.fields) fields.set(key, { cell: fresh(), representation: slot.representation })
@@ -2084,19 +2160,12 @@ const solveNativeCallableFlow = (
           ? [operation.closedCallee.functionId]
           : operation.closedCallee.functionIds)
     ])
-  const constructionEntriesOf = (layout: ClassLayout, seen = new Set<DeclarationId>()): readonly FunctionId[] => {
-    if (seen.has(layout.declaration)) return []
-    seen.add(layout.declaration)
-    const constructed = constructedBaseOf(layout)
-    const base = constructed === null ? undefined : classes.get(constructed)
-    return [
-      ...(layout.constructor === null ? [] : [layout.constructor]),
-      ...layout.fields.flatMap((field) => (field.initializer === null ? [] : [field.initializer])),
-      ...(base ? constructionEntriesOf(base, seen) : [])
-    ]
-  }
+  const constructionEntriesOf = (layout: ClassLayout): readonly FunctionId[] => effects.get(layout.declaration)!.construction
   const externalEntries = new Set<FunctionId>()
   const externalEntry = (id: FunctionId, reason: string): void => {
+    // The entire frame (including dormant bodies) was installed before
+    // propagation. Once opened, future origins flow through its live cells.
+    if (externalEntries.has(id)) return
     externalEntries.add(id)
     enter(id)
     const receiver = frameReceivers.get(id)
@@ -3561,6 +3630,20 @@ const solveNativeCallableFlow = (
   }
   const escapedFunctions = new Set<FunctionId>()
   const escapedHeaps = new Set<NativeHeap>()
+  // An escaped instance exposes its own fields, but its class surface is
+  // shared with every other instance and every derived layout.
+  const exposedLayouts = new Set<ClassLayout>()
+  // Invalid summaries can still acquire fields through a later view. Only
+  // that suffix needs external origins. Iterating the live map also covers
+  // fields discovered recursively while seeding one of its slots.
+  const openedSlots = new Map<NativeHeap, number>()
+  const exposeInvalidSlots = (heap: NativeHeap, reason: string): void => {
+    const done = openedSlots.get(heap) ?? 0
+    if (done === heap.fields.size) return
+    let index = 0
+    for (const slot of heap.fields.values()) if (index++ >= done) external(slot.cell, slot.representation, reason)
+    openedSlots.set(heap, index)
+  }
   // How far into an escaped cell's large function and heap sets the escape
   // pass has reached (`settle`).
   const escapedFunctionsDone = new Map<OriginCell, number>()
@@ -3613,6 +3696,9 @@ const solveNativeCallableFlow = (
   // made for the solve: a visitor made per popped cell was an allocation for
   // every cell visit.
   let edgeCell: OriginCell | null = null
+  const visitPublication = (target: OriginCell): void => {
+    if (target.escaped) absorbEscape(edgeCell!, target)
+  }
   const visitEdge = (target: OriginCell, allowed: readonly NativeHeap[] | null): void => {
     const cell = edgeCell!
     // A cell with no rare part holds no views, snapshots or documents
@@ -3784,15 +3870,20 @@ const solveNativeCallableFlow = (
       sweptEpoch = heapEpoch
       // Conflicting physical views and unsupported record protocols cannot
       // retain facts inferred through an earlier plain view of the same shape.
-      for (const heap of recordHeaps.values())
-        if (!heap.valid) for (const slot of heap.fields.values()) external(slot.cell, slot.representation, 'unproven-record-layout')
-      for (const heap of arrayHeaps.values())
-        if (!heap.valid) for (const slot of heap.fields.values()) external(slot.cell, slot.representation, 'unproven-array-storage')
+      for (const heap of recordHeaps.values()) if (!heap.valid) exposeInvalidSlots(heap, 'unproven-record-layout')
+      for (const heap of arrayHeaps.values()) if (!heap.valid) exposeInvalidSlots(heap, 'unproven-array-storage')
       while (pendingCells.length > 0) {
         const cell = popCell()
         sweepIndex = cell.index
         edgeCell = cell
-        forEachEdge(cell, visitEdge)
+        // A newly linked edge or any new forward origin marks the cell
+        // even if it is already queued for a backward visit. Clear before
+        // visiting so a self-edge can schedule the next delta.
+        // A later conversion can widen a field view outside this cell.
+        if (cell.forwardPending || (cell.hasRare() && cell.fieldViews.size > 0)) {
+          cell.forwardPending = false
+          forEachEdge(cell, visitEdge)
+        } else forEachEdge(cell, visitPublication)
         if (!cell.unknown && !cell.escaped) continue
         // An escaped cell is processed again every time it changes, and its
         // sets only grow (a shared set is copied, in order, before a write):
@@ -3818,8 +3909,8 @@ const solveNativeCallableFlow = (
           enter(id)
           const reason = `external-entry:${id}:${cell.unknownReason ?? cell.escapeReason ?? 'publication'}`
           externalEntry(id, reason)
-          for (const layout of classes.values())
-            if (layout.constructor === id) for (const entry of constructionEntriesOf(layout)) externalEntry(entry, reason)
+          for (const layout of classLayoutsConstructedBy(classes, id))
+            for (const entry of constructionEntriesOf(layout)) externalEntry(entry, reason)
         }
         if (resumeFunctions) escapedFunctionsDone.set(cell, functions.size)
         const heaps = cell.heaps
@@ -3858,8 +3949,11 @@ const solveNativeCallableFlow = (
             // Unknown observers can call prototype methods as well as values
             // stored in own fields. Opening these entries is what makes method
             // deferral safe after publication, including base-typed aliases.
-            const methodLayouts = candidate.declaration === null ? [] : methodLayoutsOf(candidate.declaration)
-            for (const layout of methodLayouts) {
+            const ancestors = candidate.declaration === null ? [] : effects.get(candidate.declaration)!.ancestors
+            for (const declaration of ancestors) {
+              const layout = classes.get(declaration)!
+              if (exposedLayouts.has(layout)) continue
+              exposedLayouts.add(layout)
               // An instance observer can recover its constructor and mutate the same static cells.
               for (const heap of constructorHeapsOf(layout.declaration))
                 for (const slot of heap.fields.values()) external(slot.cell, slot.representation, 'external-instance-constructor-static')
@@ -4067,42 +4161,7 @@ const solveNativeCallableFlow = (
   // while retaining its source's logical receiver contract. Grow that
   // positive contract through admitted conversions and complete SSA joins;
   // neither a public nil ABI nor one ignored arm licenses an unknown source.
-  const localWrites = new Map<DeclarationId, IrValueId[]>()
-  for (const operation of operations)
-    if (operation.kind === 'binding-write') {
-      const writes = localWrites.get(operation.declaration) ?? []
-      writes.push(operation.value.value)
-      localWrites.set(operation.declaration, writes)
-    }
-  let changedReceiverContract = true
-  while (changedReceiverContract) {
-    changedReceiverContract = false
-    for (const operation of operations) {
-      const result = resultOfIrOperation(operation)
-      if (!result || ignoredLogicalReceiverValues.has(result.id)) continue
-      const sourceIgnores = (source: IrValueId): boolean => ignoredLogicalReceiverValues.has(source)
-      let ignored = false
-      if (operation.kind === 'convert')
-        ignored =
-          sourceIgnores(operation.source.value) &&
-          nativeCallableLogicalReceiverTransportMatches(
-            operation.source.representation,
-            operation.result.representation,
-            conversions?.nodeById(operation.conversionUse)
-          )
-      else if (operation.kind === 'phi')
-        ignored = operation.incoming.length > 0 && operation.incoming.every((incoming) => sourceIgnores(incoming.value.value))
-      else if (operation.kind === 'binding-read') {
-        const storage = placements.get(operation.declaration)?.storage.kind
-        const writes = localWrites.get(operation.declaration)
-        ignored = (storage === 'local' || storage === 'region') && writes !== undefined && writes.length > 0 && writes.every(sourceIgnores)
-      }
-      if (ignored) {
-        ignoredLogicalReceiverValues.add(result.id)
-        changedReceiverContract = true
-      }
-    }
-  }
+  propagateIgnoredReceivers(ignoredLogicalReceiverValues, operations, placements, conversions)
   const nativeFieldStorageValues = new Map<IrValueId, ReadonlyMap<string, readonly Representation[]>>()
   const nativeFieldMethodValues = new Map<IrValueId, ReadonlyMap<string, Representation>>()
   const nativeAccessorStorageValues = new Map<
@@ -5049,6 +5108,22 @@ export const forgetRememberedCallableFlows = (): void => {
  */
 /** The heap limit from which a solve keeps the other kind's remembered answer (`nativeCallableFlowOf`). */
 const KEEP_OTHER_KIND_HEAP = 3 * 1024 * 1024 * 1024
+
+// Final recipe publication asks for the program-conversion flow again.
+// Retain at most that candidate on heaps that already support two flows.
+// The ordinary cache lookup still checks the final bodies and conversions
+// and releases a stale candidate before solving its replacement.
+export const prepareCallableFlowForCertification = (classes: ReadonlyMap<DeclarationId, ClassLayout>): void => {
+  const entries = rememberedEntries
+  if (!entries || entries !== rememberedFlows.get(classes) || getHeapStatistics().heap_size_limit < KEEP_OTHER_KIND_HEAP) {
+    forgetRememberedCallableFlows()
+    return
+  }
+  const candidate = entries.find((entry) => entry.programConversions !== null && entry.constructionTopology === null)
+  entries.length = 0
+  if (candidate) entries.push(candidate)
+}
+
 const flowKindOf = (programConversions: unknown, constructionTopology: unknown): number =>
   (programConversions == null ? 0 : 1) + (constructionTopology == null ? 0 : 2)
 
@@ -5141,24 +5216,22 @@ export const nativeCallableFlowOf = (...args: Parameters<typeof computeNativeCal
 }
 
 /**
- * `nativeCallableFlowOf(...).ignoredLogicalReceiverValues`. The set names
- * values only, so a remembered answer over the same data apart from the
- * fields the solve reads only as citations answers it as solved, without
- * re-pointing (`dataEqualValueAnswer`). Re-pointing could not take it: the
- * cited fields hold objects the flow itself allocated (a document array
- * entry), which no pairing reaches.
+ * Only value and function ids survive a change to citation fields, and
+ * only when the active view nodes still agree. The cited fields can hold
+ * objects the flow itself allocated (a document array entry), so a full
+ * flow cannot be re-pointed through this pairing.
  */
-export const ignoredLogicalReceiverValuesOf = (
+const rememberedValueAnswerOf = (
   bodies: readonly IrBody[],
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   conversions: ConversionsArgument,
   deriver: Pick<RepresentationDeriver, 'layoutOf'> | null
-): ReadonlySet<IrValueId> => {
+): Pick<NativeCallableFlow, 'ignoredLogicalReceiverValues' | 'callables'> | null => {
   const entries = rememberedFlows.get(classes)
   if (entries !== undefined && entries === rememberedEntries) {
     let viewNodes: readonly ConversionNode[] | null = null
-    const answer = dataEqualValueAnswer({
+    return dataEqualValueAnswer({
       entries,
       sameContext: (entry) => entry.placements === placements && entry.conversions === conversions && entry.deriver === deriver,
       bodies,
@@ -5171,10 +5244,21 @@ export const ignoredLogicalReceiverValuesOf = (
       citedOperationFields,
       unreadBodyFields
     })
-    if (answer !== null) return answer.ignoredLogicalReceiverValues
   }
-  return nativeCallableFlowOf(bodies, placements, classes, conversions, undefined, deriver).ignoredLogicalReceiverValues
+  return null
 }
+
+export const ignoredLogicalReceiverValuesOf = (
+  bodies: readonly IrBody[],
+  placements: ReadonlyMap<DeclarationId, BindingPlacement>,
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  conversions: ConversionsArgument,
+  deriver: Pick<RepresentationDeriver, 'layoutOf'> | null
+): ReadonlySet<IrValueId> =>
+  (
+    rememberedValueAnswerOf(bodies, placements, classes, conversions, deriver) ??
+    nativeCallableFlowOf(bodies, placements, classes, conversions, undefined, deriver)
+  ).ignoredLogicalReceiverValues
 
 /** Compatibility view of the same execution/escape census; no second analysis policy. */
 export const closedClassFieldCallablesOf = (
@@ -5184,4 +5268,22 @@ export const closedClassFieldCallablesOf = (
   conversions?: Pick<ConversionCensus, 'nodeById'> & Partial<Pick<ConversionCensus, 'nodeFor'>>,
   trace?: (read: Extract<IrOperation, { kind: 'get' }>, reason: string) => void,
   deriver?: Pick<RepresentationDeriver, 'layoutOf'> | null
-): ReadonlyMap<IrValueId, CallCalleeIdentity> => nativeCallableFlowOf(bodies, placements, classes, conversions, trace, deriver).callables
+): ReadonlyMap<IrValueId, CallCalleeIdentity> => {
+  // Dispatch follows field-view publication. The solver publishes only ids
+  // for these reads. Give dispatch fresh identities to install on the new IR,
+  // just as a new solve would, without reusing operation-keyed facts.
+  if (trace === undefined) {
+    const answer = rememberedValueAnswerOf(bodies, placements, classes, conversions, deriver ?? null)
+    if (answer) {
+      const callables = new Map<IrValueId, CallCalleeIdentity>()
+      for (const [value, identity] of answer.callables) {
+        if (identity.nativeEntryAbi !== undefined)
+          return nativeCallableFlowOf(bodies, placements, classes, conversions, trace, deriver).callables
+        if (identity.kind === 'exact') callables.set(value, { kind: 'exact', functionId: identity.functionId })
+        else callables.set(value, { kind: 'closed-family', functionIds: [...identity.functionIds] })
+      }
+      return callables
+    }
+  }
+  return nativeCallableFlowOf(bodies, placements, classes, conversions, trace, deriver).callables
+}

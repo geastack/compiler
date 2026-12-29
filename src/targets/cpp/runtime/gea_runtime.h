@@ -49,9 +49,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#if defined(GEA_PROFILE_ALLOCATIONS)
-// The allocation profile's backtraces (the leak probe and the allocation-site
-// census). Windows has no <execinfo.h>; its frames come from
+#if defined(ESP_PLATFORM)
+#include <esp_debug_helpers.h>
+#endif
+#if defined(GEA_PROFILE_ALLOCATIONS) || defined(_WIN32) || __has_include(<execinfo.h>)
+// Native backtraces for console.trace and the allocation profile. Windows
+// has no <execinfo.h>; its frames come from
 // RtlCaptureStackBackTrace, declared exactly as <windows.h> declares it rather
 // than by including that header, whose `near`/`far` macros this one cannot take.
 #if defined(_WIN32)
@@ -1816,6 +1819,7 @@ public:
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 /**
@@ -5772,6 +5776,15 @@ inline RefHeader* refHeaderOf(void* object) {
   return reinterpret_cast<RefHeader*>(static_cast<unsigned char*>(object) - refHeaderStride);
 }
 
+// Non-final handles already use the allocation's operations table. This
+// out-of-line path has no type-dependent operation. Keep the decrement and
+// the final-type destructor path specialized at the original call sites.
+[[gnu::noinline]] inline void releaseLastThroughHeader(void* pointer, RefCounts* counts) {
+  std::uint32_t weak = counts->weak;
+  if ((weak & cycleBuffered) != 0 && forgetDeadCandidate(counts)) weak &= ~cycleBuffered;
+  refHeaderOf(pointer)->operations->drop(pointer, counts, weak);
+}
+
 /**
  * The two counts every block carries, standalone or not -- the only part of a
  * block a handle to a standalone type may touch. For every other type this is
@@ -6078,9 +6091,20 @@ struct Ref : detail::RefStorage {
   [[gnu::always_inline]] Ref(Ref&& other) noexcept : detail::RefStorage{other.erased_} { other.erased_ = nullptr; }
 
   template <typename Other, typename = std::enable_if_t<std::is_convertible_v<Other*, T*>>>
-  Ref(const Ref<Other>& other)
-      : detail::RefStorage{other.isUndefined() ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(2))
-                                             : static_cast<void*>(static_cast<T*>(other.get()))} {
+  Ref(const Ref<Other>& other) : detail::RefStorage{convertedPointer(other)} { retain(); }
+
+  // An upcast of the final owner transfers the same count. Keep the same
+  // layout checks as a copy, including the undefined receiver sentinel.
+  // Erased handles are used by the runtime's receiver adapters. Keep their
+  // existing copy semantics. Only a typed base receives a moved upcast.
+  template <typename Other, typename = std::enable_if_t<!std::is_void_v<T> && std::is_convertible_v<Other*, T*>>>
+  Ref(Ref<Other>&& other) noexcept : detail::RefStorage{convertedPointer(other)} {
+    other.erased_ = nullptr;
+  }
+
+ private:
+  template <typename Other>
+  static void* convertedPointer(const Ref<Other>& other) noexcept {
     // A STANDALONE block may never be named by a handle of another type --
     // that is the whole of `refStandalone`'s contract, and both halves of a
     // block's addressing depend on it: `refCountsOf` subtracts
@@ -6091,14 +6115,16 @@ struct Ref : detail::RefStorage {
     static_assert(!detail::refStandalone<Other>,
                   "a standalone gea::Ref may not convert to a handle of another type (see refStandalone)");
 #ifndef NDEBUG
-    if (other.get() != nullptr && static_cast<const void*>(pointer()) != static_cast<const void*>(other.get())) {
+    if (other.get() != nullptr && static_cast<const void*>(static_cast<T*>(other.get())) != static_cast<const void*>(other.get())) {
       std::fprintf(stderr, "gea: a Ref conversion moved the object address; the base subobject is not at offset zero\n");
       gea::detail::abortAfterFlush();
     }
 #endif
-    retain();
+    return other.isUndefined() ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(2))
+                               : static_cast<void*>(static_cast<T*>(other.get()));
   }
 
+ public:
   [[gnu::always_inline]] Ref& operator=(const Ref& other) {
     Ref copy(other);
     swap(copy);
@@ -6336,7 +6362,8 @@ struct Ref : detail::RefStorage {
       }
       return;
     }
-    releaseLast(pointer, counts);
+    if constexpr (std::is_final_v<T> && !detail::NativeViewTarget<T>::value) releaseLast(pointer, counts);
+    else detail::releaseLastThroughHeader(pointer, counts);
   }
 
   // Keep the common retain/release pair visible to the optimizer without
@@ -6351,40 +6378,29 @@ struct Ref : detail::RefStorage {
   // handles whose null-ness clang had just written and then had to re-test,
   // because this call had taken their address on the previous iteration.
   [[gnu::noinline]] static void releaseLast(T* pointer, detail::RefCounts* counts) {
-    if constexpr (std::is_final_v<T> && !detail::NativeViewTarget<T>::value) {
+    static_assert(std::is_final_v<T> && !detail::NativeViewTarget<T>::value);
 #if defined(GEA_PROFILE_ALLOCATIONS)
-      detail::profileRefDestroyed<T>(detail::refBlockSize<T>, detail::cycleState().collecting, pointer);
+    detail::profileRefDestroyed<T>(detail::refBlockSize<T>, detail::cycleState().collecting, pointer);
 #endif
-      std::uint32_t weak = counts->weak;
-      if ((weak & detail::expandoTagged) != 0) [[unlikely]] {
-        detail::dropTaggedExpando(pointer, counts);
-        weak = counts->weak;
-      }
-      if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
-      // See `RefOperationsFor::destroy`: an object that died `cycleMature`
-      // must not carry the bit into the `weak == 0` check just below.
-      //
-      // Pinned across the destructor, in the same store: an object can hold a
-      // `WeakRef` to ITSELF (a method installed on its own object literal
-      // binds its holder weakly, `CallableObject::bindHolder`), and that
-      // handle dies inside `~T()`. Unpinned, it would see `strong == 0 &&
-      // weak == 0` and free the block mid-destruction, and the test below
-      // would free it again. The cycle collector's destroy loop pins the same
-      // way.
-      counts->weak = (weak & ~(detail::cycleMature | detail::cyclePermanent)) + 1;
-      pointer->~T();
-      if (--counts->weak == 0) detail::AllocationPool<detail::refBlockSize<T>, detail::refBlockAlign<T>>::give(counts);
-      return;
-    } else {
-      // See the final-type branch above. One indirect call, not two: the
-      // table's `drop` pins, destroys and gives the block back, where this
-      // used to call `destroy` and then `release` through the same table --
-      // a second indirect branch, at a site every type shares, so its target
-      // changes with the type that dies.
-      std::uint32_t weak = counts->weak;
-      if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
-      detail::refHeaderOf(pointer)->operations->drop(pointer, counts, weak);
+    std::uint32_t weak = counts->weak;
+    if ((weak & detail::expandoTagged) != 0) [[unlikely]] {
+      detail::dropTaggedExpando(pointer, counts);
+      weak = counts->weak;
     }
+    if ((weak & detail::cycleBuffered) != 0 && detail::forgetDeadCandidate(counts)) weak &= ~detail::cycleBuffered;
+    // See `RefOperationsFor::destroy`: an object that died `cycleMature`
+    // must not carry the bit into the `weak == 0` check just below.
+    //
+    // Pinned across the destructor, in the same store: an object can hold a
+    // `WeakRef` to ITSELF (a method installed on its own object literal
+    // binds its holder weakly, `CallableObject::bindHolder`), and that
+    // handle dies inside `~T()`. Unpinned, it would see `strong == 0 &&
+    // weak == 0` and free the block mid-destruction, and the test below
+    // would free it again. The cycle collector's destroy loop pins the same
+    // way.
+    counts->weak = (weak & ~(detail::cycleMature | detail::cyclePermanent)) + 1;
+    pointer->~T();
+    if (--counts->weak == 0) detail::AllocationPool<detail::refBlockSize<T>, detail::refBlockAlign<T>>::give(counts);
   }
 
   /** The object, typed: the base stores it erased so every handle type reads the one member under one access path (see `detail::RefStorage`). */
@@ -10418,6 +10434,13 @@ namespace detail {
   bigint_detail::fail("TypeError", "Cannot modify a frozen Array");
 }
 
+// ArraySetLength compares the numeric length with ToUint32 before any
+// mutation. Reject NaN and infinities before converting to an integer.
+inline void requireArrayLength(double length) {
+  if (!std::isfinite(length) || length < 0.0 || length > 4294967295.0 || length != std::floor(length))
+    host::throwRuntimeError("RangeError", "Invalid array length");
+}
+
 }  // namespace detail
 
 /**
@@ -11871,10 +11894,7 @@ struct ArrayObject {
   void setLength(double newLength) {
     requireMutable();
     if (!hasWritableLength()) detail::failFrozenArrayMutation();
-    if (newLength < 0.0 || newLength > 4294967295.0 || newLength != static_cast<double>(static_cast<uint32_t>(newLength))) {
-      std::fprintf(stderr, "gea: array length %f is not a valid Array length\n", newLength);
-      gea::detail::abortAfterFlush();
-    }
+    detail::requireArrayLength(newLength);
     std::size_t newSize = static_cast<size_t>(newLength);
     if (liveSource) { liveSource->resize(newLength); return; }
     const bool complete = truncateArrayIndexedDescriptors(indexedDescriptors, newSize);
@@ -11898,7 +11918,7 @@ struct ArrayObject {
   /** `[[Delete]]` of one indexed property, preserving Array length. */
   bool removeElement(std::size_t index) {
     if (liveSource) return liveSource->remove(index);
-    if (frozen) return false;
+    if (frozen) return !present(index);
     if (!deleteArrayIndexedDescriptor(indexedDescriptors, index)) return false;
     if (index >= size()) return true;
     openHoles();
@@ -14619,8 +14639,9 @@ enum class WellKnownSymbol : std::uint32_t {
 };
 
 /** Descriptions, by id, for `description`/`toString`. Grows only as symbols are minted. */
-inline std::vector<std::string>& symbolDescriptions() {
-  GEA_REALM_LOCAL(std::vector<std::string>, descriptions, {});
+using SymbolDescriptions = std::vector<std::optional<std::string>>;
+inline SymbolDescriptions& symbolDescriptions() {
+  GEA_REALM_LOCAL(SymbolDescriptions, descriptions, {});
   return descriptions;
 }
 
@@ -14630,9 +14651,9 @@ inline std::uint32_t& symbolCounter() {
   return next;
 }
 
-inline Symbol mintSymbol(const std::string& description) {
+inline Symbol mintSymbol(const std::optional<std::string>& description) {
   const std::uint32_t id = symbolCounter()++;
-  std::vector<std::string>& descriptions = symbolDescriptions();
+  auto& descriptions = symbolDescriptions();
   if (descriptions.size() <= id) descriptions.resize(static_cast<std::size_t>(id) + 1);
   descriptions[id] = description;
   return Symbol(id);
@@ -14659,7 +14680,7 @@ inline std::map<std::string, Symbol>& symbolRegistry() {
 inline Symbol wellKnownSymbol(detail::WellKnownSymbol which) { return Symbol(static_cast<std::uint32_t>(which)); }
 
 /** `Symbol()` / `Symbol(description)`. A fresh symbol every call, by definition. */
-inline Symbol makeSymbol() { return detail::mintSymbol(std::string()); }
+inline Symbol makeSymbol() { return detail::mintSymbol(std::nullopt); }
 inline Symbol makeSymbol(const std::string& description) { return detail::mintSymbol(description); }
 
 /** `Symbol.for(key)`: the registry's symbol for this key, minted on first ask. */
@@ -15324,11 +15345,10 @@ inline const char* wellKnownSymbolName(const Symbol& symbol) {
 
 inline Optional<std::string> symbolDescription(const Symbol& symbol) {
   if (const char* wellKnown = wellKnownSymbolName(symbol)) return Optional<std::string>(std::string(wellKnown));
-  const std::vector<std::string>& descriptions = detail::symbolDescriptions();
+  const auto& descriptions = detail::symbolDescriptions();
   if (symbol.id() >= descriptions.size()) return Optional<std::string>();
-  const std::string& description = descriptions[symbol.id()];
-  if (description.empty()) return Optional<std::string>();
-  return Optional<std::string>(description);
+  const auto& description = descriptions[symbol.id()];
+  return description ? Optional<std::string>(*description) : Optional<std::string>();
 }
 
 inline Optional<std::string> symbolKeyFor(const Symbol& symbol) {
@@ -16516,6 +16536,15 @@ class Dictionary {
       visit(entry.first, entry.second);
     }
     return true;
+  }
+
+  // Borrow only for an immediate copy into a local enumerator. No alias,
+  // view or descriptor may contribute a key or change its visibility.
+  std::optional<std::string_view> soleOrdinaryKey() const {
+    if constexpr (!aliasable) {
+      if (!view_ && !nativeOverlay_ && !attributes_ && first_ && entries_.empty()) return first_->first;
+    }
+    return std::nullopt;
   }
 
   // Each enumerator retains an immutable key snapshot. Repeated walks of a
@@ -18378,6 +18407,17 @@ inline bool weakKeySame(const K& left, const K& right) {
  * TypeScript may pass a class instance through a structurally compatible
  * `object` key type, and that must remain the same object at runtime.
  */
+// Symbols use the same realm identity as Symbol.for and Symbol.keyFor.
+// Give each admissible id one stable address in a node-based table, never
+// the address of a copied Symbol carrier. Registered symbols cannot be
+// held weakly and compare absent on lookup.
+inline const void* weakCollectionIdentity(const Symbol& key) {
+  if (symbolKeyFor(key).has_value()) return nullptr;
+  using WeakSymbolIdentities = std::map<std::uint32_t, unsigned char>;
+  GEA_REALM_LOCAL(WeakSymbolIdentities, identities, {});
+  return &identities[key.id()];
+}
+
 template <typename Key>
 const void* weakCollectionIdentity(const Key& key) {
   if constexpr (requires { key.identity(); }) return key.identity();
@@ -18468,6 +18508,7 @@ class WeakMap {
   void set(const Key& key, V value) {
     pruneExpired();
     const void* identity = weakCollectionIdentity(key);
+    if (!identity) gea::host::throwRuntimeError("TypeError", "Invalid value used as weak map key");
     const auto found = entries_.find(identity);
     if (found != entries_.end()) {
       found->second.second = std::move(value);
@@ -18525,6 +18566,7 @@ class WeakSet {
   void add(const Key& key) {
     pruneExpired();
     const void* identity = weakCollectionIdentity(key);
+    if (!identity) gea::host::throwRuntimeError("TypeError", "Invalid value used in weak set");
     if (items_.find(identity) != items_.end()) return;
     const auto stored = items_.emplace(identity, WeakCollectionKey(key)).first;
     nativeKeys_ = nativeKeys_ || stored->second.nativeWeak;
@@ -19365,6 +19407,9 @@ class Iterator {
    */
   E stepCoroutine() {
     if (!coroutine_->handle || coroutine_->closedBeforeStarting || coroutine_->handle.done()) {
+      // A completion belongs only to the step that produced it. A discarded
+      // result or a cursor alias must not replay it on a later next().
+      if (coroutine_->handle) coroutine_->handle.promise().completion_value = ReturnStorage{};
       done_ = true;
       return E{};
     }
@@ -19639,23 +19684,54 @@ template <typename Cursor, typename Target>
 
 template <typename V>
 class LocalDictionaryCursor {
+  using Table = gea::Ref<Dictionary<V>>;
+  using Cursor = Iterator<std::string>::DictionaryCursor<V>;
+  // A local cursor owns its snapshot. A short sole key fits in the same
+  // space as the shared vector and position, even on 32-bit targets.
+  struct Single {
+    Table table;
+    std::array<char, sizeof(std::shared_ptr<const std::vector<std::string>>)> bytes{};
+    std::uint8_t length = 0;
+    bool consumed = false;
+  };
+  struct End { Table table; };
+  std::variant<Cursor, Single, End> state_;
  public:
   LocalDictionaryCursor() = default;
-  explicit LocalDictionaryCursor(gea::Ref<Dictionary<V>> source) : state_(std::move(source)) {}
+  explicit LocalDictionaryCursor(Table source) {
+    const auto key = source->soleOrdinaryKey();
+    if (key && key->size() <= std::tuple_size_v<decltype(Single::bytes)>) {
+      auto& single = state_.template emplace<Single>();
+      single.table = std::move(source);
+      single.length = static_cast<std::uint8_t>(key->size());
+      std::copy(key->begin(), key->end(), single.bytes.begin());
+    } else {
+      state_.template emplace<Cursor>(std::move(source));
+    }
+  }
   LocalDictionaryCursor(const LocalDictionaryCursor&) = delete;
   LocalDictionaryCursor& operator=(const LocalDictionaryCursor&) = delete;
   LocalDictionaryCursor(LocalDictionaryCursor&&) = default;
   LocalDictionaryCursor& operator=(LocalDictionaryCursor&&) = default;
   std::string arrayNext() {
     std::string value;
-    done_ = !Iterator<std::string>::DictionaryCursor<V>::next(&state_, value);
+    if (auto* cursor = std::get_if<Cursor>(&state_)) {
+      if (Cursor::next(cursor, value)) return value;
+      state_ = End{std::move(cursor->table)};
+    } else if (auto* single = std::get_if<Single>(&state_)) {
+      const std::string_view key(single->bytes.data(), single->length);
+      if (!single->consumed && single->table->has(key)) {
+        single->consumed = true;
+        return std::string(key);
+      }
+      state_ = End{std::move(single->table)};
+    }
     return value;
   }
-  bool done() const { return done_; }
-  friend void geaTraceRefs(const LocalDictionaryCursor& value, detail::RefVisitor& visitor) { detail::traceRefs(value.state_, visitor); }
- private:
-  Iterator<std::string>::DictionaryCursor<V> state_;
-  bool done_ = false;
+  bool done() const { return std::holds_alternative<End>(state_); }
+  friend void geaTraceRefs(const LocalDictionaryCursor& value, detail::RefVisitor& visitor) {
+    std::visit([&](const auto& state) { detail::traceRefs(state.table, visitor); }, value.state_);
+  }
 };
 
 /**
@@ -20433,6 +20509,7 @@ class Promise {
     return result;
   }
 
+  const void* settlementIdentity() const { return state_.get(); }
   bool settled() const { return state_->settled; }
   /** See `Ref::releaseSharedQuiet`; `promise_type`'s release of its own handle when the coroutine finished before it ever suspended. */
   void releaseWhileHeldElsewhere() { state_.releaseSharedQuiet(); }
@@ -20686,6 +20763,7 @@ class Promise<void> {
     return result;
   }
 
+  const void* settlementIdentity() const { return state_.get(); }
   bool settled() const { return state_->settled; }
   /** See `Ref::releaseSharedQuiet`; `promise_type`'s release of its own handle when the coroutine finished before it ever suspended. */
   void releaseWhileHeldElsewhere() { state_.releaseSharedQuiet(); }
@@ -25402,10 +25480,8 @@ void reparentNativeClass(void* derivedEnvironment, void* baseEnvironment) {
   state->parent = std::move(parent);
 }
 
-template <typename NativeClass, auto Method, typename Callable>
-Callable nativeClassMethodValue(const Ref<NativeClassMethodState>& state, Callable callable) {
-  auto* prototype = state.get();
-  while (prototype && prototype->declaration != &nativeClassMethodDeclaration<NativeClass>) prototype = prototype->parent.get();
+template <auto Method, typename Callable>
+Callable nativeClassMethodValueAt(NativeClassMethodState* prototype, Callable callable) {
   if (!prototype) detail::refusePayloadMismatch("native method read has no matching class evaluation");
   const void* declaration = detail::callableDeclarationTagFor<Method>();
   for (const auto& entry : prototype->methods) {
@@ -25420,8 +25496,39 @@ Callable nativeClassMethodValue(const Ref<NativeClassMethodState>& state, Callab
   return callable;
 }
 
+template <typename NativeClass, auto Method, typename Callable>
+Callable nativeClassMethodValue(const Ref<NativeClassMethodState>& state, Callable callable) {
+  auto* prototype = state.get();
+  while (prototype && prototype->declaration != &nativeClassMethodDeclaration<NativeClass>) prototype = prototype->parent.get();
+  return nativeClassMethodValueAt<Method>(prototype, std::move(callable));
+}
+
 template <typename Callable>
 inline char nativeClassMethodCarrier = 0;  // mutable: its address is the identity (see `detail::PayloadTypeTag`)
+
+/** An instance member closes over a typed environment at class evaluation.
+ * Its generated environment type uniquely names that body. Keep it with
+ * the native method payloads so the collector traces captured cells. */
+template <typename NativeClass, typename Environment>
+void installNativeClassMemberEnvironment(void* environment, Environment captured) {
+  auto* state = static_cast<NativeClassMethodState*>(environment);
+  if (!state || state->declaration != &nativeClassMethodDeclaration<NativeClass>)
+    detail::refusePayloadMismatch("class member installed on a different class evaluation");
+  auto value = makeRef<Environment>(std::move(captured));
+  state->adaptedMethods.push_back({state->declaration, &nativeClassMethodCarrier<Environment>, value.template staticCast<void>()});
+}
+
+template <typename NativeClass, typename Environment>
+Environment* nativeClassMemberEnvironment(const Ref<NativeClassMethodState>& state) {
+  auto* prototype = state.get();
+  while (prototype && prototype->declaration != &nativeClassMethodDeclaration<NativeClass>) prototype = prototype->parent.get();
+  if (prototype) {
+    for (const auto& entry : prototype->adaptedMethods)
+      if (entry.declaration == prototype->declaration && entry.carrier == &nativeClassMethodCarrier<Environment>)
+        return static_cast<Environment*>(entry.value.get());
+  }
+  detail::refusePayloadMismatch("native member has no matching lexical environment");
+}
 
 /** Adapt a prototype body once per class evaluation and target convention.
  * Own replacements bypass this immutable original-body cache. Both the typed
@@ -25486,6 +25593,24 @@ Record* existingConstructorStaticView(NativeClassMethodState* state) {
   return nullptr;
 }
 }  // namespace detail
+
+// Called only after the compiler has exhausted declared static members.
+// Inherited accessors keep the original constructor as their receiver.
+// Neither a missing property nor a data read needs a dynamic receiver.
+template <typename Result, typename... Arguments>
+inline Value constructorExtraGet(const ConstructorObject<Result(Arguments...)>& constructor, const PropertyKey& key) {
+  using Constructor = ConstructorObject<Result(Arguments...)>;
+  auto* state = static_cast<NativeClassMethodState*>(constructor.environment);
+  for (; state; state = state->parent.get()) {
+    auto* owner = detail::constructorStaticStateOwner(state);
+    const auto& identity = owner->functionObject;
+    if (!identity || !identity->properties || !identity->properties->ownProperty(key)) continue;
+    return identity->properties->getWithNativeReceiver(key, NativeCallReceiver::primitive(constructor,
+        +[](const Constructor& observed) -> Value { return Value::box(Value::Tag::Function, observed); }));
+  }
+  return constructorInheritedGet(constructor, key);
+}
+
 
 /** The one static side of a generic class whose layout copies are evaluated separately, keyed by its declaration. */
 inline NativeClassMethodState* sharedConstructorStaticState(const char* owner) {
@@ -32956,8 +33081,7 @@ bool ArrayObject<Element>::defineLength(const PropertyDescriptor& descriptor) {
       if (!descriptor.nativeValue.read(NativeFieldRead(value)) || !value) return false;
       length = *value;
     } else length = dynamicToNumber(descriptor.value);
-    if (!std::isfinite(length) || length < 0 || length > 4294967295.0 || length != std::floor(length))
-      host::throwRuntimeError("RangeError", "Invalid array length");
+    detail::requireArrayLength(length);
     if (!hasWritableLength() && length != static_cast<double>(size())) return false;
     if (hasWritableLength()) {
       std::size_t desired = static_cast<std::size_t>(length);
@@ -35639,7 +35763,7 @@ bool nativeDynamicDelete(const gea::Ref<T>& object, const PropertyKey& key) {
   if (!object) return true;
   if (record::immutableDescriptorSnapshotView(Ref<void>(object)))
     host::throwRuntimeError("TypeError", "a native descriptor snapshot deletion has no certified source protocol");
-  if constexpr (IsArrayObjectStruct<T>::value) {
+  if constexpr (IsArrayObjectStruct<T>::value || detail::DerivedArrayObject<T>) {
     if (!key.isSymbol() && key.text() == "length") return false;
     std::size_t index;
     if (detail::arrayIndexOfKey(key, index)) return object->removeElement(index);
@@ -37572,8 +37696,7 @@ inline void Value::setProperty(const PropertyKey& key, const Value& value) {
     }
     if (!key.isSymbol() && key.text() == "length") {
       const double length = dynamicToNumber(value);
-      if (!std::isfinite(length) || length < 0 || length > 4294967295.0 || length != std::floor(length))
-        host::throwRuntimeError("RangeError", "Invalid array length");
+      detail::requireArrayLength(length);
       if (metadata_->elements->defineLength != nullptr) {
         PropertyDescriptor descriptor;
         descriptor.hasValue = true;
@@ -39753,6 +39876,53 @@ inline std::string replaceAll(const std::string &s, const std::string &searchVal
   return out;
 }
 
+// A plain string match supplies exactly three arguments. Keep each fixed
+// formal native. Only an explicit any/unknown parameter or rest element
+// needs a dynamic value, and the callback result remains a native string.
+struct StringReplacerArguments {
+  const std::string &matched;
+  double position;
+  const std::string &input;
+
+  gea::Value dynamic(std::size_t index) const {
+    if (index == 0) return gea::Value::box(gea::Value::Tag::String, matched);
+    if (index == 1) return gea::Value::box(gea::Value::Tag::Number, position);
+    if (index == 2) return gea::Value::box(gea::Value::Tag::String, input);
+    return gea::Value();
+  }
+
+  template <typename T>
+  T argument(std::size_t index, const gea::NativeCallableFrame &frame) const {
+    if constexpr (std::is_same_v<T, gea::Ref<gea::ArrayObject<gea::Value>>>) {
+      // A regular array formal has the same C++ type as a rest formal.
+      // Only a recorded rest slot authorizes packing the remaining values.
+      if (frame.restFrom != static_cast<int>(index))
+        gea::host::throwRuntimeError("TypeError", "String replacer expected an array argument");
+      auto rest = gea::makeRef<gea::ArrayObject<gea::Value>>();
+      for (std::size_t i = frame.actualArguments ? 0 : index; i < 3; ++i) rest->push(dynamic(i));
+      return rest;
+    } else if constexpr (std::is_same_v<T, gea::Value>) {
+      return dynamic(index);
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      if (index == 0) return matched;
+      if (index == 2) return input;
+    } else if constexpr (std::is_same_v<T, double>) {
+      if (index == 1) return position;
+    }
+    gea::host::throwRuntimeError("TypeError", "String replacer argument does not match its declared type");
+  }
+
+  template <typename... A>
+  std::string invoke(const gea::CallableObject<std::string(A...)> &fn) const {
+    const auto frame = fn.argumentFrame();
+    if (frame.receivesThis)
+      gea::host::throwRuntimeError("TypeError", "String replacer requires a receiver");
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+      return fn(argument<A>(I, frame)...);
+    }(std::index_sequence_for<A...>{});
+  }
+};
+
 /**
  * The callable `replaceValue` of 22.1.3.18 step 5 / 22.1.3.20 step 14 over a
  * string `searchValue`: `Call(replaceValue, undefined, « matched, position,
@@ -39761,16 +39931,18 @@ inline std::string replaceAll(const std::string &s, const std::string &searchVal
  * declares, which is what the extra arguments mean to it in the language.
  */
 template <typename Fn>
-inline std::string callStringReplacer(Fn &replacement, const std::string &matched, std::size_t positionBytes, const std::string &s) {
-  const auto position = [&]() { return static_cast<double>(utf16Length(s.substr(0, positionBytes))); };
+inline std::string callStringReplacer(Fn &replacement, const std::string &matched, std::size_t positionUnits, const std::string &s) {
+  const double position = static_cast<double>(positionUnits);
   if constexpr (std::is_invocable_v<Fn &, std::string, double, std::string>) {
-    return std::string(replacement(matched, position(), s));
+    return std::string(replacement(matched, position, s));
   } else if constexpr (std::is_invocable_v<Fn &, std::string, double>) {
-    return std::string(replacement(matched, position()));
+    return std::string(replacement(matched, position));
   } else if constexpr (std::is_invocable_v<Fn &, std::string>) {
     return std::string(replacement(matched));
-  } else {
+  } else if constexpr (std::is_invocable_v<Fn &>) {
     return std::string(replacement());
+  } else {
+    return StringReplacerArguments{matched, position, s}.invoke(replacement);
   }
 }
 
@@ -39779,26 +39951,42 @@ inline std::string replaceWithCallback(const std::string &s, const std::string &
   const std::size_t matchStart = s.find(searchValue);
   if (matchStart == std::string::npos) return s;
   std::string out = s.substr(0, matchStart);
-  out += callStringReplacer(replacement, searchValue, matchStart, s);
+  out += callStringReplacer(replacement, searchValue, utf16Length(out), s);
   out += s.substr(matchStart + searchValue.size());
   return out;
 }
 
 template <typename Fn>
 inline std::string replaceAllWithCallback(const std::string &s, const std::string &searchValue, Fn &&replacement) {
+  // An empty match advances by one UTF-16 code unit, even between
+  // surrogate halves. Appending the units also recombines adjacent pairs.
+  if (searchValue.empty()) {
+    const auto units = utf16CodeUnits(s);
+    std::string out = callStringReplacer(replacement, searchValue, 0, s);
+    for (std::size_t i = 0; i < units.size(); ++i) {
+      appendUtf8CodeUnit(out, units[i]);
+      out += callStringReplacer(replacement, searchValue, i + 1, s);
+    }
+    return out;
+  }
   // Every match position is found before the first call, as 22.1.3.20 steps
   // 10-12 collect them, so a callback cannot move the matches it is shown.
   std::vector<std::size_t> matches;
-  const std::size_t advanceBy = searchValue.size() == 0 ? 1 : searchValue.size();
+  const std::size_t advanceBy = searchValue.size();
   for (std::size_t at = s.find(searchValue); at != std::string::npos && at <= s.size(); at = s.find(searchValue, at + advanceBy)) {
     matches.push_back(at);
     if (at + advanceBy > s.size()) break;
   }
   std::string out;
   std::size_t endOfLast = 0;
+  std::size_t position = 0;
+  const auto matchUnits = utf16Length(searchValue);
   for (const std::size_t at : matches) {
-    out += s.substr(endOfLast, at - endOfLast);
-    out += callStringReplacer(replacement, searchValue, at, s);
+    const auto gap = s.substr(endOfLast, at - endOfLast);
+    out += gap;
+    position += utf16Length(gap);
+    out += callStringReplacer(replacement, searchValue, position, s);
+    position += matchUnits;
     endOfLast = at + searchValue.size();
   }
   if (endOfLast < s.size()) out += s.substr(endOfLast);
@@ -42967,8 +43155,8 @@ namespace gea::host {
  * carries the same boxed shape every other JS error this runtime raises does,
  * so a `catch` in compiled code sees one kind of thing.
  */
-[[noreturn]] inline void throwInstanceofNonObject(const char* target) {
-  gea::host::throwRuntimeError("TypeError", std::string("Right-hand side of 'instanceof' is not callable: ") + target);
+[[noreturn]] inline void throwInstanceofNonObject(const char*) {
+  gea::host::throwRuntimeError("TypeError", "Right-hand side of 'instanceof' is not an object");
 }
 
 /**
@@ -44239,6 +44427,25 @@ auto fromSet(const gea::Ref<Set<E>>& source, const Callable& fn) {
   return result;
 }
 
+// Map iteration is live across mapper calls, like Set iteration above.
+// Materialize both halves before invoking user code that can erase the row.
+template <typename Entry, typename K, typename V, typename Callable>
+auto fromMap(const gea::Ref<Map<K, V>>& source, const Callable& fn) {
+  using Produced = decltype(fromCall(fn, std::declval<const Entry&>(), 0.0));
+  using Mapped = stored_element_t<Produced>;
+  auto result = gea::makeRef<ArrayObject<Mapped>>();
+  if (!source) return result;
+  std::uint64_t serial = 0;
+  double index = 0;
+  while (const auto* item = source->entryAfter(serial)) {
+    const Entry pair = gea::makeMapEntry<Entry>(item->first, item->second);
+    if constexpr (std::is_void_v<Produced>) { fromCall(fn, pair, index); result->push(Undefined{}); }
+    else result->push(fromCall(fn, pair, index));
+    index += 1;
+  }
+  return result;
+}
+
 template <typename E, typename Callable>
 auto fromTypedArray(const gea::Ref<TypedArray<E>>& source, const Callable& fn) {
   using Produced = decltype(fromCall(fn, std::declval<double>(), 0.0));
@@ -45363,49 +45570,60 @@ inline std::string toPrecision(double value, double digits) {
 // ---------------------------------------------------------------------------
 // Number.prototype.toString(radix) -- ECMA-262 21.1.3.6.
 //
-// Ported from v1's `gea::runtime::number::to_string_radix` unchanged except
-// for the radix-10 fallback, which called v1's boxed `gea_cpp_to_string`; here
-// it is `toString` above, the same answer without the box.
-//
-// 21.1.3.6 step 4 makes a radix outside [2, 36] a RangeError. This runtime has
-// no throw for it and inventing a value would be worse than v1's answer, so
-// the out-of-range case degrades to base 10 exactly as v1 does -- a known and
-// stated limitation rather than a silent one. Radix 10 is not a special case
-// but the specified one: step 5 says a radix of 10 IS `Number::toString(x)`.
-//
-// The fractional digits are capped at 20, which is where the specification
-// itself stops being prescriptive: 21.1.3.6 step 6 permits an
-// implementation-approximated representation for any non-integral value.
-// ---------------------------------------------------------------------------
+// Truncate and range-check before narrowing to int. Invalid radixes
+// throw even for NaN and infinity. Decimal retains the shortest formatter.
 inline std::string toStringRadix(double value, double radix) {
-  if (std::isnan(value)) return "NaN";
-  if (std::isinf(value)) return value < 0 ? "-Infinity" : "Infinity";
-  const int base = static_cast<int>(radix);
-  if (base == 10 || base < 2 || base > 36) return toString(value);
-  const bool negative = value < 0;
-  double absolute = std::fabs(value);
-  double integerPart = std::floor(absolute);
-  double fractionalPart = absolute - integerPart;
+  const double base = std::trunc(radix);
+  if (!(base >= 2 && base <= 36))
+    gea::host::throwRuntimeError("RangeError", "toString() radix argument must be between 2 and 36");
+  if (base == 10 || !std::isfinite(value) || value == 0) return toString(value);
+
+  constexpr std::string_view digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const double magnitude = std::fabs(value);
+  double whole;
+  double remainder = std::modf(magnitude, &whole);
+  std::string fraction;
+  if (remainder != 0) {
+    // Scale the binary64 half-ULP with the remainder. Stop as soon as
+    // either neighboring radix digit is within rounding distance. A
+    // subnormal's half-ULP can underflow, so retain one quantum there.
+    const double gap = std::nextafter(magnitude, std::numeric_limits<double>::infinity()) - magnitude;
+    double tolerance = std::max(gap * 0.5, std::numeric_limits<double>::denorm_min());
+    while (remainder >= tolerance) {
+      remainder *= base;
+      tolerance *= base;
+      const int digit = static_cast<int>(remainder);
+      remainder -= digit;
+      fraction.push_back(digits[digit]);
+      // Choose the closer digit (even on ties). Carry through the
+      // maximal digits and discard the resulting trailing zeroes.
+      if ((remainder > 0.5 || (remainder == 0.5 && (digit & 1))) && remainder + tolerance > 1) {
+        while (!fraction.empty() && fraction.back() == digits[static_cast<int>(base) - 1]) fraction.pop_back();
+        if (fraction.empty()) ++whole;
+        else fraction.back() = digits[digits.find(fraction.back()) + 1];
+        break;
+      }
+    }
+  }
+
   std::string out;
-  if (integerPart == 0.0) {
-    out = "0";
-  } else {
-    while (integerPart > 0.0) {
-      const int digit = static_cast<int>(std::fmod(integerPart, static_cast<double>(base)));
-      out.insert(out.begin(), digit < 10 ? static_cast<char>('0' + digit) : static_cast<char>('a' + digit - 10));
-      integerPart = std::floor(integerPart / static_cast<double>(base));
-    }
+  // Quotients beyond the safe integer range do not retain unit
+  // precision. Leave those low-order digits at zero.
+  while (whole / base >= 0x1p53) {
+    out.push_back('0');
+    whole /= base;
   }
-  if (fractionalPart > 0.0) {
-    out += '.';
-    for (int index = 0; index < 20 && fractionalPart > 0.0; ++index) {
-      fractionalPart *= static_cast<double>(base);
-      const int digit = static_cast<int>(std::floor(fractionalPart));
-      out.push_back(digit < 10 ? static_cast<char>('0' + digit) : static_cast<char>('a' + digit - 10));
-      fractionalPart -= std::floor(fractionalPart);
-    }
+  do {
+    const double digit = std::fmod(whole, base);
+    out.push_back(digits[static_cast<int>(digit)]);
+    whole = (whole - digit) / base;
+  } while (whole > 0);
+  if (value < 0) out.push_back('-');
+  std::reverse(out.begin(), out.end());
+  if (!fraction.empty()) {
+    out.push_back('.');
+    out += fraction;
   }
-  if (negative) out.insert(out.begin(), '-');
   return out;
 }
 
@@ -46838,6 +47056,44 @@ void forEach(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
   }
 }
 
+// A detached method keeps the identity of Array.prototype.forEach across
+// element layouts. Its receiver is supplied by the call, never by the Get.
+inline const gea::Ref<gea::FunctionObjectIdentity>& forEachMethodIdentity() {
+  static const auto identity = gea::makeFunctionObjectIdentity();
+  return identity;
+}
+
+template <typename E>
+struct ForEachMethod {
+  using Array = gea::Ref<gea::ArrayObject<E>>;
+  using Callback = gea::CallableObject<void(E, double, Array)>;
+  using Method = gea::CallableObject<void(Callback, gea::Value)>;
+
+  static void detached(void*, Callback, gea::Value) {
+    gea::host::throwRuntimeError("TypeError", "Array.prototype.forEach called on null or undefined");
+  }
+
+  static void invoke(void*, const gea::NativeCallReceiver& receiver, Callback fn, gea::Value thisArg) {
+    const auto array = receiver.template as<gea::ArrayObject<E>>();
+    if (!array) gea::host::throwRuntimeError("TypeError", "Array.prototype.forEach called on null or undefined");
+    fn.requireCallable();
+    const auto logical = gea::NativeCallReceiver::fromValue(thisArg);
+    forEach(array, [&](const E& item, double index, const Array& owner) {
+      fn.callWithReceiver(logical, item, index, owner);
+    });
+  }
+
+  static const Method& value() {
+    static const Method method = [] {
+      Method::template registerReceiverEntry<detached, invoke>();
+      Method result{Method::template entryWithFacts<detached>("forEach", 1, "function forEach() { [native code] }"), nullptr};
+      result.shareFunctionObject(forEachMethodIdentity());
+      return result;
+    }();
+    return method;
+  }
+};
+
 /**
  * ECMA-262 23.1.3.9 `find(predicate)` / 23.1.3.10 `findIndex(predicate)`.
  *
@@ -46893,13 +47149,30 @@ bool every(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
 
 /** The reducer's own flexible arity: `(accumulator, element, index, array)`, invoked with as many as the callable actually takes. `mapCall`'s rule, one parameter wider. */
 template <typename Callable, typename A, typename E>
-auto reduceCall(const Callable& fn, const A& accumulator, const E& element, double index, const gea::Ref<ArrayObject<E>>& array) {
+auto invokeReducer(const Callable& fn, const A& accumulator, const E& element, double index, const gea::Ref<ArrayObject<E>>& array) {
   if constexpr (std::is_invocable_v<const Callable&, const A&, const E&, double, const gea::Ref<ArrayObject<E>>&>) {
     return fn(accumulator, element, index, array);
   } else if constexpr (std::is_invocable_v<const Callable&, const A&, const E&, double>) {
     return fn(accumulator, element, index);
-  } else {
+  } else if constexpr (std::is_invocable_v<const Callable&, const A&, const E&>) {
     return fn(accumulator, element);
+  } else if constexpr (std::is_invocable_v<const Callable&, const A&>) {
+    return fn(accumulator);
+  } else {
+    return fn();
+  }
+}
+
+// A callback with no physical return still completes the step. Only
+// undefined and the already dynamic accumulator can store that completion.
+template <typename Callable, typename A, typename E>
+auto reduceCall(const Callable& fn, const A& accumulator, const E& element, double index, const gea::Ref<ArrayObject<E>>& array) {
+  if constexpr (std::is_void_v<decltype(invokeReducer(fn, accumulator, element, index, array))>) {
+    static_assert(std::is_same_v<A, gea::Undefined> || std::is_same_v<A, gea::Value>);
+    invokeReducer(fn, accumulator, element, index, array);
+    return A{};
+  } else {
+    return invokeReducer(fn, accumulator, element, index, array);
   }
 }
 
@@ -46927,10 +47200,6 @@ A reduce(const gea::Ref<ArrayObject<E>>& array, const Callable& fn, const A& ini
  * `reduce(callbackfn)` with no initial value -- step 6: the first PRESENT
  * element becomes the accumulator, and an array with no present element at all
  * is a TypeError ("Reduce of empty array with no initial value").
- *
- * This runtime has no throw at this boundary, so the TypeError is a named
- * abort. Answering the element type's zero instead would be a fabricated
- * result for a program the specification says must not continue.
  */
 template <typename E, typename Callable>
 E reduce(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
@@ -46938,8 +47207,7 @@ E reduce(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
   const std::size_t size = array ? array->size() : 0;
   while (index < size && !array->present(index)) ++index;
   if (index >= size) {
-    std::fprintf(stderr, "gea: Array.prototype.reduce of an empty array with no initial value is a TypeError (ECMA-262 23.1.3.24 step 6.c)\n");
-    gea::detail::abortAfterFlush();
+    gea::host::throwRuntimeError("TypeError", "Reduce of empty array with no initial value");
   }
   E accumulator = array->readElement(index);
   for (++index; index < size; ++index) {
@@ -46967,8 +47235,7 @@ E reduceRight(const gea::Ref<ArrayObject<E>>& array, const Callable& fn) {
   std::size_t step = array ? array->size() : 0;
   while (step > 0 && !array->present(step - 1)) --step;
   if (step == 0) {
-    std::fprintf(stderr, "gea: Array.prototype.reduceRight of an empty array with no initial value is a TypeError (ECMA-262 23.1.3.25 step 6.c)\n");
-    gea::detail::abortAfterFlush();
+    gea::host::throwRuntimeError("TypeError", "Reduce of empty array with no initial value");
   }
   E accumulator = array->readElement(step - 1);
   for (--step; step > 0; --step) {
@@ -47216,6 +47483,56 @@ std::string join(const gea::Ref<TypedArray<E>>& array) {
     joined += gea::host::detail::toString(static_cast<double>((*array)[index]));
   }
   return joined;
+}
+
+// The ES2023 copying methods use Get for every retained index. Unlike
+// slice(), a missing source property is a present undefined in the result.
+template <typename E>
+inline void appendRead(const gea::Ref<ArrayObject<E>>& out, const gea::Ref<ArrayObject<E>>& source, std::size_t index) {
+  if (!source->present(index) || source->elementIsUndefined(index)) out->pushUndefined();
+  else out->push(source->readElement(index));
+}
+
+template <typename E>
+gea::Ref<ArrayObject<E>> copyValues(const gea::Ref<ArrayObject<E>>& source, bool reversed = false) {
+  auto out = gea::makeRef<ArrayObject<E>>();
+  const std::size_t length = source->size();
+  out->reserve(length);
+  for (std::size_t i = 0; i < length; ++i) appendRead(out, source, reversed ? length - 1 - i : i);
+  return out;
+}
+
+template <typename E>
+gea::Ref<ArrayObject<E>> with(const gea::Ref<ArrayObject<E>>& source, double index, const std::type_identity_t<E>& replacement) {
+  const std::size_t length = source->size();
+  const double relative = toIntegerOrInfinity(index);
+  const double absolute = relative >= 0.0 ? relative : static_cast<double>(length) + relative;
+  if (absolute < 0.0 || absolute >= static_cast<double>(length)) gea::host::throwRuntimeError("RangeError", "Invalid index");
+  auto out = gea::makeRef<ArrayObject<E>>();
+  out->reserve(length);
+  for (std::size_t i = 0; i < length; ++i) {
+    if (i == static_cast<std::size_t>(absolute)) out->push(replacement);
+    else appendRead(out, source, i);
+  }
+  return out;
+}
+
+template <typename E>
+gea::Ref<ArrayObject<E>> toSpliced(const gea::Ref<ArrayObject<E>>& source, double start,
+                                   double deleteCount = std::numeric_limits<double>::infinity(),
+                                   const gea::Ref<ArrayObject<E>>& items = {}) {
+  const std::size_t length = source->size();
+  const std::size_t first = relativeIndex(start, length);
+  const double requested = toIntegerOrInfinity(deleteCount);
+  const std::size_t removed = requested <= 0.0 ? 0 : (requested >= static_cast<double>(length - first) ? length - first : static_cast<std::size_t>(requested));
+  const std::size_t inserted = items ? items->size() : 0;
+  if (inserted > 4294967295ULL - (length - removed)) gea::host::throwRuntimeError("RangeError", "Invalid array length");
+  auto out = gea::makeRef<ArrayObject<E>>();
+  out->reserve(length - removed + inserted);
+  for (std::size_t i = 0; i < first; ++i) appendRead(out, source, i);
+  for (std::size_t i = 0; i < inserted; ++i) appendRead(out, items, i);
+  for (std::size_t i = first + removed; i < length; ++i) appendRead(out, source, i);
+  return out;
 }
 
 /**
@@ -47667,7 +47984,8 @@ gea::Ref<ArrayObject<E>> sortIndexedProperties(const gea::Ref<ArrayObject<E>>& a
                         [&less](const Cell& left, const Cell& right) { return less(left.value, right.value); });
     return array;
   }
-  std::vector<E> present;
+  // std::vector<bool> has no addressable elements for stableSort.
+  std::vector<std::conditional_t<std::is_same_v<E, bool>, std::uint8_t, E>> present;
   const std::size_t length = array->size();
   std::size_t undefinedCount = 0;
   present.reserve(length);
@@ -47743,9 +48061,8 @@ gea::Ref<ArrayObject<E>> sortDefault(const gea::Ref<ArrayObject<E>>& array) {
  * has already packed it, exactly as it does for `push` -- so this appends the
  * receiver's own slots and then, per step 5's IsConcatSpreadable test, either
  * SPREADS each item (when the packed element is itself an array) or appends it
- * as one element (when it is not). Which of the two is a compile-time fact
- * about the packed element's carrier, so it is an `if constexpr` rather than a
- * runtime tag test.
+ * as one element (when it is not). Typed packs use their static carrier.
+ * An any[] rest argument requires a separate decision for each value.
  *
  * Holes are preserved on both sides: step 5.b.iv only copies a present
  * element, and the target `length` advances regardless.
@@ -47761,6 +48078,24 @@ gea::Ref<ArrayObject<E>> concat(const gea::Ref<ArrayObject<E>>& array, const gea
     if constexpr (std::is_same_v<Item, gea::Ref<ArrayObject<E>>>) {
       if (slot.present && slot.value) out->appendRange(*slot.value, 0);
       else if (!slot.present) out->pushHole();
+    } else if constexpr (std::is_same_v<Item, gea::Value> && std::is_same_v<E, gea::Value>) {
+      if (!slot.present) { out->pushHole(); continue; }
+      const auto& item = slot.value;
+      if (item.tag() == Value::Tag::Object || item.tag() == Value::Tag::Function) {
+        const auto key = PropertyKey::symbol(gea::wellKnownSymbol(gea::detail::WellKnownSymbol::IsConcatSpreadable));
+        const auto flag = item.getProperty(key);
+        if (flag.tag() == Value::Tag::Undefined ? item.isArrayPayload() : gea::host::detail::toBoolean(flag)) {
+          const double length = std::floor(gea::dynamicToNumber(item.getProperty(PropertyKey::string("length"))));
+          if (length > 4294967295.0 - out->size()) gea::host::throwRuntimeError("RangeError", "Invalid array length");
+          for (double i = 0; i < length; ++i) {
+            const auto index = PropertyKey::number(i);
+            if (item.hasProperty(index)) out->push(item.getProperty(index));
+            else out->pushHole();
+          }
+          continue;
+        }
+      }
+      out->push(item);
     } else {
       if (slot.present) out->push(slot.value);
       else out->pushHole();
@@ -49995,6 +50330,53 @@ inline auto allSettled(const gea::Ref<gea::ArrayObject<Element>>& elements, Reso
   return result;
 }
 
+// PerformPromiseAny. The initial count prevents an immediate host from
+// rejecting before the last element has registered. Only the thrown reasons
+// cross the dynamic exception boundary. Fulfillments keep their native type.
+template <typename T, typename Start>
+inline gea::Promise<T> any(bool tstl, Start start) {
+  struct Pending {
+    std::size_t remaining = 1;
+    std::size_t count = 0;
+    gea::Ref<gea::ArrayObject<gea::Value>> errors = gea::makeRef<gea::ArrayObject<gea::Value>>();
+  };
+  gea::Promise<T> result;
+  auto pending = std::make_shared<Pending>();
+  auto done = [pending, result, tstl]() mutable {
+    if (--pending->remaining || result.settled()) return;
+    if (tstl && !pending->count) {
+      result.reject(rejectionReason(Value::box(Value::Tag::String, std::string("No promises to resolve with .any()"))));
+      return;
+    }
+    auto error = Value::object();
+    error.setProperty(PropertyKey::string("name"), Value::box(Value::Tag::String, std::string("AggregateError")));
+    error.setProperty(PropertyKey::string("message"), Value::box(Value::Tag::String, std::string("All Promises rejected")));
+    error.setProperty(PropertyKey::string("errors"), Value::box(Value::Tag::Object, pending->errors));
+    result.reject(rejectionReason(error));
+  };
+  GEA_EH_TRY_ANY(gea_eh_failed) {
+    start([pending, result, done, tstl](const auto& source, auto fulfill) mutable {
+      auto index = pending->count++;
+      ++pending->remaining;
+      source.observe([result, fulfill](const auto&... values) mutable { fulfill(result, values...); },
+        [pending, result, index, done, tstl](std::exception_ptr reason) mutable {
+          if (result.settled()) return;
+          GEA_EH_TRY_VALUE(gea_caught) {
+            std::rethrow_exception(reason);
+          } GEA_EH_CATCH_VALUE(gea_caught, thrown) {
+            if (tstl) pending->errors->push(thrown);
+            else pending->errors->setElement(static_cast<double>(index), thrown);
+          } GEA_EH_END
+          done();
+        });
+    });
+    done();
+  } GEA_EH_CATCH_ANY(gea_eh_failed) {
+    result.reject(GEA_EH_CURRENT(gea_eh_failed));
+  } GEA_EH_END
+  return result;
+}
+
 // A fixed tuple's positions can each have a different settled carrier.
 template <typename Output, typename Start>
 inline gea::Promise<Output> allSettledTuple(Output initial, Start start) {
@@ -50103,6 +50485,43 @@ inline void log(const std::string& text) {
 inline void error(const std::string& text) {
   std::fputs(text.c_str(), stderr);
   std::fputc('\n', stderr);
+}
+
+// Console string substitutions consume one argument per %s. An escaped
+// percent consumes none. Unsubstituted arguments follow in source order.
+inline void diagnostic(bool assertion, bool format, std::initializer_list<std::string> args) {
+  std::string text;
+  auto next = args.begin();
+  if (next != args.end()) {
+    const auto& first = *next++;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+      if (format && next != args.end() && first[i] == '%' && i + 1 < first.size()) {
+        if (first[i + 1] == 's') {
+          text += *next++;
+          ++i;
+          continue;
+        }
+        if (first[i + 1] == '%') ++i;
+      }
+      text += first[i];
+    }
+    while (next != args.end()) {
+      text += ' ';
+      text += *next++;
+    }
+  }
+  if (assertion) {
+    error(std::string("Assertion failed") + (args.size() == 0 ? "" : format ? ": " : " ") + text);
+    return;
+  }
+  error(text.empty() ? std::string("Trace") : "Trace: " + text);
+#if defined(ESP_PLATFORM)
+  esp_backtrace_print(32);
+#elif defined(_WIN32) || __has_include(<execinfo.h>)
+  void* frames[32];
+  const int count = ::gea_profile_backtrace(frames, 32);
+  if (count > 1) ::gea_profile_print_backtrace(frames + 1, count - 1);
+#endif
 }
 
 /**
@@ -50327,6 +50746,13 @@ bool adoptBoxedPromise(Target& target, const gea::Value& value) {
   }
   if constexpr (std::is_same_v<Target, gea::Promise<gea::Value>>) return adoptThenable(target, value);
   else return false;
+}
+
+inline bool isBoxedPromise(const gea::Value& value) {
+  if (value.tag() != gea::Value::Tag::Object) return false;
+  for (const auto& ops : boxedPromiseOps())
+    if (ops.payloadType == value.payloadType()) return true;
+  return false;
 }
 
 inline bool boxedPromiseMethod(const gea::Value& self, const gea::PropertyKey& key, gea::Value& out) {
@@ -53202,8 +53628,8 @@ extern "C" [[gnu::used]] inline void gea_cpp_collect_released_program() {
  * A geapp's objects are buffered in the host's cycle state and carry
  * operation tables that live in the geapp's image. Left buffered, the next
  * collection -- the incoming program's first, at the end of its init -- calls
- * through those tables after the image was freed and its memory reused: the
- * Mosaico panicked there on the second launch of Settings from Home. So
+ * through those tables after the image was freed and its memory reused.
+ * This caused a panic on the second launch of an installed program. So
  * queued work and node subscriptions are dropped unrun, and buffered
  * candidates are forgotten: a live one gives up its pin, a dead one keeps its
  * block pinned, since returning it would call into the image being unloaded.
@@ -55861,6 +56287,14 @@ inline void gea_json_write(std::string& out, double value) {
   gea_json_write_number_general(out, value);
 }
 
+// Inlining a JS Number literal can leave an integral C++ expression.
+// Such a value converts equally well to bool and double without this overload.
+template <typename I>
+  requires(std::is_integral_v<I> && !std::is_same_v<I, bool>)
+inline void gea_json_write(std::string& out, I value) {
+  gea_json_write(out, static_cast<double>(value));
+}
+
 /**
  * The escape-carrying tail of a string, from the first escape at `run` on:
  * decoded and appended into `out`, closing quote NOT written. Deliberately kept
@@ -55950,6 +56384,16 @@ inline void gea_json_write(std::string& out, const std::string& value) {
 /** String literals decay to `const char*`; keep overload resolution from selecting the Boolean writer. */
 inline void gea_json_write(std::string& out, const char* value) { gea_json_write(out, std::string(value)); }
 
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+namespace gea::json {
+// Only the external result reader projects Lua Error table fields. In
+// particular, JSON.stringify inside the observed program stays ordinary JS.
+inline thread_local bool observingErrors = false;
+inline void observeErrors(bool enabled) { observingErrors = enabled; }
+inline void writeErrorFields(std::string& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first);
+}
+#endif
+
 /** JSON over a value whose source type is genuinely dynamic (`any`, `unknown`, or unasserted JSON.parse). */
 inline void gea_json_write(std::string& out, const gea::Value& value) {
   switch (value.tag()) {
@@ -55989,7 +56433,14 @@ inline void gea_json_write(std::string& out, const gea::Value& value) {
   }
   out += '{';
   bool first = true;
-  for (const std::string& key : value.ownEnumerableStringKeys()) {
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+  const auto keys = value.ownEnumerableStringKeys();
+  if (gea::json::observingErrors) gea::json::writeErrorFields(out, value, keys, first);
+  for (const std::string& key : keys)
+#else
+  for (const std::string& key : value.ownEnumerableStringKeys())
+#endif
+  {
     const gea::Value member = value.getProperty(gea::PropertyKey::string(key));
     if (member.tag() == gea::Value::Tag::Undefined || member.tag() == gea::Value::Tag::Function ||
         member.tag() == gea::Value::Tag::Symbol) continue;
@@ -57708,6 +58159,47 @@ inline std::string toStringRadix(const gea::BigInt& value, double radix) {
 
 namespace gea::runtime {
 
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+// A synchronous source scope follows the real C++ call lifetime, even
+// through throws and returns. Coroutine bodies cannot own one: suspending
+// would leave the thread's current frame pointing into a parked coroutine.
+struct SourceFrame {
+  static inline thread_local const SourceFrame* current = nullptr;
+  static inline thread_local bool enabled = true;
+  static inline thread_local bool legacy = false;
+  const char* name;
+  const SourceFrame* caller;
+  explicit SourceFrame(const char* label = nullptr) : name(label), caller(current) { current = this; }
+  SourceFrame(const SourceFrame&) = delete;
+  ~SourceFrame() { current = caller; }
+
+  static const SourceFrame* firstCaller(int& level) {
+    auto* frame = current;
+    while (frame && !frame->name) {
+      frame = frame->caller;
+      ++level;
+    }
+    return frame;
+  }
+  static gea::Optional<std::string> traceback(std::string description) {
+    SourceFrame collector;
+    int level = 1;
+    const auto* frame = firstCaller(level);
+    if (!enabled || !frame) return {};
+    // Lua 5.0 records the first user level in its message. Derive it
+    // from the active internal scopes instead of assuming a fixed depth.
+    if (legacy) description = "[Level " + std::to_string(level) + "]";
+    description += "\nstack traceback:";
+    for (; frame; frame = frame->caller) {
+      if (!frame->name) continue;
+      description += "\n\t";
+      description += frame->name;
+    }
+    return gea::Optional<std::string>(std::move(description));
+  }
+};
+#endif
+
 /** One native layout for all intrinsic errors; constructor identity is immutable. */
 struct Error {
   std::string name;
@@ -57722,7 +58214,12 @@ struct Error {
   bool gea_present_cause = false;
 
   Error() : Error("Error", std::string()) {}
-  Error(const char* kind, std::string messageValue) : name(kind), message(std::move(messageValue)), kind_(kind) {}
+  Error(const char* kind, std::string messageValue) : name(kind), message(std::move(messageValue)), kind_(kind) {
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+    SourceFrame constructor;
+    stack = SourceFrame::traceback(toString());
+#endif
+  }
   Error(const Error&) = default;
   Error(Error&&) = default;
   // Polymorphic so a compiled `class X extends Error` -- whose struct derives
@@ -57735,7 +58232,12 @@ struct Error {
   void initialize(std::string messageValue) {
     name = kind_;
     message = std::move(messageValue);
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+    SourceFrame initializer;
+    stack = SourceFrame::traceback(toString());
+#else
     stack = gea::Optional<std::string>();
+#endif
     cause = gea::Value();
     gea_present_cause = false;
   }
@@ -57802,11 +58304,72 @@ struct Error {
   // subclass is named by its own layout first (`emit-error-constructor.ts`).
   const std::string& constructorName() const { return kind_; }
 
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+  // Without a source frame retain a host trace for the external reader
+  // only. Never expose a host trace when the VM has disabled debugging.
+  static std::vector<void*> captureNativeFrames() {
+    int level = 1;
+    if (!SourceFrame::enabled || SourceFrame::firstCaller(level)) return {};
+#if defined(_WIN32) || __has_include(<execinfo.h>)
+    void* frames[32];
+    const int count = ::gea_profile_backtrace(frames, 32);
+    if (count > 1) return std::vector<void*>(frames + 1, frames + count);
+#endif
+    return {};
+  }
+  // Symbol lookup is only needed for errors crossing the result boundary.
+  std::string nativeTrace() const {
+    if (nativeFrames.empty()) return {};
+    std::string trace = "stack traceback:";
+#if defined(_WIN32)
+    for (auto frame : nativeFrames) {
+      char address[32];
+      std::snprintf(address, sizeof(address), "%p", frame);
+      trace += "\n\t";
+      trace += address;
+    }
+#elif __has_include(<execinfo.h>)
+    std::unique_ptr<char*, decltype(&std::free)> symbols(
+        ::backtrace_symbols(nativeFrames.data(), static_cast<int>(nativeFrames.size())), &std::free);
+    if (!symbols) return {};
+    for (std::size_t i = 0; i < nativeFrames.size(); ++i) {
+      trace += "\n\t";
+      trace += symbols.get()[i];
+    }
+#endif
+    return trace;
+  }
+  std::vector<void*> nativeFrames = captureNativeFrames();
+#endif
+
  private:
   const std::string kind_;
 };
 
 }  // namespace gea::runtime
+
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+inline void gea::json::writeErrorFields(std::string& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first) {
+  const auto error = gea::host::runtimeErrorOf(value);
+  if (!error) return;
+  // A subclass or sidecar can override these properties. Leave all
+  // enumerable keys to the normal writer, even if it omits their values.
+  auto missing = [&](const char* key) { return std::find(keys.begin(), keys.end(), key) == keys.end(); };
+  auto write = [&](const char* key, const std::string& text) {
+    if (!first) out += ',';
+    ::gea_json_write(out, key);
+    out += ':';
+    ::gea_json_write(out, text);
+    first = false;
+  };
+  if (missing("name")) write("name", error->name);
+  if (missing("message")) write("message", error->message);
+  if (missing("stack")) {
+    if (error->stack.has_value()) write("stack", *error->stack);
+    else if (const auto trace = error->nativeTrace(); !trace.empty()) write("stack", trace);
+  }
+}
+#endif
 
 namespace gea::detail {
 /**
@@ -57831,6 +58394,9 @@ namespace gea::runtime {
 
 namespace gea::host {
 inline gea::Ref<gea::runtime::Error> createRuntimeError(const char* kind, const gea::Optional<std::string>& message) {
+#if defined(GEA_TSTL_NATIVE_OBSERVER)
+  gea::runtime::SourceFrame factory;
+#endif
   return gea::makeRef<gea::runtime::Error>(kind, message.has_value() ? *message : std::string());
 }
 inline bool isRuntimeError(const gea::Value& value) {
@@ -57865,7 +58431,6 @@ inline std::string runtimeErrorString(const gea::Value& value) {
 }
 
 #if defined(ESP_PLATFORM)
-#include <esp_debug_helpers.h>
 #include <esp_rom_sys.h>
 #endif
 namespace gea::detail {

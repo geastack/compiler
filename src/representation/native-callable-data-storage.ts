@@ -445,8 +445,24 @@ const nativeCallableDataResultsOf = (
     const operationId = graph.results.get(id)
     const operation = operationId === undefined ? undefined : graph.operations.get(operationId)
     let value: Representation | null = null
-    if (operation?.family === 'property' && operation.internalMethod === 'get') value = routeAt(operation.id)?.storage ?? null
-    else if (operation?.family === 'invocation') {
+    if (operation?.family === 'property' && operation.internalMethod === 'get') {
+      const route = routeAt(operation.id)
+      value = route?.storage ?? null
+      // An inner function may run before its enclosing frame installs a
+      // property, or again after a later call. A writer proves the payload
+      // type only. Keep absence in the read so the IR can authenticate the
+      // actual owner's live table, including an uninstalled key.
+      const writer = route?.writers[0]?.writer.mutation.operation
+      if (
+        operation.caller.kind === 'function' &&
+        writer?.family === 'property' &&
+        writer.ordinaryCallableDataWriteAbsent &&
+        (writer.caller.kind !== 'function' || writer.caller.functionId !== operation.caller.functionId) &&
+        (value?.kind === 'string' || value?.kind === 'scalar')
+      ) {
+        value = { kind: 'optional', payload: value, absence: 'undefined' }
+      }
+    } else if (operation?.family === 'invocation') {
       if (operation.intrinsicReflection === 'get') value = routeAt(operation.id)?.storage ?? null
       else {
         const callee = operandOf(operation, 'callee')

@@ -98,7 +98,7 @@ import {
 } from './value-provenance.js'
 import { collectionKeyArgumentIsInert, collectionStoredValuesOf, collectionValueContinuationsOf } from './collection-value-continuation.js'
 import { collectionResultIsDiscarded, type NativeCollectionProtocolPlan } from './native-collection-protocol.js'
-import { isModuleExportedDeclaration, isTypePositionReference, runtimeParametersOf, unwrapNaming } from './targets.js'
+import { isModuleExportedDeclaration, isTypePositionReference, moduleNamespaceOf, runtimeParametersOf, unwrapNaming } from './targets.js'
 import { outermostErasureOf, unwrapErasedExpression } from '../producers/erasure.js'
 import { expressionResultIsDiscarded, forwardedBinaryResultOf } from './expression-result.js'
 import { isSameNamedDataInitializer, linkedNamedPropertyStoreOf, literalSourcePropertyKeyOf } from './source-property-key.js'
@@ -5627,6 +5627,33 @@ const createSession = (
       return null
     const aliased = checker.getAliasedSymbol(symbol).declarations ?? []
     return aliased.length === 1 ? aliased[0]! : null
+  }
+
+  // A direct call through an ES namespace reads the export's live
+  // cell, just like a named import. Ask the same value query for its
+  // declaration, including reassignment. The namespace itself remains
+  // opaque when used as a value, including by a body that reads this.
+  const namespaceCallees = new WeakMap<ts.CallExpression, ts.Identifier | null>()
+  const namespaceCalleeOf = (call: ts.CallExpression): ts.Identifier | null => {
+    const target = sites.get(call)?.checkerDeclaration
+    if (!target || !ts.isFunctionDeclaration(target)) return null
+    const known = namespaceCallees.get(call)
+    if (known !== undefined) return known
+    const access = call.expression
+    const selected =
+      target.name &&
+      ts.isSourceFile(target.parent) &&
+      ts.isExternalModule(target.parent) &&
+      (ts.isPropertyAccessExpression(access) ||
+        (ts.isElementAccessExpression(access) && ts.isStringLiteralLike(access.argumentExpression))) &&
+      ts.isIdentifier(access.expression) &&
+      flow.callableBodyIsIndexed(target) &&
+      moduleNamespaceOf(checker, access.expression) &&
+      flow.targetOf(access)?.declaration === target
+        ? target.name
+        : null
+    namespaceCallees.set(call, selected)
+    return selected
   }
 
   const plainCopyDonorQueries = new WeakMap<ts.Expression, Map<ts.ObjectLiteralExpression, Query>>()
@@ -23640,6 +23667,9 @@ const createSession = (
         const site = sites.get(call)
         const operands = candidateOrdinaryOwnCallableOperandsOf(call) ?? site?.operands
         if (!operands || operands.explicitThis || operands.dispatch.kind !== 'member' || operands.receiver === null) return false
+        // A selected export has neither a nullish base nor an absent
+        // host property. Do not require the entire namespace as a value.
+        if (namespaceCalleeOf(call)) return false
         const held = read(value(operands.receiver))
         const callee = unwrapErasedExpression(operands.callee)
         const key = ts.isPropertyAccessExpression(callee) ? callee.name.text : null
@@ -36047,6 +36077,12 @@ const createSession = (
             if (!owner) fail('unindexed-receiver')
             else joinCarried(nodeQuery('receiver', owner))
           } else if (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression)) {
+            const parent = expression.parent
+            const exported = ts.isCallExpression(parent) && parent.expression === expression ? namespaceCalleeOf(parent) : null
+            if (exported) {
+              joinCarried(value(exported))
+              break
+            }
             if (readArgumentsIndex(expression)) break
             if (ts.isPropertyAccessExpression(expression) && standardSymbolMemberOf(expression, 'iterator')) {
               intrinsicSymbols.add(expression)

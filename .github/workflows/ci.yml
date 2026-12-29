@@ -32,11 +32,6 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # The native tests compile against core's headers and drive its geatsc
-    # plugin, from a sibling checkout the way a developer tree lays them out.
-    env:
-      GEA_CORE: ${{ github.workspace }}/core/packages/core
-      GEA_CORE_ROOT: ${{ github.workspace }}/core
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,18 +48,17 @@ jobs:
           cache: npm
           cache-dependency-path: |
             compiler/package-lock.json
-            core/packages/geatsc-plugin-gea/package-lock.json
+            core/**/package-lock.json
       - name: Install the gold linker
-        run: compiler/scripts/ci/node-compat/install-gold-linker.sh
-      - name: Build core's geatsc plugin
-        working-directory: core/packages/geatsc-plugin-gea
-        run: npm ci --ignore-scripts && npm run build
+        run: compiler/scripts/ci/shared/install-gold-linker.sh
+      - name: Prepare framework integration
+        run: bash core/scripts/prepare-compiler-ci.sh
       - working-directory: compiler
         run: npm ci --ignore-scripts
       - working-directory: compiler
         run: npm test
 
-  hono-hello:
+  consumer-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -94,10 +88,10 @@ jobs:
           cache: npm
           cache-dependency-path: |
             compiler/package-lock.json
-            node-compat/apps/hono-hello/package-lock.json
+            node-compat/**/package-lock.json
 
       - name: Install the gold linker
-        run: compiler/scripts/ci/node-compat/install-gold-linker.sh
+        run: compiler/scripts/ci/shared/install-gold-linker.sh
 
       - name: Report the toolchain
         run: compiler/scripts/ci/shared/report-toolchain.sh
@@ -105,21 +99,15 @@ jobs:
       - name: Build the compiler from the locked npm dependencies
         run: compiler/scripts/ci/shared/npm-build.sh compiler
 
-      - name: Install node-compat's dependencies and the unmodified hono package; install the packed compiler under test
-        run: compiler/scripts/ci/node-compat/hono-hello/install.sh
-
-      - name: Transpile hono-hello to C++ and link it with clang++
-        run: compiler/scripts/ci/node-compat/hono-hello/build.sh
-
-      - name: Start the binary and verify both routes byte for byte
-        run: compiler/scripts/ci/node-compat/hono-hello/verify.sh
+      - name: Test the packed compiler in the consumer repository
+        run: bash node-compat/scripts/ci/test-compiler.sh
 
       - name: Summarize which commits were built
         if: always()
         env:
           COMPILER_REF: ${{ github.sha }}
           JOB_STATUS: ${{ job.status }}
-        run: compiler/scripts/ci/shared/summarize.sh hono-hello
+        run: node-compat/scripts/ci/shared/summarize.sh consumer-integration
 
       - name: Report the result to Slack, when a webhook is configured
         if: always() && env.SLACK_WEBHOOK_URL != ''
@@ -129,5 +117,5 @@ jobs:
           webhook-type: incoming-webhook
           payload: |
             {
-              "text": "hono-hello *${{ job.status }}* | compiler `${{ github.sha }}` | node-compat `${{ env.NODE_COMPAT_REF }}`\n${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              "text": "consumer-integration *${{ job.status }}* | compiler `${{ github.sha }}` | node-compat `${{ env.NODE_COMPAT_REF }}`\n${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             }

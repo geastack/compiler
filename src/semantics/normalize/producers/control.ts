@@ -301,7 +301,10 @@ const contributeForOfIn = (
   // each value it yields is awaited before the loop binds it
   // (`lower-protocol.ts`'s `settlesValue`, `emit-iterator.ts`'s
   // `emitAsyncFromSyncNext`).
-  const arrayFastPath = isForOf ? hasNativeIterationCursor(context, source.type) : hasNativeEnumerationCursor(context, source.type)
+  const luaIteration = isForOf && !isAwait ? context.luaIterationAt?.(node.expression) : undefined
+  const arrayFastPath = isForOf
+    ? !!luaIteration || hasNativeIterationCursor(context, source.type)
+    : hasNativeEnumerationCursor(context, source.type)
   const dynamicSource = isDynamicIterationSource(context, source.type)
   const nativeGeneratorSource = isForOf && isGeneratorType(context, source.type)
   // An async generator is its own async iterator the same way (ECMA-262
@@ -322,6 +325,7 @@ const contributeForOfIn = (
     protocol,
     { ...source, iterated: node.expression },
     {
+      ...(luaIteration ? { luaIteration } : {}),
       includeGetMethod: !arrayFastPath && isForOf && !dynamicSource && !asyncGeneratorSource,
       // `for await` closes too (ECMA-262 14.7.5.7 AsyncIteratorClose): an
       // abrupt exit calls the iterator's `return()`. An async generator that
@@ -423,7 +427,7 @@ const contributeForOfIn = (
  * `gating.ts` needs it to gate the clause's statements, and `contributeSwitch`
  * mints it. Neither may guess at the other's spelling.
  */
-export const citeSwitchCaseTest = (clause: ts.CaseClause, identities: IdentityTable): SemanticResultId =>
+export const citeSwitchCaseTest = (clause: ts.CaseOrDefaultClause, identities: IdentityTable): SemanticResultId =>
   semanticResultId(operationId(identities.nodeIdOf(clause), 'computation', 0), 'value')
 
 /**
@@ -435,7 +439,7 @@ export const citeSwitchCaseTest = (clause: ts.CaseClause, identities: IdentityTa
  * ordinal 0. A group of one has no disjunction to name; its guard is
  * `citeSwitchCaseTest` above.
  */
-export const citeSwitchGroupTest = (clause: ts.CaseClause, identities: IdentityTable): SemanticResultId =>
+export const citeSwitchGroupTest = (clause: ts.CaseOrDefaultClause, identities: IdentityTable): SemanticResultId =>
   semanticResultId(operationId(identities.nodeIdOf(clause), 'computation', 1), 'value')
 
 /**
@@ -473,19 +477,29 @@ const alwaysAbrupt = (statement: ts.Statement | undefined): boolean => {
  */
 export const clauseTerminates = (clause: ts.CaseOrDefaultClause): boolean => alwaysAbrupt(clause.statements[clause.statements.length - 1])
 
+/**
+ * When default precedes another label, search order differs from body
+ * order. First select a clause index with a short-circuit conditional
+ * chain. The ordinary fallthrough guards can then test that index in
+ * source order, treating default as another possible entry point.
+ */
+export const switchSelectionOf = (node: ts.SwitchStatement, identities: IdentityTable) => {
+  const clauses = node.caseBlock.clauses
+  const fallback = clauses.findIndex(ts.isDefaultClause)
+  if (fallback < 0 || fallback === clauses.length - 1) return null
+  const labels = clauses.flatMap((clause, index) => {
+    if (!ts.isCaseClause(clause)) return []
+    const id = identities.nodeIdOf(clause)
+    return [{ clause, index, match: operationId(id, 'computation', 2), select: operationId(id, 'computation', 3) }]
+  })
+  return { fallback, labels }
+}
+
 const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, node: ts.SwitchStatement): CandidateContribution => {
   const discriminant = resolveExpressionOperand(context, node.expression)
   if (!discriminant) return blockedContribution(candidate, 'no normalized operation identifies the switch discriminant value')
   const clauses = node.caseBlock.clauses
-  // A `default` written anywhere but last is legal and means something this
-  // chain cannot say: the language tries every `case` first and only then falls
-  // back, while a guard chain would take the default's arm the moment it is
-  // reached. Refused rather than reordered -- moving it would change which
-  // clause a fall-through reaches.
-  const defaultIndex = clauses.findIndex((clause) => ts.isDefaultClause(clause))
-  if (defaultIndex >= 0 && defaultIndex !== clauses.length - 1) {
-    return blockedContribution(candidate, 'a switch whose `default` clause is not the last one has no guard-chain form')
-  }
+  const selection = switchSelectionOf(node, context.identities)
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
   const operation: ControlOperation = {
     family: 'control',
@@ -513,18 +527,9 @@ const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, 
     matchingCases === null && clauses.some((clause) => ts.isCaseClause(clause) && ts.isStringLiteralLike(clause.expression))
       ? context.computedKeyTextsOf?.(node.expression)
       : null
-  // The guard a run of empty clauses has accumulated so far, or `null` outside
-  // one. An empty clause continues its group; a clause with statements closes
-  // it, and the next one starts a new group of its own.
-  let running: SemanticResultId | null = null
-  for (const clause of clauses) {
-    if (!ts.isCaseClause(clause)) {
-      running = null
-      continue
-    }
+  const match = (clause: ts.CaseClause, testId: OperationId): boolean => {
     const tested = resolveExpressionOperand(context, clause.expression)
-    if (!tested) return blockedContribution(candidate, 'no normalized operation identifies a switch case expression')
-    const testId = operationId(context.identities.nodeIdOf(clause), 'computation', 0)
+    if (!tested) return false
     const operands: SemanticOperand[] = [
       operand('left', 0, discriminant.source, discriminant.type),
       operand('right', 0, tested.source, tested.type)
@@ -550,6 +555,69 @@ const contributeSwitch = (context: ProducerContext, candidate: CensusCandidate, 
       evaluationOrdinal: candidate.evaluationOrdinal
     })
     edges.push(...valueEdgesInto(testId, operands))
+    return true
+  }
+  const position = (index: number) => ({ kind: 'constant' as const, literal: 'number' as const, text: String(index) })
+  let selected: SemanticResultId | null = null
+  const numberType = selection ? context.table.intern({ kind: 'primitive', primitive: 'number' }) : null
+  if (selection && numberType) {
+    for (const label of selection.labels) {
+      if (!match(label.clause, label.match))
+        return blockedContribution(candidate, 'no normalized operation identifies a switch case expression')
+    }
+    // label0 ? 0 : label1 ? 1 : ... : defaultIndex. Each later
+    // expression is gated by every earlier failure in gating.ts.
+    for (const label of [...selection.labels].reverse()) {
+      const guard = semanticResultId(label.match, 'value')
+      const operands: SemanticOperand[] = [
+        operand('condition', 0, { kind: 'result', result: guard }, booleanType),
+        operand('consequent', 0, position(label.index), numberType, { kind: 'conditional', guard, takenWhen: 'truthy' }),
+        operand('alternate', 0, selected === null ? position(selection.fallback) : { kind: 'result', result: selected }, numberType, {
+          kind: 'conditional',
+          guard,
+          takenWhen: 'falsy'
+        })
+      ]
+      operations.push({
+        id: label.select,
+        family: 'computation',
+        caller: candidate.caller,
+        form: 'conditional',
+        operator: '?:',
+        operands,
+        results: [mintResult(label.select, 'value', numberType)],
+        completion: normalCompletion,
+        effects: pureEffects,
+        evaluationOrdinal: candidate.evaluationOrdinal
+      })
+      edges.push(...valueEdgesInto(label.select, operands))
+      selected = semanticResultId(label.select, 'value')
+    }
+  }
+  let running: SemanticResultId | null = null
+  for (const [index, clause] of clauses.entries()) {
+    const testId = operationId(context.identities.nodeIdOf(clause), 'computation', 0)
+    if (selected && numberType) {
+      const operands = [
+        operand('left', 0, { kind: 'result', result: selected }, numberType),
+        operand('right', 0, position(index), numberType)
+      ]
+      operations.push({
+        id: testId,
+        family: 'computation',
+        caller: candidate.caller,
+        form: 'equality',
+        operator: '===',
+        operands,
+        results: [mintResult(testId, 'value', booleanType)],
+        completion: normalCompletion,
+        effects: pureEffects,
+        evaluationOrdinal: candidate.evaluationOrdinal
+      })
+      edges.push(...valueEdgesInto(testId, operands))
+    } else if (ts.isCaseClause(clause)) {
+      if (!match(clause, testId)) return blockedContribution(candidate, 'no normalized operation identifies a switch case expression')
+    } else break
     let guard = semanticResultId(testId, 'value')
     if (running !== null) {
       // CaseClauseIsSelected stops at the first match. Gate the next label
@@ -705,6 +773,13 @@ const contributeBreakOrContinue = (
   node: ts.BreakOrContinueStatement,
   form: 'break' | 'continue'
 ): CandidateContribution => {
+  // A trailing break after a return or throw never runs. Publishing a
+  // switch exit for it would add a predecessor from an unreachable block.
+  const clause = node.parent
+  if (ts.isCaseClause(clause) || ts.isDefaultClause(clause)) {
+    const previous = clause.statements[clause.statements.indexOf(node) - 1]
+    if (alwaysAbrupt(previous)) return { kind: 'operations', operations: [], edges: [] }
+  }
   const id = mintOperationId(context.ordinals, candidate.id, 'control')
   // `break`/`continue` carry no value -- ECMA-262's own completion record has
   // an empty `[[Value]]` for both -- but every downstream consumer that must

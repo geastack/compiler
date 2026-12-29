@@ -105,7 +105,14 @@ import { hostNamespaceReadsOf, hostNamespaceCensusMatches, type HostNamespaceCen
 import type { HostSpellings } from '../targets/cpp/host/host-members.js'
 import { programConversionInputsOf, programConversionRecipesMatch, type ProgramConversionRecipe } from './program-conversions.js'
 import { spreadCopyConversionPlanMatches } from './spread-conversions.js'
-import { hostObjectWalkPlanMatches, nativeArrayDescriptorSnapshotRequired, typedArrayFromLengthOnly } from './host-template-conversions.js'
+import {
+  hostObjectWalkPlanMatches,
+  nativeArrayDescriptorSnapshotRequired,
+  emptyPromiseInput,
+  flatEmptyChildren,
+  arrayLikeInputOf,
+  typedArrayFromLengthOnly
+} from './host-template-conversions.js'
 import { nativeCallableSourceMatches } from './native-callable-argument.js'
 import {
   actualHostAliasTemplateOf,
@@ -670,7 +677,7 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
     case 'call':
     case 'construct': {
       const demands: CapabilityDemand[] = [{ key: 'call-abi:generic' }]
-      const source = operation.kind === 'call' ? ctx.semanticOperationOf(operation.lineage) : null
+      const source = ctx.semanticOperationOf(operation.lineage)
       const stockArrayPushApply = source?.family === 'invocation' ? source.stockArrayPushApply : undefined
       if (operation.kind === 'call' && operation.stockArrayPushApply) {
         const method = ctx.definitionOf(operation.callee.value)
@@ -704,6 +711,49 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
             verdict: 'missing',
             detail: 'borrowed own membership requires the exact source capture and two evaluated operands'
           })
+      }
+      if (
+        operation.kind === 'construct' &&
+        (operation.luaTableNew || (source?.family === 'invocation' && source.luaTableNew)) &&
+        (source?.family !== 'invocation' ||
+          !source.luaTableNew ||
+          !operation.luaTableNew ||
+          operation.arguments.length !== 0 ||
+          operation.callee.value !== operation.newTarget.value)
+      )
+        demands.push({
+          key: 'call-abi:generic',
+          verdict: 'missing',
+          detail: 'Lua table construction must match its original zero-argument constructor'
+        })
+      if (
+        operation.kind === 'call' &&
+        operation.luaMultiResult?.arity !== (source?.family === 'invocation' ? source.luaMultiResult?.arity : undefined)
+      )
+        demands.push({
+          key: 'call-abi:generic',
+          verdict: 'missing',
+          detail: 'Lua multiple result call lacks its checker-selected result type'
+        })
+      const luaOperator = source?.family === 'invocation' ? source.luaOperator : undefined
+      if (
+        operation.kind === 'call' &&
+        (luaOperator || operation.luaOperator) &&
+        (luaOperator?.name !== operation.luaOperator?.name ||
+          luaOperator?.method !== operation.luaOperator?.method ||
+          luaOperator?.spread !== operation.luaOperator?.spread ||
+          !!operation.argumentsAreSpread !== !!luaOperator?.spread ||
+          (luaOperator?.spread &&
+            (luaOperator.name !== 'MultiFunction' ||
+              operation.arguments.length !== 1 ||
+              operation.arguments[0]?.representation.kind !== 'array-object')) ||
+          (luaOperator?.method && !operation.thisArgument))
+      ) {
+        demands.push({
+          key: 'call-abi:generic',
+          verdict: 'missing',
+          detail: 'Lua operator requires its original extension signature and fixed arguments'
+        })
       }
       const checked = source?.family === 'invocation' ? source.checkedNativeArguments : undefined
       if (operation.kind === 'call' && (checked || operation.checkedNativeArguments)) {
@@ -1025,7 +1075,8 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
               value.argument !== 2 ||
               ((!nativeDataDefinitionValid || value.field !== 'value') &&
                 (!nativeAccessorDefinitionValid ||
-                  !operation.nativeAccessorDefinition!.halves.some((half) => half.half === value.field)))) &&
+                  (!operation.nativeAccessorDefinition!.invalidMixed &&
+                    !operation.nativeAccessorDefinition!.halves.some((half) => half.half === value.field))))) &&
             !nativeAccessorReinstallationValid &&
             !nativeArrayDescriptorReinstallationValid
         )
@@ -1130,6 +1181,65 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
     case 'get-iterator':
     case 'iterator-next':
     case 'iterator-close': {
+      if (operation.kind === 'get-iterator') {
+        const source = ctx.semanticOperationOf(operation.lineage)
+        if (source?.family === 'protocol' && source.luaIteratorMethod) {
+          const method = operation.method && ctx.definitionOf(operation.method.value)
+          const getter = method?.kind === 'get' && ctx.semanticOperationOf(method.lineage)
+          const key = method?.kind === 'get' && ctx.definitionOf(method.key.value)
+          const declared = getter && getter.family === 'protocol' && getter.operands.find((operand) => operand.role === 'key')?.source
+          if (
+            source.step !== 'get-iterator' ||
+            source.protocol !== 'iterator' ||
+            source.luaIteration ||
+            operation.protocol !== 'iterator' ||
+            operation.luaIteration ||
+            operation.method?.representation.kind !== 'function-value-dispatch' ||
+            method?.kind !== 'get' ||
+            method.lineage !== source.luaIteratorMethod.method ||
+            method.receiver.value !== operation.receiver.value ||
+            !getter ||
+            getter.family !== 'protocol' ||
+            getter.protocol !== 'iterator' ||
+            getter.step !== 'get-method' ||
+            !declared ||
+            declared.kind !== 'constant' ||
+            declared.literal !== 'string' ||
+            !key ||
+            key.kind !== 'constant' ||
+            key.literal !== 'string' ||
+            key.text !== declared.text ||
+            operation.result.representation.kind !== 'iterator' ||
+            representationKey(operation.result.representation.element) !==
+              representationKey(ctx.deriver.derive(source.luaIteratorMethod.element))
+          )
+            return [
+              {
+                key: 'call-abi:native-iterable-source-proof',
+                verdict: 'missing',
+                detail: 'Lua @@iterator requires the declared method read on this receiver and the checked yield carrier'
+              }
+            ]
+        }
+        const iteration = source?.family === 'protocol' ? source.luaIteration : undefined
+        if (iteration || operation.luaIteration) {
+          if (
+            !iteration ||
+            iteration.kind !== operation.luaIteration ||
+            operation.method ||
+            operation.protocol !== 'iterator' ||
+            operation.result.representation.kind !== 'iterator' ||
+            representationKey(operation.result.representation.element) !== representationKey(ctx.deriver.derive(iteration.element))
+          )
+            return [
+              {
+                key: 'call-abi:native-iterable-source-proof',
+                verdict: 'missing',
+                detail: 'Lua iteration requires the checker-selected element carrier and a direct cursor'
+              }
+            ]
+        }
+      }
       if (operation.kind === 'get-iterator' && !nativeIterableReceiptMatches(operation, ctx.semanticOperationOf(operation.lineage), ctx))
         return [
           {
@@ -1629,6 +1739,50 @@ const nativeCallableDataSlotDemandsOf = (operation: IrOperation, ctx: CertifyCon
       isNativeCallableCarrier(actualWrite.receiver.representation.kind) &&
       actualWrite.value.representation.kind !== 'dynamic')
   if (!required && operation.nativeCallableDataSlot === undefined) return []
+  // A closure-keyed table can load the current primitive on every access,
+  // even across a call or loop boundary. Authenticate its schema and every
+  // installation independently. Never infer dominance or use a cached value.
+  if (
+    operation.kind === 'get' &&
+    operation.receiver.representation.kind === 'function-value-dispatch' &&
+    operation.nativeCallableDataSlot === undefined &&
+    !ctx.nativeCallableDataSlots?.has(operation) &&
+    semantic?.family === 'property' &&
+    semantic.internalMethod === 'get' &&
+    readKey?.kind === 'constant' &&
+    readKey.literal === 'string' &&
+    ctx.manifest.propertyRecipes.has('function:get:checked-live-data')
+  ) {
+    const route = ctx.nativeCallableData.schemaAt(semantic.id)
+    const result = operation.result.representation
+    if (
+      route &&
+      route.key === readKey.text &&
+      (result.kind === 'string' || (result.kind === 'scalar' && (result.domain === 'boolean' || result.domain === 'number'))) &&
+      !route.blockers.length &&
+      route.writers.length &&
+      route.writers.every(
+        (writer) =>
+          [...(ctx.nativeCallableDataSlots ?? [])].some(
+            ([write, slot]) =>
+              write.kind === 'set' &&
+              slot.owner === route.functionId &&
+              slot.key === readKey.text &&
+              slot.writer === writer.mutation.operation.id &&
+              representationKey(slot.storage) === representationKey(result) &&
+              nativeCallableDataSlotMatches(slot, write.nativeCallableDataSlot)
+          ) ||
+          [...(ctx.nativeCallableDataWrites ?? [])].some(
+            ([write, receipt]) =>
+              write.kind === 'set' &&
+              receipt.writer === writer.mutation.operation.id &&
+              representationKey(receipt.storage) === representationKey(result) &&
+              nativeCallableDataWriteMatches(receipt, write.nativeCallableDataWrite)
+          )
+      )
+    )
+      return [{ key: 'property-access:function:get:checked-live-data' }]
+  }
   if (nativeCallableDataSlotMatches(ctx.nativeCallableDataSlots?.get(operation), operation.nativeCallableDataSlot)) {
     const receipt = operation.nativeCallableDataSlot!
     return [
@@ -1990,6 +2144,9 @@ const internalConversionDemandsOf = (operation: IrOperation, ctx: CertifyContext
   const flagsAuthentic =
     operation.kind !== 'call' ||
     (intrinsicCallFlagsMatch(operation, ctx.semanticOperationOf(operation.lineage), ctx.calleeRendering, ctx.definitionOf) &&
+      (operation.arrayLikeInput === undefined || arrayLikeInputOf(operation, ctx.definitionOf, ctx.body) === operation.arrayLikeInput) &&
+      (!operation.emptyPromiseInput || emptyPromiseInput(operation, ctx.definitionOf, ctx.body)) &&
+      (!operation.flatEmptyChildren || flatEmptyChildren(operation, ctx.definitionOf, ctx.body)) &&
       (!operation.typedArrayFromLengthOnly || typedArrayFromLengthOnly(operation, ctx.definitionOf, ctx.body, ctx.hostMethodAliases)))
   const unionTargetAuthentic = operation.kind !== 'call' || nativeUnionMethodTargetMatches(operation, ctx.classes, ctx.definitionOf)
   // Filled rather than joined from `actual.map(...)` and a literal: a native
@@ -2302,23 +2459,28 @@ const contextFor = (
 const captureDemandsOf = (
   body: IrBody,
   placements: ReadonlyMap<DeclarationId, BindingPlacement>,
-  boxed: ReadonlySet<DeclarationId>
+  boxed: ReadonlySet<DeclarationId>,
+  manifest: TargetRuntimeManifest
 ): readonly CapabilityDemand[] => {
   const facts = body.facts
   if (!facts) return []
   const demands: CapabilityDemand[] = []
+  const transport = (r: Representation | null) => {
+    if (r && (r.kind === 'promise' || r.kind === 'iterator') && manifest.managedCaptures?.has(r.kind) && spellable(manifest, r))
+      return 'managed-reference'
+    return captureCapabilityOf(r)
+  }
   for (const declaration of facts.capturedDeclarations) {
     const placement = placements.get(declaration)
     if (!placement) continue
     const representation = placement.representation ?? null
     if (boxed.has(declaration)) {
-      if (representation === null || representation.kind === 'unresolved')
-        demands.push({ key: `capture:${captureCapabilityOf(representation)}` })
+      if (representation === null || representation.kind === 'unresolved') demands.push({ key: `capture:${transport(representation)}` })
       continue
     }
-    demands.push({ key: `capture:${captureCapabilityOf(representation)}` })
+    demands.push({ key: `capture:${transport(representation)}` })
   }
-  if (facts.capturedReceiver) demands.push({ key: `capture:${captureCapabilityOf(facts.capturedReceiver)}` })
+  if (facts.capturedReceiver) demands.push({ key: `capture:${transport(facts.capturedReceiver)}` })
   return demands
 }
 
@@ -2584,7 +2746,7 @@ export const certifyIr = (input: CertifyInput): IrCertification => {
         )
       else for (const node of denseLoopConversionsOf(body.denseLoopPlan)) decide(owner, { key: `conversion:${node.id}` }, ctx)
     }
-    for (const demand of captureDemandsOf(body, input.placements, boxed)) decide(owner, demand, ctx)
+    for (const demand of captureDemandsOf(body, input.placements, boxed, input.manifest)) decide(owner, demand, ctx)
     for (const abi of [body.abi, body.construct]) {
       if (abi === null) continue
       // An ABI's carriers are demanded as an SSA value's are: parameters, result, receiver.

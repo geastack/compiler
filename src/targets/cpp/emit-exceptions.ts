@@ -14,7 +14,7 @@ import { successorsOfTerminator } from '../../ir/queries.js'
 import { createCppEmitBlockedError, defineValue, defineValueBoundElsewhere, operandText, type EmitContext } from './emit-context.js'
 import type { Representation } from '../../representation/model.js'
 import { blocksSuspend } from './coroutine-bodies.js'
-import { coroutineReturnOf, generatorCompletionOf } from './emit-return.js'
+import { coroutineReturnOf, generatorCompletionOf, emitReturn } from './emit-return.js'
 import { cppFinallyGuardName, cppFinallyPendingName, cppTypeOf } from './types.js'
 
 /**
@@ -134,7 +134,7 @@ export interface RegionRendering {
    * A dense window's setup and a counted fill loop; `true` when the fill loop
    * replaced the block's terminator. Handed the part's own `labels`, because
    * the loop's exit is a jump like any other and a finally that suspends
-   * reroutes every jump leaving its try statement (`renderSuspendingFinally`).
+   * reroutes every jump leaving its try statement (`renderInlineFinally`).
    */
   readonly emitBlockTail: (ctx: EmitContext, lines: string[], block: IrBlockId, labels: ReadonlyMap<IrBlockId, string>) => boolean
   /**
@@ -523,8 +523,7 @@ const finallyGuardName = (region: IrTryRegion): string => cppFinallyGuardName(re
 const finallyPendingName = (region: IrTryRegion): string => cppFinallyPendingName(region.region)
 
 /**
- * The finally clause's own blocks, refused by name for every shape a
- * destructor body cannot express.
+ * Check ownership and identify clauses that must run inline.
  *
  * Three of them, and each is a real source program rather than a hypothetical:
  *
@@ -533,8 +532,7 @@ const finallyPendingName = (region: IrTryRegion): string => cppFinallyPendingNam
  *   originating inside the clause itself, so such a return reaches lowering as
  *   an ordinary one -- and an ordinary `return` inside the guard's lambda would
  *   return from the LAMBDA, leaving the enclosing function running. That is a
- *   silent miscompile, not a compile error, which is exactly the kind this
- *   refuses rather than emits.
+ *   silent miscompile. Route that clause through inline completion dispatch.
  * - a `break`/`continue` inside the clause targeting an enclosing loop. It
  *   lowers to a jump to a block outside the clause, and `verifyNoInboundJumps`
  *   catches it from the other side: the loop's own exit or latch becomes
@@ -557,9 +555,10 @@ const prepareFinallyPart = (
   region: IrTryRegion,
   tryOwned: ReadonlySet<IrBlockId>,
   catchOwned: ReadonlySet<IrBlockId> | null
-): { readonly owned: ReadonlySet<IrBlockId>; readonly order: readonly IrBlockId[] } => {
+): PreparedPart & { readonly overridesReturn: boolean } => {
   if (region.finallyEntry === null) throw new Error('prepareFinallyPart called for a region with no finally clause')
   const part = preparePart(body, rendering, region, region.finallyEntry, region.join, 'a finally clause')
+  let overridesReturn = false
   for (const id of part.owned) {
     if (tryOwned.has(id) || catchOwned?.has(id) === true) {
       throw createCppEmitBlockedError(
@@ -573,14 +572,9 @@ const prepareFinallyPart = (
     // what it means. Every other one came from the program.
     if (id === region.finallyExit) continue
     const block = body.blocks.get(id)
-    if (block?.terminator.kind === 'return') {
-      throw createCppEmitBlockedError(
-        'abrupt-edge:return',
-        'a "return" written inside a finally clause would return from the scope guard that runs the clause, not from the function'
-      )
-    }
+    if (block?.terminator.kind === 'return') overridesReturn = true
   }
-  return part
+  return { ...part, overridesReturn }
 }
 
 /**
@@ -702,9 +696,9 @@ export const renderTryRegion = (
   // the case that used to fall through, the same trade `renderPart`'s own
   // terminator note already records.
   lines.push(`${rendering.labelOf(rendering.labels, region.tryEntry)}:`)
-  if (finallyPart && finallySuspends) {
+  if (finallyPart && (finallySuspends || finallyPart.overridesReturn)) {
     const statementOwned = new Set([...tryPart.owned, ...(catchPart?.owned == null ? [] : [...catchPart?.owned])])
-    renderSuspendingFinally(ctx, lines, body, region, rendering, statementOwned, finallyPart, (partRendering) =>
+    renderInlineFinally(ctx, lines, body, region, rendering, statementOwned, finallyPart, (partRendering) =>
       renderTryAndCatch(ctx, body, region, partRendering, tryPart, catchPart, binding, catchSuspends)
     )
     return [...tryPart.owned, ...(catchPart?.owned == null ? [] : [...catchPart?.owned]), ...finallyPart.owned]
@@ -804,7 +798,7 @@ const renderTryAndCatch = (
 }
 
 /**
- * A try statement whose finally clause suspends.
+ * A try statement whose finally clause suspends or returns from the enclosing function.
  *
  * The scope guard cannot run such a clause: its body is a lambda, and a lambda
  * that is not the coroutine may not `co_await`. So the clause renders inline,
@@ -826,7 +820,7 @@ const renderTryAndCatch = (
  *   body's one return slot, and leaves the same way, through
  *   `emitStoredReturn`.
  */
-const renderSuspendingFinally = (
+const renderInlineFinally = (
   ctx: EmitContext,
   lines: string[],
   body: IrBody,
@@ -856,7 +850,8 @@ const renderSuspendingFinally = (
   exits.forEach((exit, index) => labels.set(exit, exitLabel(index)))
   const returnCode = exits.length + 1
   let returns = false
-  let parked: Representation | null = null
+  const ordinary = !ctx.asyncCoroutineBody && !ctx.generatorBody
+  let parked: Representation | null = ordinary ? (ctx.abi?.result ?? null) : null
   const returnSlot = asyncReturnSlotName
   const partRendering: RegionRendering = {
     ...rendering,
@@ -864,6 +859,20 @@ const renderSuspendingFinally = (
     emitTerminator: (inner, targetLines, partLabels, isSingleBlock, terminator) => {
       if (terminator.kind !== 'return') {
         rendering.emitTerminator(inner, targetLines, partLabels, isSingleBlock, terminator)
+        return
+      }
+      if (ordinary) {
+        // Evaluate the original return with its exact ABI conversion before
+        // entering finally. A later return or throw supersedes that value.
+        const payload = inner.abi?.result
+        const hasValue = payload && payload.kind !== 'void'
+        if (hasValue) declareReturnSlot(inner, payload)
+        const resultType = hasValue ? cppTypeOf(payload) : 'void'
+        targetLines.push((hasValue ? returnSlot + '.emplace(' : '') + '[&]() -> ' + resultType + ' {')
+        emitReturn(inner, targetLines, terminator)
+        targetLines.push(hasValue ? '}());' : '}();')
+        returns = true
+        targetLines.push(`${completion} = ${returnCode};`, `goto ${run};`)
         return
       }
       // A generator's `return` parks its completion the same way: evaluated
@@ -881,18 +890,25 @@ const renderSuspendingFinally = (
         return
       }
       const returned = coroutineReturnOf(inner, terminator)
-      if (returned.adopts) {
+      if (returned.adopts && !returned.promise)
         throw createCppEmitBlockedError(
           'runtime-helper:control:finally',
-          'returns a promise out of a try statement whose finally clause suspends; the value is parked as the payload, and adopting ' +
-            'a promise has no payload to park until it settles'
+          'a suspending finally cannot park an unsettled union of a value and a promise'
         )
-      }
-      targetLines.push(...returned.statements)
-      if (returned.payload !== null) {
-        parked = inner.abi?.result.kind === 'promise' ? inner.abi.result.value : null
-        declareReturnSlot(inner, parked)
-        targetLines.push(`${returnSlot}.emplace(${returned.payload});`)
+      const result = inner.abi?.result
+      if (result?.kind !== 'promise') throw new Error('an async return needs its declared promise channel')
+      // The expression has already executed. Adoption (including the await
+      // used to return Promise<void>) happens only after the cleanup, which
+      // may replace the pending return or throw. A nested finally forwards
+      // the same pair of slots through emitStoredReturn.
+      if (!inner.declarations.some((entry) => entry.name === adoptionSlot))
+        inner.declarations.push({ name: adoptionSlot, type: `std::optional<${cppTypeOf(result)}>` })
+      parked = result.value
+      declareReturnSlot(inner, parked)
+      if (returned.promise) targetLines.push(`${adoptionSlot}.emplace(${returned.promise});`)
+      else {
+        targetLines.push(`${adoptionSlot}.reset();`, ...returned.statements)
+        if (returned.payload !== null) targetLines.push(`${returnSlot}.emplace(${returned.payload});`)
       }
       returns = true
       targetLines.push(`${completion} = ${returnCode};`, `goto ${run};`)
@@ -910,7 +926,7 @@ const renderSuspendingFinally = (
   const clauseRendering: RegionRendering = {
     ...rendering,
     emitTerminator: (inner, targetLines, partLabels, isSingleBlock, terminator) => {
-      if (terminator.kind === 'return' && terminator.value === null) {
+      if (region.finallyExit !== null && body.blocks.get(region.finallyExit)?.terminator === terminator) {
         targetLines.push(`goto ${done};`)
         return
       }
@@ -925,8 +941,16 @@ const renderSuspendingFinally = (
     if (rendering.emitStoredReturn) rendering.emitStoredReturn(lines)
     else {
       // Assigned inside the terminator callbacks above, which flow analysis does not follow.
-      const settled = parked as Representation | null
-      lines.push(settled === null || settled.kind === 'void' ? 'co_return;' : `co_return std::move(*${returnSlot});`)
+      const asyncResult = ctx.asyncCoroutineBody && ctx.abi?.result.kind === 'promise' ? ctx.abi.result.value : null
+      if (asyncResult)
+        lines.push(
+          asyncResult.kind === 'void'
+            ? `if (${adoptionSlot}) { co_await std::move(*${adoptionSlot}); co_return; }`
+            : `if (${adoptionSlot}) co_return std::move(*${adoptionSlot});`
+        )
+      const settled = asyncResult ?? (parked as Representation | null)
+      const keyword = ordinary ? 'return' : 'co_return'
+      lines.push(settled === null || settled.kind === 'void' ? keyword + ';' : `${keyword} std::move(*${returnSlot});`)
     }
     lines.push('}')
   }
@@ -934,8 +958,9 @@ const renderSuspendingFinally = (
   lines.push('std::abort();', '}')
 }
 
-/** The one slot a `return` parks its payload in while suspending finally clauses run -- see `renderSuspendingFinally`. */
+/** The one slot a `return` parks its payload in while suspending finally clauses run -- see `renderInlineFinally`. */
 const asyncReturnSlotName = 'gea_async_return'
+const adoptionSlot = 'gea_pending_adoption'
 
 const declareReturnSlot = (ctx: EmitContext, payload: Representation | null): void => {
   if (payload === null || payload.kind === 'void') return

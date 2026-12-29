@@ -107,6 +107,45 @@ function chain(a: Int16Array, n: i32) {
   for (let i: i32 = 0; i < n; i++) a[i + 1] = (a[i]! * 3 + a[i + 1]!) >> 2
 }
 
+// What each turn leaves around a cell of a grid of pairs: a weight and its share
+// of a speed. Many turns name the same cell, and the sums stop at 16 bits.
+function leave(sums: Int16Array, x: Int16Array, speed: Int16Array, row: i32, n: i32) {
+  const below: i32 = row * 2
+
+  for (let i: i32 = 0; i < n; i++) {
+    const at: i32 = (x[i]! & 255) * 2
+    const r: i32 = x[i]! & 7
+    const w: i32 = speed[i]!
+    const near: i32 = 8 - r
+
+    sums[at] = Math.max(LOW, Math.min(HIGH, sums[at]! + near))
+    sums[at + 1] = Math.max(LOW, Math.min(HIGH, sums[at + 1]! + ((w * near) >> 3)))
+    sums[at + 2] = Math.max(LOW, Math.min(HIGH, sums[at + 2]! + r))
+    sums[at + 3] = Math.max(LOW, Math.min(HIGH, sums[at + 3]! + ((w * r) >> 3)))
+    sums[at + below] = Math.max(LOW, Math.min(HIGH, sums[at + below]! + near * 2))
+    sums[at + below + 1] = Math.max(LOW, Math.min(HIGH, sums[at + below + 1]! + ((w * near) >> 4)))
+    sums[at + below + 2] = Math.max(LOW, Math.min(HIGH, sums[at + below + 2]! + r * 2))
+    sums[at + below + 3] = Math.max(LOW, Math.min(HIGH, sums[at + below + 3]! + ((w * r) >> 4)))
+  }
+}
+
+// One half of each pair, and a table the loop also reads: that one stays a loop.
+function tally(counts: Int16Array, x: Int16Array, n: i32) {
+  for (let i: i32 = 0; i < n; i++) {
+    const at: i32 = (x[i]! & 63) * 2
+
+    counts[at + 1] = Math.max(LOW, Math.min(HIGH, counts[at + 1]! + (x[i]! >> 4)))
+  }
+}
+
+function echo(counts: Int16Array, x: Int16Array, n: i32) {
+  for (let i: i32 = 0; i < n; i++) {
+    const at: i32 = (x[i]! & 63) * 2
+
+    counts[at] = Math.max(LOW, Math.min(HIGH, counts[at]! + counts[at + 1]!))
+  }
+}
+
 const sumOf = (list: Int16Array | Uint8Array): number => {
   let sum = 0
 
@@ -160,6 +199,16 @@ for (const [to, at, from, n] of [
   between(spread, to!, a, at!, from!, n!)
   console.log(sumOf(spread))
 }
+const cells = new Int16Array(700)
+
+leave(cells, a, wide, 40, 1999)
+console.log(sumOf(cells))
+// Rows of no cells: the corners below are the corners above.
+leave(cells, b, wide, 0, 500)
+console.log(sumOf(cells))
+tally(cells, a, 1500)
+echo(cells, wide, 300)
+console.log(sumOf(cells))
 //! emitted-has: gea::lanes::run<
 //! expect: 725459 830457
 //! expect: 572730
@@ -172,3 +221,6 @@ for (const [to, at, from, n] of [
 //! expect: 211558
 //! expect: 181428
 //! expect: 632745
+//! expect: 168762
+//! expect: 166668
+//! expect: 29790

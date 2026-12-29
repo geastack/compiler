@@ -9,6 +9,22 @@ import { emptyNamespacePathCensus } from './namespace-paths.js'
 import { wholeProgram } from './reachability.js'
 import { censusSpecializations } from './specialization.js'
 
+test('a constrained generic with an empty intersection keeps each concrete array frame', () => {
+  const entry = resolve('test/runtime/generic-structural-member-receiver.runtime.ts')
+  const source = `
+    export function run() {
+      function size<T extends unknown[]>(items: T & {}) { return items.length }
+      return size([1, 2]) + size(['a'])
+    }
+  `
+  for (const target of ['cpp', 'lua'] as const) {
+    const result = compile({ target, rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]) })
+    assert.deepEqual(result.diagnostics.diagnostics, [])
+    assert.ok(target === 'lua' ? result.luaSource : result.source, JSON.stringify(result.refusals))
+    assert.equal(result.dynamicFallback.valueCount, 0)
+  }
+})
+
 test('a specialized member keeps its own Map only for a concrete copy and an inferred immutable receiver', () => {
   const entry = resolve('test/runtime/generic-structural-member-receiver.runtime.ts')
   const check = (parameter: string, local: string, setup = '') => {

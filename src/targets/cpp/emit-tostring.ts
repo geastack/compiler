@@ -398,17 +398,20 @@ export const toStringTextOver = (
   // change subsequent slots. Holes and nullish values only add a separator.
   if (carrier.kind === 'array-object') {
     const element = carrier.element
-    if (element.kind === 'class-ref' || element.kind === 'record' || element.kind === 'record-with-index') {
+    const scalarUnion =
+      element.kind === 'tagged-union' && element.arms.every(({ value }) => value.kind === 'string' || value.kind === 'scalar')
+    if (scalarUnion || element.kind === 'class-ref' || element.kind === 'record' || element.kind === 'record-with-index') {
       const tag = cppConstantLiteral('[object Object]', 'string', { kind: 'string' })
       const converted = toStringTextOver(nullableClassReceiver, element, layouts, false, false, symbolThrows, inspectsNumbers)
       if (converted === null) return null
       if (element.kind === 'class-ref' && converted === tag && !layouts.hasOrdinaryObjectTag?.(element.declaration)) return null
-      const skipNull = element.ownership === 'shared-refcount' ? `if (!${nullableClassReceiver}) continue; ` : ''
+      const skipNull =
+        element.kind !== 'tagged-union' && element.ownership === 'shared-refcount' ? `if (!${nullableClassReceiver}) continue; ` : ''
       return (
         '([](const auto& items) { std::string joined; if (!items) return joined; ' +
         'for (std::size_t i = 0, n = items->size(); i < n; ++i) { ' +
         "if (i) joined += ','; if (!items->present(i) || items->elementIsUndefined(i)) continue; " +
-        `const auto ${nullableClassReceiver} = items->readElementThroughStorage(i); ${skipNull}joined += ${converted}; ` +
+        `const ${scalarUnion ? cppTypeOf(element) : 'auto'} ${nullableClassReceiver} = items->readElementThroughStorage(i); ${skipNull}joined += ${converted}; ` +
         '} return joined; })(' +
         text +
         ')'
@@ -774,11 +777,16 @@ export const consoleArgumentsText = (ctx: EmitContext, operands: readonly IrOper
   // "[object Object]" (or the table's own `toString`), while node's
   // `console.log(doc)` inspects it and prints `{ x: 1 }`.
   for (const operand of operands) {
-    if (carrierWithADate(operand.representation) !== null || carrierWithADictionary(operand.representation) !== null)
-      return { refused: operand.representation }
+    if (!consoleInspectable(operand.representation)) return { refused: operand.representation }
   }
   return joinedToStringText(ctx, operands, 'std::string(" ")')
 }
+
+const consoleInspectable = (carrier: Representation) => carrierWithADate(carrier) === null && carrierWithADictionary(carrier) === null
+
+/** Inspect a console argument already evaluated into a native local. */
+export const consoleInspectionText = (ctx: EmitContext, text: string, carrier: Representation) =>
+  consoleInspectable(carrier) ? toStringText(text, carrier, ctx.classes, ctx.deriver, false, false, false, true) : null
 
 /** The Date inside a carrier -- itself, an optional's payload, or a union arm -- or `null`. */
 const carrierWithADate = (carrier: Representation): Representation | null => {
