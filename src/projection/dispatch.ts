@@ -573,6 +573,25 @@ const resultArmsFit = (body: Representation, held: Representation): boolean => {
   return [...bodyArms].every((arm) => heldArms.has(arm)) && [...heldArms].every((arm) => bodyArms.has(arm) || arm === undefinedArm)
 }
 
+const inheritedCopyBodyOf = (
+  layoutOfCopy: ReadonlyMap<DeclarationId, ClassLayout>,
+  start: DeclarationId,
+  key: string,
+  bodyOfCopy: ReadonlyMap<DeclarationId, FunctionId>
+): FunctionId | undefined => {
+  const visited = new Set<DeclarationId>()
+  let current: DeclarationId | null = start
+  while (current !== null && !visited.has(current)) {
+    const body = bodyOfCopy.get(current)
+    if (body !== undefined) return body
+    visited.add(current)
+    const layout = layoutOfCopy.get(current)
+    if (layout === undefined || layout.methods.some((method) => method.key === key)) return undefined
+    current = layout.baseCopies?.get(current) ?? layout.base
+  }
+  return undefined
+}
+
 const inheritedCopyImplementors = (
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   owner: DeclarationId,
@@ -582,13 +601,15 @@ const inheritedCopyImplementors = (
 ): readonly VirtualMethodImplementor[] => {
   if (bodyOfCopy.size < 2) return []
   const shared = members.find((member) => member.declaration === owner)
+  const layoutOfCopy = new Map(classes)
+  for (const layout of classes.values()) for (const copy of layout.copies ?? []) layoutOfCopy.set(copy, layout)
   const inheriting: VirtualMethodImplementor[] = []
   for (const [declaration, layout] of classes) {
-    if (layout.base !== owner || !layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
+    if (!layout.baseCopies || layout.instance?.kind !== 'class-ref') continue
     if (members.some((member) => member.declaration === declaration) || layout.methods.some((method) => method.key === key)) continue
     const inherited = new Set<FunctionId>()
     for (const copy of layout.baseCopies.values()) {
-      const body = bodyOfCopy.get(copy)
+      const body = inheritedCopyBodyOf(layoutOfCopy, copy, key, bodyOfCopy)
       if (body !== undefined) inherited.add(body)
     }
     if (inherited.size !== 1) continue
