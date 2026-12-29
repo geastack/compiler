@@ -1,5 +1,7 @@
 import { operationOfResult, type SemanticResultId } from '../identity/ids.js'
 import { carriesUndefined, isArrayPatternCapable, representationKey, type Representation } from '../representation/model.js'
+import { nullableHandle } from '../representation/optional.js'
+import { regexpRoleOf } from '../projection/regexp-fields.js'
 import { evaluationEdgesOf } from '../semantics/model/edges.js'
 import { operandOf, type SemanticOperand } from '../semantics/model/operands.js'
 import { IrLoweringBlockedError } from './lower-graph.js'
@@ -230,7 +232,9 @@ const isTupleCarrier = (kind: string): boolean => kind === 'record' || kind === 
  * union of tuples is as closed-shape as a lone tuple is.
  */
 const isTupleUnionCarrier = (representation: Representation): boolean =>
-  representation.kind === 'tagged-union' && representation.arms.every((arm) => isTupleCarrier(arm.value.kind))
+  representation.kind === 'tagged-union' &&
+  representation.arms.every((arm) => isTupleCarrier(arm.value.kind) || arm.value.kind === 'array-object') &&
+  representation.arms.some((arm) => isTupleCarrier(arm.value.kind))
 
 /** Whether a carrier is a source this pattern reads by SNAPSHOT rather than in place -- see `lowerArrayPatternSource`. */
 const isSnapshotSource = (kind: string): boolean =>
@@ -422,16 +426,9 @@ const lowerTuplePatternRead = (
  * compile time in EVERY arm, so there is nothing for GetIterator/next() to
  * resolve here either.
  *
- * The difference from a lone tuple is the per-arm check: every arm's own
- * record layout must have a field at `index`, and (deliberately as strict as
- * `lowerTuplePatternRead`'s own single-source check, rather than reaching for
- * the C++ backend's `narrowedLoadText` widening) that field's carrier must be
- * the EXACT one this element publishes -- a mismatched arm is refused by name
- * rather than silently routed through a reconciliation this IR layer has no
- * business performing; `emit-union-properties.ts`'s `taggedUnionGetText`
- * still reconciles per arm at emission time for the union's OWN published
- * result, this only has to agree that every arm's raw field is the same
- * shape to begin with.
+ * Each arm must provide the requested position. A typed union read
+ * can inject an exact member into the published sum through the same
+ * certified conversion used for a static property read.
  */
 const lowerTaggedUnionTuplePatternRead = (
   ctx: LoweringContext,
@@ -447,6 +444,16 @@ const lowerTaggedUnionTuplePatternRead = (
   }
   const representation = requireResultRepresentation(ctx, operation, 'value', 'an array-pattern element')
   for (const arm of receiver.arms) {
+    if (arm.value.kind === 'array-object') {
+      const element = arm.value.element
+      const matches =
+        representationKey(element) === representationKey(representation) ||
+        (representation.kind === 'optional' &&
+          representation.absence === 'undefined' &&
+          representationKey(representation.payload) === representationKey(element))
+      if (!matches) throw new IrLoweringBlockedError('array arm has no matching positional read carrier')
+      continue
+    }
     const layout = recordLayoutOf(ctx, arm.value)
     if (!layout) {
       throw new IrLoweringBlockedError(
@@ -460,7 +467,11 @@ const lowerTaggedUnionTuplePatternRead = (
         `an array-pattern element reads position ${index} of a tagged union whose arm "${representationKey(arm.value)}" has no field keyed "${index}"`
       )
     }
-    if (representationKey(field.value) !== representationKey(representation)) {
+    const injection =
+      representation.kind === 'tagged-union' &&
+      representation.arms.some((member) => representationKey(member.value) === representationKey(field.value)) &&
+      ctx.program.conversions.nodeFor(field.value, representation).capability.kind !== 'never'
+    if (!injection && representationKey(field.value) !== representationKey(representation)) {
       throw new IrLoweringBlockedError(
         `an array-pattern element's own carrier ("${representationKey(representation)}") does not match position ${index} of tagged-union ` +
           `arm "${representationKey(arm.value)}", carried as "${representationKey(field.value)}" -- not every arm of this union answers this ` +
@@ -480,6 +491,18 @@ const lowerArrayPatternRead = (ctx: LoweringContext, block: IrBlockId, operation
   const iteratorOperand = namedOperand(operation, 'iterator')
   const source = resolveRequiredOperand(ctx, block, lineage, iteratorOperand)
   const index = indexOfArrayPatternElement(ctx.graph, iteratorOperand, operation.id)
+  // RegExp capture arrays expose indexed native reads independently of
+  // their named fields. Route through the same property Get as match[i].
+  const role = regexpRoleOf(source.representation)
+  if (role === 'match-result' || role === 'exec-result') {
+    const result = requireResultRepresentation(ctx, operation, 'value', 'a capture slot')
+    const key: IrOperand = {
+      value: ctx.builder.constant(block, lineage, String(index), 'number', { kind: 'scalar', domain: 'number' }),
+      representation: { kind: 'scalar', domain: 'number' }
+    }
+    registerResult(ctx, operation, ctx.builder.get(block, lineage, source, key, result))
+    return
+  }
   if (isTupleCarrier(source.representation.kind)) {
     lowerTuplePatternRead(ctx, block, lineage, operation, source, index)
     return
@@ -535,6 +558,36 @@ const lowerArrayPatternRead = (ctx: LoweringContext, block: IrBlockId, operation
       representation.absence === 'undefined' &&
       representationKey(representation.payload) === representationKey(source.representation.element)) ||
     isElementPlusUndefined(representation, source.representation.element)
+  // The optional tail shares element storage with the required prefix.
+  // Read the stored carrier before projecting a proven required position.
+  const tuple = ctx.graph.structuralTypes.get(iteratorOperand.type)?.shape
+  const position = tuple?.kind === 'tuple' ? tuple.elements[index] : undefined
+  if (
+    position &&
+    !position.optional &&
+    !position.rest &&
+    !position.variadic &&
+    sourceElement.kind === 'optional' &&
+    sourceElement.absence === 'undefined' &&
+    representationKey(sourceElement.payload) === representationKey(representation)
+  ) {
+    const key: IrOperand = {
+      value: ctx.builder.constant(block, lineage, String(index), 'number', { kind: 'scalar', domain: 'number' }),
+      representation: { kind: 'scalar', domain: 'number' }
+    }
+    const value = ctx.builder.get(block, lineage, source, key, sourceElement)
+    const required = convertTo(
+      ctx,
+      block,
+      lineage,
+      { value, representation: sourceElement },
+      representation,
+      'array-pattern-required-position'
+    )
+    if (!required) throw new IrLoweringBlockedError('required tuple position lacks a payload projection')
+    registerResult(ctx, operation, required.value)
+    return
+  }
   if (!absentCapable && representationKey(representation) !== representationKey(source.representation.element)) {
     throw new IrLoweringBlockedError(
       `an array-pattern element's own carrier ("${representationKey(representation)}") does not match its source's element carrier ` +
@@ -895,7 +948,11 @@ const armKeysOf = (representation: Representation): readonly string[] =>
 const isElementPlusUndefined = (read: Representation, element: Representation): boolean => {
   if (read.kind !== 'tagged-union' || !carriesUndefined(read)) return false
   const present = armKeysOf(read).filter((key) => key !== 'undefined')
+  // A nullable reference stores null in the pointer. The read has a
+  // separate null arm because an exhausted pattern also carries undefined.
   const held = armKeysOf(element)
+  if (nullableHandle(element) && present.includes('null'))
+    return present.length === held.length + 1 && held.every((key) => present.includes(key))
   return present.length === held.length && held.every((key) => present.includes(key))
 }
 

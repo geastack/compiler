@@ -634,7 +634,8 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       const arm = context.table.get(member).shape
       if (arm.kind !== 'tuple') return null
       const position = arm.elements[index]
-      const type = position === undefined ? context.table.intern({ kind: 'primitive', primitive: 'undefined' }) : position.type
+      if (position?.optional && !members.includes(undefinedType)) members.push(undefinedType)
+      const type = position?.type ?? undefinedType
       if (!members.includes(type)) members.push(type)
     }
     const only = members.length === 1 ? members[0] : undefined
@@ -705,6 +706,11 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       const field = shape.elements[pattern.elements.indexOf(element)]
       if (field && !field.optional) return field.type
     }
+    // A census of indexed reads admits exhaustion. The published tuple
+    // alternatives state each actual position, including a short arm's
+    // absence, before the general array census widens it to optional.
+    const position = arrayPatternSourcePositionOf(pattern, pattern.elements.indexOf(element))
+    if (position !== null) return position
     // The census's own answer first: a parameter's pattern has no single raw
     // source type when the census settled its callers as union arms.
     const censused = context.types.patternReadTypeAt(element)
@@ -729,10 +735,6 @@ export const createDestructuringProducer = (context: ProducerContext): FamilyPro
       const stated = context.checker.getTypeArguments(base as ts.TupleTypeReference)[pattern.elements.indexOf(element)]
       return reconciledWithSourceElement(stated === undefined ? absent() : context.types.typeOf(stated), pattern)
     }
-    // Asked before the number-index fallback, which is what flattens a union of
-    // tuples into one element type; `arrayPatternSourcePositionOf` states why.
-    const position = arrayPatternSourcePositionOf(pattern, pattern.elements.indexOf(element))
-    if (position !== null) return position
     const indexed = context.checker.getIndexTypeOfType(base, ts.IndexKind.Number)
     if (!indexed) {
       // A non-array iterable -- a generator, a Set, a Map -- reads what it

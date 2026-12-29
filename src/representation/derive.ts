@@ -2398,6 +2398,30 @@ export const createRepresentationDeriver = (
     // with the SEMANTIC type, which is not the one aliasing and
     // `Array.prototype` dispatch depend on; the arity a read narrows with
     // still lives in the semantic tuple shape either way.
+    // A read-only homogeneous tuple with an optional tail may alias a
+    // longer array. Use the native array view with an optional element so
+    // stored undefined remains distinct from an absent final position.
+    if (
+      shape.readonly &&
+      first &&
+      !first.optional &&
+      shape.elements.some((slot) => slot.optional) &&
+      shape.elements.every((slot) => !slot.rest && !slot.variadic)
+    ) {
+      const base = deriveStored(first.type)
+      const tail = shape.elements.find((slot) => slot.optional)
+      if (base.kind === 'scalar' && tail) {
+        const element = deriveStored(tail.type)
+        if (
+          element.kind === 'optional' &&
+          element.absence === 'undefined' &&
+          representationKey(element.payload) === representationKey(base) &&
+          shape.elements.every((slot) => representationKey(deriveStored(slot.type)) === representationKey(slot.optional ? element : base))
+        ) {
+          return { kind: 'array-object', element, ownership: ownership.forShape(shape, id), extension: null }
+        }
+      }
+    }
     const uniformElement = (() => {
       if (!fixedArity || first === undefined) return null
       const carrier = deriveStored(first.type)

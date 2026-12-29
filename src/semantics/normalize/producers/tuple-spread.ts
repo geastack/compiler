@@ -1,14 +1,14 @@
 import ts from '#typescript'
 import { semanticResultId, type StructuralTypeId } from '../../../identity/ids.js'
 import type { SemanticEdge } from '../../model/edges.js'
-import { normalCompletion, pureEffects, type OperandSource } from '../../model/operands.js'
+import { normalCompletion, throwingCompletion, pureEffects, type OperandSource } from '../../model/operands.js'
 import type { PropertyOperation } from '../../model/operations.js'
 import type { CensusCandidate } from '../census.js'
 import type { ProducerContext } from '../producer-context.js'
 import { declaredClosedTupleRestElementsOf } from '../parameter-slot.js'
 import { resolveExpressionOperand } from './boundary.js'
 import { mintOperationId, mintResult, operand } from './mint.js'
-import { resultEdge } from './shared.js'
+import { presentIterationArm, resultEdge } from './shared.js'
 
 /**
  * `...t` where `t` is a closed tuple: N positional reads, no iterator.
@@ -70,8 +70,31 @@ export interface TupleSpreadReads {
  * before the operands are built rather than after.
  */
 export const closedTupleElementTypesOf = (context: ProducerContext, type: StructuralTypeId): readonly StructuralTypeId[] | null => {
-  const shape = context.table.get(type).shape
-  if (shape.kind !== 'tuple') return null
+  // A dictionary lookup retains absence even when the checker states a
+  // closed tuple. Keep that receiver intact for the throwing positional Get.
+  // An empty tuple has no Get to perform the required nullish check.
+  const present = presentIterationArm(context, type)
+  const shape = context.table.get(present ?? type).shape
+  // The arms may differ at each position (e.g. a palette of literal
+  // triples). Only the arity must agree. Keep the receiver's identity,
+  // joining each column independently instead of widening all positions.
+  if (shape.kind === 'union') {
+    const columns: Set<StructuralTypeId>[] = []
+    for (const [arm, member] of shape.members.entries()) {
+      const row = context.table.get(member).shape
+      if (row.kind !== 'tuple' || (arm !== 0 && row.elements.length !== columns.length)) return null
+      for (const [index, slot] of row.elements.entries()) {
+        if (slot.optional || slot.rest || slot.variadic) return null
+        const part = context.table.get(slot.type).shape
+        const column = (columns[index] ??= new Set<StructuralTypeId>())
+        if (part.kind === 'union') {
+          for (const id of part.members) column.add(id)
+        } else column.add(slot.type)
+      }
+    }
+    return columns.map((column) => (column.size === 1 ? [...column][0]! : context.table.intern({ kind: 'union', members: [...column] })))
+  }
+  if (shape.kind !== 'tuple' || (present !== null && !shape.elements.length)) return null
   if (shape.elements.some((element) => element.optional || element.rest || element.variadic)) return null
   return shape.elements.map((element) => element.type)
 }
@@ -242,11 +265,7 @@ export const mintPositionalSpreadReads = (
         operand('key', 0, { kind: 'constant', text: String(index), literal: 'string' }, keyType)
       ],
       results: [mintResult(id, 'value', elementType)],
-      // A tuple type excludes `null`/`undefined` by construction, so the read
-      // cannot be the nullish-receiver TypeError an ordinary `[[Get]]` guards
-      // against, and a tuple position is native storage rather than an
-      // accessor, so nothing user-written runs here either.
-      completion: normalCompletion,
+      completion: presentIterationArm(context, receiver.type) === null ? normalCompletion : throwingCompletion,
       effects: { ...pureEffects, readsMutableState: true },
       evaluationOrdinal: candidate.evaluationOrdinal
     })

@@ -1158,6 +1158,9 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // would reopen the exact false-certification risk this narrowing exists
     // to close.
     'destructuring:array-pattern:record',
+    // Lowered native regular-expression captures use the indexed Get
+    // protocol. Other native records still require positional layouts.
+    'destructuring:array-pattern:native-record-ref',
     // A tuple's element, read back by position, when the source is a
     // `tagged-union` all of whose arms are themselves tuples --
     // `[T, A][] | [T, B][]`'s own per-entry type

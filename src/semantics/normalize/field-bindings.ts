@@ -2377,3 +2377,26 @@ export const withFieldBindings = (
     refusals
   }
 }
+
+// A consumer's record is the common layout only if it keeps the richer
+// producer's extra fields too. Those fields are absent on the fallback.
+export function recordWithOptionalExtras(checker: ts.TypeChecker, base: ts.Type, rich: ts.Type): ts.Type | null {
+  const constructing = checker as unknown as Partial<SymbolConstructingChecker & DictionaryConstructingChecker>
+  if (!constructing.createSymbol || !constructing.createAnonymousType || !checkerHasUnion(checker)) return null
+  const members = new Map<ts.__String, ts.Symbol>()
+  for (const p of base.getProperties()) members.set(p.escapedName, p)
+  for (const p of rich.getProperties()) {
+    if (members.has(p.escapedName)) continue
+    const field = constructing.createSymbol(ts.SymbolFlags.Property | ts.SymbolFlags.Optional, p.escapedName)
+    const links = transientLinksOf(field)
+    const type = checkerUnionOf(checker, [checker.getTypeOfSymbol(p), checker.getUndefinedType()])
+    if (!links || !type) return null
+    links.type = type
+    if (p.declarations) field.declarations = p.declarations
+    if (p.valueDeclaration) field.valueDeclaration = p.valueDeclaration
+    members.set(p.escapedName, field)
+  }
+  return members.size === base.getProperties().length
+    ? base
+    : constructing.createAnonymousType(undefined, members as ts.SymbolTable, [], [], [])
+}

@@ -990,6 +990,9 @@ const staticThisOwner = (node: ts.Node): { readonly classNode: ts.ClassLikeDecla
  */
 const isClassBoundThis = (node: ts.Node, context: ProducerContext): boolean => {
   const symbol = context.checker.getSymbolAtLocation(node)
+  // An explicit this parameter owns the symbol, but its class owns the
+  // receiver type captured through a nested lexical arrow.
+  if (symbol?.declarations?.some(ts.isParameter) && context.checker.getTypeAtLocation(node).isClass()) return true
   return (symbol?.declarations ?? []).some((declaration) => ts.isClassLike(declaration) || ts.isObjectLiteralExpression(declaration))
 }
 

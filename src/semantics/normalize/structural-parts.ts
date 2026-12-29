@@ -2,6 +2,7 @@ import { implicitArgumentsSlotOf } from './implicit-arguments.js'
 import type { ImplicitArgumentsTuple } from './implicit-arguments-tuple.js'
 import { neverOverrideResultOf } from './never-override-result.js'
 import ts from '#typescript'
+import { isClassInstanceType } from './class-instance-record-statement.js'
 import { signatureHasRestParameter } from '../ts-internals.js'
 import { emptyParameterBindingCensus, type ParameterBindingCensus } from './parameter-bindings.js'
 import { emptyCollectionBindingCensus, type CollectionBindingCensus } from './collection-bindings.js'
@@ -339,14 +340,24 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // an ABI declaring `dynamic`, and the whole program was refused. The slot
     // follows the body; the untyped caller converts into it at the call, as
     // it does into any typed parameter.
+    // A default can hold the base instance even if every explicit argument
+    // observed so far is a subclass. Keep the same native class as the body.
+    const usesDefaultType = (supplied: ts.Type, declared: ts.Type): boolean => {
+      const untyped = ts.TypeFlags.Any | ts.TypeFlags.Unknown
+      if (supplied.flags & untyped) return !(declared.flags & untyped)
+      if (!isClassInstanceType(supplied) || !isClassInstanceType(declared) || supplied === declared) return false
+      return (
+        checker.isTypeAssignableTo(supplied, declared) &&
+        supplied.getBaseTypes()?.some((base) => base === declared || usesDefaultType(base, declared)) === true
+      )
+    }
     const bound =
       censusBound !== null &&
       isParameter &&
       declaration.initializer !== undefined &&
       declaration.type === undefined &&
       ts.getJSDocType(declaration) === undefined &&
-      (censusBound.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-      (checker.getTypeAtLocation(declaration).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+      usesDefaultType(censusBound, checker.getTypeAtLocation(declaration))
         ? null
         : censusBound
     const boundArms = isParameter ? parameters.unionArmsAt(declaration) : null

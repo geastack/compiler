@@ -14,6 +14,7 @@ import { hasNativeIterationCursor, isTypedArraySpreadSource, sourceForValue } fr
 import { isDynamicIterationSource, mintIteratorSteps } from './protocol.js'
 import { gathersDeclaredIterator } from './allocations.js'
 import {
+  closedTupleElementTypesOf,
   isClosedTupleSpread,
   maxArityTupleElementTypesOf,
   maxArityTupleSpreadReads,
@@ -190,6 +191,8 @@ const admitsMaxArityTupleSpread = (
 const positionsOccupiedBy = (context: ProducerContext, argument: ts.Expression): number => {
   if (!ts.isSpreadElement(argument)) return 1
   const type = context.types.typeAt(argument.expression)
+  const closed = closedTupleElementTypesOf(context, type)
+  if (closed) return closed.length
   const open = openTupleSpreadShapeOf(context, type)
   if (open !== null) return open.fixed.length + 1
   const declaredRest = declaredTupleRestArityOf(context, argument.expression)
