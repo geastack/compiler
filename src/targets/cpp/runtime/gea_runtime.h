@@ -54054,14 +54054,15 @@ std::function<void()> reactiveNodeApply(Node& node, Thunk thunk, const Produced&
  * `{ready && <Row/>}` carries `gea::TaggedUnion<bool, Node>`; which arm is live
  * is a runtime fact, so the fold visits every arm's TYPE at compile time and
  * reads the one whose index matches -- the same shape `childOfLiveArm` uses for
- * the once-only rule, and for the same reason. A non-node arm answers the
- * invalid handle rather than a node, which is exactly what `child` does with
- * that arm: JSX renders nothing for a boolean.
+ * the once-only rule. A text arm keeps its value, including numeric zero.
+ * Match strings exactly: nullptr is convertible to std::string in C++20
+ * but represents an absent child here.
  */
 template <typename Node, typename Arm>
 Node nodeOfArm(const Arm& arm) {
-  if constexpr (std::is_same_v<Arm, Node>) {
-    return arm;
+  if constexpr (std::is_same_v<Arm, Node> || std::is_same_v<Arm, std::string> ||
+                (std::is_arithmetic_v<Arm> && !std::is_same_v<Arm, bool>)) {
+    return detail::listRowNode<Node>(arm);
   } else {
     return Node();
   }

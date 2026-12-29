@@ -848,7 +848,7 @@ jsx-conditional-component-arm-keeps-mount.tsx.cpp f78c58696026
 jsx-conditional-component-arm-rebuilds-on-callback-read.tsx.cpp 7edb9423be2a
 jsx-conditional-component-arm-rebuilds-on-mount-read.tsx.cpp 1f378ed1d28b
 jsx-conditional-keeps-mounted-arm.tsx.cpp 6a56e8cf733b
-jsx-conditional-reactive-class.tsx.cpp 5be0769ba523
+jsx-conditional-reactive-class.tsx.cpp 1e7c769870a3
 jsx-derived-getter-local-binding.tsx.cpp 5abd0c3ccd56
 jsx-extended-interface-reactive-fields.tsx.cpp cd8b14b2cc4f
 jsx-function-component-store-read-subscribes.tsx.cpp 219fd1c40e76
@@ -861,6 +861,7 @@ jsx-reactive-getter-branch.tsx.cpp 71b876c1018d
 jsx-reactive-indexed-alias.tsx.cpp 13e74f74077d
 jsx-reactive-list-row-style.tsx.cpp 4d347cc383be
 jsx-reactive-string-field-concatenation.tsx.cpp d5ceacf9de5a
+jsx-reactive-string-guard.tsx.cpp 82dcd2cc96ca
 jsx-reactive-style-slot.tsx.cpp e5a9745c93d0
 jsx-row-array-revision.tsx.cpp f7365ae54944
 jsx-shared-store-drawing-math.tsx.cpp db0e7d608497
