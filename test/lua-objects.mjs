@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -10,20 +10,9 @@ function run(source, checks, entrypoint = 'factory.create()') {
   assert.ok(result.luaSource, JSON.stringify(result.refusals.length ? result.refusals : result.diagnostics.diagnostics.slice(0, 2)))
   assert.ok(result.certificate)
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local factory=(function()\n' + result.luaSource + '\nend)()\nlocal x=' + entrypoint + '\n' + checks }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local factory=(function()\n' + result.luaSource + '\nend)()\nlocal x=' + entrypoint + '\n' + checks
+  })
 }
 
 test('Object keys, values and entries preserve the JS key order and real field presence', () => {

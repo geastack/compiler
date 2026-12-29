@@ -121,7 +121,7 @@ import { elideReadOnlySpreadCopies, plainRecordFieldsOf } from './ir/spread-copy
 import { capturesNothing, publishCaptureFacts } from './ir/captures.js'
 import { instanceReceiverBodyOwnersOf, instanceMethodOwnersOf, recordAccessorBodiesOf, recordLayoutOfShapeId } from './projection/fields.js'
 import { fillCallDispatchTargets } from './ir/call-dispatch.js'
-import type { IrBlockId, IrBody } from './ir/model.js'
+import type { IrBlockId, IrBody, IrOperation } from './ir/model.js'
 import { virtualDispatchVerdictOf } from './projection/dispatch.js'
 import { splitGeneratorBodies } from './ir/generator-split.js'
 import { shakeProgram } from './ir/shake.js'
@@ -250,6 +250,8 @@ export interface CompilationRequest {
   readonly luaPreserveLocals?: boolean
   /** Preserve declaration JSDoc in mapped TSTL output, including pruned declarations. */
   readonly luaPreserveComments?: boolean
+  /** Lua visitor metadata for statements in the transformed TypeScript input. */
+  readonly luaStatementComments?: FrontendInput['luaStatementComments']
   /** Bare modules the embedding TSTL host resolves through Lua's require. */
   readonly luaExternalModules?: ReadonlySet<string>
   readonly luaAllowedConstantDiagnostics?: FrontendInput['luaAllowedConstantDiagnostics']
@@ -349,6 +351,9 @@ export interface CompilationResult {
   readonly luaSyntaxDiagnostics?: readonly LuaSyntaxDiagnostic[]
   readonly luaReceiverDiagnostics?: readonly LuaReceiverDiagnostic[]
   readonly luaSource?: string
+  /** Entry interpreter line without its newline. Only file writers prepend
+   * it. Embedded chunks and their mappings start at the first Lua line. */
+  readonly luaShebang?: string
   readonly luaArrayHelpers?: ReadonlyMap<string, string>
   readonly luaMappings?: readonly LuaMapping[]
   readonly dynamicFallback: { readonly enabled: boolean; readonly valueCount: number }
@@ -813,6 +818,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     // synthesizes is one no walk over the source can see.
     reactiveReceiver: (context, type) => plugins.some((plugin) => plugin.capabilities.reactiveReceiver?.(context, type)),
     exposeInstanceMembers: request.target === 'lua',
+    luaHostVariables: request.target === 'lua',
     luaAllowedConstantDiagnostics: request.target === 'lua' ? (request.luaAllowedConstantDiagnostics ?? []) : [],
     ...(request.target === 'lua' && request.luaLanguageVersion ? { luaLanguageVersion: request.luaLanguageVersion } : {}),
     ...(request.target === 'lua' && request.lua51AllowTryCatchInAsyncAwait ? { lua51AllowTryCatchInAsyncAwait: true } : {}),
@@ -834,7 +840,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         : {}),
     ...(request.target === 'lua' && request.luaSourceMap && request.luaDebugNames && request.luaTstlSyntax ? { luaCustomNames: true } : {}),
     ...(request.target === 'lua' && request.luaSourceMap && request.luaPreserveComments && request.luaTstlSyntax
-      ? { luaPreserveComments: true }
+      ? { luaPreserveComments: true, ...(request.luaStatementComments?.size ? { luaStatementComments: request.luaStatementComments } : {}) }
       : {}),
     ...(request.target === 'lua' && request.luaTstlSyntax && request.luaExternalModules?.size
       ? { luaExternalModules: request.luaExternalModules }
@@ -1550,9 +1556,21 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // call they were made for, and one of them kept the pre-shake generation
   // alive through certification -- the compile's heap floor.
   const inFrame = <T>(step: () => T): T => step()
+  const loopSources = frontend.luaStatements ? new Map<IrBlockId, NodeId>() : undefined
+  function luaOperationNode(op: IrOperation) {
+    if (op.lineage !== null) return nodeOfOperation(operationOfResult(op.lineage))
+    return op.kind === 'jump' ? loopSources?.get(op.target) : undefined
+  }
   let loweredProgram = diagnostics.planClean
     ? lowerToIr({
         graph: frontend.graph,
+        ...(loopSources
+          ? {
+              onLoopHeader: (header, operation) => {
+                loopSources.set(header, nodeOfOperation(operation))
+              }
+            }
+          : {}),
         ...(frontend.cyclicEsm ? { cyclicModuleOrder: frontend.moduleOrder } : {}),
         plan: representations.plan,
         deriver: representations.deriver,
@@ -2358,8 +2376,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
             ? {
                 hostSourceMap: request.luaHostSourceMap === true,
                 operation: (op) => {
-                  if (op.lineage === null) return null
-                  const node = nodeOfOperation(operationOfResult(op.lineage))
+                  const node = luaOperationNode(op)
+                  if (!node) return null
                   if (op.kind === 'constant') {
                     const initializer = frontend.debugInitializers?.get(node)
                     if (initializer) return frontend.locationOfNode(initializer)
@@ -2388,6 +2406,16 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
                     }
                   : {}),
                 ...(frontend.luaDocumentation ? { documentation: frontend.luaDocumentation } : {}),
+                ...(frontend.luaStatements
+                  ? {
+                      statementComments: frontend.luaStatements.comments,
+                      statementLocation: frontend.locationOfNode,
+                      statementOwners: (op) => {
+                        const node = luaOperationNode(op)
+                        return node && frontend.luaStatements!.owners.get(withoutSpecialization(node))
+                      }
+                    }
+                  : {}),
                 ...(frontend.debugInitializers && request.luaDebugNames
                   ? {
                       debugVariable: (op) =>
@@ -2426,7 +2454,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
               }
             : undefined,
           frontend.luaScriptBindings,
-          frontend.luaEnumExports
+          frontend.luaEnumExports,
+          frontend.luaAmbientMemberNames
+            ? (site) => frontend.luaAmbientMemberNames!.get(withoutSpecialization(nodeOfOperation(operationOfResult(site))))
+            : undefined
         )
       : null
   const certification = luaPlan?.certification ?? irCertification
@@ -2548,6 +2579,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
     ...(frontend.luaSyntaxDiagnostics?.length ? { luaSyntaxDiagnostics: frontend.luaSyntaxDiagnostics } : {}),
     ...(receiverDiagnostics.length ? { luaReceiverDiagnostics: receiverDiagnostics } : {}),
     ...(certificate && luaPlan?.render ? luaPlan.render(certificate) : {}),
+    ...(certificate && luaPlan?.render && frontend.luaShebang ? { luaShebang: frontend.luaShebang } : {}),
     source: rendered?.source ?? null,
     units: rendered?.units ?? [],
     ...(rendered?.debugInfo === undefined ? {} : { debugInfo: rendered.debugInfo }),

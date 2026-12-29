@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -73,22 +73,9 @@ assert(instance:size() == 0 and instance:remove() == nil)
 function run(result, checks) {
   assert.ok(result.luaSource, JSON.stringify(result.refusals))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
-    }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
+  })
 }
 
 test('Lua typed array methods preserve JS order, sparse slots and explicit seeds', () => {
@@ -1104,18 +1091,5 @@ test('shared array methods retain private Gea arrays and accept Lua sequences', 
     end)()
     assert(m.find(3)==1 and m.find(1)==-1 and m.find(5)==2)
   `
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: program }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], { input: program })
 })

@@ -19,6 +19,11 @@ project integration packs this compiler and installs that tarball into its test
 application, so its native driver uses the compiler under test through normal
 npm resolution. This integration needs access to the npm registry or cache.
 
+Lua execution tests use `uv` to run Python with `lupa==2.9`. Native tests
+that link Lua fixtures also require LuaJIT headers and libraries. Install
+`pkg-config libluajit-5.1-dev` on Ubuntu or `pkgconf luajit` with Homebrew
+on macOS. Verify the worker environment with `pkg-config --cflags --libs luajit`.
+
 `GEA_APPS_ROOT` and `GEA_NODE_COMPAT_ROOT` optionally enable additional tests of
 external applications. They are not needed for the self-contained Node project
 integration. The upstream Test262 dataset is a separate conformance sweep.

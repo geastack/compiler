@@ -1,5 +1,6 @@
 import ts from '#typescript'
 import { isAssignmentPattern } from './normalize/assignment-patterns.js'
+import { isBitwiseOperator } from './normalize/flow/number-completion.js'
 import { isAmbientDeclaration, isAmbientSymbol } from './ambient.js'
 
 export interface LuaSyntaxDiagnostic {
@@ -47,9 +48,12 @@ const scriptHostNames = new Set(
     ' '
   )
 )
-export function luaScriptKey(name: string, version?: string) {
+function validIdentifier(name: string, version?: string) {
   const identifier = version === 'JIT' ? /^[a-zA-Z_\u007f-\ufffd][a-zA-Z_0-9\u007f-\ufffd]*$/ : /^[a-zA-Z_][a-zA-Z_0-9]*$/
-  if (!reserved.has(name) && !scriptHostNames.has(name) && identifier.test(name)) return name
+  return !reserved.has(name) && identifier.test(name)
+}
+export function luaScriptKey(name: string, version?: string) {
+  if (!scriptHostNames.has(name) && validIdentifier(name, version)) return name
   return '____' + name.replace(/[^a-zA-Z_0-9]/g, (c) => '_' + c.charCodeAt(0).toString(16).toUpperCase())
 }
 // These standard library calls are replaced by Lua helpers. A user method
@@ -176,6 +180,15 @@ export function luaSourceDiagnostics(
       if (context === 'generator') issue(n, 'unsupportedForTarget', 'try/catch inside generator functions', { target: '5.1' })
     }
     if (ts.isAwaitExpression(n) && context !== 'async') issue(n, 'awaitMustBeInAsyncFunction')
+    // Lua 5.0 and 5.1 cannot parse the native bitwise operators. This
+    // includes the shift-count mask even for arithmetic right shift,
+    // whose sign extension the modern emitter implements with math.floor.
+    if (
+      legacy &&
+      ((ts.isBinaryExpression(n) && isBitwiseOperator(n.operatorToken.kind)) ||
+        (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.TildeToken))
+    )
+      issue(n, 'unsupportedForTarget', 'Bitwise operations', { target: version })
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'Math') {
       // The global Math table has a fixed set of builtins. Locally bound
       // values and declared augmentations retain their own property rules.
@@ -253,24 +266,32 @@ export function luaSourceDiagnostics(
       const token = n.getFirstToken()
       if (token?.kind === ts.SyntaxKind.VarKeyword) issue(token, 'unsupportedVarDeclaration')
     }
-    if (ts.isIdentifier(n) && n.text && (reserved.has(n.text) || !/^[a-zA-Z_][a-zA-Z_0-9]*$/.test(n.text))) {
+    if (ts.isIdentifier(n) && n.text && !validIdentifier(n.text, version)) {
       const parent = n.parent
-      if (!(ts.isPropertyAccessExpression(parent) && parent.name === n) && !(ts.isPropertyAssignment(parent) && parent.name === n)) {
+      // Only a value reference needs a usable Lua global name. A shorthand
+      // contains both a key and a value lookup, even when TS18004 leaves
+      // the latter without a symbol. Plain keys and labels need no binding.
+      if (
+        (ts.isShorthandPropertyAssignment(parent) || !('name' in parent && parent.name === n)) &&
+        !('propertyName' in parent && parent.propertyName === n) &&
+        !ts.isContinueStatement(parent) &&
+        !ts.isBreakStatement(parent)
+      ) {
         const symbol = ts.isShorthandPropertyAssignment(parent)
           ? checker.getShorthandAssignmentValueSymbol(parent)
           : checker.getSymbolAtLocation(n)
         if (
-          symbol &&
-          isAmbientSymbol(symbol) &&
-          !checker.getPropertyOfType(checker.getTypeAtLocation(n), '__tstlExtension') &&
-          symbol.declarations?.some(
-            (d) =>
-              ts.isVariableDeclaration(d) ||
-              ts.isFunctionDeclaration(d) ||
-              ts.isClassDeclaration(d) ||
-              ts.isEnumDeclaration(d) ||
-              ts.isModuleDeclaration(d)
-          )
+          !symbol ||
+          (isAmbientSymbol(symbol) &&
+            !checker.getPropertyOfType(checker.getTypeAtLocation(n), '__tstlExtension') &&
+            symbol.declarations?.some(
+              (d) =>
+                ts.isVariableDeclaration(d) ||
+                ts.isFunctionDeclaration(d) ||
+                ts.isClassDeclaration(d) ||
+                ts.isEnumDeclaration(d) ||
+                ts.isModuleDeclaration(d)
+            ))
         )
           issue(n, 'invalidAmbientIdentifierName', n.text)
       }

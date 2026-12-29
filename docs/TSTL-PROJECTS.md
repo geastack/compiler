@@ -1,9 +1,9 @@
 # Project and plugin behavior in the Lua adapter
 
 **Eight of the 72 project cases still fail.** Five fixtures have TypeScript
-errors. Three snapshot assertions differ. One of these covers a real gap in
-statement comment preservation. The other two compare file layout and log
-messages. The counts below retain the original upstream assertions.
+errors. Three snapshot assertions differ on the printed statements, file
+layout and log messages. The counts below retain the original upstream
+assertions.
 
 The focused run used the [pinned tests](https://github.com/TypeScriptToLua/TypeScriptToLua/tree/5a4b7c6637a1d75adcaa332a7ea66fe3d0b15848/test/transpile)
 and the shared geatsc build. Cases outside the adapter exercise upstream
@@ -18,11 +18,12 @@ tooling directly.
 
 Use the [upstream runner environment](LUA.md#typescript-to-lua-upstream-suite)
 from the compiler root. The first command is expected to report failures.
-The second runs independent Lua execution checks.
+The other commands run independent Lua execution and source map checks.
 
 ```sh
 DETAIL=1 node scripts/tstl-suite.mjs "$(dirname "$(command -v tstl)")/../typescript-to-lua/package.json" '/transpile/(module-resolution|project|paths|plugins/plugins)\.spec'
 node --test test/lua-external-modules.mjs
+node --test test/lua-source-map.mjs
 ```
 
 ## What the project assertions cover
@@ -44,13 +45,22 @@ statement tree. A separate Lua execution check observes each wrapper once,
 with the dependency initializer running before the entry.
 
 The three executable visitor tests pass. For `statement comments`, the
-visitor runs and the transformed TypeScript contains the added leading,
-trailing and multiline comments. The Lua output retains only part of the
-leading declaration comments and drops the remaining statement trivia.
-This is a loss of plugin output. The fixture also contains an infinite
-empty loop, so matching its snapshot alone would give no runtime evidence.
-An independent execution originally fell through the loop. With no body
-instruction to open its control-flow frame, lowering had skipped the loop.
+adapter carries the visitor's strings and arrays in TypeScript printer
+order. Inspection of the actual Lua sent to the upstream matcher confirmed
+all 15 comments, including the empty and one-line arrays. Leading and
+trailing comments surround the complete instruction group for the
+declaration, assignment or loop. The original snapshot still expects a
+single local declaration and a structured `while`. geatsc emits separate
+value and binding instructions and an explicit loop back edge. A line
+comment beginning with `[[` also gets a separating space after `--` to
+prevent it from starting an unintended long comment. Each visitor comment
+maps to the statement that received it. The source map regression also
+executes a function with embedded line breaks and closing brackets in
+comments and checks that no comment text executes.
+
+The fixture contains an infinite empty loop. An independent execution
+originally fell through the loop. With no body instruction to open its
+control-flow frame, lowering had skipped the loop.
 The closing marker now opens the frame when necessary. The actual generated
 chunk reached the Lua debug hook's 10,000-instruction bound. A separate
 test covers `while`, `do` and `for` loops and checks that the prelude runs
@@ -65,24 +75,65 @@ fixtures with TS2584 for `console` and TS2345 for pushing numbers into an
 empty array inferred as `never[]`. These cases provide no evidence that
 the corresponding plugin phases completed.
 
+## Reproduce the comment checks
+
+Run these commands from the compiler root in the upstream runner
+environment linked above. The first command runs the original assertions
+and exits nonzero. All five JSDoc diagnostic snapshots match. The five
+JSDoc code snapshots and the plugin's statement snapshot differ. The
+second command tests comment placement, source coordinates, suppression
+when comments are disabled and runtime behavior on a terminating function.
+
+```sh
+GEA_TSTL_TARGET=lua GEA_TSTL_AUDIT_SNAPSHOTS=1 DETAIL=1 \
+  MATCH='statement comments|JSDoc|tsdoc' \
+  node scripts/tstl-suite.mjs "$(dirname "$(command -v tstl)")/../typescript-to-lua/package.json" \
+  '(unit/comments|transpile/plugins/plugins)\.spec'
+node --test --test-name-pattern='Visitor comments|JSDoc' test/lua-source-map.mjs
+```
+
+The check of the actual plugin chunk was a separate manual observation.
+To repeat it, run the first command with Node’s debugger and pause in
+`scripts/tstl-suite.mjs` immediately after `const result = match(...args)`
+when `result.key` is `statement comments 1`. Inspect `args[0].received`
+and compare the groups with the [visitor](https://github.com/TypeScriptToLua/TypeScriptToLua/blob/5a4b7c6637a1d75adcaa332a7ea66fe3d0b15848/test/transpile/plugins/add-comments.ts).
+The declaration has two leading comments and one trailing comment, the
+assignment has two leading and three trailing, and the loop has one
+leading and six trailing. To check the loop independently, load the
+received string in Lua 5.4 as `chunk` and run the following. The check
+expects the instruction hook to fire. It leaves the original Jest verdict
+unchanged.
+
+```lua
+local module = assert(load(chunk))()
+local function stop()
+  debug.sethook()
+  error("bounded", 0)
+end
+debug.sethook(stop, "", 10000)
+local ok, failure = pcall(module.__main)
+assert(not ok and failure == "bounded")
+```
+
 ## Separate checks for generated names
 
 These observations concern unit specs outside the table. They leave every
 failed upstream substring assertion in the suite totals.
 
-- The two dotted path tests find files by searching for `answer = 42`.
-  The published paths are `Foo_Bar/index.lua` and `foo_test.lua`. The
-  generated chunks assign `42.0` to a temporary and export `answer` through
-  a live binding.
+- Both dotted path tests now pass. The published paths are
+  `Foo_Bar/index.lua` and `foo_test.lua`. A module consisting entirely of
+  primitive literal initializers can expose a read-only table with no
+  mutable cells or getter closures per export. Functions and later writes
+  still use live bindings.
 - The three `@customName` assertions search for direct call or member text.
   The declaration fixture loads `_ENV["Test2"]` into a temporary. Running
   that chunk in Lua 5.4 with a trap on `Test` observed one call to `Test2`
   with zero arguments. The local execution tests also verify aliased and
   direct imports, live source exports and the external declaration loader.
-- A `verbatimModuleSyntax` assertion looks for the absence of `.Type`.
-  The runtime contains `jsError.TypeError`. The independent execution test
-  observes the imported module's side effect and checks the absence of the
-  erased type export.
+- The `verbatimModuleSyntax` assertion and its execution check both pass.
+  A direct read or write to the global realm no longer pulls in the full
+  object descriptor runtime. The imported module's side effect is visible
+  and the erased type binding is absent.
 
 ## Bundle imports and ordinary modules
 

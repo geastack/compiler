@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
+import ts from 'typescript'
+import { unboundScriptGlobals } from '../scripts/tstl-lua-modules.mjs'
 
 const entry = resolve(import.meta.dirname, 'lua-emission.ts')
 function build(source, options = {}) {
@@ -25,16 +27,8 @@ function build(source, options = {}) {
 }
 
 function run(lua, check, before = '', versions = ['lua54']) {
-  execFileSync(
-    'uv',
+  runLuaPython(
     [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
       [
         'import sys,importlib',
         'code=sys.stdin.read()',
@@ -46,6 +40,37 @@ function run(lua, check, before = '', versions = ['lua54']) {
     { input: before + '\nlocal m=(function()\n' + lua + '\nend)()\n' + check }
   )
 }
+
+test('a rest-only multiple return and a single tuple projection forward Lua varargs', () => {
+  const lua = build(`
+    type Multi<T extends any[]> = T & { readonly __tstlMultiReturn: any }
+    declare const many: (<T extends any[]>(...args:T)=>Multi<T>) & { readonly __tstlExtension: 'MultiFunction' }
+    export function forward(...args:string[]) { return many(...args) }
+    export function second(...args:string[]) { return forward(...args)[1] }
+    export function mutated(...args:string[]) { args[1] = 'changed'; return many(...args) }
+  `)
+  assert.match(lua, /return \.\.\. end/)
+  assert.match(lua, / = select\(2,/)
+  run(
+    lua,
+    `
+    assert(select("#",m.forward()) == 0)
+    local tuple=table.pack(m.forward("a",nil,"c",nil))
+    assert(tuple.n==4 and tuple[1]=="a" and tuple[2]==nil and tuple[3]=="c" and tuple[4]==nil)
+    assert(m.second("a","b","c")=="b" and select("#",m.second("a","b","c"))==1)
+    assert(m.second("a")==nil and m.second("a",nil,"c")==nil)
+    local a,b,c=m.mutated("a","b","c")
+    assert(a=="a" and b=="changed" and c=="c")
+  `
+  )
+})
+
+test('an undefined default reuses the incoming parameter but a null default still runs', () => {
+  const lua = build('export function identity(x:string | undefined=undefined){return x}')
+  assert.doesNotMatch(lua, /~= nil/)
+  run(lua, 'assert(m.identity()==nil and m.identity("given")=="given")')
+  run(build('export function fallback(x:string | null=null){return x}'), 'assert(m.fallback()~=nil and m.fallback("given")=="given")')
+})
 
 test('Math.atan2 uses both arguments across quadrants and preserves the sign of zero', () => {
   const code = 'export function angle(y:number,x:number) { return Math.atan2(y,x) }'
@@ -126,6 +151,22 @@ test('An opt-in script host exposes only its top-level declarations, with live r
   )
 })
 
+test('A script publishes destructuring leaves including aliases, nested names and array positions', () => {
+  const code = `
+    const obj = { value1:1, value2:2 }
+    const {value2} = obj
+    let {inner:{field:value4}} = {inner:{field:4}}
+    let [,sixth] = [5,6]
+    function sum(){ return value2 + value4 + sixth }
+    { const {hidden} = {hidden:42} }
+  `
+  run(
+    build(code, { luaScriptGlobals: true }),
+    'assert(value2==2 and value4==4 and sixth==6 and field==nil and hidden==nil); value4=40; assert(sum()==48)'
+  )
+  run(build(code + 'export {}', { luaScriptGlobals: true }), 'assert(value2==nil and value4==nil and sixth==nil and sum==nil)')
+})
+
 test('Both LuaIterable forms deliver distinct return slots and stop on a nil first return', () => {
   const declarations = `
     type Multi<T extends unknown[]> = T & { readonly __tstlMultiReturn:any }
@@ -164,6 +205,71 @@ test('Both LuaIterable forms deliver distinct return slots and stop on a nil fir
     assert(a==nil and b==nil)
   `,
     before
+  )
+})
+
+test('The adapter retains explicitly branded iterator hosts in scripts with empty loop bodies (#1591)', () => {
+  const source = `
+    type Multi<T extends unknown[]> = T & { readonly __tstlMultiReturn:any }
+    type Values<T>=Iterable<T>&((this:void)=>T)&{ readonly __tstlIterable:'Iterable' }
+    type Alias = Values<Multi<[number,number]>>
+    declare const iterable: Alias
+    declare function iterator(): { a:string } & Values<Multi<[string,string]>>
+    declare const plain: Iterable<number>
+    declare const wrong: {readonly __tstlIterable:'Unrelated'} & (()=>number)
+    declare function overloaded(): Alias
+    declare function overloaded(n:number): number
+    for (const [a,b] of iterable) {}
+    for (const [a,b] of iterator()) {}
+  `
+  const options = { strict: true, types: [], target: ts.ScriptTarget.ESNext }
+  const host = ts.createCompilerHost(options)
+  const read = host.getSourceFile
+  host.getSourceFile = (name, ...args) => (name === entry ? ts.createSourceFile(name, source, options.target, true) : read(name, ...args))
+  const program = ts.createProgram([entry], options, host)
+  const builder = { getProgram: () => program }
+  assert.deepEqual(program.getSemanticDiagnostics(program.getSourceFile(entry)), [])
+  const linkage = []
+  const native = unboundScriptGlobals(ts, builder, entry, linkage, false)
+  assert.deepEqual(linkage, [])
+  const unbound = unboundScriptGlobals(ts, builder, entry, linkage, true)
+  assert.deepEqual(unbound, native)
+  assert.deepEqual(linkage, ['iterable', 'iterator'])
+  const missing = new Set([...unbound].filter((name) => !linkage.includes(name)))
+  assert.deepEqual([...missing], ['plain', 'wrong', 'overloaded'])
+  const lua = build(source, { luaScriptGlobals: true, unboundScriptGlobals: missing })
+  run(
+    lua,
+    'assert(n==3 and words==3 and factory==1 and a==nil and b==nil)',
+    `
+    local n,words,factory=0,0,0
+    function iterable()
+      n=n+1;assert(n<=3)
+      if n==3 then return nil,99 end
+      return n,3*n
+    end
+    function iterator()
+      factory=factory+1
+      return function()
+        words=words+1;assert(words<=3)
+        if words==3 then return nil,"unused" end
+        return "x","y"
+      end
+    end
+  `
+  )
+})
+
+test('Only explicit empty TSTL namespaces publish a host table, preserving existing script objects', () => {
+  const code = 'namespace TestSpace {}'
+  const script = build(code, { luaScriptGlobals: true })
+  run(script, 'assert(type(TestSpace)=="table" and next(TestSpace)==nil)')
+  run(script, 'assert(rawequal(TestSpace,original))', 'local original={existing=true}; TestSpace=original')
+  run(build('export ' + code), 'assert(TestSpace==nil and type(m.TestSpace)=="table" and next(m.TestSpace)==nil)')
+  run(build('export ' + code, { luaTstlSyntax: false }), 'assert(TestSpace==nil and m.TestSpace==nil)')
+  run(
+    build('declare namespace Declared {} namespace Types { export type T=number }', { luaScriptGlobals: true }),
+    'assert(Declared==nil and Types==nil)'
   )
 })
 
@@ -245,4 +351,28 @@ test('An unbound superclass stops script execution before the host can use the d
     'local ok,err=pcall(function()\n' + script + '\nend)\nreturn {ok=ok,err=err}',
     'assert(not m.ok and m.err.name=="ReferenceError" and before==17 and Bar==nil and after==nil)'
   )
+})
+
+test('literal namespaces preserve aliases, false, quoted names and read-only iteration without cells', () => {
+  const lua = build('export const answer = 42, enabled = false; export { answer as "end" }')
+  assert.doesNotMatch(lua, /local cells/)
+  run(
+    lua,
+    `
+    assert(m.answer == 42 and m.enabled == false and m["end"] == 42)
+    local n=0
+    for k,v in pairs(m) do assert(m[k]==v) n=n+1 end
+    assert(n==3 and not pcall(function() m.answer=0 end))
+  `
+  )
+  const live = build('export let answer=42; export function inc(){answer++}')
+  run(live, 'm.inc() assert(m.answer==43)')
+})
+
+test('single literal spans need no string runtime and erased values still convert', () => {
+  const lua = build('export function show(){ const text="42" as string; return `${text}` }')
+  assert.doesNotMatch(lua, /str\.text|tostring|utf8\.codes/)
+  run(lua, 'assert(m.show()=="42")')
+  const dynamic = build('export function show(text:string){return `${text}`}')
+  run(dynamic, 'assert(m.show(false)=="false")')
 })

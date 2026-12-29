@@ -321,7 +321,8 @@ export const runEmit = async (argv: readonly string[], moduleGraph = false): Pro
 
   if (result.luaSource !== undefined) {
     mkdirSync(parsed.outDir, { recursive: true })
-    writeIfChanged(join(parsed.outDir, unitStemOf(parsed.input) + '.lua'), result.luaSource)
+    const header = result.luaShebang ? result.luaShebang + '\n' : ''
+    writeIfChanged(join(parsed.outDir, unitStemOf(parsed.input) + '.lua'), header + result.luaSource)
     return 0
   }
   return report(result, parsed.outDir)

@@ -152,7 +152,9 @@ const scripts = readdirSync(import.meta.dirname)
 const outputsOf = (file) => {
   const text = readFileSync(join(import.meta.dirname, file), 'utf8')
   const outputs = new Set([...text.matchAll(/measurements\/([\w.-]+)/g)].map((match) => match[1]))
-  if (/'cxx'/.test(text) || file === 'native-build-cache.mjs') outputs.add('cxx')
+  // Both static and dynamic imports of the upstream driver lock cxx for
+  // the lifetime of the test process, including every release-mode link.
+  if (/'cxx'/.test(text) || text.includes('/tstl-native.mjs') || file === 'native-build-cache.mjs') outputs.add('cxx')
   return outputs
 }
 const scriptLanes = []

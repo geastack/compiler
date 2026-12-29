@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -12,20 +12,9 @@ function check(source, assertions) {
     JSON.stringify([result.refusals.filter((x) => x.stage !== 'census').slice(0, 5), result.diagnostics.diagnostics.slice(0, 1)])
   )
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local m=(function()\n' + result.luaSource + '\nend)().create()\n' + assertions }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)().create()\n' + assertions
+  })
 }
 
 test('Map.groupBy preserves group order, callback indices, identity keys and live source length', () => {

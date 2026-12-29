@@ -14,7 +14,7 @@ import { symbolKeyDeclarationOf } from '../structural-leaves.js'
 import { blocked } from './mint.js'
 import type { ProducerContext } from '../producer-context.js'
 import { citeExpressionResult, type CitedBranch } from './references.js'
-import { isShortCircuitingCall, presentReturnTypeOf } from './optional-chain.js'
+import { isShortCircuitingCall, optionalCallGuardOf, presentReturnTypeOf } from './optional-chain.js'
 import { enclosingCallIfCallee } from './erasure.js'
 import { producerTypeAt } from './producer-type-at.js'
 import { implementationSignatureOf, physicalOverloadTypeAt } from '../structural-declarations.js'
@@ -1084,7 +1084,10 @@ export const calleeAwareTypeAt = (context: ProducerContext, node: ts.Expression)
   // runs unconditionally. The narrowed, callable shape is a fact about the
   // call's own operand -- `resolvedCalleeSignatureType`, which the invocation
   // producer asks for directly -- not about what this expression evaluates to.
-  if (call && ts.isCallExpression(call) && call.questionDotToken !== undefined) return context.types.typeAt(node)
+  // An intact builtin no longer guards its call. Use the selected overload
+  // exactly as for an ordinary call, not the identity of the overload set.
+  if (call && ts.isCallExpression(call) && call.questionDotToken !== undefined && optionalCallGuardOf(call, context))
+    return context.types.typeAt(node)
   return resolvedCalleeSignatureType(context, node) ?? context.types.typeAt(node)
 }
 

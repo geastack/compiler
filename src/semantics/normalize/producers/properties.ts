@@ -44,6 +44,7 @@ import {
   isGlobalFunctionConstructor,
   isHostMethodPresenceTest,
   isTruthinessOnlyPosition,
+  completionCanBeAbsent,
   literalMemberNameOf,
   objectAssignedValueTypeOf
 } from '../derived-expression-type.js'
@@ -949,7 +950,7 @@ const nullableStringCarrierOf = (context: ProducerContext, node: ts.Expression, 
 }
 
 const nullableStringReadTypeOf = (context: ProducerContext, node: AccessNode): StructuralTypeId | null => {
-  if (publishesShortCircuit(node) || intentOf(node).kind !== 'get') return null
+  if (publishesShortCircuit(node, context) || intentOf(node).kind !== 'get') return null
   if (ts.isPropertyAccessExpression(node)) {
     return node.name.text === 'length' &&
       (context.checker.getTypeAtLocation(node).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
@@ -1024,6 +1025,19 @@ const propertyValueTypeAt = (
     return nativeSidecar.writers.length === 0
       ? undefinedType
       : context.table.intern({ kind: 'union', members: [nativeSidecar.payload, undefinedType] })
+  // The checker joins TYield and TReturn, omitting the exhausted state.
+  // Preserve it through the Get, including a discriminated done branch.
+  if ((ts.isPropertyAccessExpression(node) ? node.name.text : literalMemberNameOf(node)) === 'value' && intentOf(node).kind === 'get') {
+    const checker = context.checker
+    const receiver = checker.getTypeAtLocation(node.expression)
+    for (const arm of receiver.isUnion() ? receiver.types : [receiver]) {
+      if (arm.getSymbol()?.name !== 'IteratorReturnResult') continue
+      const property = checker.getPropertyOfType(arm, 'value')
+      if (property && completionCanBeAbsent(property.valueDeclaration, checker.getTypeOfSymbolAtLocation(property, node))) {
+        return context.types.typeOf(checker.getNullableType(checker.getTypeAtLocation(node), ts.TypeFlags.Undefined))
+      }
+    }
+  }
   if (normalReadIsAbsent(context, node)) return undefinedType
   const typedConstructor = typedArrayConstructorRead(context, node)
   if (typedConstructor !== null) return typedConstructor
@@ -1721,7 +1735,7 @@ export const propertyExpressionValueTypeAt = (context: ProducerContext, node: Ac
       propertyValueTypeAt(context, node, nativeDomExtensionRead, projectedNamedReadOf(context, node))
   )
   const valueType = originalDataReadOf(context, node, baseline)?.type ?? baseline
-  return publishesShortCircuit(node) && !isAlwaysPresentHostExpression(node.expression, context)
+  return publishesShortCircuit(node, context) && !isAlwaysPresentHostExpression(node.expression, context)
     ? chainValueTypeOf(context, node)
     : valueType
 }
@@ -1853,7 +1867,7 @@ const buildOperations = (
   // produces a `T` and never an `undefined` -- it does not run at all on the
   // branch where the receiver was absent. `getNonNullableType` is the language's
   // own answer to which type that is, asked rather than reconstructed.
-  const shortCircuits = publishesShortCircuit(node)
+  const shortCircuits = publishesShortCircuit(node, context)
   const shortCircuitAlwaysPresent = shortCircuits && isAlwaysPresentHostExpression(node.expression, context)
   // A computed key's proven finite name set (`PropertyOperation.provenKeyTexts`'s
   // own comment has the full contract). Asked only for a genuinely computed
@@ -1868,7 +1882,7 @@ const buildOperations = (
     intent.kind === 'get' && provenKeyTexts?.length && ts.isElementAccessExpression(node)
       ? (context.exactComputedPrototypeMethodsOf?.(node, provenKeyTexts) ?? null)
       : null
-  const guardExpression = optionalChainGuardOf(node)
+  const guardExpression = optionalChainGuardOf(node, context)
   const guardSource = guardExpression === null ? null : sourceForValue(context, guardExpression)
   const presentValueType = shortCircuits ? presentValueTypeOf(node, key, valueType, context) : valueType
   // What the *expression* evaluates to is the checker's own type for it, never

@@ -933,6 +933,15 @@ const flatText: ArrayCallRenderer = (ctx, receiverText, element, args, result, o
     if (operation.flatEmptyChildren) return `gea::makeRef<${cppTypeOf(target)}::element_type>()`
     const plan = flatteningOf(operation, element, ctx.deriver, depth && ctx.staticKeyTexts.get(depth.value))
     if (plan) {
+      // Exactly one unconditional array layer and an identity store can
+      // reserve once and copy dense runs. The helper also skips sparse holes.
+      if (
+        plan.kind === 'array' &&
+        plan.retained === null &&
+        plan.element.kind === 'append' &&
+        elementKey(plan.element.value) === elementKey(target.element)
+      )
+        return `gea::runtime::array::flat(${receiverText})`
       const append = (from: Representation, text: string) => {
         const converted = operationConversionText(ctx, operation, 'prototype-result', from, target.element, text)
         if (!converted)

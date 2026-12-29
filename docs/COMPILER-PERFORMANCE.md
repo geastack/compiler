@@ -209,6 +209,60 @@ was 4.812 seconds with load averages between 10 and 11. The gate retained
 tracked baseline, 59 corpus and 954 runtime programs changed and 88
 runtime programs were gained. The baseline was not rewritten.
 
+## Native regression fixes
+
+After correcting prototype lookup, class index storage, constructor
+dispatch and exhausted generator reads, all five output hashes and the
+combined compute source still matched the original control. The compiler
+retired 318.12 billion instructions (8.38% below control), retained
+224.28 MB (+3.67 MB) and took 6.799 seconds at load averages of 24–27.
+In 300 paired runs the control median was 28.979 ms and the candidate
+median was 28.943 ms. The median paired ratio was 0.9975, with a middle
+half of 0.9806–1.0170 and 141 slower pairs. The binary gained 192 bytes.
+This measurement predates the subsequent Lua printer and diagnostic
+changes.
+
+After the Lua printer and diagnostic changes, the same five C++ hashes
+and combined source still matched. The compiler retired 324.00 billion
+instructions (6.69% below control) and retained 223.72 MB (+3.11 MB).
+The binary remained 192 bytes larger. Across 300 pairs the control
+median was 30.054 ms and the candidate median was 30.308 ms. The median
+paired ratio was 1.0021, with a middle half of 0.9471–1.0845 and 152
+slower pairs. Load averages reached 77–97 during measurement. Timing
+was too noisy to resolve a change this small.
+
+After the LuaJIT, external module and ambient class fixes the five hashes
+and combined C++ still matched. The five-round process retired 315.81
+billion instructions (9.05% below control) and retained 224.17 MB
+(+3.56 MB). Executable size was still up 192 bytes. Across 300 pairs the
+control median was 29.002 ms and the candidate median was 29.063 ms.
+The median ratio was 0.9988 with a middle half of 0.9845–1.0149 and
+147 slower pairs. Load averages during compilation were 161–230. The
+timings do not establish a speedup or rule out a small regression.
+
+## Release preflight after the array and dictionary changes
+
+The small compute program missed a regression in the parallel sort workload.
+The general flattening path appended each element individually. A single
+layer of arrays with identical element storage can use the existing bulk
+copy helper. On the Xeon benchmark host, sort went from 146.52 to 139.69 ms
+with one thread and from 65.92 to 59.01 ms with eight. Both results matched
+Node. These are focused measurements, separate from the release gate.
+
+A local dictionary iterator now copies a short sole key into its existing
+storage. The allocation probe measured zero allocations for constructing
+the iterator over a single content-type header. Five pinned one-worker
+HTTP runs on that host had median rates of 161,863 requests/s for `/` and
+159,553 for `/json`, up from 154,455 and 156,892. Individual JSON runs
+ranged from 150,800 to 163,400. The ranges overlap and the old allocation
+predates the baseline, so this does not establish the cause of the slowdown.
+
+On macOS the five fixture hashes and combined compute hash still matched
+the original control. Single-threaded compilation retired 310.94 billion
+instructions and retained 224.21 MB. Across 300 paired runs the median
+native time ratio was 1.0009, with quartiles 0.9866 and 1.0148. The new
+binary was 192 bytes larger and slower in 156 pairs.
+
 ## Repeating the measurements
 
 Run these from `compiler/` after building the intended revision in the

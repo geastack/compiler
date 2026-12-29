@@ -12,6 +12,22 @@ const run = (body: string) => {
   })
 }
 
+// Object.hasOwn queries presence without materializing a descriptor. Its
+// ordinary nativeDynamicHas default also sees inherited properties, so
+// check the explicit own-only flag as well as receiver and key identity.
+const assertNativeOwnStore = (source: string | null, key: 'marker' | 'extra') => {
+  assert.ok(source)
+  const property = `gea::literalPropertyKey<"${key}">()`
+  const store = source.split('\n').find((line) => line.includes('gea::nativeDynamicSet(') && line.includes(property))
+  assert.ok(store, `missing native store for ${key}`)
+  const receiver = /gea::nativeDynamicSet\((\w+),/.exec(store)?.[1]
+  assert.ok(receiver)
+  assert.match(source, new RegExp(`gea::Ref<gea_record_\\w+> ${receiver};`))
+  assert.ok(store.includes(`gea::nativeDynamicSet(${receiver}, ${property},`))
+  const lookup = `gea::nativeDynamicHas(${receiver}, ${property}, /* includeExpandoPrototype */ false)`
+  assert.ok(source.includes(lookup, source.indexOf(store) + store.length), `missing own-only query for ${receiver}.${key}`)
+}
+
 test('JavaScript constructor expando stores and own-property reads use the same native object', () => {
   const result = run(`
     function Dummy() { this.normal = 7 }
@@ -20,8 +36,7 @@ test('JavaScript constructor expando stores and own-property reads use the same 
     console.log(String(Object.hasOwn(instance, 'marker')))
   `)
   assert.equal(result.diagnostics.clean, true)
-  assert.match(result.source ?? '', /nativeDynamicSet\([^\n]+literalPropertyKey<"marker">/)
-  assert.match(result.source ?? '', /nativeOwnPropertyDescriptor\([^\n]+literalPropertyKey<"marker">\(\)\)\.has_value\(\)/)
+  assertNativeOwnStore(result.source, 'marker')
 })
 
 test('expando admission preserves an explicit type on the receiver', () => {
@@ -47,8 +62,7 @@ test('a later constructor assignment can receive an expando when its constructor
     console.log(String(Object.hasOwn(instance, 'extra')));
   `)
   assert.equal(result.diagnostics.clean, true)
-  assert.match(result.source ?? '', /nativeDynamicSet\([^\n]+literalPropertyKey<"extra">/)
-  assert.match(result.source ?? '', /nativeOwnPropertyDescriptor\([^\n]+literalPropertyKey<"extra">\(\)\)\.has_value\(\)/)
+  assertNativeOwnStore(result.source, 'extra')
 })
 
 test('a constructor replacement object does not license an expando on the inferred instance', () => {

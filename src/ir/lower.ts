@@ -84,6 +84,8 @@ const classConstructorObjectOf: OperationIndexSelection = (entry) =>
  */
 
 export interface IrLoweringInput {
+  /** Optional source metadata for control-only edges with no value lineage. */
+  readonly onLoopHeader?: (header: IrBlockId, operation: OperationId) => void
   readonly graph: SemanticGraph
   readonly cyclicModuleOrder?: readonly RegionId[]
   readonly plan: SealedRepresentationPlan
@@ -1441,7 +1443,8 @@ const lowerOwner = (
   /** Whether this owner is a `function*` -- see `generatorPrologueBoundary` below. */
   isGenerator: boolean,
   /** Whether this owner's declaration states `@gea-exact-arms` -- see `LoweringContext.exactArmNarrowing`. */
-  exactArmNarrowing: boolean
+  exactArmNarrowing: boolean,
+  onLoopHeader?: IrLoweringInput['onLoopHeader']
 ): IrBody => {
   // Membership first: the execution order below keeps each branch's operations
   // contiguous, which it can only do once every operation's scope chain is
@@ -1595,6 +1598,10 @@ const lowerOwner = (
     // exactly that point keeps `lower-flow.ts` ignorant of what a short circuit
     // is, while still settling at the one moment that is safe.
     let block = flow.enterScope(scope, () => settleShortCircuits(ctx, flow, ctx.shortCircuits, scope), placesNothing)
+    if (onLoopHeader && operation.family === 'control' && (operation.form === 'loop' || operation.form === 'loop-tail')) {
+      const header = flow.loopHeaderOf(operationId)
+      if (header !== null) onLoopHeader(header, operationId)
+    }
     const finiteCloseAtStart = finiteCloseByStart.get(operationId)
     if (finiteCloseAtStart) {
       const close = graph.operations.get(finiteCloseAtStart)
@@ -1912,7 +1919,8 @@ export const lowerToIr = (input: IrLoweringInput): IrLoweringResult => {
         regionParts,
         deferredIteratorCloses,
         facts?.generator === true,
-        exactArmOwners.has(owner as FunctionId)
+        exactArmOwners.has(owner as FunctionId),
+        input.onLoopHeader
       )
       bodies.set(body.owner, facts === undefined ? body : { ...body, ...facts })
     } catch (error) {

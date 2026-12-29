@@ -1,4 +1,4 @@
-import type { IrValueId } from '../../identity/ids.js'
+import type { DeclarationId, IrValueId } from '../../identity/ids.js'
 import type { IrBody, IrOperand, IrOperation } from '../../ir/model.js'
 import type { Representation } from '../../representation/model.js'
 import { commonStringNumberMethod, numeric, presentReceiver, primitive, stringNumberUnion } from './operators.js'
@@ -183,6 +183,45 @@ export function emitString(
 // code units, including a half pair. Keep isolated surrogates as WTF-8 internally
 // and recombine pairs on concatenation. Aligned plain searches never interpret
 // user input as Lua patterns or match half a code unit.
+// LuaJIT and Lua 5.1 have no utf8 library. Keep the two primitives local
+// to this chunk. Like utf8.codes(s,true), accept isolated surrogate code
+// points so concatenating halves can reconstruct an astral character.
+const legacyUtf8 = `local utf8 = utf8 or {
+  codes = function(s)
+    local i=1
+    return function()
+      local start=i
+      local c=s:byte(i)
+      if not c then return end
+      i=i+1
+      if c<128 then return start,c end
+      local count,min
+      if c<194 or c>244 then error("invalid UTF-8 code")
+      elseif c<224 then count,min,c=1,128,c-192
+      elseif c<240 then count,min,c=2,2048,c-224
+      else count,min,c=3,65536,c-240 end
+      for j=1,count do
+        local b=s:byte(i)
+        if not b or b<128 or b>191 then error("invalid UTF-8 code") end
+        c=c*64+b-128
+        i=i+1
+      end
+      if c<min or c>1114111 then error("invalid UTF-8 code") end
+      return start,c
+    end
+  end,
+  char = function(c)
+    if c<128 then return string.char(c) end
+    local last=128+c%64
+    c=math.floor(c/64)
+    if c<32 then return string.char(192+c,last) end
+    local middle=128+c%64
+    c=math.floor(c/64)
+    if c<16 then return string.char(224+c,middle,last) end
+    return string.char(240+math.floor(c/64),128+c%64,middle,last)
+  end
+}`
+
 // The common array prelude references these helpers even on paths that
 // never decode a string. Older Lua parsers cannot load the // operator.
 const unitPrelude = (legacy: boolean) => `local str = {}
@@ -312,7 +351,7 @@ function str.fromCodePoint(...)
   return narrow(wide(table.concat(t)))
 end`
 const units = unitPrelude(false)
-const legacyUnits = unitPrelude(true)
+const legacyUnits = legacyUtf8 + '\n' + unitPrelude(true)
 
 const search = `function str.slice(s,a,b)
   local w = wide(s)
@@ -434,11 +473,16 @@ function str.trimStart(s) return trim(s,true,false) end
 function str.trimEnd(s) return trim(s,false,true) end
 str.trimLeft,str.trimRight=str.trimStart,str.trimEnd`
 
+// Every division here is a length in pairs of bytes. The dividend is
+// always even, including the difference of two wide string lengths.
+const legacySearch = search.replaceAll('//2', '/2')
+const legacyEdit = edit.replaceAll('//2', '/2')
+
 // Generate mappings from the build host's Unicode data, only for apps using
 // casing. Lua's string.upper/lower operate on individual bytes. The one default
 // context-sensitive mapping, Greek final sigma, uses the neighboring cased
 // characters after case-ignorable code points are skipped.
-function casePrelude(lower: boolean, upper: boolean): string {
+function casePrelude(lower: boolean, upper: boolean, legacy: boolean): string {
   const lowerMap: string[] = []
   const upperMap: string[] = []
   const cased: number[] = []
@@ -473,9 +517,9 @@ end`)
 local cased={${cased.join(',')}}
 local ignored={${ignored.join(',')}}
 local function contains(ranges,c)
-  local a,b=1,#ranges//2
+  local a,b=1,#ranges${legacy ? '/' : '//'}2
   while a<=b do
-    local mid=(a+b)//2
+    local mid=${legacy ? 'math.floor((a+b)/2)' : '(a+b)//2'}
     if c<ranges[2*mid-1] then b=mid-1
     elseif c>ranges[2*mid] then a=mid+1
     else return true end
@@ -512,12 +556,41 @@ export function needsNumberText(bodies: readonly IrBody[]): boolean {
   return false
 }
 
-export function stringPreludeFor(bodies: readonly IrBody[], usesArrays = false, legacy = false): string[] {
+export function stringPreludeFor(
+  bodies: readonly IrBody[],
+  usesArrays = false,
+  legacy = false,
+  directSpans: Set<IrOperation>,
+  scriptBindings?: ReadonlyMap<DeclarationId, string>
+): string[] {
   let needed = usesArrays
   const names = new Set<string>()
   for (const body of bodies) {
     const keys = new Map<IrValueId, string>()
-    for (const op of operations([body])) if (op.kind === 'constant' && op.literal === 'string') keys.set(op.result.id, op.text)
+    // A type assertion can hide a non-string value. Elide coercion only
+    // for a literal SSA value or a read immediately following its store.
+    // A host can intercept writes through a script global.
+    for (const block of body.blocks.values()) {
+      let previous: IrOperation | undefined
+      const literalReads = new Set<IrValueId>()
+      for (const op of block.operations) {
+        if (op.kind === 'constant' && op.literal === 'string') keys.set(op.result.id, op.text)
+        if (
+          op.kind === 'binding-read' &&
+          previous?.kind === 'binding-write' &&
+          previous.declaration === op.declaration &&
+          !scriptBindings?.has(op.declaration) &&
+          !previous.conversionRecipes?.length &&
+          keys.has(previous.value.value)
+        )
+          literalReads.add(op.result.id)
+        if (op.kind === 'compute' && op.form === 'template' && op.operands.length === 1) {
+          const span = op.operands[0]!
+          if (span.representation.kind === 'string' && (keys.has(span.value) || literalReads.has(span.value))) directSpans.add(op)
+        }
+        previous = op
+      }
+    }
     for (const op of operations([body])) {
       if (
         op.kind === 'get' &&
@@ -530,7 +603,12 @@ export function stringPreludeFor(bodies: readonly IrBody[], usesArrays = false, 
         if (name !== undefined) names.add(name)
       }
       if (op.kind === 'binding-read' && constructor(op.result.representation)) needed = true
-      if (op.kind === 'compute' && (joins(op) || (op.form === 'binary' && op.operands[0]?.representation.kind === 'string'))) needed = true
+      if (
+        op.kind === 'compute' &&
+        !directSpans.has(op) &&
+        (joins(op) || (op.form === 'binary' && op.operands[0]?.representation.kind === 'string'))
+      )
+        needed = true
     }
   }
   if (!needed) return []
@@ -540,15 +618,15 @@ export function stringPreludeFor(bodies: readonly IrBody[], usesArrays = false, 
       names.has(name)
     )
   )
-    result.push(search)
+    result.push(legacy ? legacySearch : search)
   if (
     ['replace', 'replaceAll', 'repeat', 'padStart', 'padEnd', 'trim', 'trimStart', 'trimEnd', 'trimLeft', 'trimRight'].some((name) =>
       names.has(name)
     )
   )
-    result.push(edit)
+    result.push(legacy ? legacyEdit : edit)
   const lower = names.has('toLowerCase'),
     upper = names.has('toUpperCase')
-  if (lower || upper) result.push(casePrelude(lower, upper))
+  if (lower || upper) result.push(casePrelude(lower, upper, legacy))
   return result
 }

@@ -1,4 +1,5 @@
 import { localDefinitionsOf } from '../../ir/body-operation-index.js'
+import { operandsOfIrOperation } from '../../ir/queries.js'
 import type { FunctionId } from '../../identity/ids.js'
 import type { IrBody, IrOperation, IrOperand } from '../../ir/model.js'
 import type { Representation } from '../../representation/model.js'
@@ -136,9 +137,28 @@ const functionBuiltins = new Set(['name', 'length', 'apply', 'call', 'bind', 'to
 export function objectRuntimeNeeded(bodies: readonly IrBody[]): boolean {
   for (const body of bodies) {
     const definitions = localDefinitionsOf(body)
-    for (const r of body.values.values()) if (constructor(r) || r.kind === 'dictionary' || r.kind === 'record-with-index') return true
-    for (const block of body.blocks.values())
+    // Static accesses on the private global realm are lowered by module.ts
+    // before object dispatch. Only an escaping realm needs dictionary support.
+    let realm = false
+    for (const [id, r] of body.values) {
+      if (constructor(r) || r.kind === 'record-with-index') return true
+      if (r.kind === 'dictionary') {
+        if (definitions.get(id)?.kind !== 'global-this') return true
+        realm = true
+      }
+    }
+    for (const block of body.blocks.values()) {
+      if (realm && operandsOfIrOperation(block.terminator).some((v) => definitions.get(v.value)?.kind === 'global-this')) return true
       for (const op of block.operations) {
+        if (realm) {
+          const direct =
+            (op.kind === 'get' || op.kind === 'set' || op.kind === 'has-property') &&
+            definitions.get(op.receiver.value)?.kind === 'global-this'
+              ? op.receiver
+              : undefined
+          if (operandsOfIrOperation(op).some((v) => v !== direct && definitions.get(v.value)?.kind === 'global-this')) return true
+          if (direct) continue
+        }
         if (
           (op.kind === 'get-iterator' && (op.protocol === 'enumerate' || op.method !== null)) ||
           (op.kind === 'allocate-ordinary-object' && declaredDynamic(op.result.representation)) ||
@@ -186,6 +206,7 @@ export function objectRuntimeNeeded(bodies: readonly IrBody[]): boolean {
         )
           return true
       }
+    }
   }
   return false
 }
@@ -568,8 +589,7 @@ function object.seal(o) return integrity(o,false,true) end
 function object.isFrozen(o) return integrity(o,true,false) end
 function object.isSealed(o) return integrity(o,false,false) end`
 
-export function objectPreludeFor(bodies: readonly IrBody[], tstlTables = false): string[] {
-  const full = objectRuntimeNeeded(bodies)
+export function objectPreludeFor(bodies: readonly IrBody[], tstlTables: boolean, full: boolean): string[] {
   const prelude = full ? [objectCode(tstlTables), descriptorCode] : []
   // Required record fields need only a raw table lookup. Avoid pulling in
   // descriptors, arrays and iterators for a string membership test alone.

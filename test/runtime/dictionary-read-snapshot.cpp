@@ -11,6 +11,37 @@ void* operator new(std::size_t n) {
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 int main() {
+  using Local = gea::LocalDictionaryCursor<double>;
+  struct PreviousLayout {
+    gea::Iterator<std::string>::DictionaryCursor<double> state;
+    bool done;
+  };
+  static_assert(sizeof(Local) <= sizeof(PreviousLayout));
+  auto headers = gea::makeRef<gea::Dictionary<double>>();
+  headers->definePropertyFrom("content-type", 1, true, true, true);
+  allocations = 0; counting = true;
+  Local original(headers);
+  counting = false;
+  if constexpr (sizeof(void*) >= 8) assert(allocations == 0);
+  Local removed(headers);
+  (*headers)["added"] = 2;
+  Local moved;
+  moved = std::move(original);
+  assert(moved.arrayNext() == "content-type" && !moved.done());
+  assert(moved.arrayNext().empty() && moved.done());
+  headers->erase("content-type");
+  assert(removed.arrayNext().empty() && removed.done());
+  (*headers)["content-type"] = 3;
+  assert(removed.arrayNext().empty() && removed.done());
+  auto special = gea::makeRef<gea::Dictionary<double>>();
+  (*special)[""] = 1;
+  Local emptyKey(special);
+  assert(emptyKey.arrayNext().empty() && !emptyKey.done());
+  assert(emptyKey.arrayNext().empty() && emptyKey.done());
+  special->defineProperty("", 1, {true, false, true});
+  Local hiddenKey(special);
+  assert(hiddenKey.arrayNext().empty() && hiddenKey.done());
+
   auto table = gea::makeRef<gea::Dictionary<double>>();
   (*table)["directionalLightShadows"] = 3;
   (*table)["ambientLightColor"] = 4;

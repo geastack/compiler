@@ -21,7 +21,7 @@ import { parameterValueResultOf } from './producers/bindings.js'
 import { citeBranchCondition, citeSwitchCaseTest, citeSwitchGroupTest, clauseTerminates, switchSelectionOf } from './producers/control.js'
 import { citeExpressionResult, type CitationFacts } from './producers/references.js'
 import { constantConditionalGuardResult, provenConditionalGuardId } from './producers/conditional-guard.js'
-import { optionalChainGuardOf, optionalCallGuardOf } from './producers/optional-chain.js'
+import { optionalChainGuardOf, optionalCallGuardOf, type OptionalGuardFacts } from './producers/optional-chain.js'
 import type { ProgramReachability } from './reachability.js'
 import { citeExtractedElementValue } from './producers/destructuring.js'
 import type { SpecializationCensus } from './specialization.js'
@@ -41,7 +41,7 @@ import type { SpecializationCensus } from './specialization.js'
  * citation every other consumer of that condition gets.
  */
 
-export interface GatingInput {
+export interface GatingInput extends OptionalGuardFacts {
   readonly files: readonly ts.SourceFile[]
   readonly identities: IdentityTable
   /**
@@ -221,6 +221,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       identities,
       argumentsObjects: input.argumentsObjects,
       unresolvableNames: input.unresolvableNames,
+      ...(input.intrinsicGuardPresent ? { intrinsicGuardPresent: input.intrinsicGuardPresent } : {}),
       namespacePaths: input.namespacePaths
     }
 
@@ -558,7 +559,7 @@ export const gatingEdges = (input: GatingInput): GatedOperations => {
       // only a walk that knows which syntax they belong to can put them inside
       // the guard. Without it every argument was hoisted above the presence test
       // -- a call the source program never makes.
-      const chain = optionalChainSubtree(node)
+      const chain = optionalChainSubtree(node, facts)
       if (chain) {
         visit(chain.evaluated, gates)
         const guard = guardOf(chain.guard, facts)
@@ -734,13 +735,13 @@ interface OptionalChainSubtree {
   readonly gated: readonly ts.Node[]
 }
 
-const optionalChainSubtree = (node: ts.Node): OptionalChainSubtree | null => {
+const optionalChainSubtree = (node: ts.Node, facts: CitationFacts): OptionalChainSubtree | null => {
   if (ts.isCallExpression(node) && ts.isOptionalChain(node)) {
-    const guard = optionalCallGuardOf(node)
+    const guard = optionalCallGuardOf(node, facts)
     return guard ? { evaluated: node.expression, guard, gated: node.arguments } : null
   }
   if (ts.isElementAccessExpression(node) && ts.isOptionalChain(node)) {
-    const guard = optionalChainGuardOf(node)
+    const guard = optionalChainGuardOf(node, facts)
     return guard ? { evaluated: node.expression, guard, gated: [node.argumentExpression] } : null
   }
   return null

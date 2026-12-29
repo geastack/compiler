@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -240,7 +240,7 @@ test('Lua Math and Number builtins match JavaScript on ordinary and exceptional 
   const result = compile({ target: 'lua', projectFileName: null, rootFileNames: [entry], sourceOverlay: new Map([[entry, source]]) })
   assert.ok(result.luaSource, JSON.stringify([result.refusals.slice(0, 5), result.diagnostics.diagnostics.slice(0, 2)]))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  const checked = execFileSync('uv', ['run', '--no-project', '--with', 'lupa==2.9', 'python', '-I', '-c', runner], {
+  const checked = runLuaPython([runner], {
     input: JSON.stringify([result.luaSource, cases]),
     encoding: 'utf8'
   })
@@ -265,24 +265,11 @@ test('Dynamic prefix and postfix updates convert a primitive before writeback', 
   const source = `export function prefix(a:any){return ++a} export function postfix(a:any){return a--} export function after(a:any){a--;return a}`
   const result = compile({ target: 'lua', projectFileName: null, rootFileNames: [entry], sourceOverlay: new Map([[entry, source]]) })
   assert.ok(result.luaSource, JSON.stringify(result.refusals.slice(-3)))
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input:
-        'local m=(function()\n' +
-        result.luaSource +
-        '\nend)()\n' +
-        'assert(m.prefix("11")==12 and m.prefix(true)==2 and m.prefix(2)==3 and m.postfix("4")==4 and m.after("4")==3);local v=m.prefix(nil);assert(v~=v);local ok,e=pcall(m.prefix,{});assert(not ok and e=="Unsupported numeric object conversion")'
-    }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+    input:
+      'local m=(function()\n' +
+      result.luaSource +
+      '\nend)()\n' +
+      'assert(m.prefix("11")==12 and m.prefix(true)==2 and m.prefix(2)==3 and m.postfix("4")==4 and m.after("4")==3);local v=m.prefix(nil);assert(v~=v);local ok,e=pcall(m.prefix,{});assert(not ok and e=="Unsupported numeric object conversion")'
+  })
 })

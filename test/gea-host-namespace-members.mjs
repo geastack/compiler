@@ -2437,15 +2437,23 @@ test('only the authenticated style provider checks a dynamic element at its boun
       ]),
       javaScriptSources: true,
       statedModuleSet: true,
-      sourceOverlay: new Map([[entry, '// @ts-nocheck\nexport {}; declare const input: any; ' + source]])
+      sourceOverlay: new Map([[entry, '// @ts-nocheck\nexport {}; ' + source]])
     })
-  const dynamic = run('console.log(getComputedStyle(input).display)')
+  // An ambient declaration alone has no provider. Reading it throws before
+  // the style call, so the reachable boundary needs a real dynamic value.
+  const unresolved = run('declare const input: any; console.log(getComputedStyle(input).display)')
+  assert.ok(unresolved.certificate, JSON.stringify(unresolved.refusals))
+  assert.match(unresolved.source, /gea::host::detail::throwReferenceError<void>\(\)/)
+  assert.doesNotMatch(unresolved.source, /requireElementArgument|gea::host::getComputedStyle\(/)
+  const input = "const input: any = JSON.parse('null'); "
+  const dynamic = run(input + 'console.log(getComputedStyle(input).display)')
   assert.ok(dynamic.certificate, JSON.stringify(dynamic.refusals))
   assert.match(dynamic.source, /gea::host::getComputedStyle\(gea::runtime::host::requireElementArgument<gea::embedded::ui::NodeHandle>/)
+  assert.doesNotMatch(dynamic.source, /(?:Value::box|typedHostValue)[^\n]*NodeHandle/)
   const native = run("console.log(getComputedStyle(document.createElement('main')).display)")
   assert.ok(native.certificate, JSON.stringify(native.refusals))
   assert.doesNotMatch(native.source, /requireElementArgument|Value::box[^\n]*NodeHandle/)
-  const shadow = run('function getComputedStyle(value: any) { return value } console.log(getComputedStyle(input))')
+  const shadow = run(input + 'function getComputedStyle(value: any) { return value } console.log(getComputedStyle(input))')
   assert.ok(shadow.certificate, JSON.stringify(shadow.refusals))
   assert.doesNotMatch(shadow.source, /requireElementArgument/)
 })

@@ -631,7 +631,8 @@ export const censusProgram = (
   specializations: SpecializationCensus,
   namespacePaths: NamespacePathCensus,
   deadMethodCopies: DeadMethodCopies = noDeadMethodCopies,
-  realmDeclarations: ReadonlySet<ts.VariableDeclaration> = new Set()
+  realmDeclarations: ReadonlySet<ts.VariableDeclaration> = new Set(),
+  hostClasses?: ReadonlySet<ts.ClassDeclaration>
 ): ProgramCensus => {
   const candidates: CensusCandidate[] = []
   const regions = new Map<string, SemanticRegion>()
@@ -678,7 +679,7 @@ export const censusProgram = (
             caller,
             nextOrdinal(caller),
             path,
-            owner !== null && reachable.classIsLayoutOnly(owner),
+            owner !== null && (reachable.classIsLayoutOnly(owner) || !!hostClasses?.has(owner)),
             owner !== null && reachable.classConstructionIsReachable?.(owner) === false
           )
         )

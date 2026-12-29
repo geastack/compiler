@@ -1,4 +1,6 @@
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
@@ -14,6 +16,27 @@ function emit(source) {
     includeIr: true
   })
 }
+
+test('Lua file output preserves the interpreter without adding it to embedded chunks', () => {
+  const input = resolve(import.meta.dirname, 'fixtures/lua-interpreter.ts')
+  const output = resolve(import.meta.dirname, '../measurements')
+  const path = resolve(output, 'lua-interpreter.lua')
+  const result = emit(readFileSync(input, 'utf8'))
+  assert.equal(result.luaShebang, '#!/usr/bin/env lua')
+  assert.ok(result.luaSource && !result.luaSource.includes('#!'))
+  execFileSync(process.execPath, [
+    resolve(import.meta.dirname, '../dist/cli.js'),
+    'compile',
+    input,
+    '--no-project',
+    '--target',
+    'lua',
+    '--out-dir',
+    output
+  ])
+  assert.ok(readFileSync(path, 'utf8').startsWith('#!/usr/bin/env lua\n'))
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;assert LuaRuntime().eval("dofile")(sys.argv[1]).answer == 42', path])
+})
 
 test('Lua retains externally invoked methods and initializers without synthetic calls', () => {
   const result = emit(`function add(n: number, d: number) { return n + d }
@@ -43,20 +66,8 @@ test('Lua retains externally invoked methods and initializers without synthetic 
   assert.match(result.luaSource, /self\["reading"\] = /)
   assert.match(result.luaSource, /return \{create = create\}/)
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input: `local factory = (function()
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: `local factory = (function()
 ${result.luaSource}
 end)()
 local g = factory.create()
@@ -66,8 +77,7 @@ assert(g:read() == 'alarm')
 g:adjust(-3)
 assert(g:read() == 'normal')
 assert(g:pair(2) == 8 and g:pair(5) == 14)`
-    }
-  )
+  })
 })
 
 test('Lua refuses unsupported regular expressions without publishing source', () => {

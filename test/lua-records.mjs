@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -51,20 +51,7 @@ assert(second:snapshot().point.x == 2 and second:snapshot() ~= snapshot)
 })
 
 function runLua(checks) {
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: checks }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], { input: checks })
 }
 
 test('Lua invokes a record getter stored in a class field', () => {

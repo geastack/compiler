@@ -1,10 +1,79 @@
 // The upstream overlay can contain real Lua dependencies alongside .d.ts
 // files. Link those modules in the fixture VM, using the same loader for
 // native calls. Declared scalar contracts and dynamic require use separate ABIs.
+import { luaIterationAt } from '../dist/semantics/normalize/lua-operators.js'
 import { luaExternalImports } from '../dist/semantics/lua-external-modules.js'
 import { luaAmbientGlobals } from '../dist/semantics/lua-receiver-diagnostics.js'
 import { dirname, matchesGlob, resolve } from 'node:path'
 import { noPluginCapabilities } from '../dist/plugins/model.js'
+
+// This test VM has no external script linker. Ambient declarations in a
+// script describe potential globals, but only a host or a header can install
+// them. Leave modules, declaration files and supplied environments alone.
+export function unboundScriptGlobals(ts, builder, entry, luaLinkage, extensions) {
+  if (builder.luaHeader || builder.jsHeader) return undefined
+  const program = builder.getProgram()
+  const file = program.getSourceFiles().find((file) => resolve(file.fileName) === entry)
+  if (!file || file.isDeclarationFile || ts.isExternalModule(file)) return undefined
+  const names = new Set()
+  // An explicit Lua calling convention describes a host binding even
+  // when the script is only printed and its host has no test header.
+  // Follow the declared type so an annotation on a separate interface
+  // doesn't make unrelated script globals available.
+  const checker = /@noself\b/i.test(file.text) ? program.getTypeChecker() : undefined
+  const extensionChecker = extensions ? program.getTypeChecker() : undefined
+  function register(declaration) {
+    const name = declaration.name
+    names.add(name.text)
+    // A stateless LuaIterable is itself a host function. It can also
+    // be returned by a declared factory. Keep both linked to the Lua
+    // environment without supplying a placeholder or changing native lookup.
+    if (extensionChecker && declaration.type && (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration))) {
+      const iteration = luaIterationAt(extensionChecker, declaration.type)
+      if (
+        (iteration === 'Iterable' || iteration === 'MultiIterable') &&
+        extensionChecker.getSymbolAtLocation(name)?.declarations?.length === 1
+      ) {
+        luaLinkage.push(name.text)
+        return
+      }
+    }
+    if (!checker) return
+    const type = checker.getTypeAtLocation(name)
+    const annotated = (symbol) => symbol?.getJsDocTags(checker).some((tag) => tag.name.toLowerCase() === 'noself')
+    if (annotated(checker.getSymbolAtLocation(name)) || annotated(type.symbol) || type.getProperties().some(annotated))
+      luaLinkage.push(name.text)
+  }
+  for (const statement of file.statements) {
+    if (!(ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient)) continue
+    // A receiverless declaration may explicitly name a Lua environment
+    // entry. Its link remains dynamic even if this VM supplied no header.
+    // TestBuilder's unbound nodes can lack parent pointers. Read attached
+    // declaration tags directly, before geatsc resolves the actual symbol.
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      statement.name &&
+      statement.parameters[0]?.name.text === 'this' &&
+      statement.parameters[0].type?.kind === ts.SyntaxKind.VoidKeyword &&
+      statement.jsDoc?.some((doc) =>
+        doc.tags?.some((tag) => tag.tagName.text.toLowerCase() === 'customname' && typeof tag.comment === 'string' && tag.comment.trim())
+      )
+    )
+      luaLinkage.push(statement.name.text)
+    if (
+      (ts.isFunctionDeclaration(statement) ||
+        ts.isClassDeclaration(statement) ||
+        ts.isEnumDeclaration(statement) ||
+        ts.isModuleDeclaration(statement)) &&
+      statement.name &&
+      ts.isIdentifier(statement.name)
+    )
+      register(statement)
+    if (ts.isVariableStatement(statement))
+      for (const declaration of statement.declarationList.declarations) if (ts.isIdentifier(declaration.name)) register(declaration)
+  }
+  return names
+}
 
 function loader(files, library, requireLibrary, entry) {
   const sources = [...files].filter(([name]) => name.endsWith('.lua'))

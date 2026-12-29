@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { SourceMapConsumer, SourceMapGenerator } from 'source-map-js'
@@ -90,16 +90,8 @@ test('A Lua bundle has one traceback table with source-relative rows from both f
   assert.equal(error.source, '../calculator.ts')
   assert.equal(error.line, 5)
   rows.push([message + 1, error.source, error.line])
-  execFileSync(
-    'uv',
+  runLuaPython(
     [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
       [
         'import sys,json',
         'from lupa.lua54 import LuaRuntime',
@@ -149,18 +141,8 @@ test('A real file-backed traceback maps both anonymous function locations and ca
     result.luaSource,
     code
   )
-  const trace = execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;m=LuaRuntime().execute(sys.stdin.read(),name="@main.lua");print(m.trace())'
-    ],
+  const trace = runLuaPython(
+    ['import sys;from lupa.lua54 import LuaRuntime;m=LuaRuntime().execute(sys.stdin.read(),name="@main.lua");print(m.trace())'],
     { input: luaSource, encoding: 'utf8' }
   )
   assert.doesNotMatch(trace, /main\.lua/)

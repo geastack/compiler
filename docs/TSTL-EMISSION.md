@@ -40,11 +40,36 @@ VMs, LuaJIT or Luau.
 | Script scope              | A fresh default TSTL script VM exposes the function `foo` and the value `bar=123`. With `noImplicitGlobalVariables` both names are absent. The adapter requests `luaScriptGlobals` in the former case only. A host write followed by a call into the script observes a live binding. Production compilation defaults to private cells. |
 | `@compileMembersOnly`     | Numeric and string values are 0, 2, 3 and `"D"`. The namespace expression returns `"A"`. A separately exported namespace also exercises the Lua-visible keys.                                                                                                                                                                          |
 
+## Direct Lua access
+
+Several snapshot differences affect a Lua caller even when the TypeScript
+result agrees. The nested namespace enum exports B and C as 0 and 1.
+Its reverse keys are the strings `"0"` and `"1"`. Gea converts numeric
+TypeScript property keys, while direct Lua indexing with 0 or 1 yields nil.
+Gea preserves null separately from undefined with a tagged table. The
+upstream result serializer projects that table to nil for comparison.
+The Unicode default class can be constructed by calling it directly.
+It does not expose TSTL's internal `prototype.____constructor` hook.
+
+The destructured parameter fixture reads a then b in Lua 5.4. The host's
+global a and b retained their original values of 41 and 51. A nil argument
+raised an error. The source assertion looks for the original local names.
+
 ## Interpreting the remaining assertions
 
-The selected 93 Jest cases include the surrounding spread and destructuring
+The original 93 Jest cases include the surrounding spread and destructuring
 checks. Of these, 63 passed after execution, 9 passed at compile time, and
-21 stopped at a source-text assertion. No result from the VM checks above
+21 stopped at a source-text assertion. A focused rerun now passes all
+three template assertions and their chained execution checks. A string
+literal or an immediate read after its store can flow through a single
+span without loading the string runtime. A typed parameter can still
+receive a non-string value and uses the checked path.
+
+The full rerun also found two expectations that require the literal
+`tostring` when the same empty string is asserted to be `number` or
+`string | any`. Those assertions are erased. All five programs produced
+the empty string in Lua 5.4 without a conversion call. The two positive
+substring checks remain failures. No result from the VM checks above
 has been added to the upstream totals.
 
 | Cases | What the source check asks for                                                                                                                                               |
@@ -67,3 +92,45 @@ and angle calculations. The same pinned angle, destructuring and spread
 inputs were also run via `luajit -` with both JIT and Universal output.
 No Lua 5.0 or Luau VM was used. The modern VM associated with an upstream
 option should not be mistaken for an execution on that historical runtime.
+
+## The 19 failures after execution was requested
+
+The separate filter below selected exactly 19 cases on the pinned revision.
+The adapter exited 1. Its audit recorded 18 failed Lua code snapshots and
+one bundle lookup error. The execution checks below do not change those
+outcomes.
+
+```sh
+MATCH='^(?:Function default parameter with value "undefined"|Function default parameter with value "null"|optional chaining \("null"\)|optional chaining \("undefined"\)|optional chaining \("\{ foo: \\"foo\\" \}"\)|long optional chain|optional element function calls|unused expression|unused call|with preceding statements on right side|with preceding statements on right side modifying left|vararg spread optimization \$multi|switch empty fallthrough to default \(0\)|switch empty fallthrough to default \(1\)|switch hoisting hoisting from default clause is not duplicated when falling through|switch hoisting hoisting from fallthrough clause after default is not duplicated|bundle with source maps sourceMapTraceback saves correct sourcemap)$' \
+GEA_TSTL_TARGET=lua GEA_TSTL_AUDIT_SNAPSHOTS=1 DETAIL=1 \
+npm exec --yes --package=typescript-to-lua@1.37.6 --package=typescript@6.0.2 \
+  --package=jest-circus@29.7.0 --package=expect@29.7.0 \
+  --package=javascript-stringify@2 --package=lua-wasm-bindings@0.5.3 \
+  -- sh -c 'node scripts/tstl-suite.mjs "$(dirname "$(command -v tstl)")/../typescript-to-lua/package.json" "^(test/unit/(functions/functions|optionalChaining|spread|switch)|test/transpile/bundle)\.spec\.ts$"'
+```
+
+For the independent execution check, compile each of the 18 reported
+`input` strings as a separate Lua module with debug names, preserved
+locals and TSTL syntax and table support. Supply the branded `MultiFunction`
+declaration for the spread input. Call each module's `__main()` in a fresh
+Lua 5.4 VM. All 18 returned the expected values.
+
+- Both parameter defaults behaved correctly. An omitted `undefined` default
+  returned nil without a branch. A `null` default retained its branch and
+  returned the distinct JavaScript null sentinel.
+- Eleven optional-chain checks returned nil, nil, `"foo"`, `"hello!"`,
+  `25`, no result and `"bar"` in the first seven cases. The last four
+  returned result/counter pairs of `undefined/0`, `0/1`, `undefined/0`
+  and `1/1`. Both calls that could change the receiver ended with
+  `obj === undefined`.
+- The variadic multiple return produced `"b"`. The forwarding function
+  returned `...` directly and the caller used a scalar assignment from
+  `select(2, f(...))`. The [local tests](../test/lua-emission.mjs) also
+  cover empty argument lists, trailing nils and a mutated rest array.
+- Both empty switch cases returned only `"default"` in a one-element array.
+  Both function-hoisting cases returned `"hoisted"`.
+
+The nineteenth test searches for a literal TSTL export assignment.
+The original bundle returned `132`. All six source positions agreed between
+the v3 consumer and the VM's traceback table, as detailed in the
+[bundle audit](TSTL-MAPS.md#bundle-and-anonymous-frames).

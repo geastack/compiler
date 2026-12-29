@@ -387,9 +387,15 @@ test('a private own-key capture preserves startup and method identity proofs', (
     const owner = Math.random() > 0.5 ? { present: true } : null;
     try { console.log(owned.call(owner, 'missing')); } catch (error) { console.log('caught'); }`)
   assert.ok(optional.source, JSON.stringify(optional.refusals))
-  assert.match(
-    optional.source,
-    /if \(!gea_own_receiver\) return gea::host::throwGetPropertyOfNullish<bool>\(gea_own_receiver.isUndefined\(\) \? "undefined" : "null"\); return gea::nativeOwnPropertyDescriptor/
+  // Borrow the typed receiver after converting the key. A missing receiver
+  // must throw before the presence probe, which must exclude inherited keys.
+  const probes = optional.source.match(/const auto gea_own_key = .*?; \}\)\(\)/g) ?? []
+  assert.equal(probes.length, 1)
+  assert.equal(
+    probes[0]!.replace(/gea_global_decl_f\d+_\d+/, 'owner'),
+    'const auto gea_own_key = gea::literalPropertyKey<"missing">(); const auto& gea_own_receiver = owner; ' +
+      'if (!gea_own_receiver) return gea::host::throwGetPropertyOfNullish<bool>(gea_own_receiver.isUndefined() ? "undefined" : "null"); ' +
+      'return gea::nativeDynamicHas(gea_own_receiver, gea_own_key, /* includeExpandoPrototype */ false); })()'
   )
   for (const source of [
     `${consume}${capture}${check}`,

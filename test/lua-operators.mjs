@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -210,7 +210,7 @@ function run(members, checks) {
     sourceOverlay: new Map([[entry, program]])
   })
   assert.ok(result.luaSource, JSON.stringify([result.refusals, result.diagnostics.diagnostics]))
-  const output = execFileSync('uv', ['run', '--no-project', '--with', 'lupa==2.9', 'python', '-I', '-c', runner], {
+  const output = runLuaPython([runner], {
     input: JSON.stringify([result.luaSource, checks]),
     encoding: 'utf8'
   })

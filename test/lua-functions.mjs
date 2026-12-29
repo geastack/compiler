@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -16,22 +16,9 @@ function check(source, checks, options = {}) {
   })
   assert.ok(result.luaSource, JSON.stringify(result.refusals.length ? result.refusals : result.diagnostics.diagnostics.slice(0, 3)))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
-    }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
+  })
 }
 
 test('A class merged with an interface installs its own method body', () => {
@@ -399,6 +386,51 @@ test('Deleting through an optional chain succeeds on absent bases and removes pr
   )
 })
 
+test('Optional calls on intact builtins preserve arguments and shadowed bindings', () => {
+  check(
+    `export function run(){
+      let n=0
+      console?.log("3")
+      console.log?.("4")
+      return Number?.("3")===3 && String?.(23)==="23" && Math?.max(++n,++n)===2 && n===2 && Array?.isArray([])
+    }
+    export function shadow(Number?: (n:number)=>number){
+      let count=0
+      Number?.(++count)
+      return count
+    }`,
+    `local messages={}
+     local old=print
+     print=function(v) messages[#messages+1]=v end
+     assert(module.run())
+     print=old
+     assert(#messages==2 and messages[1]=="3" and messages[2]=="4")
+     assert(module.shadow(nil)==0 and module.shadow(function(n) return n end)==1)`
+  )
+})
+
+test('Optional builtin calls retain their guard after direct or aliased writes', () => {
+  for (const change of [
+    'globalThis.Number=undefined!; Number?.("2")',
+    'Math.max=()=>7; Math.max?.(1,2)',
+    'console.log=()=>{}; console.log?.(3)',
+    'const alias=console; alias.log=()=>{}; console.log?.(3)'
+  ]) {
+    const result = compile({
+      target: 'lua',
+      projectFileName: null,
+      rootFileNames: [entry],
+      sourceOverlay: new Map([[entry, `export function run(){${change}}`]])
+    })
+    const calls = [...result.graph.operations.values()].filter((op) => op.family === 'invocation')
+    assert.deepEqual(
+      calls.map((op) => op.optionalChain),
+      [true],
+      change
+    )
+  }
+})
+
 test('Opt-in optional call diagnostics distinguish builtins, enums and user methods', () => {
   const program = `let obj:{n?:number}|undefined
     obj?.n=1
@@ -493,6 +525,49 @@ test('Opt-in @noSelf ambient functions and method tables receive exactly their d
   check(source, missing(0))
   const mixed = source.replace('direct:{(arg:string):number}', 'direct(this:Holder,arg:string):number')
   check(mixed, missing(1), { luaTstlSyntax: true })
+})
+
+test('Receiverless Lua namespace member names follow the host through const aliases', () => {
+  check(
+    `/** @noSelf */
+    declare namespace Host {
+      /**
+       * @customName pass
+       * A description following the key.
+       */
+      function fail():number
+    }
+    export function run(){
+      const alias = Host
+      const fn = alias.fail
+      const other: typeof Host = {fail: () => 1}
+      return Host.fail() + alias.fail() + fn() + other.fail()
+    }`,
+    `Host={pass=function(...) assert(select("#",...)==0) return 7 end}
+     assert(module.run()==22)
+     Host.pass=function(...) assert(select("#",...)==0) return 8 end
+     assert(module.run()==25)`,
+    { luaTstlSyntax: true, luaReceiverCheck: {} }
+  )
+})
+
+test('A receiverless ambient class reads named and indexed static methods from its host', () => {
+  check(
+    `/** @noSelf */
+    declare class Actions {
+      static [key:string]: (value:number) => number
+      static increment(value:number):number
+    }
+    export function run(){return Actions.increment(10)+Actions.double(15)}`,
+    `Actions={
+      increment=function(...) assert(select("#",...)==1) return (...) + 1 end,
+      double=function(...) assert(select("#",...)==1) return (...) * 2 end
+    }
+    assert(module.run()==41)
+    Actions.double=function(x) return x*3 end
+    assert(module.run()==56)`,
+    { luaTstlSyntax: true, luaReceiverCheck: {} }
+  )
 })
 
 test('An ambient iterator factory receives its implicit self and yields native multiple values', () => {
@@ -970,20 +1045,9 @@ test('Debug calls retain names for fixed receiverless closures and float semanti
   assert.ok(result.luaSource.includes('answer(41)'))
   assert.ok(result.luaSource.includes('answer(11)'))
   assert.ok(result.luaSource.includes('square(4294967296.0)'))
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local m=(function()\n' + result.luaSource + '\nend)()\nassert(m.a==42 and m.b==2.0^64 and m.c==42)' }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)()\nassert(m.a==42 and m.b==2.0^64 and m.c==42)'
+  })
 })
 
 test('Receiverless class methods keep their argument positions across callback boundaries', () => {

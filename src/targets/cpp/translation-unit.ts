@@ -2543,7 +2543,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     ])
   )
   const instantiation: InstantiationFacts = {
-    heritageOnly: heritageOnlyConstructors(input.bodies),
+    heritageOnly: heritageOnlyConstructors(input.bodies, input.classes),
     receiverIgnoringFunctions: functionsIgnoringTheirReceiver(input.bodies),
     unobservableConstructions: classesConstructedUnobservably(classConstructions, input.bodies)
   }

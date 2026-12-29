@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { unusedValueAlias } from './module-resolution.js'
 
 // Preserve positions in the input without retaining parser nodes or the checker.
 // Copied spans advance one-to-one. Synthesized spans use the source token
@@ -25,7 +26,7 @@ export function luaExternalPosition(source: LuaExternalOrigins, position: number
 // The host supplies undeclared modules via Lua require. Normalize only a
 // leading group of such imports. Mixing them with linked dependencies could
 // run a later dependency before a loader call, changing observable effects.
-function externalImportsOf(checker: ts.TypeChecker, file: ts.SourceFile, names: ReadonlySet<string>) {
+function externalImportsOf(checker: ts.TypeChecker, file: ts.SourceFile, names: ReadonlySet<string>, verbatim: boolean) {
   const identifiers = (file as ts.SourceFile & { identifiers?: ReadonlyMap<string, string> }).identifiers
   if (!identifiers) return
   let suffix = 0
@@ -60,10 +61,14 @@ function externalImportsOf(checker: ts.TypeChecker, file: ts.SourceFile, names: 
       !prefix ||
       !ts.isStringLiteral(specifier) ||
       !names.has(specifier.text) ||
-      !/^(?:@[\w.-]+\/)?[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/.test(specifier.text) ||
+      // Bare host keys can contain punctuation. Keep path components nonempty
+      // and reject relative names, control characters and absolute paths.
+      !/^(?:@[\w.-]+\/)?[\w-][\w.$#' -]*(?:\/[\w-][\w.$#' -]*)*$/.test(specifier.text) ||
       checker.getSymbolAtLocation(specifier) ||
       statement.attributes ||
-      clause?.name ||
+      // A combined import may have a default erased by TS. Ask only about
+      // the default alias, since the namespace itself remains referenced.
+      (clause?.name && (!binding || !ts.isNamespaceImport(binding) || !unusedValueAlias(clause, checker, verbatim, false))) ||
       (binding && ts.isNamedImports(binding) && binding.elements.some((item) => item.isTypeOnly))
     )
       return
@@ -104,7 +109,7 @@ export function luaExternalImports(program: ts.Program, names: ReadonlySet<strin
   const origins = new Map<string, LuaExternalOrigins>()
   for (const file of program.getSourceFiles()) {
     if (file.isDeclarationFile || !ts.isExternalModule(file)) continue
-    const prepared = externalImportsOf(checker, file, names)
+    const prepared = externalImportsOf(checker, file, names, program.getCompilerOptions().verbatimModuleSyntax === true)
     if (!prepared) continue
     loaders.set(file.fileName, prepared.loader)
     sources.set(file.fileName, prepared.origins.generated)

@@ -1,4 +1,5 @@
 import type { IrBody, IrOperation, IrOperand } from '../../ir/model.js'
+import type { IrValueId } from '../../identity/ids.js'
 import type { BindingStorage } from '../../projection/bindings.js'
 import type { Representation } from '../../representation/model.js'
 
@@ -116,7 +117,32 @@ classInfo[jsError.AggregateError].initialize=function(self,list,message,options)
   self.errors=errors
 end`
 
-const consoleRuntime = (tstlTables: boolean) => `local console={}
+// TSTL preserves print's argument boundaries. Only a literal format
+// operand enters string.format; values supplied by the program stay data.
+const luaConsole = `local console={}
+function console.format(...)
+  local ok,text=pcall(string.format,...)
+  if ok then return text end
+  return ...
+end
+function console.log(...) print(...) end
+console.debug,console.info,console.warn,console.error=console.log,console.log,console.log,console.log
+function console.trace(...)
+  local n=select("#",...)
+  if n==0 and debug and debug.traceback then print(debug.traceback(nil,2)); return end
+  -- Further console arguments are message parts, not a traceback level.
+  local parts={}
+  for i=1,n do parts[i]=tostring((select(i,...))) end
+  print(jsTraceback(table.concat(parts," ")))
+end
+function console.assert(x,message)
+  if x==nil or x==null or x==false then
+    if message==nil then message="assertion failed!" end
+    error(message,0)
+  end
+end`
+
+const consoleRuntime = `local console={}
 local function consoleText(v)
   if v==nil then return "undefined" end
   if v==null then return "null" end
@@ -153,12 +179,12 @@ function console.log(...) print(formatConsole(...)) end
 console.debug,console.info,console.warn,console.error=console.log,console.log,console.log,console.log
 function console.trace(...)
   local message=formatConsole(...)
-  print(jsTraceback(${tstlTables ? 'message' : 'message=="" and "Trace" or "Trace: "..message'}))
+  print(jsTraceback(message=="" and "Trace" or "Trace: "..message))
 end
 function console.assert(x,...)
   if x==nil or x==null or x==false or x==0 or x=="" or x~=x then
     local message=formatConsole(...)
-    ${tstlTables ? 'error(message=="" and "assertion failed!" or message,0)' : 'print(message=="" and "Assertion failed" or "Assertion failed: "..message)'}
+    print(message=="" and "Assertion failed" or "Assertion failed: "..message)
   end
 end`
 
@@ -198,7 +224,7 @@ export function errorPreludeFor(
     for (const name of selected) if (name !== 'Error') lines.push('registerError("' + name + '")')
     if (selected.has('AggregateError')) lines.push(aggregate)
   }
-  if (logger) lines.push(consoleRuntime(tstlTables))
+  if (logger) lines.push(tstlTables ? luaConsole : consoleRuntime)
   return lines
 }
 
@@ -210,7 +236,8 @@ export function emitError(
   lines: string[],
   refuse: (detail: string) => never,
   storage: BindingStorage | undefined,
-  shapes: ReadonlySet<string>
+  shapes: ReadonlySet<string>,
+  luaDefinitions?: ReadonlyMap<IrValueId, IrOperation>
 ): boolean {
   const instance = (r: Representation) => r.kind === 'native-record-ref' && shapes.has(r.shapeId)
   if (op.kind === 'binding-read') {
@@ -267,6 +294,13 @@ export function emitError(
     } else if (op.kind === 'call' && op.thisArgument && !op.receiver && !op.target) {
       if (instance(op.thisArgument.representation)) args.unshift(value(op.thisArgument))
       else if (!consoleReceiver(op.thisArgument.representation)) return false
+      else if (luaDefinitions) {
+        const method = luaDefinitions.get(op.callee.value)
+        const index = method?.kind === 'get' && key(method.key) === 'assert' ? 1 : 0
+        const format = op.arguments[index]
+        if (format && key(format)?.includes('%'))
+          args.splice(index, args.length - index, 'console.format(' + args.slice(index).join(',') + ')')
+      }
     } else return false
     const call = value(op.callee) + '(' + args.join(',') + ')'
     if (op.result) put(call)

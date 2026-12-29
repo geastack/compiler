@@ -1819,6 +1819,7 @@ public:
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 /**
@@ -16537,6 +16538,15 @@ class Dictionary {
     return true;
   }
 
+  // Borrow only for an immediate copy into a local enumerator. No alias,
+  // view or descriptor may contribute a key or change its visibility.
+  std::optional<std::string_view> soleOrdinaryKey() const {
+    if constexpr (!aliasable) {
+      if (!view_ && !nativeOverlay_ && !attributes_ && first_ && entries_.empty()) return first_->first;
+    }
+    return std::nullopt;
+  }
+
   // Each enumerator retains an immutable key snapshot. Repeated walks of a
   // stable shape share it; key/attribute mutation invalidates only the table's
   // cache, leaving in-flight cursors independent of storage reallocations.
@@ -19674,23 +19684,54 @@ template <typename Cursor, typename Target>
 
 template <typename V>
 class LocalDictionaryCursor {
+  using Table = gea::Ref<Dictionary<V>>;
+  using Cursor = Iterator<std::string>::DictionaryCursor<V>;
+  // A local cursor owns its snapshot. A short sole key fits in the same
+  // space as the shared vector and position, even on 32-bit targets.
+  struct Single {
+    Table table;
+    std::array<char, sizeof(std::shared_ptr<const std::vector<std::string>>)> bytes{};
+    std::uint8_t length = 0;
+    bool consumed = false;
+  };
+  struct End { Table table; };
+  std::variant<Cursor, Single, End> state_;
  public:
   LocalDictionaryCursor() = default;
-  explicit LocalDictionaryCursor(gea::Ref<Dictionary<V>> source) : state_(std::move(source)) {}
+  explicit LocalDictionaryCursor(Table source) {
+    const auto key = source->soleOrdinaryKey();
+    if (key && key->size() <= std::tuple_size_v<decltype(Single::bytes)>) {
+      auto& single = state_.template emplace<Single>();
+      single.table = std::move(source);
+      single.length = static_cast<std::uint8_t>(key->size());
+      std::copy(key->begin(), key->end(), single.bytes.begin());
+    } else {
+      state_.template emplace<Cursor>(std::move(source));
+    }
+  }
   LocalDictionaryCursor(const LocalDictionaryCursor&) = delete;
   LocalDictionaryCursor& operator=(const LocalDictionaryCursor&) = delete;
   LocalDictionaryCursor(LocalDictionaryCursor&&) = default;
   LocalDictionaryCursor& operator=(LocalDictionaryCursor&&) = default;
   std::string arrayNext() {
     std::string value;
-    done_ = !Iterator<std::string>::DictionaryCursor<V>::next(&state_, value);
+    if (auto* cursor = std::get_if<Cursor>(&state_)) {
+      if (Cursor::next(cursor, value)) return value;
+      state_ = End{std::move(cursor->table)};
+    } else if (auto* single = std::get_if<Single>(&state_)) {
+      const std::string_view key(single->bytes.data(), single->length);
+      if (!single->consumed && single->table->has(key)) {
+        single->consumed = true;
+        return std::string(key);
+      }
+      state_ = End{std::move(single->table)};
+    }
     return value;
   }
-  bool done() const { return done_; }
-  friend void geaTraceRefs(const LocalDictionaryCursor& value, detail::RefVisitor& visitor) { detail::traceRefs(value.state_, visitor); }
- private:
-  Iterator<std::string>::DictionaryCursor<V> state_;
-  bool done_ = false;
+  bool done() const { return std::holds_alternative<End>(state_); }
+  friend void geaTraceRefs(const LocalDictionaryCursor& value, detail::RefVisitor& visitor) {
+    std::visit([&](const auto& state) { detail::traceRefs(state.table, visitor); }, value.state_);
+  }
 };
 
 /**
@@ -56244,6 +56285,14 @@ inline void gea_json_write(std::string& out, double value) {
     }
   }
   gea_json_write_number_general(out, value);
+}
+
+// Inlining a JS Number literal can leave an integral C++ expression.
+// Such a value converts equally well to bool and double without this overload.
+template <typename I>
+  requires(std::is_integral_v<I> && !std::is_same_v<I, bool>)
+inline void gea_json_write(std::string& out, I value) {
+  gea_json_write(out, static_cast<double>(value));
 }
 
 /**

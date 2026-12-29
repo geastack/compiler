@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -16,20 +16,9 @@ function check(source, checks) {
   const result = build(source)
   assert.ok(result.luaSource, JSON.stringify([result.refusals.slice(0, 3), result.diagnostics.diagnostics.slice(0, 1)]))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + checks }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + checks
+  })
 }
 
 test('Operator brands select native Lua arithmetic, shifts, concatenation and byte length', () => {

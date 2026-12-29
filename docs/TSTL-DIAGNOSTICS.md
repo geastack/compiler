@@ -1,5 +1,37 @@
 # TypeScriptToLua diagnostic audit
 
+## Stops after a matching diagnostic
+
+All 138 checker-clean cases that subsequently requested missing output
+matched the upstream diagnostic snapshot. Observing the compiler result
+before the adapter handled it showed no Lua in all 138. In 118 cases the
+Lua planner refused emission. In 20 cases IR or conversion checks stopped
+compilation earlier. The adapter reports the diagnostic and records an
+empty file list. The later upstream request for source fails.
+
+The cases comprise 92 language extension uses, 29 invalid host identifiers,
+five optional chains, four var declarations, three function length reads,
+two decorator signatures and one each for a custom constructor, iteration
+over an array with for-in and an unsupported statement. A passing diagnostic
+in compatibility mode alone says nothing about ordinary compilation.
+Testing the same inputs with the optional syntax and receiver checks off
+exposed missing presence checks on built-ins such as `Number?.('3')`.
+
+The ordinary Lua path now runs the optional Number, String, Math, Array
+and console calls. The compiler checks the declaration and mutation history
+of each guarded binding. Tests cover a shadowing parameter, argument side
+effects and four writes through globals, members and aliases. The native
+runtime fixture also covers a nested call to `Array?.isArray([])`. The
+old normalization marked it as both an intrinsic carrier predicate and a
+conditional call. Certification rejected that contradictory combination.
+
+All 14 checker-clean ambient shorthand cases were also run in ordinary
+mode with an assertion appended to observe the object. Lua 5.4 read the host
+value 31 under each original key, including keywords and Unicode names.
+The opt-in TSTL checks still diagnose the names as invalid Lua identifiers.
+The two iterator examples for #1591 now retain their declared host binding
+through the adapter and each call its host three times, stopping on nil.
+
 The [upstream run](TSTL.md) has two different kinds of evidence. A Jest
 diagnostic snapshot checks the reported problems, including their locations
 and order. A later assertion can still fail when it asks for the Lua text of
@@ -90,6 +122,14 @@ cover lexical captures, explicit receivers, direct calls and inheritance.
 
 ## Independent snapshot audit across 28 files
 
+The Lua-only rerun on December 28 used the shared compiler built from
+`49713ab5b` plus the working-tree changes to Lua diagnostics. The SHA-256
+prefixes of `dist/semantics/lua-syntax-diagnostics.js` and
+`scripts/tstl-suite.mjs` were `f8bc60568bdb` and `12358ff0aee0`.
+The upstream revision was `5a4b7c6637a1d75adcaa332a7ea66fe3d0b15848`.
+This selection did not generate or run C++ and does not replace the
+full-suite totals.
+
 This focused selection comprised **320 cases**. It included 223 diagnostic
 cases and 102 cases with a code snapshot difference. Five JSDoc cases in
 `comments.spec.ts` belong to both groups. The 320 cases exclude the
@@ -100,16 +140,32 @@ function and eight `@noSelf` snapshots.
 | Final result in the selection                            | Cases | Matching diagnostic snapshots |
 | -------------------------------------------------------- | ----: | ----------------------------: |
 | Different Lua code snapshot                              |   102 |                             5 |
-| Stopped on the subsequent request for Lua                |   142 |                           142 |
-| Checker-invalid input refused                            |    71 |                            13 |
+| Stopped on the subsequent request for Lua                |   196 |                           196 |
+| Checker-invalid input refused                            |    17 |                            13 |
 | Missing warning expected by TSTL                         |     1 |                             0 |
 | Bundle cases passed, three compile-only and one executed |     4 |                             4 |
-| Total                                                    |   320 |                           164 |
+| Total                                                    |   320 |                           218 |
 
-Every diagnostic snapshot reached matched. **59 cases did not reach that
-comparison.** The checker stopped 58, and the field decorator test expected
-warning 100048 about ignoring a returned initializer. geatsc executes the
-initializer. The warning mismatch remains a failed assertion.
+All **218 diagnostic snapshots reached matched**. The runner reported
+299 compile-only failures, 17 refusals, three compile-only passes and
+one execution pass. The filter excluded 1,435 other registrations.
+
+The previous audit reached 164 snapshots. The 54 additional matches
+cover 26 bitwise operations on Lua 5.0 and 5.1 and 28 unresolved names.
+Even when TestBuilder suppresses TypeScript errors, the syntax pass
+can identify an operator the target cannot parse or a global name that
+Lua cannot read. TestBuilder still asks for code after these diagnostic
+comparisons, and the compiler still refuses to publish a rejected program.
+
+**Five cases did not reach diagnostic comparison.** Four expressions
+with missing operands expect an unsupported signed shift diagnostic on
+Lua 5.3 and 5.4. geatsc implements signed shift with `math.floor` and a
+masked shift count. The local test compiles both `>>` and `>>=` with the
+5.3, 5.4 and Universal settings and executes the outputs on Lua 5.4,
+including negative inputs and local names requiring escaping. A separate
+upstream selection passed all 28 unsigned shift execution checks. The
+remaining case expects warning 100048 about ignoring a returned field
+initializer. geatsc executes the initializer.
 
 Seven Universal operator snapshots now report the Lua 5.1 target required
 by the upstream diagnostic for floor division, bitwise AND, OR, XOR, left
@@ -117,23 +173,23 @@ shift, right shift and complement. The optional language-extension call
 reports both errors at `main.ts(2,17)`, with the unsupported optional call
 first and the missing method receiver second.
 
-### Checker errors in the 71 refusals
+### Checker errors in the 17 refusals
 
-| Code    | Before comparison | Matched before refusal | Evidence                                                                                                                                                           |
-| ------- | ----------------: | ---------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| TS2304  |                44 |                      1 | Missing names. Thirty bitwise expressions reference an undeclared `a`. Fourteen identifier reads have no declaration. The matched case references `LuaUnaryMinus`. |
-| TS18004 |                14 |                      0 | No value in scope for the shorthand property. The names are the same as the fourteen reads.                                                                        |
-| TS2344  |                 0 |                      5 | `LuaTable` keys fail the `AnyNotNil` constraint for `null`, `undefined`, `number \| undefined`, `string \| null` and `unknown`.                                    |
-| TS2554  |                 0 |                      4 | Two operator or table calls expect two arguments and receive one. Two method calls receive zero and expect one or two.                                             |
-| TS2337  |                 0 |                      1 | `super()` outside a constructor in `classes.spec.ts`.                                                                                                              |
-| TS1211  |                 0 |                      1 | Unnamed class without the default modifier in `classes.spec.ts`.                                                                                                   |
-| TS1003  |                 0 |                      1 | Unnamed function in `functions.spec.ts`, also counted in the function audit.                                                                                       |
-| Total   |                58 |                     13 |                                                                                                                                                                    |
+| Code   | Before comparison | Matched before refusal | Evidence                                                                                                                        |
+| ------ | ----------------: | ---------------------: | ------------------------------------------------------------------------------------------------------------------------------- |
+| TS2304 |                 4 |                      1 | Four signed shifts reference an undeclared `a`. The matched case references `LuaUnaryMinus`.                                    |
+| TS2344 |                 0 |                      5 | `LuaTable` keys fail the `AnyNotNil` constraint for `null`, `undefined`, `number \| undefined`, `string \| null` and `unknown`. |
+| TS2554 |                 0 |                      4 | Two operator or table calls expect two arguments and receive one. Two method calls receive zero and expect one or two.          |
+| TS2337 |                 0 |                      1 | `super()` outside a constructor in `classes.spec.ts`.                                                                           |
+| TS1211 |                 0 |                      1 | Unnamed class without the default modifier in `classes.spec.ts`.                                                                |
+| TS1003 |                 0 |                      1 | Unnamed function in `functions.spec.ts`, also counted in the function audit.                                                    |
+| Total  |                 4 |                     13 |                                                                                                                                 |
 
-The identifier reads and shorthand properties use `$$$`, `ɥɣɎɌͼƛಠ`,
+The additional matches include 14 TS2304 identifier reads and 14 TS18004
+shorthand properties. They use `$$$`, `ɥɣɎɌͼƛಠ`,
 `_̀ः٠‿`, `and`, `elseif`, `end`, `goto`, `local`, `nil`, `not`, `or`,
 `repeat`, `then` and `until`. The bitwise group has 13 cases each for
-Lua 5.0 and 5.1 and two each for Lua 5.3 and 5.4. The table counts a case
+Lua 5.0 and 5.1. The table counts a case
 once, even when the checker reports multiple names within one expression.
 
 ## Reproduction
@@ -156,6 +212,9 @@ tstl_audit() {
 GEA_TSTL_COMPARE=1 tstl_audit '^test/unit/functions/validation/invalidFunctionAssignments\.spec\.ts$'
 GEA_TSTL_COMPARE=1 MATCH='function\.length unsupported|missing declaration name|#1325|generator yield inside try/catch|global variables|enables noSelfInFile behavior|generates declaration files with @noSelfInFile|@noSelf on |noSelfInFile works when first statement|#896|#1568' \
   tstl_audit '^test/unit/functions/(?!validation/invalidFunctionAssignments)'
+node --test --test-name-pattern='TSTL syntax permits signed shifts' test/lua-language.mjs
+MATCH='Unsigned right shift.*execution|ambient identifier must be a valid lua identifier|Bitop \[5\.[01]\]|Unsupported bitop 5\.[34]|undeclared identifier must be a valid lua identifier' \
+  tstl_audit '/unit/(expressions|identifiers)\.spec'
 ```
 
 To reproduce the three additional native runs, use the same shell

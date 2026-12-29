@@ -63,14 +63,14 @@ The remaining **6,144** cases break down as follows.
 
 | Lua outcome for checker-clean cases | Cases |
 | ----------------------------------- | ----: |
-| Executed and passed                 | 4,906 |
+| Executed and passed                 | 4,908 |
 | Refused                             |     0 |
 | Failed after execution requested    |    19 |
-| Compile-only assertions passed      |   944 |
-| Compile-only assertions failed      |   275 |
+| Compile-only assertions passed      |   946 |
+| Compile-only assertions failed      |   271 |
 | Total                               | 6,144 |
 
-The suite-wide 4,927 runtime passes include another 21 cases that
+The suite-wide 4,929 runtime passes include another 21 cases that
 the paired checker flagged. These counts include parameter combinations.
 
 ## Paired compilation
@@ -84,11 +84,11 @@ counts include Lua extensions and TSTL-specific diagnostics.
 
 | Lua outcome                      | C++ generated | C++ refused | Upstream checker error |
 | -------------------------------- | ------------: | ----------: | ---------------------: |
-| Runtime pass                     |         4,906 |           0 |                     21 |
-| Refused                          |             0 |           0 |                    204 |
+| Runtime pass                     |         4,908 |           0 |                     21 |
+| Refused                          |             0 |           0 |                    147 |
 | Failed after execution requested |            19 |           0 |                      0 |
-| Compile-only pass                |           943 |           1 |                      9 |
-| Compile-only failure             |           260 |          15 |                     11 |
+| Compile-only pass                |           945 |           1 |                      9 |
+| Compile-only failure             |           256 |          15 |                     68 |
 | Total                            |         6,128 |          16 |                    245 |
 
 Generation does not verify C++ compilation, linking or execution. Run
@@ -104,7 +104,7 @@ namespace and String.upper calls, the dynamic import case and both
 any/unknown nullish cases. These runs overlap and are not additive.
 Two disagreements with TSTL expectations are the string returned by `Symbol(1).description` and an empty grouping serialized as `{}`. TSTL expects a number and `[]`, respectively. The native test host installs a synchronous Promise job
 sink to match TSTL. Set `QUEUED_PROMISES=1` for standard queued dispatch.
-Production hosts retain their normal scheduling. The native sweep was split across development builds. Filtering the
+Production hosts retain their normal scheduling. The initial native sweep was split across development builds. Filtering the
 rerun by the original failed names also selects 15 additional cases
 with shared test names. These numbers do not describe one uninterrupted
 run on a single revision.
@@ -115,7 +115,14 @@ were 1,224 with no native execution assertion, 245 checker errors, 166
 outside the adapter and two upstream skips. Rerunning the failure set on
 the shared build across 31 files produced 219 passes and 83 remaining
 assertion failures. No compiler refusal, build failure or process crash
-remained in that selection. The unchanged assertion counts are below.
+remained in that selection.
+
+The subsequent full native run used one shared build across seven serial
+shards and all 85 files. Of 6,559 cases, 4,842 passed and 83 failed an
+assertion. The remaining 1,221 had no native execution assertion, 245
+had checker errors, 166 were outside the adapter and two were skipped
+upstream. There were no native build failures or crashes. The sorted
+list of failing files and test names matched the focused rerun exactly.
 
 | Native differences on rerun                                           | Cases |
 | --------------------------------------------------------------------- | ----: |
@@ -230,22 +237,21 @@ diagnostic failure in the test summary. The audit preserves both results.
 
 A focused rerun across 28 files checked 320 cases, including 102 code
 snapshot differences and 223 diagnostic cases with five in both groups.
-All 164 diagnostic snapshots reached in this run matched. Seven universal
-bitwise operations now name the required Lua version correctly. An invalid
-optional extension call now reports the original expression span and
-diagnostic ordering. The other 59 diagnostic cases comprise 58 stopped
-before that comparison by the checker (44 TS2304 and 14 TS18004) and
-one field decorator warning about ignoring an initializer that geatsc
-actually executes. These 59 are not snapshot passes.
+All 218 diagnostic snapshots reached in this run matched. These include
+26 bitwise operations targeting Lua 5.0 and 5.1 and 28 unresolved names
+or shorthand values. Four checker-invalid shift programs expect a target
+restriction that geatsc does not have on Lua 5.3 and 5.4. One case expects
+a warning for ignoring a returned decorator initializer. geatsc executes
+the initializer. These five cases remain failures.
 
-The original 320 cases split into 102 printer differences, 142 stops
-after diagnostics, 71 checker refusals (13 reached matching diagnostics),
-one warning difference and four passes. This focused selection excludes
-the separately tested function-validation matrix.
+The 320 cases split into 102 printer differences, 196 stops after
+diagnostics, 17 checker refusals (13 reached matching diagnostics), one
+warning difference and four passes. This focused selection excludes the
+separately tested function-validation matrix.
 
 ## Remaining failures
 
-All 204 Lua refusals coincide with errors from the upstream checker. The namespaced decorator regression (#1634) passed, as did the runtime constructor choice.
+All 147 Lua refusals coincide with errors from the upstream checker. The namespaced decorator regression (#1634) passed, as did the runtime constructor choice.
 All 1,624 function-validation cases passed (853 runtime, 771 compile-only).
 
 Of 19 failures after execution was requested, 18 were printer snapshots
@@ -255,15 +261,41 @@ by searching for exact TSTL statements. Those searches return line -1 on
 the Gea output. A separate run checked six actual source spans and the
 bundle result of 132. No upstream assertions were replaced.
 
-Of the 286 compile-only failures across all cases, 142 attempted to read
-Lua after a diagnostic stopped emission and 104 failed snapshot checks.
-The remainder include source positions, expected text, plugin contracts
+Of the 339 compile-only failures across all cases, 196 attempted to read
+Lua after a diagnostic stopped emission and 107 failed snapshot checks.
+Of these 196, 54 previously stopped at a checker refusal. They now pass
+the diagnostic comparison before their request for generated code fails.
+This changes which column counts them. The 36 remaining compile-only
+failures include source positions, expected text, plugin contracts
 and diagnostic differences. The field decorator warning assumes returned
 initializers are ignored. A local Lua runtime test verifies geatsc applies
-each initializer once per instance. Two path assertions locate files via
-a literal assignment. The paths were verified independently as
+each initializer once per instance. Both dotted path assertions now pass with the emitted paths
 `Foo_Bar/index.lua` and `foo_test.lua`. A focused rerun after declaration
 emission changes passed the `@noSelfInFile` roundtrip.
+
+Of the **271 checker-clean compile-only failures**, 138 requested output
+after a matching diagnostic, 98 compared snapshots, 24 checked source
+text patterns, 10 looked up positions by generated text and one expected
+the field decorator warning. Three checker-flagged transformation cases
+now emit code and fail their snapshots. These cover punctuation in named
+and renamed imports and a namespace import with an unused default.
+
+Independent checks found and corrected observable differences inside
+failing snapshots. The original assertions still report failures.
+
+- Both LF and CRLF interpreter directives survive as the first line of
+  the Lua file. Embedded chunks stay loadable without the file header.
+- All eight `@noSelf` snapshots called the installed functions with no
+  arguments, including both static accesses on the ambient class.
+- All 18 Unicode chunks tested on LuaJIT matched the reference results.
+  Six had failed when the VM lacked the Lua 5.3 UTF-8 library.
+- All 27 emitted transformation cases passed separate behavior checks,
+  including host module keys, renamed functions, destructured globals
+  and empty namespace tables.
+- Console messages matched in 29 of 30 comparisons, excluding trace
+  locations. For `console.trace("Hello", "there")` the reference passes
+  the second string as a stack level and raises an error. Gea prints
+  both message arguments.
 
 The complete upstream async/await and Promise files passed all 163 native
 execution assertions. A further 27 had no native execution assertion.
@@ -300,10 +332,10 @@ Paths omit `test/` and `.spec.ts`. Each upstream case contributes to one column 
 
 | Upstream spec                                               | Cases | Runtime pass | Refused | Failed after execution requested | Compile pass | Compile fail | Skip | Outside | Setup unavailable |
 | ----------------------------------------------------------- | ----: | -----------: | ------: | -------------------------------: | -----------: | -----------: | ---: | ------: | ----------------: |
-| Unit                                                        |  6321 |         4884 |     192 |                               18 |          932 |          259 |    2 |      34 |                 0 |
+| Unit                                                        |  6321 |         4886 |     138 |                               18 |          934 |          309 |    2 |      34 |                 0 |
 | Translation and transpile                                   |   238 |           43 |      12 |                                1 |           23 |           27 |    0 |     132 |                 0 |
-| Total                                                       |  6559 |         4927 |     204 |                               19 |          955 |          286 |    2 |     166 |                 0 |
-| `translation/transformation`                                |    30 |            0 |       6 |                                0 |            0 |           24 |    0 |       0 |                 0 |
+| Total                                                       |  6559 |         4929 |     147 |                               19 |          957 |          339 |    2 |     166 |                 0 |
+| `translation/transformation`                                |    30 |            0 |       3 |                                0 |            0 |           27 |    0 |       0 |                 0 |
 | `transpile/bundle`                                          |     6 |            2 |       0 |                                1 |            0 |            0 |    0 |       3 |                 0 |
 | `transpile/lualib`                                          |   121 |            0 |       1 |                                0 |            0 |            0 |    0 |     120 |                 0 |
 | `transpile/module-resolution`                               |    43 |           30 |       0 |                                0 |            8 |            0 |    0 |       5 |                 0 |
@@ -339,7 +371,7 @@ Paths omit `test/` and `.spec.ts`. Each upstream case contributes to one column 
 | `unit/destructuring`                                        |   261 |          257 |       0 |                                0 |            1 |            3 |    0 |       0 |                 0 |
 | `unit/enum`                                                 |    16 |           15 |       0 |                                0 |            0 |            1 |    0 |       0 |                 0 |
 | `unit/error`                                                |   110 |          109 |       0 |                                0 |            0 |            1 |    0 |       0 |                 0 |
-| `unit/expressions`                                          |   281 |          173 |     100 |                                0 |            0 |            8 |    0 |       0 |                 0 |
+| `unit/expressions`                                          |   281 |          173 |      74 |                                0 |            0 |           34 |    0 |       0 |                 0 |
 | `unit/file`                                                 |    10 |            8 |       0 |                                0 |            0 |            2 |    0 |       0 |                 0 |
 | `unit/find-lua-requires`                                    |    27 |            0 |       0 |                                0 |            0 |            0 |    0 |      27 |                 0 |
 | `unit/functions/functionProperties`                         |    23 |           23 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
@@ -352,7 +384,7 @@ Paths omit `test/` and `.spec.ts`. Each upstream case contributes to one column 
 | `unit/functions/validation/invalidFunctionAssignments`      |   768 |            0 |       0 |                                0 |          768 |            0 |    0 |       0 |                 0 |
 | `unit/functions/validation/validFunctionAssignments`        |   767 |          765 |       0 |                                0 |            2 |            0 |    0 |       0 |                 0 |
 | `unit/hoisting`                                             |    24 |           23 |       0 |                                0 |            1 |            0 |    0 |       0 |                 0 |
-| `unit/identifiers`                                          |   331 |          244 |      33 |                                0 |            0 |           54 |    0 |       0 |                 0 |
+| `unit/identifiers`                                          |   331 |          244 |       5 |                                0 |            0 |           82 |    0 |       0 |                 0 |
 | `unit/jsx`                                                  |    31 |           30 |       0 |                                0 |            1 |            0 |    0 |       0 |                 0 |
 | `unit/language-extensions/iterable`                         |    35 |           33 |       0 |                                0 |            0 |            2 |    0 |       0 |                 0 |
 | `unit/language-extensions/multi`                            |    58 |           36 |       0 |                                0 |            0 |           22 |    0 |       0 |                 0 |
@@ -362,8 +394,8 @@ Paths omit `test/` and `.spec.ts`. Each upstream case contributes to one column 
 | `unit/language-extensions/table`                            |    67 |           42 |       7 |                                0 |            2 |           16 |    0 |       0 |                 0 |
 | `unit/language-extensions/vararg`                           |    12 |            7 |       0 |                                0 |            0 |            5 |    0 |       0 |                 0 |
 | `unit/loops`                                                |   129 |           82 |       0 |                                0 |           40 |            2 |    0 |       5 |                 0 |
-| `unit/modules/modules`                                      |    58 |           57 |       0 |                                0 |            0 |            1 |    0 |       0 |                 0 |
-| `unit/modules/resolution`                                   |    19 |            0 |      10 |                                0 |            6 |            3 |    0 |       0 |                 0 |
+| `unit/modules/modules`                                      |    58 |           58 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
+| `unit/modules/resolution`                                   |    19 |            0 |      10 |                                0 |            8 |            1 |    0 |       0 |                 0 |
 | `unit/namespaces`                                           |    11 |           11 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
 | `unit/nullishCoalescing`                                    |    19 |           19 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
 | `unit/objectLiteral`                                        |    19 |           19 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
@@ -378,7 +410,7 @@ Paths omit `test/` and `.spec.ts`. Each upstream case contributes to one column 
 | `unit/spread`                                               |   264 |          250 |       2 |                                1 |            0 |           11 |    0 |       0 |                 0 |
 | `unit/statements`                                           |     2 |            1 |       0 |                                0 |            0 |            1 |    0 |       0 |                 0 |
 | `unit/switch`                                               |    80 |           75 |       0 |                                4 |            0 |            1 |    0 |       0 |                 0 |
-| `unit/templateLiterals`                                     |    35 |           32 |       0 |                                0 |            0 |            3 |    0 |       0 |                 0 |
+| `unit/templateLiterals`                                     |    35 |           33 |       0 |                                0 |            0 |            2 |    0 |       0 |                 0 |
 | `unit/typeof`                                               |    41 |           41 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |
 | `unit/using`                                                |    12 |           11 |       0 |                                0 |            1 |            0 |    0 |       0 |                 0 |
 | `unit/void`                                                 |     6 |            6 |       0 |                                0 |            0 |            0 |    0 |       0 |                 0 |

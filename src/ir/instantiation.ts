@@ -1,4 +1,5 @@
 import type { DeclarationId, FunctionId, IrValueId, RegionId } from '../identity/ids.js'
+import { dynamicConstructorCandidate } from './dynamic-constructor-conversions.js'
 import type { IrBody, IrNonTerminatorOperation, IrOperand } from './model.js'
 import { operandsOfIrOperation } from './queries.js'
 
@@ -172,9 +173,13 @@ export const classesConstructedUnobservably = (
  * heritage. Keep the environment, declaration identity and initializer.
  * A family conversion, a capture, an alias or any other use keeps the entry.
  */
-export const heritageOnlyConstructors = (bodies: readonly IrBody[]): ReadonlySet<DeclarationId> => {
+export const heritageOnlyConstructors = (
+  bodies: readonly IrBody[],
+  classes: ReadonlyMap<DeclarationId, Pick<ClassConstruction, 'base'>>
+): ReadonlySet<DeclarationId> => {
   const bases = new Set<DeclarationId>()
   const needed = new Set<DeclarationId>()
+  const dispatchRoots = new Set<DeclarationId>()
   for (const body of bodies) {
     const allocations = new Map<IrValueId, DeclarationId>()
     for (const block of body.blocks.values()) {
@@ -182,6 +187,13 @@ export const heritageOnlyConstructors = (bodies: readonly IrBody[]): ReadonlySet
         // An erased constructor read may synthesize a concrete entry for
         // any compatible class, even without reading its declaration cell.
         if (op.kind === 'get' && op.receiver.representation.kind === 'constructor-value-dispatch') return new Set()
+        // In `this.constructor` the instance is the receiver and the
+        // dispatching constructor is the RESULT. Its generated thunks call
+        // the allocation entry of every candidate, including the base.
+        if (op.kind === 'get' && op.result.representation.kind === 'constructor-value-dispatch') {
+          if (op.receiver.representation.kind !== 'class-ref') return new Set()
+          dispatchRoots.add(op.receiver.representation.declaration)
+        }
         if (op.kind === 'allocate-constructor') {
           const result = op.result.representation
           if (result.kind === 'constructor-family' && result.members.length === 1 && result.members[0] === op.declaration)
@@ -205,5 +217,7 @@ export const heritageOnlyConstructors = (bodies: readonly IrBody[]): ReadonlySet
     }
   }
   for (const declaration of needed) bases.delete(declaration)
+  if (dispatchRoots.size)
+    for (const declaration of bases) if (dynamicConstructorCandidate(classes, declaration, dispatchRoots)) bases.delete(declaration)
   return bases
 }

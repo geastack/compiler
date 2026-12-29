@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import ts from 'typescript'
 import { compile } from '../dist/compiler.js'
 import { executeNative } from '../scripts/tstl-native.mjs'
@@ -35,20 +35,7 @@ const sourceOverlay = new Map([[entry, source]])
 const request = { rootFileNames: [entry], projectFileName: null, sourceOverlay, closedScriptScope: true }
 const lua = compile({ ...request, target: 'lua', unboundScriptGlobals })
 assert.ok(lua.luaSource, JSON.stringify([lua.refusals.slice(0, 3), lua.diagnostics.diagnostics.slice(0, 3)]))
-execFileSync(
-  'uv',
-  [
-    'run',
-    '--no-project',
-    '--with',
-    'lupa==2.9',
-    'python',
-    '-I',
-    '-c',
-    'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-  ],
-  { input: lua.luaSource }
-)
+runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], { input: lua.luaSource })
 const host = ts.createCompilerHost({})
 const read = host.readFile
 host.readFile = (name) => sourceOverlay.get(name) ?? read(name)

@@ -3,6 +3,7 @@ import { isStrictContext } from './normalize/producers/shared.js'
 import { luaIterationAt } from './normalize/lua-operators.js'
 import { isStandardInterfaceType } from './normalize/derived-expression-type.js'
 import { isAmbientSymbol } from './ambient.js'
+import { unwrapErasedExpression } from './normalize/producers/erasure.js'
 
 export interface LuaReceiverDiagnostic {
   readonly kind: 'unsupportedSelfFunctionConversion' | 'unsupportedNoSelfFunctionConversion' | 'unsupportedOverloadAssignment'
@@ -91,7 +92,36 @@ export interface LuaAmbientBinding {
   readonly linkage?: string
 }
 
-export function luaAmbientGlobals(checker: ts.TypeChecker, files: readonly ts.SourceFile[], noImplicitSelf = false) {
+// An explicit variable can name a host key that is a Lua keyword. Keep
+// functions and structural tables out of this scalar calling convention.
+export function luaHostVariables(checker: ts.TypeChecker, files: readonly ts.SourceFile[]) {
+  const globals = new Map<ts.Symbol, LuaAmbientConvention>()
+  for (const file of files) {
+    // A module-local declaration describes a possible global. It cannot
+    // install it. Preserve ambient.ts's unresolved read and typeof rules.
+    if (ts.isExternalModule(file)) continue
+    for (const statement of file.statements) {
+      if (!ts.isVariableStatement(statement) || !statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) continue
+      for (const declaration of statement.declarationList.declarations) {
+        const name = declaration.name
+        if (!ts.isIdentifier(name)) continue
+        const symbol = checker.getSymbolAtLocation(name)
+        if (!symbol || symbol.valueDeclaration !== declaration || symbol.declarations?.length !== 1 || !isAmbientSymbol(symbol)) continue
+        const flags = checker.getTypeAtLocation(name).flags
+        if (flags & (ts.TypeFlags.Any | ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike))
+          globals.set(symbol, 'scalar')
+      }
+    }
+  }
+  return globals
+}
+
+export function luaAmbientGlobals(
+  checker: ts.TypeChecker,
+  files: readonly ts.SourceFile[],
+  noImplicitSelf = false,
+  namespaceField?: (owner: ts.Symbol, field: ts.Symbol) => void
+) {
   const defaults = receiverlessFiles(files, noImplicitSelf)
   const globals = new Map<ts.Symbol, LuaAmbientConvention>()
   function plain(type: ts.Type) {
@@ -108,6 +138,20 @@ export function luaAmbientGlobals(checker: ts.TypeChecker, files: readonly ts.So
     if (!ts.isIdentifier(name)) return
     const symbol = checker.getSymbolAtLocation(name)
     if (!symbol || !isAmbientSymbol(symbol)) return
+    // A receiverless ambient class can describe a Lua table of static
+    // functions. Check the constructor side, including indexed methods.
+    if (ts.isClassDeclaration(name.parent)) {
+      const type = checker.getTypeOfSymbolAtLocation(symbol, name)
+      const fields = type.getProperties().filter((field) => field.name !== 'prototype')
+      const indices = checker.getIndexInfosOfType(type)
+      if (
+        (fields.length || indices.length) &&
+        fields.every((field) => plain(checker.getTypeOfSymbolAtLocation(field, name))) &&
+        indices.every((index) => plain(index.type))
+      )
+        globals.set(symbol, 'absent')
+      return
+    }
     const type = checker.getTypeAtLocation(name)
     // The Lua ambient environment is itself available as a value, including
     // through shorthand properties. Local variables shadow it by symbol.
@@ -171,7 +215,10 @@ export function luaAmbientGlobals(checker: ts.TypeChecker, files: readonly ts.So
       return
     }
     const fields = type.getProperties()
-    if (fields.length && fields.every((field) => plain(checker.getTypeOfSymbolAtLocation(field, name)))) globals.set(symbol, 'absent')
+    if (fields.length && fields.every((field) => plain(checker.getTypeOfSymbolAtLocation(field, name)))) {
+      globals.set(symbol, 'absent')
+      if (namespaceField && ts.isModuleDeclaration(name.parent)) for (const field of fields) namespaceField(symbol, field)
+    }
   }
   for (const file of files)
     if (!file.isDeclarationFile || !ts.isExternalModule(file))
@@ -179,9 +226,26 @@ export function luaAmbientGlobals(checker: ts.TypeChecker, files: readonly ts.So
         if (!ts.canHaveModifiers(statement) || !ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) continue
         if (ts.isVariableStatement(statement)) for (const d of statement.declarationList.declarations) collect(d.name)
         if (ts.isFunctionDeclaration(statement) && statement.name) collect(statement.name)
+        if (ts.isClassDeclaration(statement) && statement.name && annotated(statement, 'noself')) collect(statement.name)
         if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)) collect(statement.name)
       }
   return globals
+}
+
+// A type annotation alone does not turn a structural lookalike into the
+// host namespace. Follow only direct reads and immutable lexical aliases.
+export function luaNamespaceOwner(checker: ts.TypeChecker, expression: ts.Expression): ts.Symbol | undefined {
+  const seen = new Set<ts.Symbol>()
+  for (let ref = unwrapErasedExpression(expression); ts.isIdentifier(ref);) {
+    const symbol = checker.getSymbolAtLocation(ref)
+    if (!symbol || seen.has(symbol)) return
+    if (symbol.flags & ts.SymbolFlags.ValueModule) return symbol
+    seen.add(symbol)
+    const decl = symbol.valueDeclaration
+    if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !(decl.parent.flags & ts.NodeFlags.Const)) return
+    ref = unwrapErasedExpression(decl.initializer)
+  }
+  return undefined
 }
 
 export function createLuaReceiverCheck(

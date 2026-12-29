@@ -10,7 +10,8 @@ import { mapLua } from '../scripts/tstl-source-map.mjs'
 // the decoded positions with the original input, never with luaMappings.
 const entry = resolve(import.meta.dirname, 'subject.ts')
 function inspect(code, options = {}) {
-  const files = new Map([[entry, '/// <reference lib="esnext" />\n' + code]])
+  const preamble = '/// <reference lib="esnext" />\n'
+  const files = new Map([[entry, code.startsWith('#!') ? code.replace('\n', '\n' + preamble) : preamble + code]])
   const result = compile({
     target: 'lua',
     projectFileName: null,
@@ -32,7 +33,7 @@ function inspect(code, options = {}) {
     entry,
     files,
     result.luaMappings,
-    '',
+    result.luaShebang ? result.luaShebang + '\n' : '',
     result.luaSource,
     code
   )
@@ -53,6 +54,15 @@ function inspect(code, options = {}) {
   }
   return { check, luaSource, names: JSON.parse(luaSourceMap).names }
 }
+
+test('Lua entry interpreter lines precede the file prelude and keep source positions for LF and CRLF', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const { luaSource, check } = inspect('#!/usr/bin/env lua' + newline + 'function abc() { return 42 }')
+    assert.ok(luaSource.startsWith('#!/usr/bin/env lua\n'))
+    assert.equal(luaSource.split('#!').length, 2)
+    check(/function abc\(/, 2, 'function')
+  }
+})
 
 test('Function starts, calls, returns and ends map independently across TS line separators', () => {
   const { check } = inspect('function abc() {\r  return def();\u2028}\u2029function def() {\r\n  return "foo";\n}')

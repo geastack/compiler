@@ -3,7 +3,7 @@ import { inferredPropertyLocalTypeAt } from './properties.js'
 import { genericClassAliasTargetSymbol } from '../../class-alias.js'
 import { isScriptGlobalObjectPropertyDeclaration } from '../script-global-redefinition.js'
 import { enclosingCallIfCallee, flowNarrowsType, unwrapErasedExpression } from './erasure.js'
-import { publishesShortCircuit } from './optional-chain.js'
+import { publishesShortCircuit, type OptionalGuardFacts } from './optional-chain.js'
 import { holdsUndefined, includesUndefined, testsItsOperand } from './nullish.js'
 import {
   operationId,
@@ -188,7 +188,7 @@ export type CitedBranch = 'expression' | 'present'
  *
  * `ProducerContext` satisfies this structurally, so a producer passes itself.
  */
-export interface CitationFacts {
+export interface CitationFacts extends OptionalGuardFacts {
   readonly identities: IdentityTable
   readonly argumentsObjects: ArgumentsObjectCensus
   readonly unresolvableNames: UnresolvableNameCensus
@@ -372,7 +372,7 @@ export const citeExpressionResult = (
   // result. Citing `value` here would hand a consumer the property read alone,
   // which does not exist on one of the two branches -- the reader would be
   // scheduled in a block the writer never reaches.
-  const role = publishesShortCircuit(owner) && branch === 'expression' ? 'short-circuit' : 'value'
+  const role = publishesShortCircuit(owner, facts) && branch === 'expression' ? 'short-circuit' : 'value'
   return { kind: 'source', source: { kind: 'result', result: semanticResultId(id, role) } }
 }
 

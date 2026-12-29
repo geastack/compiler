@@ -89,8 +89,16 @@ for (const [name, source] of [
       assert.equal(reachable.memberIsPruned(ctor), false, item.name?.text)
     }
   })
+// Both operands must be live. An unprovided module-local ambient throws
+// before defineProperty, leaving no native descriptor obligation to check.
+const mutationInputs = `
+class Owner { amount = 1 }
+const opaque: object = new Owner()
+const unknownKey = Date.now().toString()
+const key = Symbol('computed')
+`
 test('normal compiler must not acquire an unused constructor intrinsic mutation obligation', () => {
-  const source = `declare const opaque:object;declare const unknownKey:string;const key=Symbol('computed');
+  const source = `${mutationInputs}
 export class Dormant{static ready=1;[key](){return 1}constructor(){Object.defineProperty(opaque,unknownKey,{value:1})}}`
   const result = compile(input("import './construction-live-dependency';console.log('entry')", source))
   assert.ok(result.certificate && result.source, JSON.stringify(result.refusals.filter((item) => item.stage !== 'census')))
@@ -137,11 +145,17 @@ for (const [name, entrySource, member] of [
   ['static block', "import './construction-live-dependency'", 'static {Object.defineProperty(opaque,unknownKey,{value:1})}']
 ] as const)
   test(`normal compiler preserves actual ${name} mutation obligations`, () => {
-    const source = `declare const opaque:object;declare const unknownKey:string;const key=Symbol('computed');
+    const source = `${mutationInputs}
  export class Dormant{[key](){return 1};${member}}`
     const result = compile(input(entrySource, source))
+    assert.equal(result.diagnostics.clean, true)
     assert.equal(result.source, null)
-    assert.ok(result.refusals.length > 0)
+    assert.ok(
+      result.refusals.some(
+        (refusal) => refusal.key === 'call-abi:object-value-conversions' && refusal.reason.includes('typed data definition')
+      ),
+      JSON.stringify(result.refusals)
+    )
   })
 
 for (const [name, source] of [

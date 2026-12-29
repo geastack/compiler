@@ -47,6 +47,7 @@ import { certifiedConversionText, operationConversionText } from './emit-certifi
 import { dictionaryTableOf } from './emit-properties.js'
 import { keyedTableKeyText, memberAccessOperator, recordIndexSidecarTableOf, recordIndexAttributeKeyText } from './emit-carrier-members.js'
 import {
+  cppRecordIndexSidecarNameFor,
   declaredRecordFieldOf,
   nativeFieldPolicyType,
   recordFieldsOfShape,
@@ -1377,6 +1378,42 @@ const constructorFamilyComputedGetText = (ctx: EmitContext, operation: GetOperat
   return unboxedReadText(operation.result.representation, read, site)
 }
 
+// Class references reach this path after named fields have been resolved.
+// An exact leaf with one own string index can transport the declared payload
+// directly. The virtual field protocol still gets first refusal for a runtime
+// key. Retain the general lookup for missing entries and polymorphic layouts.
+const directClassIndex = (ctx: EmitContext, operation: GetOperation | SetOperation): string | null => {
+  const carrier = operation.receiver.representation
+  if (
+    carrier.kind !== 'class-ref' ||
+    carrier.ownership !== 'shared-refcount' ||
+    carrier.nativeBase ||
+    operation.key.representation.kind !== 'string' ||
+    !ctx.classIndexProtocols.get(carrier.declaration)
+  )
+    return null
+  const layout = ctx.classes.get(carrier.declaration)
+  if (layout?.instance?.kind !== 'class-ref' || layout.prototypeBase || layout.accessors.length || layout.methods.length) return null
+  const indexes = recordIndexesOfShape(ctx.deriver, layout.instance.shapeId)
+  const index = indexes[0]
+  if (indexes.length !== 1 || index?.key !== 'string') return null
+  const value = operation.kind === 'get' ? operation.result.representation : operation.value.representation
+  if ((value.kind !== 'string' && value.kind !== 'scalar') || representationKey(index.value) !== representationKey(value)) return null
+  for (const id of carrier.ancestors) {
+    const parent = ctx.classes.get(id)
+    if (
+      parent?.instance?.kind !== 'class-ref' ||
+      parent.prototypeBase ||
+      parent.accessors.length ||
+      parent.methods.length ||
+      recordIndexesOfShape(ctx.deriver, parent.instance.shapeId).length
+    )
+      return null
+  }
+  const family = ctx.layouts.classSubtreeOf?.(carrier.declaration)
+  return family?.length === 1 && family[0]!.declaration === carrier.declaration ? cppRecordIndexSidecarNameFor(index, indexes) : null
+}
+
 /** A sidecar read and its exact published native carrier spelling, when required. */
 export interface SidecarGetValue {
   readonly text: string
@@ -1481,10 +1518,13 @@ export const nativeSidecarGetText = (ctx: EmitContext, operation: GetOperation):
   // Its native logical-this entry forwards the receiver supplied by each call.
   const result = prototypeMethod === null ? operation.result.representation : prototypeMethod.carrier
   const decoded = derivedRecordRead(ctx, operation.receiver.representation, staticKey, result, read, site)
+  const index = prototypeMethod === null ? directClassIndex(ctx, operation) : null
+  const indexed =
+    index === null ? '' : `if (${receiver} && ${receiver}->${index}.has(${key}.text())) return ${receiver}->${index}.read(${key}.text()); `
   const own =
     result.kind === 'dynamic' || isPatternSidecarReceiver(operation.receiver)
       ? decoded
-      : `gea::nativeFieldGet<${cppTypeOf(result)}>(${receiver}, ${key}, [&]() { return ${decoded}; })`
+      : `gea::nativeFieldGet<${cppTypeOf(result)}>(${receiver}, ${key}, [&]() { ${indexed}return ${decoded}; })`
   if (prototypeMethod === null) return { text: own, spelling: null }
   // OrdinaryGetOwnProperty runs before the prototype walk.  The native field
   // table and the identity-keyed expando are precisely this object's own
@@ -1610,13 +1650,16 @@ export const emitNativeSidecarSet = (ctx: EmitContext, lines: string[], operatio
   const receiver = nativeSidecarReceiver(ctx, operation.receiver, site)
   if (receiver === null) return false
   const key = propertyKeyText(ctx, operation.key, site)
-  const value = boxedValueText(ctx, operation.value, site)
+  const indexed = operation.kind === 'set' && directClassIndex(ctx, operation) !== null
+  const value = indexed ? operandText(ctx, operation.value) : boxedValueText(ctx, operation.value, site)
   const generated = generatedNativeSidecarReceiver(ctx, operation.receiver, site)
-  const write = isPatternSidecarReceiver(operation.receiver)
-    ? `gea::runtime::regex::dynamicSet(${receiver}, ${key}, ${value})`
-    : generated === null
-      ? `gea::nativeDynamicSet(${receiver}, ${key}, ${value})`
-      : generatedNativeWriteText(generated, key, value)
+  const write = indexed
+    ? `(${receiver} && ${receiver}->gea_writeOwnIndexNative(${key}, ${value}, gea::nativeIsExtensible(${receiver})))`
+    : isPatternSidecarReceiver(operation.receiver)
+      ? `gea::runtime::regex::dynamicSet(${receiver}, ${key}, ${value})`
+      : generated === null
+        ? `gea::nativeDynamicSet(${receiver}, ${key}, ${value})`
+        : generatedNativeWriteText(generated, key, value)
   if (operation.kind === 'set' && operation.strict) {
     lines.push(`if (!${write}) gea::host::throwRuntimeError("TypeError", "Cannot assign to read-only property");`)
   } else {

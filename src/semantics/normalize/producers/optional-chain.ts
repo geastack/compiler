@@ -1,5 +1,52 @@
 import ts from '#typescript'
+import { globalBindingMayBeReplaced, intrinsicObjectKeysIntact, keySetTouches } from '../host-mutation-keys.js'
+import type { IntrinsicStaticMemberContext } from '../intrinsic-static-member.js'
 import { excludesNullish } from './nullish.js'
+
+export interface OptionalGuardFacts {
+  readonly intrinsicGuardPresent?: (base: ts.Expression) => boolean
+}
+
+// The standard library supplies these globals as concrete runtime values.
+// Neither a host type nor a non-null assertion proves that a user cell is
+// present. Preserve the guard on a shadow, a rebound global or a replaced method.
+const builtins = new Set(['Array', 'Number', 'String', 'Math', 'console'])
+export function intrinsicGuardPresence(context: IntrinsicStaticMemberContext): (base: ts.Expression) => boolean {
+  const known = new WeakMap<ts.Expression, boolean>()
+  const prove = (base: ts.Expression): boolean => {
+    const access = ts.isPropertyAccessExpression(base) ? base : undefined
+    const root = access?.expression ?? base
+    if (!ts.isIdentifier(root) || !builtins.has(root.text)) return false
+    const { checker, identities, globalHostMutationTaint: taint } = context
+    const owner = checker.getSymbolAtLocation(root)
+    if (!owner?.valueDeclaration || !context.isStandardLibraryDeclaration?.(owner.valueDeclaration)) return false
+    if (!owner.declarations?.every((d) => d.getSourceFile().isDeclarationFile)) return false
+    const id = identities.symbolValueDeclarationId(owner, root)
+    if (
+      !id ||
+      globalBindingMayBeReplaced(taint, id) ||
+      taint.writtenGlobalNames.has(root.text) ||
+      keySetTouches(taint.surfaceKeys, { names: [root.text] })
+    )
+      return false
+    if (!access) return true
+    const member = checker.getSymbolAtLocation(access.name)
+    // This proves presence only, never a particular overload or call ABI.
+    // A second ambient interface (e.g. Node's Console) may add required
+    // overloads without removing the standard library's required method.
+    if (!member?.declarations?.some((d) => context.isStandardLibraryDeclaration?.(d))) return false
+    if (!member.declarations.every((d) => ts.isMethodSignature(d) && !d.questionToken && d.getSourceFile().isDeclarationFile)) return false
+    const memberId = identities.symbolDeclarationId(member)
+    return memberId !== null && !taint.hasEntry(memberId) && intrinsicObjectKeysIntact(taint, id, { names: [access.name.text] })
+  }
+  return (base) => {
+    const held = known.get(base)
+    if (held !== undefined) return held
+    const result = prove(base)
+    known.set(base, result)
+    return result
+  }
+}
 
 /**
  * Which link of an optional chain answers for the whole chain, and what it
@@ -21,17 +68,18 @@ import { excludesNullish } from './nullish.js'
  * Parentheses end a chain, so the walk follows the checker's OptionalChain
  * flags instead of erasing expression wrappers before asking the question.
  */
-export const optionalChainGuardOf = (node: ts.Node): ts.Expression | null => {
+export const optionalChainGuardOf = (node: ts.Node, facts?: OptionalGuardFacts): ts.Expression | null => {
   if (!ts.isOptionalChain(node)) return null
-  if (ts.isNonNullExpression(node)) return optionalChainGuardOf(node.expression)
-  if (node.questionDotToken !== undefined) return node.expression
-  return optionalChainGuardOf(node.expression)
+  if (!ts.isNonNullExpression(node) && node.questionDotToken !== undefined)
+    return facts?.intrinsicGuardPresent?.(node.expression) ? null : node.expression
+  return optionalChainGuardOf(node.expression, facts)
 }
 
-export const optionalCallGuardOf = (node: ts.CallExpression): ts.Expression | null => optionalChainGuardOf(node)
+export const optionalCallGuardOf = (node: ts.CallExpression, facts?: OptionalGuardFacts): ts.Expression | null =>
+  optionalChainGuardOf(node, facts)
 
 /** Every value-producing link publishes the whole expression's undefined arm. */
-export const publishesShortCircuit = (node: ts.Node): boolean => optionalChainGuardOf(node) !== null
+export const publishesShortCircuit = (node: ts.Node, facts: OptionalGuardFacts): boolean => optionalChainGuardOf(node, facts) !== null
 
 /**
  * What a call's signature returns on the branch where it actually ran.

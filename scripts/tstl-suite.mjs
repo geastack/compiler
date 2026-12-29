@@ -7,7 +7,7 @@ import { resolve, posix } from 'node:path'
 import { compile } from '../dist/compiler.js'
 import { fileIdentityOf } from '../dist/identity/ids.js'
 import { mapLua } from './tstl-source-map.mjs'
-import { linkLuaModules, linkLuaHeader, linkExternalEntry } from './tstl-lua-modules.mjs'
+import { linkLuaModules, linkLuaHeader, linkExternalEntry, unboundScriptGlobals } from './tstl-lua-modules.mjs'
 const target = process.env.GEA_TSTL_TARGET ?? 'lua'
 if (!['lua', 'cpp', 'cpp-emit'].includes(target)) throw Error('Expected lua, cpp or cpp-emit')
 const native = target === 'lua' ? null : await import('./tstl-native.mjs')
@@ -274,76 +274,25 @@ function literalModuleArguments(builder) {
   }
 }
 
-// This test VM has no external script linker. Ambient declarations in a
-// script describe potential globals, but only a host or a header can install
-// them. Leave modules, declaration files and supplied environments alone.
-function unboundScriptGlobals(builder, entry, luaLinkage) {
-  if (builder.luaHeader || builder.jsHeader) return undefined
-  const file = builder
-    .getProgram()
-    .getSourceFiles()
-    .find((file) => resolve(file.fileName) === entry)
-  if (!file || file.isDeclarationFile || ts.isExternalModule(file)) return undefined
-  const names = new Set()
-  for (const statement of file.statements) {
-    if (!(ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.Ambient)) continue
-    // A receiverless declaration may explicitly name a Lua environment
-    // entry. Its link remains dynamic even if this VM supplied no header.
-    // TestBuilder's unbound nodes can lack parent pointers. Read attached
-    // declaration tags directly, before geatsc resolves the actual symbol.
-    if (
-      ts.isFunctionDeclaration(statement) &&
-      statement.name &&
-      statement.parameters[0]?.name.text === 'this' &&
-      statement.parameters[0].type?.kind === ts.SyntaxKind.VoidKeyword &&
-      statement.jsDoc?.some((doc) =>
-        doc.tags?.some((tag) => tag.tagName.text.toLowerCase() === 'customname' && typeof tag.comment === 'string' && tag.comment.trim())
-      )
-    )
-      luaLinkage.push(statement.name.text)
-    if (
-      (ts.isFunctionDeclaration(statement) ||
-        ts.isClassDeclaration(statement) ||
-        ts.isEnumDeclaration(statement) ||
-        ts.isModuleDeclaration(statement)) &&
-      statement.name &&
-      ts.isIdentifier(statement.name)
-    )
-      names.add(statement.name.text)
-    if (ts.isVariableStatement(statement))
-      for (const declaration of statement.declarationList.declarations)
-        if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text)
-  }
-  return names
-}
-
 // Only execute TypeScript factories present in the pinned archive. Run them
 // against the original checked nodes, then let both targets check and lower
 // the transformed source. The upstream oracle retains the original program.
 // Translate the literal/return subset of the pinned Lua visitor API back
 // to TS nodes. Only the fixture supplies replacements. geatsc still owns
 // checking, IR construction and code generation for both targets.
-function visitorFactory(visitors) {
+function visitorFactory(visitors, comments) {
   return (context) => {
     const f = context.factory
     const originals = new WeakMap()
     function fromLua(node) {
       const original = originals.get(node)
       if (original) {
-        const updated = f.cloneNode(original)
-        for (const [comments, add] of [
-          [node.leadingComments, ts.addSyntheticLeadingComment],
-          [node.trailingComments, ts.addSyntheticTrailingComment]
-        ]) {
-          for (const comment of comments ?? [])
-            add(
-              updated,
-              ts.SyntaxKind.MultiLineCommentTrivia,
-              '* ' + (Array.isArray(comment) ? comment.join('\n') : comment).replaceAll('*/', '* /'),
-              true
-            )
-        }
-        return updated
+        // A Lua comment may be a line or an array of lines, including an
+        // empty long comment. A synthetic TS JSDoc loses that distinction
+        // and can turn visitor output into compiler directives.
+        if (node.leadingComments?.length || node.trailingComments?.length)
+          comments.set(original, { leading: node.leadingComments, trailing: node.trailingComments })
+        return original
       }
       if (tstl.isStringLiteral(node)) return f.createStringLiteral(node.value)
       if (tstl.isBooleanLiteral(node)) return node.kind === tstl.SyntaxKind.TrueKeyword ? f.createTrue() : f.createFalse()
@@ -418,9 +367,10 @@ function fixtureHooks(builder) {
   return { plugins, diagnostics, run, printFile }
 }
 
-function transformInputs(builder, overlay, plugins) {
+function transformInputs(builder, overlay, plugins, statementComments) {
+  const comments = new Map()
   const transforms = builder.options.plugins?.filter((p) => p.transform)
-  const visitors = plugins.filter((p) => p.visitors).map((p) => visitorFactory(p.visitors))
+  const visitors = plugins.filter((p) => p.visitors).map((p) => visitorFactory(p.visitors, comments))
   if (!transforms?.length && !visitors.length) return
   const program = builder.getProgram()
   const factories = []
@@ -451,8 +401,30 @@ function transformInputs(builder, overlay, plugins) {
   const sources = program.getSourceFiles().filter((f) => !f.isDeclarationFile && overlay.has(resolve(f.fileName)))
   const result = ts.transform(sources, [...factories, ...visitors], program.getCompilerOptions())
   try {
-    const printer = ts.createPrinter()
-    for (const file of result.transformed) overlay.set(resolve(file.fileName), printer.printFile(file))
+    const kinds = new Set([...comments.keys()].map((node) => node.kind))
+    const groups = new Map()
+    const printer = ts.createPrinter(
+      {},
+      kinds.size
+        ? {
+            isEmitNotificationEnabled: (node) => kinds.has(node.kind),
+            onEmitNode(hint, node, emit) {
+              const kind = ts.SyntaxKind[node.kind]
+              const entries = groups.get(kind) ?? []
+              entries.push(comments.get(node))
+              groups.set(kind, entries)
+              emit(hint, node)
+            }
+          }
+        : undefined
+    )
+    for (const file of result.transformed) {
+      groups.clear()
+      const name = resolve(file.fileName)
+      overlay.set(name, printer.printFile(file))
+      const annotated = new Map([...groups].filter(([, entries]) => entries.some(Boolean)))
+      if (annotated.size) statementComments.set(name, annotated)
+    }
   } finally {
     result.dispose()
   }
@@ -590,7 +562,7 @@ proto.getLuaResult = function () {
   const useDefineForClassFields =
     this.options.useDefineForClassFields ?? (this.options.target ?? ts.ScriptTarget.ES5) >= ts.ScriptTarget.ES2022
   const luaLinkage = []
-  const unbound = src.includes('declare') ? unboundScriptGlobals(this, entry, luaLinkage) : undefined
+  const unbound = src.includes('declare') ? unboundScriptGlobals(ts, this, entry, luaLinkage, extensions) : undefined
   state.input = src
   const hooks = fixtureHooks(this)
   const verbose = this.options.tstlVerbose ? (message) => console.log(message) : undefined
@@ -637,7 +609,8 @@ proto.getLuaResult = function () {
   // A JSON document must stay JSON, and a hashbang must stay on line one.
   const json = entry.endsWith('.json')
   const resolveJsonModule = json || !!this.options.resolveJsonModule || [...overlay.keys()].some((path) => path.endsWith('.json'))
-  const transformError = transformInputs(this, overlay, hooks.plugins)
+  const statementComments = new Map()
+  const transformError = transformInputs(this, overlay, hooks.plugins, statementComments)
   if (transformError) {
     state.diagnosed = true
     const output = { diagnostics: [transformError], transpiledFiles: [] }
@@ -825,6 +798,7 @@ proto.getLuaResult = function () {
       verbose?.('Compiling ' + entry)
       const {
         luaSource: moduleSource,
+        luaShebang,
         graph,
         sourceFileNames,
         luaMappings,
@@ -845,7 +819,10 @@ proto.getLuaResult = function () {
         moduleResolution,
         globalThisAliases: ['_G'],
         target: 'lua',
-        ...(ambientRequire ? { plugins: [], ambientTypePackages: [] } : {}),
+        // A module unresolved by the fixture checker belongs to its Lua
+        // host. Ambient Node packages on this machine can capture bare
+        // names such as "module" before the external loader sees them.
+        ...(ambientRequire || luaExternalModules.size ? { plugins: [], ambientTypePackages: [] } : {}),
         // Each TestBuilder execution owns a fresh VM with just this overlay.
         closedScriptScope: true,
         unboundScriptGlobals: luaLinkage.length ? new Set([...unbound].filter((name) => !luaLinkage.includes(name))) : unbound,
@@ -864,8 +841,14 @@ proto.getLuaResult = function () {
         luaPreserveLocals: true,
         luaScriptGlobals: !this.options.noImplicitGlobalVariables,
         luaPreserveComments: this.options.removeComments !== true,
+        luaStatementComments: statementComments,
         luaHostSourceMap: !!this.options.sourceMapTraceback,
-        luaSourceMap: !!(this.options.sourceMap || this.options.inlineSourceMap || this.options.sourceMapTraceback),
+        luaSourceMap: !!(
+          this.options.sourceMap ||
+          this.options.inlineSourceMap ||
+          this.options.sourceMapTraceback ||
+          statementComments.size
+        ),
         luaTstlSyntax: true,
         luaBundle: !!this.options.luaBundle,
         luaBundlePrinter: hooks.printFile,
@@ -882,7 +865,7 @@ proto.getLuaResult = function () {
         diagnostics.diagnostics.find((d) => d.severity === 'root') ??
         diagnostics.diagnostics[0] ??
         refusals[0]
-      const prefix = luaModules ? 'do\n' + luaModules.luaSource + 'end\n' : ''
+      const prefix = (luaShebang ? luaShebang + '\n' : '') + (luaModules ? 'do\n' + luaModules.luaSource + 'end\n' : '')
       // The standalone compiler gives ambiguous inputs an ESM namespace.
       // A Lua script host has no namespace to return. Omit just that shell
       // for a certified, empty script. Explicit modules (even export {}),
@@ -986,9 +969,10 @@ proto.getLuaResult = function () {
             luaTstlTables: true,
             luaReceiverCheck: { noImplicitSelf: !!this.options.noImplicitSelf },
             luaSharedArrays: shareArrays || librarySources.has(file),
-            luaSourceMap: !!this.options.sourceMap,
+            luaSourceMap: !!(this.options.sourceMap || statementComments.size),
             luaDebugNames: true,
             luaPreserveComments: this.options.removeComments !== true,
+            luaStatementComments: statementComments,
             luaLanguageVersion: this.options.luaTarget,
             strictNullChecks,
             commonJs,

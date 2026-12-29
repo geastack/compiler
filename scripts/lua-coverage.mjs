@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from './lua-test-runtime.mjs'
 import { compile } from '../dist/compiler.js'
 const req = createRequire(resolve(process.argv[2]))
 const t = req('typescript-to-lua'),
@@ -189,7 +189,7 @@ for (const [name, body, expected, before = ''] of cases) {
   runs.push([a, expected], [b, expected])
   rows.push([name, da, db])
 }
-const results = execFileSync('uv', ['run', '--no-project', '--with', 'lupa==2.9', 'python', '-I', '-c', runner], {
+const results = runLuaPython([runner], {
   input: JSON.stringify(runs),
   encoding: 'utf8'
 })

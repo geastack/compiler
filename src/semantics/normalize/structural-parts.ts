@@ -23,7 +23,7 @@ import {
   restStorageElementTypeOf,
   impliedPatternArrayElementAt
 } from './parameter-slot.js'
-import { annotationStatesNothing, isUnusableEvidence, intrinsicCopyCellType } from './derived-expression-type.js'
+import { completionCanBeAbsent, annotationStatesNothing, isUnusableEvidence, intrinsicCopyCellType } from './derived-expression-type.js'
 import { inferredArrayElementAt, inferredCollectionTypeArgumentsAt } from './structural-array-element.js'
 import type { IdentityTable } from './identities.js'
 import { withAbsences, type SloppyAbsenceCensus } from './sloppy-absence.js'
@@ -1111,15 +1111,7 @@ export const createStructuralParts = (input: StructuralPartsInput): StructuralPa
     // Generator completion is observed once. Even an IteratorReturnResult<number>
     // reads undefined on the next step after completion. Its value property
     // remains present, so the absence belongs in the carrier, not the key.
-    const completedStep =
-      key.kind === 'string' &&
-      key.value === 'value' &&
-      declaration &&
-      ts.isPropertySignature(declaration) &&
-      ts.isInterfaceDeclaration(declaration.parent) &&
-      declaration.parent.name.text === 'IteratorReturnResult' &&
-      declaration.getSourceFile().hasNoDefaultLib &&
-      (stated.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike)) !== 0
+    const completedStep = key.kind === 'string' && key.value === 'value' && completionCanBeAbsent(declaration, stated)
     const statedMemberType =
       inferredBag ??
       arraySlot ??

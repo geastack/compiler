@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -20,21 +20,95 @@ function run(result, assertions) {
     JSON.stringify(result.refusals.length ? result.refusals.slice(0, 5) : result.diagnostics.diagnostics.slice(0, 3))
   )
   assert.equal(result.dynamicFallback.valueCount, 0)
-  return execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + assertions }
-  )
+  return runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + assertions
+  })
 }
+
+test('dynamic strict comparisons preserve primitive type and symbol identity in both orders', () => {
+  check(
+    `export const token = Symbol('token')
+     export function number(x:any){return x === 31}
+     export function text(x:any){return "31" !== x}
+     export function flag(x:any){return x !== false}
+     export function same(x:any){return token === x}`,
+    `assert(m.number(31) and not m.number("31") and not m.number(0/0))
+     assert(m.text(31) and not m.text("31"))
+     assert(not m.flag(false) and m.flag(nil) and m.flag(0))
+     assert(m.same(m.token) and not m.same(setmetatable({}, {__eq=function() return true end})))`
+  )
+})
+
+test('ordinary Lua resolves ambient shorthand by exact host key and preserves local shadows', () => {
+  const host = resolve(import.meta.dirname, 'host.d.ts')
+  const result = compile({
+    target: 'lua',
+    rootFileNames: [entry, host],
+    projectFileName: null,
+    sourceOverlay: new Map([
+      [host, 'declare var local: any; declare const end: number'],
+      [
+        entry,
+        `export function read(){const foo={local,end}; return foo}
+     export function shadow(local:number){return {local}}`
+      ]
+    ])
+  })
+  run(
+    result,
+    `_ENV["local"] = {key=7}; _ENV["end"] = 31
+     local first=m.read()
+     assert(first["local"]==_ENV["local"] and first["end"]==31)
+     _ENV["local"]=false; _ENV["end"]=42
+     assert(m.read()["local"]==false and m.read()["end"]==42)
+     assert(m.shadow(5)["local"]==5)`
+  )
+})
+
+test('TSTL syntax permits signed shifts and local names requiring Lua escaping', () => {
+  const build = (luaLanguageVersion, source) =>
+    compile({
+      target: 'lua',
+      rootFileNames: [entry],
+      projectFileName: null,
+      sourceOverlay: new Map([[entry, source]]),
+      luaLanguageVersion,
+      luaTstlSyntax: true
+    })
+  for (const version of ['5.3', '5.4', 'universal']) {
+    const result = build(
+      version,
+      `
+      const local = 1, $offset = 1, λ = 0
+      const keys = {local, $offset, λ}
+      export function shift(value: number) {
+        value >>= keys.local
+        return value >> (keys.$offset + keys.λ)
+      }`
+    )
+    assert.deepEqual(result.luaSyntaxDiagnostics ?? [], [])
+    run(result, 'assert(m.shift(-9)==-3 and m.shift(16)==4)')
+  }
+  for (const version of ['5.0', '5.1']) {
+    const result = build(version, 'export function mask(a:number){a &= 31; return ~a}')
+    assert.deepEqual(
+      result.luaSyntaxDiagnostics?.map((d) => [d.kind, d.name, d.target]),
+      [
+        ['unsupportedForTarget', 'Bitwise operations', version],
+        ['unsupportedForTarget', 'Bitwise operations', version]
+      ]
+    )
+    assert.equal(result.luaSource, undefined)
+  }
+  for (const source of ['export const x=local', 'export const x={local}']) {
+    const result = build('5.4', source)
+    assert.deepEqual(
+      result.luaSyntaxDiagnostics?.map((d) => [d.kind, d.name, d.start]),
+      [['invalidAmbientIdentifierName', 'local', source.indexOf('local')]]
+    )
+    assert.equal(result.luaSource, undefined)
+  }
+})
 
 test('Empty unconditional loops repeat without re-running their prelude', () => {
   check(
@@ -716,20 +790,10 @@ test('portable block dispatch preserves continue targets, switch exits and loop 
     const result = compile({ ...options, luaLanguageVersion })
     assert.ok(result.luaSource)
     assert.doesNotMatch(result.luaSource, /\bgoto\b/)
-    execFileSync(
-      'uv',
-      [
-        'run',
-        '--no-project',
-        '--with',
-        'lupa==2.9',
-        'python',
-        '-I',
-        '-c',
-        'import sys;from lupa.lua51 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-      ],
-      { input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + assertions, timeout: 10000 }
-    )
+    runLuaPython(['import sys;from lupa.lua51 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+      input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + assertions,
+      timeout: 10000
+    })
   }
 })
 

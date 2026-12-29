@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -16,22 +16,9 @@ function check(source, checks, luaPromiseMode = 'queued', luaTstlTables = false)
   })
   assert.ok(result.luaSource, JSON.stringify(result.refusals.length ? result.refusals : result.diagnostics.diagnostics.slice(0, 3)))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
-    }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local module = (function()\n' + result.luaSource + '\nend)()\n' + checks
+  })
 }
 
 test('Lua async functions pause before a fulfilled value and preserve FIFO jobs across nested async calls', () => {

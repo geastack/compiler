@@ -1,4 +1,5 @@
 import type { SourceNativeIterable } from './source-native-iterable.js'
+import type { OptionalGuardFacts } from './producers/optional-chain.js'
 import type { AbsentGlobalCensus } from './absent-globals.js'
 import type { DeadMethodCopies } from './dead-method-copies.js'
 import type { ArgumentsObjectCensus } from './arguments-objects.js'
@@ -53,7 +54,7 @@ import type { SourceCallableReadonlySet } from './flow/source-callable-readonly-
  * identity as soon as two families published for one caller, silently merging
  * them into one.
  */
-export interface ProducerContext {
+export interface ProducerContext extends OptionalGuardFacts {
   readonly checkedNativeHostArgumentsAt?: (callee: ts.Identifier) => {
     readonly declaration: DeclarationId
     readonly carriers: ReadonlyMap<number, string>

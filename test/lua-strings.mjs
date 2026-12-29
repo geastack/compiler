@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -97,20 +97,43 @@ assert(x:join("a","b")=="a b" and x:value(s)==s and x:rejoin("😀")=="😀")
 assert(x:format(42,true)=="x=42 true" and x:plus(-0.0)=="Count 0")
 assert(x:convert(1e-7)=="1e-7" and x:convert(0/0)=="NaN")
 `
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local factory=(function()\n' + r.luaSource + '\nend)()\n' + checks }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local factory=(function()\n' + r.luaSource + '\nend)()\n' + checks
+  })
+})
+
+test('Legacy Lua string helpers work without a host utf8 library', () => {
+  const source = `
+    export function call(s: string) {
+      function 𝛼𝛽𝚫(arg: string) { return "foo" + arg }
+      const object = { ɥɣɎɌͼƛಠ(arg: string) { return 𝛼𝛽𝚫(arg) } }
+      return object.ɥɣɎɌͼƛಠ(s)
+    }
+    export function halves(s: string) { return s.charAt(0) + s.charAt(1) }
+    export function edit(s: string) { return s.slice(1, -1).trim().toLowerCase() }
+  `
+  const result = compile({
+    target: 'lua',
+    projectFileName: null,
+    rootFileNames: [entry],
+    sourceOverlay: new Map([[entry, source]]),
+    luaLanguageVersion: '5.1'
+  })
+  assert.ok(result.luaSource, JSON.stringify(result.refusals))
+  const checks = `
+    assert(utf8 == nil)
+    assert(m.call("bar") == "foobar")
+    assert(m.call("é漢😀") == "fooé漢😀")
+    assert(m.halves("😀") == "😀")
+    assert(m.edit("! ΣΟΣ 😀 !") == "σος 😀")
+    local bytes = string.char
+    for _,s in ipairs({bytes(128),bytes(192,128),bytes(224,128,128),bytes(240,128,128,128),bytes(244,144,128,128),bytes(224,128)}) do
+      assert(not pcall(m.call,s))
+    end
+  `
+  runLuaPython(['import sys; from lupa.lua51 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)()\n' + checks
+  })
 })
 
 test('Unimplemented string protocols fail before emission', () => {
@@ -128,25 +151,12 @@ test('A native push can forward any rest values to a write-only result but canno
  }`
   const r = emit(source)
   assert.ok(r.luaSource, JSON.stringify(r.refusals))
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'
-    ],
-    {
-      input:
-        'local m=(function()\n' +
-        r.luaSource +
-        '\nend)()\nlocal v=m.run();assert(v.text=="aXc" and v.args[0]=="b" and v.args[1]==1 and v.args[2]=="abc")'
-    }
-  )
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input:
+      'local m=(function()\n' +
+      r.luaSource +
+      '\nend)()\nlocal v=m.run();assert(v.text=="aXc" and v.args[0]=="b" and v.args[1]==1 and v.args[2]=="abc")'
+  })
   const read = emit(source.replace('return result', 'return result.args[1]!.toUpperCase()'))
   assert.equal(read.luaSource, undefined)
   assert.ok(read.refusals.some((r) => r.reason.includes('conversion in allocate-array-object')))

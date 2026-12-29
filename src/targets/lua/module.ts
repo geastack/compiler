@@ -5,6 +5,7 @@ import { localDefinitionsOf } from '../../ir/body-operation-index.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import { checkedTupleTags, checkedIteratorTags, checkedMultipleFields, checkedRecordFields } from './conversions.js'
 import { operatorExtensions, multiplePrelude } from './extensions.js'
+import { forwardedMultiple, identityDefault } from './forwarding.js'
 import { emitDelegate } from './delegation.js'
 import { emitError, errorShapes, errorPreludeFor, isErrorProtocol, mappedTracebackPrelude } from './errors.js'
 import {
@@ -49,6 +50,59 @@ const refuse = (detail: string): never => {
 const lexicalName = (name: string) =>
   /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name) &&
   !/^(?:and|break|do|else|elseif|end|false|for|function|goto|if|in|local|nil|not|or|repeat|return|then|true|until|while|_ENV)$/.test(name)
+
+function literalText(op: Extract<IrOperation, { kind: 'constant' }>): string {
+  if (op.literal === 'undefined') return 'nil'
+  if (op.literal === 'null') return 'null'
+  if (op.literal === 'string') return quote(op.text)
+  if (op.literal === 'boolean' && (op.text === 'true' || op.text === 'false')) return op.text
+  if (op.literal === 'number') {
+    const value = Number(op.text)
+    if (Math.abs(value) === Infinity) return value < 0 ? '-math.huge' : 'math.huge'
+    if (Number.isFinite(value)) {
+      const n = String(value)
+      return /[.e]/.test(n) ? n : n + '.0'
+    }
+  }
+  return refuse('constant ' + op.literal)
+}
+
+// A module containing only single writes of non-null primitive literals
+// needs neither mutable cells nor one getter closure per export. Keep the
+// same read-only namespace, including pairs() and aliases of each binding.
+function literalNamespace(body: IrBody, exports: ReadonlyMap<string, DeclarationId>, sourceMap?: LuaSourceMap) {
+  const block = body.blocks.get(body.entry)
+  if (!block || body.blocks.size !== 1 || block.terminator.kind !== 'return' || block.terminator.value) return
+  const values = new Map<DeclarationId, string>()
+  for (let i = 0; i < block.operations.length; i += 2) {
+    const op = block.operations[i]
+    const write = block.operations[i + 1]
+    if (
+      op?.kind !== 'constant' ||
+      op.literal === 'null' ||
+      op.literal === 'undefined' ||
+      write?.kind !== 'binding-write' ||
+      write.value.value !== op.result.id ||
+      write.conversionRecipes?.length ||
+      values.has(write.declaration)
+    )
+      return
+    values.set(write.declaration, literalText(op))
+  }
+  const lines = ['local values = {']
+  for (const [name, id] of exports) {
+    const value = values.get(id)
+    if (value === undefined) return
+    const key = lexicalName(name) ? name : '[' + quote(name) + ']'
+    lines.push((sourceMap?.declaration(id, true) ?? '') + key + ' = ' + value + ',')
+  }
+  return [
+    ...lines,
+    '}',
+    'local function nextExport(_,prev) return next(values,prev) end',
+    'return setmetatable({}, {__pairs=function() return nextExport,nil,nil end, __index=function(_,k) return values[k] end, __newindex=function() error("read-only module") end})'
+  ]
+}
 
 interface LocalFunction {
   name: string
@@ -105,10 +159,12 @@ interface Program {
   isContinue?: (lineage: SemanticResultId) => boolean
   // One module write becomes a known arity once its closure is planned.
   debugCalls?: Map<DeclarationId, IrOperation | number | null>
+  directSpans: ReadonlySet<IrOperation>
   typeTags: { used: boolean }
   constructors?: ReadonlyMap<DeclarationId, string>
   sourceMap?: LuaSourceMap | undefined
   ambientBindings: ReadonlyMap<DeclarationId, LuaAmbientBinding>
+  ambientMemberName?: (lineage: SemanticResultId) => string | undefined
   varargs: LuaModuleVarargs | undefined
   classes: ReadonlyMap<DeclarationId, ClassLayout>
   placements: ReadonlyMap<DeclarationId, BindingPlacement>
@@ -240,7 +296,10 @@ const planBody = (
   // discard every tuple element after the first in the coroutine wrapper.
   const unpackReturn = program.extensions.multiple && !body.async
   const receivesVarargs = isRegionId(body.sourceOwner) && program.varargs?.modules.has(body.sourceOwner)
+  const forwarding = !guarded && unpackReturn ? forwardedMultiple(body, program.captures.get(body), usedOnce) : undefined
+  const unchanged = !guarded && args.length ? identityDefault(body, usedOnce) : undefined
   const forwardsVarargs = (operand: IrOperand) => {
+    if (operand === forwarding?.argument) return true
     if (!receivesVarargs || guarded) return false
     const pack = definitions.get(operand.value)
     const spread = pack?.kind === 'allocate-array-object' && pack.elements.length === 1 ? pack.elements[0] : undefined
@@ -419,6 +478,7 @@ const planBody = (
   else if (!guarded && !portable) lines.push('goto ' + label(body.entry))
   let firstBlock = true
   blocks: for (const id of body.blockOrder) {
+    if (unchanged && (id === unchanged.term.whenTrue || id === unchanged.term.whenFalse)) continue
     const block = body.blocks.get(id)!
     let returnedCall: string | undefined
     let returnedLiteral: string | undefined
@@ -428,6 +488,7 @@ const planBody = (
       firstBlock = false
     } else if (!portable) lines.push(guarded ? 'blocks.' + label(id) + ' = function(caught)' : '::' + label(id) + '::')
     for (const op of block.operations) {
+      if (op === unchanged?.test || forwarding?.skip.has(op)) continue
       mark?.(op)
       const rawPush = program.pushPacks.get(op)
       if (rawPush && op.kind === 'allocate-array-object') {
@@ -702,7 +763,8 @@ const planBody = (
         else lines.push(call)
         continue
       }
-      if (emitError(op, value, keyOf, put, lines, refuse, storage, program.errorShapes)) continue
+      if (emitError(op, value, keyOf, put, lines, refuse, storage, program.errorShapes, program.tstlTables ? definitions : undefined))
+        continue
       if (emitDelegate(op, value, keyOf, put, lines, refuse)) continue
       if (emitFunction(op, value, keyOf, put, lines, refuse)) continue
       if (emitPromise(op, value, keyOf, put, lines, refuse, program.tstlPromises)) continue
@@ -751,6 +813,10 @@ const planBody = (
           )
             continue
         }
+      }
+      if (op.kind === 'compute' && program.directSpans.has(op)) {
+        put(value(op.operands[0]!))
+        continue
       }
       if (emitString(op, value, keyOf, put, lines, refuse, program.tstlTables)) continue
       if (emitArray(op, value, keyOf, put, lines, refuse, quote, arrayElements, program.tstlTables, program.arrayLiteral)) continue
@@ -1049,15 +1115,10 @@ const planBody = (
             !program.extensions.multiple
           )
             returnedLiteral = quote(op.text)
-          else if (op.literal === 'undefined') put('nil')
-          else if (op.literal === 'null') put('null')
-          else if (op.literal === 'string') put(quote(op.text))
-          else if (op.literal === 'boolean' && (op.text === 'true' || op.text === 'false')) put(op.text)
-          else if (op.literal === 'number' && Math.abs(Number(op.text)) === Infinity) put(Number(op.text) < 0 ? '-math.huge' : 'math.huge')
-          else if (op.literal === 'number' && Number.isFinite(Number(op.text))) {
-            const n = String(Number(op.text))
-            put(/[.e]/.test(n) ? n : n + '.0')
-          } else refuse('constant ' + op.literal)
+          else {
+            const link = op.literal === 'string' && op.lineage ? program.ambientMemberName?.(op.lineage) : undefined
+            put(link === undefined ? literalText(op) : quote(link))
+          }
           break
         case 'get':
         case 'set': {
@@ -1219,6 +1280,11 @@ const planBody = (
                 x +
                 '))'
             )
+          } else if (op.kind === 'compute' && op.nativeEquality) {
+            // Raw equality tests the Lua tag and payload without invoking
+            // a host table's __eq when the typed operand is a symbol.
+            const [a, b] = op.operands.map(value)
+            put((op.nativeEquality.negate ? 'not ' : '') + 'rawequal(' + a + ',' + b + ')')
           } else if (op.kind === 'test' && !primitive(op.value.representation)) {
             const v = value(op.value)
             put(
@@ -1299,7 +1365,9 @@ const planBody = (
           else if (receiver) values.unshift(value(receiver))
           const invoke = receiverless ? 'invokeReceiverless' : dynamicFrame ? 'invokeWithReceiver' : value(op.callee)
           const call = invoke + '(' + values.join(',') + ')'
-          if (op.result) put(resultExpression(call))
+          if (forwarding && !forwarding.tail && op === forwarding.call)
+            lines.push(ids.get(forwarding.result)! + ' = select(' + forwarding.position + ',' + call + ')')
+          else if (op.result) put(resultExpression(call))
           else if (block.terminator.kind === 'return' && block.terminator.voidSource === op.lineage && block.operations.at(-1) === op)
             returnedCall = '(' + call + ')'
           else lines.push(call)
@@ -1333,6 +1401,10 @@ const planBody = (
         break
       case 'branch':
         if (!boolean(term.condition.representation)) refuse('non-boolean condition')
+        if (unchanged?.term === term) {
+          lines.push(edge(term.whenTrue, unchanged.join))
+          break
+        }
         lines.push(
           'if ' +
             value(inverted ?? term.condition) +
@@ -1347,6 +1419,10 @@ const planBody = (
         lines.push(edge(id, term.target))
         break
       case 'return':
+        if (forwarding?.tail) {
+          lines.push('do return ... end')
+          break
+        }
         lines.push(
           (guarded ? 'do return nil,' : 'do return') +
             (returnedLiteral
@@ -1367,6 +1443,7 @@ const planBody = (
     mark?.(null)
     if (guarded) lines.push('end')
   }
+  mark?.(null, true)
   if (dispatch) lines.push('end', 'end')
   if (guarded)
     lines.push(
@@ -1390,10 +1467,11 @@ const planBody = (
   if (rest !== null) {
     if (rest !== args.length - 1) return refuse('invalid rest position')
     const name = 'p' + rest
-    lines.unshift(
-      'local ' + name + '=array.new({length=select("#",...)})',
-      'for i=1,' + name + '.length do array.write(' + name + ',i-1,(select(i,...))) end'
-    )
+    if (!forwarding)
+      lines.unshift(
+        'local ' + name + '=array.new({length=select("#",...)})',
+        'for i=1,' + name + '.length do array.write(' + name + ',i-1,(select(i,...))) end'
+      )
   }
   const result = [(wrapper ? wrapper + '(' : '') + 'function(' + params.join(',') + ')', ...lines, wrapper ? 'end)' : 'end']
   if (program.sourceMap && !isRegionId(body.sourceOwner)) {
@@ -1446,13 +1524,14 @@ export function planLuaModule(
   sharedArrays = false,
   printModule?: (region: RegionId, code: string) => string,
   scriptBindings?: ReadonlyMap<DeclarationId, string>,
-  enumExports?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>
+  enumExports?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>,
+  ambientMemberName?: Program['ambientMemberName']
 ) {
   try {
     if (languageIssues.size) refuse([...languageIssues].join(', '))
     const sourceMap = locator ? createLuaSourceMap(locator) : undefined
     const arrayHelpers = sharedArrays ? new Map<string, string>() : undefined
-    const plan = modulePlan(
+    const fullPlan = modulePlan(
       classes,
       bodies,
       placements,
@@ -1479,8 +1558,26 @@ export function planLuaModule(
       arrayHelpers,
       !!printModule,
       scriptBindings,
-      enumExports
+      enumExports,
+      ambientMemberName
     )
+    const plan =
+      bodies.length === 1 &&
+      order.length === 1 &&
+      bodies[0]?.sourceOwner === order[0] &&
+      exports.size &&
+      !classes.size &&
+      !assignment &&
+      !namespaces.size &&
+      !enumExports?.size &&
+      !realmBindings.size &&
+      !scriptBindings?.size &&
+      !bundle &&
+      !printModule &&
+      !locator?.documentation?.size &&
+      !locator?.statementComments?.size
+        ? (literalNamespace(bodies[0]!, exports, sourceMap) ?? fullPlan)
+        : fullPlan
     return {
       certification,
       render: (_certificate: CapabilityCertificate) => {
@@ -1652,7 +1749,8 @@ function modulePlan(
   arrayHelpers?: Map<string, string>,
   retainModules = false,
   scriptBindings?: ReadonlyMap<DeclarationId, string>,
-  enumExports?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>
+  enumExports?: ReadonlyMap<DeclarationId, ReadonlyMap<string, DeclarationId>>,
+  ambientMemberName?: Program['ambientMemberName']
 ) {
   const functions = new Map<FunctionId, IrBody>()
   const debugCalls = sourceMap?.debugName && receiverFrame ? new Map<DeclarationId, IrOperation | number | null>() : undefined
@@ -1792,6 +1890,7 @@ function modulePlan(
     ? arrayPreludeFor(bodies, trackReceivers, tstlTables, hostBindings.length > 0, arrayHelpers)
     : { lines: [], needsRangeError: false }
   const legacy = !!languageVersion && !['5.3', '5.4', '5.5'].includes(languageVersion)
+  const directSpans = new Set<IrOperation>()
   const lines: (string | { region: RegionId; code: string })[] = [
     // Keep host globals untouched. A 5.1-compatible call frame needs both
     // operations and must retain nil arguments and the explicit end index.
@@ -1842,7 +1941,7 @@ function modulePlan(
     ...(metadata ? functionPrelude : []),
     ...(symbols ? symbolPrelude(tstlTables) : []),
     ...mathPreludeFor(bodies, placements, refuse, conversions, languageVersion),
-    ...stringPreludeFor(bodies, usesArrays, legacy),
+    ...stringPreludeFor(bodies, usesArrays, legacy, directSpans, scriptBindings),
     ...(iterables ? ['local iterableItems', iteratorPrelude] : []),
     ...collections,
     ...(iterables ? [iterablePrelude(collections.length > 0)] : []),
@@ -1859,7 +1958,7 @@ function modulePlan(
 end`
         ]
       : []),
-    ...objectPreludeFor(bodies, tstlTables),
+    ...objectPreludeFor(bodies, tstlTables, objects),
     ...(objects && classes.size
       ? ['local objectPrototype={' + [...objectPrototypeMethods].map((key) => key + '=withReceiver(object.' + key + ')').join(',') + '}']
       : []),
@@ -1885,6 +1984,7 @@ end`
     last?.kind === 'construct' && !last.arguments.length && last.callee.representation.kind === 'constructor-family' ? last : undefined
   const helperIndex = lines.length
   const program: Program = {
+    directSpans,
     typeTags: { used: false },
     portableJumps: languageVersion === '5.0' || languageVersion === '5.1' || languageVersion === 'universal' || languageVersion === 'Luau',
     ...(isContinue ? { isContinue } : {}),
@@ -1892,6 +1992,7 @@ end`
     ...(sourceMap ? { sourceMap } : {}),
     varargs,
     ambientBindings,
+    ...(ambientMemberName ? { ambientMemberName } : {}),
     pushPacks: writeOnlyPushPacks(bodies),
     extensions,
     errorShapes: errorLayouts,
@@ -2040,6 +2141,14 @@ end`
       for (const [id, members] of namespaces) {
         const name = sourceMap?.debugName?.(id)
         const anchor = sourceMap?.declaration(id, true) ?? ''
+        const key = scriptBindings?.get(id)
+        if (key !== undefined && !members.size) {
+          // TSTL script namespaces extend an existing host table. An empty
+          // declaration has no getters to overlay or exports to replace.
+          const global = '_ENV[' + quote(key) + ']'
+          lines.push(anchor + global + '=' + global + ' or {}')
+          continue
+        }
         // The local is the getter table backing this live namespace view.
         // Generated references in its initializer must still resolve to
         // their original bindings.
@@ -2048,7 +2157,6 @@ end`
           for (const getter of getters(members, name)) lines.push(getter)
           lines.push(views.get(id) + '=namespace(' + name + ') end')
         } else lines.push(anchor + views.get(id) + '=namespace(' + table(members) + ')')
-        const key = scriptBindings?.get(id)
         if (key !== undefined) lines.push('_ENV[' + quote(key) + ']=' + views.get(id))
       }
       lines.push('return namespace(' + table(exports) + ')')

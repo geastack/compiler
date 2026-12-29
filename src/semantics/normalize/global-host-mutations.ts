@@ -892,11 +892,20 @@ export const censusGlobalHostMutations = (
   const canonicalConstructors = new Map<ts.Symbol, IntrinsicConstructor>()
   const canonicalConstructorIds = new Set<DeclarationId>()
   const admitIntrinsicConstructor = (symbol: ts.Symbol | null, location: ts.Node): void => {
-    if (!symbol || !isStandardLibrarySymbol(symbol)) return
+    if (!symbol) return
+    // Console's ambient declarations can merge across the DOM and Node
+    // libraries. Track writes through its aliases even in that case, without
+    // treating the added overloads as standard library implementations.
+    const ambientConsole =
+      symbol.name === 'console' &&
+      isStandardLibraryDeclaration(symbol.valueDeclaration) &&
+      symbol.declarations?.every((d) => d.getSourceFile().isDeclarationFile)
+    if (!ambientConsole && !isStandardLibrarySymbol(symbol)) return
     const type = checker.getTypeOfSymbolAtLocation(symbol, location)
     // Call-only factories and namespace objects own replaceable members too;
     // their aliases must participate in the same mutation authority as constructors.
     if (
+      ambientConsole ||
       type.getConstructSignatures().length > 0 ||
       symbol.name === 'Reflect' ||
       symbol.name === 'Symbol' ||

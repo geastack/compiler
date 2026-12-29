@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -21,20 +21,10 @@ function build(source, options = host, files = []) {
 function run(source, checks, files, options = host) {
   const result = build(source, options, files)
   assert.ok(result.luaSource, JSON.stringify([result.refusals.slice(0, 3), result.diagnostics.diagnostics.slice(0, 3)]))
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local function loadEntry()\n' + result.luaSource + '\nend\n' + checks }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local function loadEntry()\n' + result.luaSource + '\nend\n' + checks
+  })
+  return result.luaSource
 }
 
 test('A direct cyclic lexical read throws where evaluated and a delayed read sees the export', () => {
@@ -63,12 +53,13 @@ test('A cyclic typeof read distinguishes a lexical declaration from a hoisted va
 
 test('A verbatim specifier marked type still evaluates its module and exports no type binding', () => {
   const provider = resolve(import.meta.dirname, 'lua-types.ts')
-  run(
+  const lua = run(
     'import {type Type} from "./lua-types"; const unused:Type="bar"; export const loaded=(globalThis as any).moduleLoaded',
     'local m=loadEntry();assert(m.loaded==true and m.Type==nil)',
     [[provider, '(globalThis as any).moduleLoaded=true;export type Type=string;export const value=1']],
     { ...host, verbatimModuleSyntax: true, luaTstlTables: true, globalThisAliases: ['_G'] }
   )
+  assert.doesNotMatch(lua, /function object\.defineProperty|local metadata =/)
 })
 
 test('Renamed Lua calls respect direct and aliased imports from source or external declarations', () => {
@@ -165,6 +156,38 @@ test('External side effects retain order and a namespace is the real Lua module'
   )
 })
 
+test('Bare external keys pass unmodified to require in source order for named and renamed imports', () => {
+  const keys = ['kebab-module', 'dollar$module', "singlequote'module", 'hash#module', 'space module']
+  const imports = keys.map((key, index) => `import { ${index ? 'value as ' : ''}v${index} } from ${JSON.stringify(key)};`)
+  run(
+    imports.join('\n') + '\nexport const values = [v0,v1,v2,v3,v4];',
+    `local keys = {${keys.map((key) => JSON.stringify(key)).join(',')}}
+    local loads = 0
+    require = function(key, ...)
+      loads = loads + 1
+      assert(key == keys[loads] and select("#",...) == 0)
+      return { v0 = key, value = key }
+    end
+    local entry = loadEntry()
+    assert(loads == #keys)
+    for i, key in ipairs(keys) do assert(entry.values[i-1] == key) end`,
+    [],
+    { ...host, luaExternalModules: new Set(keys) }
+  )
+})
+
+test('A combined external namespace import drops only a checker-erased default', () => {
+  const source = 'import def, * as ns from "foo"; export const result=ns;'
+  run(
+    source,
+    `local count, module = 0, setmetatable({}, {__index=function() error("unexpected field read") end})
+    require = function(key) assert(key == "foo"); count = count + 1; return module end
+    assert(rawequal(loadEntry().result, module) and count == 1)`
+  )
+  assert.ok(!build(source, { ...host, verbatimModuleSyntax: true }).luaSource)
+  assert.ok(!build(source + ' export const other=def;').luaSource)
+})
+
 test('An ignored import still propagates a real require error', () => {
   for (const binding of ['{ Foo }', '* as Foo'])
     run(
@@ -191,8 +214,9 @@ test('Default, unauthorized and relative imports still require normal module res
     const result = build(missing, options)
     assert.ok(!result.luaSource && !result.source)
   }
-  for (const name of ['./foo', 'other'])
-    assert.ok(!build(missing.replace('"foo"', JSON.stringify(name)), { ...host, luaExternalModules: new Set(['foo', './foo']) }).luaSource)
+  const invalid = ['./foo', '../foo', '/foo', 'a/../foo', 'a//foo', 'a\\foo', 'a\nfoo', 'c:/foo']
+  const options = { ...host, luaExternalModules: new Set(invalid) }
+  for (const name of [...invalid, 'other']) assert.ok(!build(missing.replace('"foo"', JSON.stringify(name)), options).luaSource)
 })
 
 test('External imports retain original specifier, binding and following statement coordinates', () => {

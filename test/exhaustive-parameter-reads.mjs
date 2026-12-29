@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -29,20 +29,10 @@ test('Lua templates retain parameter values after exhaustive guards', () => {
   const result = compile({ target: 'lua', rootFileNames: [entry], projectFileName: null, sourceOverlay })
   assert.ok(result.luaSource, JSON.stringify(result.refusals.slice(0, 3)))
   assert.equal(result.dynamicFallback.valueCount, 0)
-  const output = execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys; from lupa.lua54 import LuaRuntime; print(LuaRuntime().execute(sys.stdin.read()).result)'
-    ],
-    { input: result.luaSource, encoding: 'utf8' }
-  )
+  const output = runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; print(LuaRuntime().execute(sys.stdin.read()).result)'], {
+    input: result.luaSource,
+    encoding: 'utf8'
+  })
   assert.equal(output.trim(), expected)
 })
 

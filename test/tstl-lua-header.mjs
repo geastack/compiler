@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import ts from 'typescript'
@@ -42,18 +42,8 @@ test('A receiverless signature forwards just the declared operands to the live L
   const [direct, member] = modules.bindings.map((b) => b.id)
   assert.ok(linked.includes('a = ' + direct + '("hi")'))
   assert.ok(linked.includes('b = ' + member + '("abc")'))
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa import lua51,lua54;src=sys.stdin.read();lua51.LuaRuntime().execute(src);lua54.LuaRuntime().execute(src)'
-    ],
+  runLuaPython(
+    ['import sys;from lupa import lua51,lua54;src=sys.stdin.read();lua51.LuaRuntime().execute(src);lua54.LuaRuntime().execute(src)'],
     {
       input:
         modules.lua +

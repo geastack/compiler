@@ -3191,8 +3191,13 @@ const renderFieldDispatcher = (
       ...sidecarDelete,
       '    return false;'
     ]),
-    // Freeze the sidecar entries without changing their native value carrier.
-    ...integrityMember('freeze', true)('void gea_freezeOwnIndex()', [...baseIndexFreeze, ...sidecarFreeze]),
+    // NativeIndexFieldTable requires freeze alongside get, set, define and
+    // delete. Omitting it when no Object.freeze is reachable would silently
+    // disable the entire typed index protocol for ordinary dynamic accesses.
+    ...(dynamicProtocol ? dynamicIndexMember : integrityMember('freeze', true))('void gea_freezeOwnIndex()', [
+      ...baseIndexFreeze,
+      ...sidecarFreeze
+    ]),
     // Seal keeps typed index values writable while making their present entries non-configurable.
     ...integrityMember('seal', true)('void gea_sealOwnIndex()', [
       ...(base && !base.native ? [`    this->${base.structName}::gea_sealOwnIndex();`] : []),

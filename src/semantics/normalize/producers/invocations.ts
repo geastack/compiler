@@ -1876,7 +1876,7 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     }
 
     const args: readonly ts.Expression[] = node.arguments ?? []
-    const isOptionalChain = ts.isCallExpression(node) && ts.isOptionalChain(node)
+    const chain = ts.isCallExpression(node) && ts.isOptionalChain(node)
     const rawCallee = unwrapErased(node.expression)
     // `a?.()`, `a.b?.()`, and `a?.b()` all reach this producer -- the census
     // routes every `CallExpression` to `invocation` regardless of chain shape,
@@ -1886,8 +1886,10 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
     // unblocked property access, so nothing would stop this producer from
     // calling it unconditionally -- silently running the call on a
     // possibly-nullish value instead of skipping it.
-    const guardExpression = isOptionalChain ? optionalCallGuardOf(node as ts.CallExpression) : null
-    if (isOptionalChain && guardExpression === null) {
+    const base = chain ? optionalCallGuardOf(node) : null
+    const guardExpression = base && !context.intrinsicGuardPresent?.(base) ? base : null
+    const isOptionalChain = chain && guardExpression !== null
+    if (chain && base === null) {
       return {
         kind: 'blocked',
         blocker: blocked(candidate.id, 'invocation', 'optional chaining requires short-circuit selection semantics', 'P0')
@@ -2291,7 +2293,7 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       // present value. Reusing the earlier branch would violate dominance for
       // a?.b?.method(), whereas a?.b.method() stays inside a's original guard.
       const receiverBranch: CitedBranch =
-        guardExpression !== null && optionalChainGuardOf(calleeUnwrapped.expression) === guardExpression ? 'present' : 'expression'
+        guardExpression !== null && optionalChainGuardOf(calleeUnwrapped.expression, context) === guardExpression ? 'present' : 'expression'
       operands.push(
         operand(
           'receiver',

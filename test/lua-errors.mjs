@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { runLuaPython } from '../scripts/lua-test-runtime.mjs'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { compile } from '../dist/compiler.js'
@@ -18,20 +18,9 @@ function check(source, assertions, options = {}) {
     JSON.stringify([result.refusals.filter((x) => x.stage !== 'census').slice(0, 4), result.diagnostics.diagnostics.slice(0, 2)])
   )
   assert.equal(result.dynamicFallback.valueCount, 0)
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input: 'local m=(function()\n' + result.luaSource + '\nend)().create()\n' + assertions }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], {
+    input: 'local m=(function()\n' + result.luaSource + '\nend)().create()\n' + assertions
+  })
 }
 
 test('Error constructors preserve branding, stack, cause, names and messages', () => {
@@ -83,6 +72,52 @@ debug=nativeDebug
 print=nativePrint
 assert(table.concat(out,"|")=="name=sample value=2|sample 2|sample|sample|sample|Assertion failed: invalid|Trace: trace",table.concat(out,"|"))
 `
+  )
+})
+
+test('TSTL console preserves native print arguments and formats only literal templates', () => {
+  check(
+    `class Log {
+      write(template:string) {
+        console.log()
+        console.info("Hello","There")
+        console.warn("Hello %%s","there")
+        console.error("Hello %s","there")
+        console.log(template,"there")
+        console.log("invalid %q %q", "one")
+      }
+      fail(){ console.assert(false,"message","more") }
+      escaped(){ console.assert(false,"message %%s","info") }
+      formatted(){ console.assert(false,"message %s","info") }
+      trace(){ console.trace() }
+      message(){ console.trace("Hello","there") }
+    } new Log()`,
+    `
+    local out={}
+    local nativePrint,nativeDebug=print,debug
+    print=function(...) out[#out+1]=table.pack(...) end
+    m:write("Hello %s")
+    assert(out[1].n==0)
+    assert(out[2].n==2 and out[2][1]=="Hello" and out[2][2]=="There")
+    assert(out[3].n==1 and out[3][1]=="Hello %s")
+    assert(out[4].n==1 and out[4][1]=="Hello there")
+    assert(out[5].n==2 and out[5][1]=="Hello %s" and out[5][2]=="there")
+    assert(out[6].n==2 and out[6][1]=="invalid %q %q" and out[6][2]=="one")
+    for key,message in pairs({fail="message",escaped="message %s",formatted="message info"}) do
+      local ok,e=pcall(m[key],m)
+      assert(not ok and e==message,tostring(e))
+    end
+    m:trace()
+    m:message()
+    assert(out[7][1]:match("^stack traceback:"))
+    assert(out[8][1]:match("^Hello there"))
+    debug=nil
+    m:message()
+    assert(out[9][1]=="Hello there")
+    debug=nativeDebug
+    print=nativePrint
+    `,
+    { luaTstlTables: true, luaTstlSyntax: true }
   )
 })
 
@@ -192,18 +227,5 @@ test('Lua traceback maps translate ordinary and anonymous frames without replaci
     debug.traceback=original
     assert(result=="app.ts:8: in function <nested.ts:4>\\napp.ts:8: in function <app.lua:77>\\nlib.ts:6: in function <lib.ts:6>\\n[C]: in ?",result)
   `
-  execFileSync(
-    'uv',
-    [
-      'run',
-      '--no-project',
-      '--with',
-      'lupa==2.9',
-      'python',
-      '-I',
-      '-c',
-      'import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'
-    ],
-    { input }
-  )
+  runLuaPython(['import sys;from lupa.lua54 import LuaRuntime;LuaRuntime().execute(sys.stdin.read())'], { input })
 })

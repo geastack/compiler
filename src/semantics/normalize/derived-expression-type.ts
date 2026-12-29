@@ -2192,6 +2192,17 @@ export const isStandardInterfaceType = (checker: ts.TypeChecker, anchor: ts.Node
   return symbol !== undefined && symbol === standardInterfaceSymbol(checker, anchor, name)
 }
 
+/** The first completion can carry a scalar. Exhaustion and IteratorClose
+ * can return undefined even if TReturn excludes it. Storage and reads of
+ * the standard result property must agree on this extra state. */
+export const completionCanBeAbsent = (declaration: ts.Declaration | null | undefined, type: ts.Type): boolean =>
+  !!declaration &&
+  ts.isPropertySignature(declaration) &&
+  ts.isInterfaceDeclaration(declaration.parent) &&
+  declaration.parent.name.text === 'IteratorReturnResult' &&
+  declaration.getSourceFile().hasNoDefaultLib &&
+  (type.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike)) !== 0
+
 /**
  * Whether a type is the global `Object` INTERFACE -- `x: Object`, spelled as a
  * real TypeScript annotation.

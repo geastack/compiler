@@ -179,6 +179,7 @@ export const createLuaTargetManifest = (plan: SealedRepresentationPlan, graph: S
       ),
       'protocol:iterator:next:iterator',
       'protocol:iterator:close:iterator',
+      ...['number', 'boolean', 'string', 'symbol'].map((type) => 'computation:strict-equality:dynamic-' + type),
       // Literal operands are lowered directly, without a selected result in the plan.
       ...[...physicalTypes, 'scalar(number)', 'scalar(boolean)', 'string', 'null', 'undefined'].map((key) => 'computation:typeof:' + key),
       ...errorHelpers,
