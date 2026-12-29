@@ -5,7 +5,15 @@ import type { DeclarationId } from '../../identity/ids.js'
 import type { IrBody, IrOperand, IrOperation } from '../../ir/model.js'
 import type { BindingPlacement, BindingStorage } from '../../projection/bindings.js'
 import type { Representation } from '../../representation/model.js'
-import { commonStringNumberMethod, dynamicNumberAddition, numeric, numericInput, presentReceiver, stringNumberUnion } from './operators.js'
+import {
+  commonStringNumberMethod,
+  dynamicNumberAddition,
+  numeric,
+  numericInput,
+  presentReceiver,
+  stringNumberUnion,
+  wordPrelude
+} from './operators.js'
 
 export const mathProtocols = ['Math@1', 'NumberConstructor@1']
 export const mathHelpers: string[] = []
@@ -401,7 +409,8 @@ export function mathPreludeFor(
 ): string[] {
   const builtins = new Set<string>()
   const constants = new Map<string, string>()
-  let parsing = false,
+  let words = false,
+    parsing = false,
     dynamicPair = false,
     dynamicNumeric = false
   for (const body of bodies) {
@@ -412,6 +421,7 @@ export function mathPreludeFor(
       }
     for (const block of body.blocks.values())
       for (const op of block.operations) {
+        if (op.kind === 'compute' && ['~', '&', '|', '^', '<<', '>>', '>>>'].includes(op.operator)) words = true
         if (op.kind === 'binding-read') {
           const name = globals(placements.get(op.declaration)?.storage)
           if (name) builtins.add(name)
@@ -444,6 +454,7 @@ export function mathPreludeFor(
       }
   }
   const lines: string[] = []
+  if (words) lines.push(wordPrelude)
   if (parsing || dynamicNumeric || builtins.has('jsNumber.parseInt') || builtins.has('jsNumber.parseFloat')) lines.push(numericParsers)
   if (dynamicNumeric)
     lines.push(`local function numericPrimitive(v)

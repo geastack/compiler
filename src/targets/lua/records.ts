@@ -7,13 +7,16 @@ export const recordProperties = ['record:define-own-property:false', 'record:get
 
 type RecordLayout = Extract<Representation, { kind: 'record' }>
 
+function dataValue(r: Representation): boolean {
+  if (r.kind === 'array-object') return !r.recursive && !r.extension && dataValue(r.element)
+  return primitive(r) || recordRepresentation(r)
+}
+
 // A Lua table preserves the allocation through copies of a reference. A
 // plain slot is faithful only for required data fields with no possible
 // descriptor or missing-vs-undefined distinction.
 export const recordRepresentation = (r: Representation): r is RecordLayout =>
-  r.kind === 'record' &&
-  !r.accessors.length &&
-  r.fields.every(({ required, value }) => required && (primitive(value) || recordRepresentation(value)))
+  r.kind === 'record' && !r.accessors.length && r.fields.every(({ required, value }) => required && dataValue(value))
 
 export function emitRecord(
   op: IrOperation,
@@ -22,7 +25,8 @@ export function emitRecord(
   put: (expression: string) => void,
   lines: string[],
   refuse: (detail: string) => never,
-  quote: (text: string) => string
+  quote: (text: string) => string,
+  folded = false
 ): boolean {
   function checkField(layout: RecordLayout, name: string, actual: Representation) {
     const field = layout.fields.find((field) => field.key === name)
@@ -68,7 +72,7 @@ export function emitRecord(
       if (!writable || !enumerable || !configurable) return refuse('custom record property attributes')
     }
     checkField(layout, name, op.value.representation)
-    lines.push(slot + ' = ' + value(op.value))
+    if (!folded) lines.push(slot + ' = ' + value(op.value))
     // Both operations thread their receiver. Assignment expressions
     // independently retain the RHS operand in the enclosing IR.
     if (op.result) put(receiver)

@@ -4,6 +4,8 @@ import type { FunctionId } from '../../identity/ids.js'
 import type { IrBody, IrOperation, IrOperand } from '../../ir/model.js'
 import type { Representation } from '../../representation/model.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
+import { representationKey } from '../../representation/model.js'
+import { recordRepresentation } from './records.js'
 import { declaredReceiver, functionArguments } from './functions.js'
 import { presentReceiver, primitive } from './operators.js'
 
@@ -196,13 +198,25 @@ export function objectRuntimeNeeded(bodies: readonly IrBody[]): boolean {
           return true
         if (op.kind === 'get' && objectCarrier(op.receiver.representation) && op.result.representation.kind === 'function-value-dispatch')
           return true
+        // The entire module must agree on plain table storage. A structural
+        // view with a computed, missing or widened field needs normal lookup.
+        if ((op.kind === 'get' || op.kind === 'set' || op.kind === 'define-own-property') && op.receiver.representation.kind === 'record') {
+          const layout = op.receiver.representation
+          const key = definitions.get(op.key.value)
+          if (!recordRepresentation(layout) || key?.kind !== 'constant' || key.literal !== 'string') return true
+          const f = layout.fields.find((field) => field.key === key.text)
+          const actual = op.kind === 'get' ? op.result.representation : op.value.representation
+          if (!f || representationKey(f.value) !== representationKey(actual)) return true
+          if (op.kind === 'define-own-property' && (!op.attributes.writable || !op.attributes.configurable || !op.attributes.enumerable))
+            return true
+        }
         if (op.kind === 'allocate-record' && op.objectRest) return true
         if (
           op.kind === 'allocate-record' &&
           op.ordinaryObjectPrototype &&
           objectCarrier(op.result.representation) &&
           op.result.representation.kind === 'record' &&
-          (op.result.representation.accessors.length > 0 || op.result.representation.fields.some((f) => !f.required || !primitive(f.value)))
+          !recordRepresentation(op.result.representation)
         )
           return true
       }
@@ -309,6 +323,15 @@ function object.propertyIsEnumerable(o,k)
 end
 function object.toString() return "[object Object]" end
 function object.valueOf(o) return o end
+-- Named record fields use their own string slot. Accessors, absent slots
+-- and callable structural views still need the descriptor-aware lookup.
+function object.field(o,k)
+  if type(o)=="table" then
+    local v=rawget(o,k)
+    if v~=nil then return v end
+  end
+  return object.get(o,k)
+end
 function object.get(o,k)
   k=propertyKey(k)
   if type(o)=="string" then
@@ -360,6 +383,14 @@ function object.set(o,k,v)
     return o
   elseif not d.writable then error("Read only property") end
   properties(o)[actual(o,k)]=v
+  return o
+end
+-- A private order table preserves undefined own fields and key order
+-- without a descriptor call per entry. Flags must not alias across fields.
+function object.data(o,order)
+  local fields={}
+  for _,k in ipairs(order) do fields[k]={writable=true,configurable=true,enumerable=true} end
+  metadata[o]={order=order,flags=fields,extensible=true}
   return o
 end
 function object.literal(...)
@@ -520,10 +551,13 @@ function object.getOwnPropertyDescriptors(o)
   end
   return out
 end
-function object.defineProperty(o,key,desc)
+-- IR data definitions already carry all three attributes. Their descriptor
+-- is private, so it can become the stored flags without reflecting on a
+-- temporary JS object or losing an explicitly undefined value.
+local function defineProperty(o,key,desc,knownData)
   if (type(o)~="table" and type(o)~="function") or o==null then error("Invalid descriptor target") end
-  local accessor=object.hasOwn(desc,"get") or object.hasOwn(desc,"set")
-  local data=object.hasOwn(desc,"value") or object.hasOwn(desc,"writable")
+  local accessor=not knownData and (object.hasOwn(desc,"get") or object.hasOwn(desc,"set"))
+  local data=knownData or object.hasOwn(desc,"value") or object.hasOwn(desc,"writable")
   if accessor and data then error("Invalid mixed descriptor") end
   if (desc.get~=nil and type(desc.get)~="function") or (desc.set~=nil and type(desc.set)~="function") then error("Expected accessor function") end
   local k=propertyKey(key)
@@ -534,16 +568,21 @@ function object.defineProperty(o,key,desc)
   if array.isArray(o) and (not d or not indexKey(k) or accessor or data) then
     error(jsError.TypeError("Unsupported array descriptor"),0)
   end
-  local fields={"writable","configurable","enumerable"}
   if not d then
     if not m.extensible then error("Object is not extensible") end
     if not (m.reserved and m.reserved[k]) then m.order[#m.order+1]=k end
+    if knownData then
+      properties(o)[k]=desc.value
+      desc.value=nil
+      m.flags[k]=desc
+      return o
+    end
     d={writable=false,enumerable=false,configurable=false}
   elseif not d.configurable then
     if desc.configurable or (desc.enumerable~=nil and desc.enumerable~=d.enumerable) or
       (accessor and not d.accessor) or (data and d.accessor) or
       (object.hasOwn(desc,"get") and d.get~=desc.get) or (object.hasOwn(desc,"set") and d.set~=desc.set) or
-      (not d.writable and (desc.writable or (object.hasOwn(desc,"value") and not object.is(desc.value,properties(o)[k]))))
+      (not d.writable and (desc.writable or ((knownData or object.hasOwn(desc,"value")) and not object.is(desc.value,properties(o)[k]))))
       then error("Cannot redefine property") end
   end
   if accessor then
@@ -553,11 +592,14 @@ function object.defineProperty(o,key,desc)
   elseif data and d.accessor then
     d.accessor,d.get,d.set,d.writable=nil,nil,nil,false
   end
+  local fields={"writable","configurable","enumerable"}
   for _,field in ipairs(fields) do if desc[field]~=nil then d[field]=desc[field] end end
   m.flags[k]=d
-  if object.hasOwn(desc,"value") then properties(o)[k]=desc.value end
+  if knownData or object.hasOwn(desc,"value") then properties(o)[k]=desc.value end
   return o
 end
+function object.defineProperty(o,key,desc) return defineProperty(o,key,desc,false) end
+function object.defineData(o,key,desc) return defineProperty(o,key,desc,true) end
 function object.defineProperties(o,descs)
   local keys=names(descs,false)
   for i=0,keys.length-1 do local k=keys[i];object.defineProperty(o,k,descs[k]) end
@@ -849,6 +891,8 @@ export function emitObject(
       !(layout.kind === 'record' && layout.fields.some((f) => f.key === name))
     )
       put('withReceiver(object.' + name + ')')
+    else if (name && layout.kind === 'record' && /^[A-Za-z_$]/.test(name) && layout.fields.some((f) => f.key === name))
+      put('object.field(' + slot + ')')
     else put('object.get(' + slot + ')')
     return true
   }
@@ -857,7 +901,7 @@ export function emitObject(
   else if (op.kind === 'define-own-property') {
     const { writable, configurable, enumerable } = op.attributes
     expr =
-      'object.defineProperty(' +
+      'object.defineData(' +
       slot +
       ',{value=' +
       value(op.value) +

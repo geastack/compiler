@@ -813,3 +813,49 @@ test('Constructor selection precedes argument updates and dispatches the chosen 
     'assert(m.run()=="3:15:2")'
   )
 })
+
+test('large Lua frames preserve nested array values, back edges and caller state across recursion', () => {
+  const rows = Array.from({ length: 32 }, (_, i) => '[' + Array.from({ length: 8 }, (_, j) => i * 8 + j).join(',') + ']')
+  check(
+    `export function sum(n: number): number {
+      const rows = [${rows.join(',')}]
+      let result = 0
+      for (let i = 0; i < rows.length; i++) result += rows[i][n]
+      return n > 0 ? result + sum(n-1) + rows[31][n] : result
+    }`,
+    'assert(m.sum(0)==3968 and m.sum(2)==12499)'
+  )
+})
+
+test('oversized Lua frames preserve mutable bindings across protected blocks and closure calls', () => {
+  const values = Array.from({ length: 205 }, (_, i) => 'let x' + i + '=seed+' + i)
+  const captures = values.map((_, i) => 'if (x' + i + ' < 0) return -1')
+  check(
+    `export function make(seed: number) {
+      ${values.join(';')}
+      const add = (step: number) => {
+        ${captures.join(';')}
+        try {
+          if (step < 0) throw step
+          x204 += step
+        } catch { x204 = x0 }
+        return x204
+      }
+      return add
+    }`,
+    'local a=m.make(3); local b=m.make(12); assert(a(1)==208 and b(2)==218 and a(-1)==3 and a(2)==5)'
+  )
+})
+
+test('Direct Lua fallthrough preserves joins, simultaneous values, and back edges', () => {
+  const source = `
+    export function choose(ok:boolean){return ok ? "yes" : "no"}
+    export function loop(n:number){
+      let x=0,y=1
+      for(let i=0;i<n;i++){ if(i===2)continue;const old=x;x=y;y+=old }
+      return x*100+y
+    }`
+  const result = compile({ target: 'lua', rootFileNames: [entry], projectFileName: null, sourceOverlay: new Map([[entry, source]]) })
+  run(result, 'assert(m.choose(true)=="yes" and m.choose(false)=="no");assert(m.loop(0)==1 and m.loop(5)==305)')
+  assert.doesNotMatch(result.luaSource, /goto (b\d+)\s+::\1::/)
+})

@@ -1,6 +1,7 @@
 import type { LuaAmbientBinding, LuaReceiverFrame } from '../../semantics/lua-receiver-diagnostics.js'
 import { wellKnownSymbolMemberOfKey } from '../../representation/well-known-symbols.js'
 import type { LuaBundle, LuaModuleVarargs } from '../../semantics/model/lua-operators.js'
+import { compactFrame } from './compact.js'
 import { localDefinitionsOf } from '../../ir/body-operation-index.js'
 import { operandsOfIrOperation } from '../../ir/queries.js'
 import { checkedTupleTags, checkedIteratorTags, checkedMultipleFields, checkedRecordFields } from './conversions.js'
@@ -187,8 +188,7 @@ interface Program {
   factory?: IrOperation
 }
 
-// SSA values and mutable binding cells occupy distinct locals. All locals are
-// declared before the first label so a forward edge cannot enter a scope.
+// A binding cell belongs to the defining frame, even when only a closure reads it.
 function storageOwnedBy(placement: BindingPlacement | undefined, body: IrBody) {
   const storage = placement?.storage
   return (storage?.kind === 'local' || storage?.kind === 'region') && storage.owner === body.sourceOwner
@@ -308,9 +308,37 @@ const planBody = (
   }
   const lines: string[] = guarded ? ['local blocks = {}'] : []
   const mark = program.sourceMap?.statements(lines)
-  const locals = [...ids.values(), ...cells.values()]
-  if (locals.length + args.length > 190) refuse('function exceeds Lua local limit')
-  if (locals.length) lines.push('local ' + locals.join(','))
+  // All storage precedes the first label so jumps cannot enter a local scope.
+  // Reserve registers for helper expressions and give each oversized invocation
+  // its own spill table. Cells get priority so ordinary closures never retain
+  // the frame's temporary values. Distinct depths must not shadow outer cells.
+  const budget = 190 - args.length
+  const compact =
+    !guarded && !program.sourceMap?.debugName && !program.tstlTables && !forwarding && !program.extensions.multiple
+      ? compactFrame(body)
+      : undefined
+  const homes = compact?.registers ?? ids
+  const registers = new Map([...homes.values()].map((name) => [name, name]))
+  if (registers.size + cells.size <= budget) {
+    if (registers.size || cells.size) lines.push('local ' + [...registers.values(), ...cells.values()].join(','))
+  } else {
+    if (budget < 1) refuse('too many Lua function parameters')
+    const locals: string[] = []
+    const frame = '__spill' + depth
+    let slot = 0
+    const allocate = <K>(names: Map<K, string>) => {
+      for (const [id, name] of names) {
+        if (locals.length < budget - 1) locals.push(name)
+        else names.set(id, frame + '[' + ++slot + ']')
+      }
+    }
+    allocate(cells)
+    allocate(registers)
+    lines.push('local ' + frame + ' = {}')
+    if (locals.length) lines.push('local ' + locals.join(','))
+  }
+  for (const [id, name] of homes) ids.set(id, registers.get(name)!)
+  if (compact) for (const [id, target] of compact.omit) ids.set(id, ids.get(target)!)
   for (const id of renewed) lines.push(localName(id) + '={}')
   // Keep the iteration cell alive across renewals. Two functions created
   // in the same iteration must still see mutations from each other.
@@ -462,22 +490,35 @@ const planBody = (
   const entryKind = body.blocks.get(body.entry)?.terminator.kind
   const dispatch = portable && (body.blockOrder.length > 1 || (entryKind !== 'return' && entryKind !== 'throw'))
   const pc = '__continue' + depth
+  // Only direct Lua control flow can fall through. Guarded blocks return
+  // a continuation, and mapped programs retain their statement boundaries.
+  const direct = !guarded && !portable && !program.sourceMap && !unchanged
+  const targets = new Set<IrBlockId>()
+  const labelLines = new Map<number, IrBlockId>()
+  let following: IrBlockId | undefined
   // Move all incoming phi values simultaneously, including back edges.
-  function edge(from: IrBlockId, to: IrBlockId): string {
+  function edge(from: IrBlockId, to: IrBlockId, fall = false): string {
     const assignments = body.blocks.get(to)!.operations.flatMap((op) => {
       if (op.kind !== 'phi') return []
       const arm = op.incoming.find((item) => item.block === from) ?? refuse('missing phi input')
       return [{ dest: ids.get(op.result.id)!, source: value(arm.value) }]
     })
-    return (
-      (assignments.length ? assignments.map((a) => a.dest).join(',') + ' = ' + assignments.map((a) => a.source).join(',') + '; ' : '') +
-      (guarded ? 'return ' + quote(label(to)) : dispatch ? pc + ' = ' + quote(label(to)) : 'goto ' + label(to))
-    )
+    const moves = assignments.length
+      ? assignments.map((a) => a.dest).join(',') + ' = ' + assignments.map((a) => a.source).join(',') + '; '
+      : ''
+    if (fall && direct && to === following) return moves
+    targets.add(to)
+    return moves + (guarded ? 'return ' + quote(label(to)) : dispatch ? pc + ' = ' + quote(label(to)) : 'goto ' + label(to))
   }
+  const fallthrough =
+    body.blockOrder[0] === body.entry && (!program.sourceMap || (body.blockOrder.length === 1 && !program.sourceMap.debugName))
+  const straight = fallthrough && body.blockOrder.length === 1 && (entryKind === 'return' || entryKind === 'throw')
   if (dispatch) lines.push('local ' + pc + ' = ' + quote(label(body.entry)), 'while true do')
-  else if (!guarded && !portable) lines.push('goto ' + label(body.entry))
+  else if (!guarded && !portable && !fallthrough) lines.push('goto ' + label(body.entry))
   let firstBlock = true
-  blocks: for (const id of body.blockOrder) {
+  if (!fallthrough) targets.add(body.entry)
+  blocks: for (const [index, id] of body.blockOrder.entries()) {
+    following = body.blockOrder[index + 1]
     if (unchanged && (id === unchanged.term.whenTrue || id === unchanged.term.whenFalse)) continue
     const block = body.blocks.get(id)!
     let returnedCall: string | undefined
@@ -486,7 +527,10 @@ const planBody = (
     if (dispatch) {
       lines.push((firstBlock ? 'if ' : 'elseif ') + pc + ' == ' + quote(label(id)) + ' then')
       firstBlock = false
-    } else if (!portable) lines.push(guarded ? 'blocks.' + label(id) + ' = function(caught)' : '::' + label(id) + '::')
+    } else if (!portable && (guarded || !straight)) {
+      if (direct) labelLines.set(lines.length, id)
+      lines.push(guarded ? 'blocks.' + label(id) + ' = function(caught)' : '::' + label(id) + '::')
+    }
     for (const op of block.operations) {
       if (op === unchanged?.test || forwarding?.skip.has(op)) continue
       mark?.(op)
@@ -644,6 +688,21 @@ const planBody = (
       }
       const put = (expr: string) => {
         if (!('result' in op) || !op.result) return refuse('missing operation result')
+        if (compact?.constants.has(op.result.id)) {
+          ids.set(op.result.id, expr)
+          return
+        }
+        if (compact?.omit.has(op.result.id)) return
+        const data = compact?.groups.get(op)
+        if (data) {
+          const fields = data.map((d) => {
+            const key = keys.get(d.key.value)!
+            const name = lexicalName(key) && value(d.key) === quote(key) ? key : '[' + value(d.key) + ']'
+            return name + '=' + value(d.value)
+          })
+          expr = '{' + fields.join(',') + '}'
+          if (program.objects) expr = 'object.data(' + expr + ',{' + data.map((d) => value(d.key)).join(',') + '})'
+        }
         lines.push(ids.get(op.result.id)! + ' = ' + expr)
       }
       // Source globals share a private table with declared global var cells.
@@ -719,7 +778,7 @@ const planBody = (
           if (read?.kind === 'binding-read') {
             const arity = program.debugCalls.get(read.declaration)
             const name = typeof arity === 'number' && program.sourceMap?.debugName?.(read.declaration)
-            if (typeof arity === 'number' && name && lexicalName(name) && !/^v\d+$/.test(name)) {
+            if (typeof arity === 'number' && name && lexicalName(name) && !/^(?:v|__spill)\d+$/.test(name)) {
               const args = op.arguments.map((arg, i) => {
                 const input = definitions.get(arg.value)
                 const literal = input?.kind === 'convert' ? definitions.get(input.source.value) : input
@@ -820,7 +879,19 @@ const planBody = (
       }
       if (emitString(op, value, keyOf, put, lines, refuse, program.tstlTables)) continue
       if (emitArray(op, value, keyOf, put, lines, refuse, quote, arrayElements, program.tstlTables, program.arrayLiteral)) continue
-      if (emitRecord(op, value, keyOf, put, lines, refuse, quote)) continue
+      if (
+        emitRecord(
+          op,
+          value,
+          keyOf,
+          put,
+          lines,
+          refuse,
+          quote,
+          !!compact?.groups.has(op) || ('result' in op && !!op.result && !!compact?.omit.has(op.result.id))
+        )
+      )
+        continue
       switch (op.kind) {
         case 'get-iterator': {
           const source = value(op.receiver)
@@ -917,7 +988,9 @@ const planBody = (
               ? program.sourceMap?.debugName?.(declarationOfFunction(op.functionId))
               : null
           const local: LocalFunction | undefined =
-            name && lexicalName(name) && !/^(?:v\d+|functionInfo|withReceiver|withOmittedReceiver)$/.test(name) ? { name } : undefined
+            name && lexicalName(name) && !/^(?:v\d+|__spill\d+|functionInfo|withReceiver|withOmittedReceiver)$/.test(name)
+              ? { name }
+              : undefined
           const closure = nestedClosure(nested, takesSelf, local)
           if (local?.definition) lines.push('do', local.definition)
           put(!takesSelf && program.receiverFrame?.(op.lineage) === 'implicit' ? 'withOmittedReceiver(' + closure + ')' : closure)
@@ -939,7 +1012,7 @@ const planBody = (
           // Lua introduces this local only after evaluating the RHS, so
           // class initialization still resolves helpers in its outer scope.
           const name = program.sourceMap?.debugName?.(op.declaration)
-          if (name && lexicalName(name) && !/^v\d+$/.test(name)) {
+          if (name && lexicalName(name) && !/^(?:v|__spill)\d+$/.test(name)) {
             const identifier = program.sourceMap?.declaration(op.declaration, true) ?? ''
             lines.push('do', 'local ' + identifier + name + ' = ' + definition)
             put(name)
@@ -1405,19 +1478,19 @@ const planBody = (
           lines.push(edge(term.whenTrue, unchanged.join))
           break
         }
-        lines.push(
-          'if ' +
-            value(inverted ?? term.condition) +
-            ' then ' +
-            edge(id, inverted ? term.whenFalse : term.whenTrue) +
-            ' else ' +
-            edge(id, inverted ? term.whenTrue : term.whenFalse) +
-            ' end'
-        )
+        {
+          const yes = edge(id, inverted ? term.whenFalse : term.whenTrue, true)
+          const no = edge(id, inverted ? term.whenTrue : term.whenFalse, true)
+          const test = value(inverted ?? term.condition)
+          if (!yes && no) lines.push('if not (' + test + ') then ' + no + ' end')
+          else if (yes) lines.push('if ' + test + ' then ' + yes + (no ? ' else ' + no : '') + ' end')
+        }
         break
-      case 'jump':
-        lines.push(edge(id, term.target))
+      case 'jump': {
+        const jump = edge(id, term.target, true)
+        if (jump) lines.push(jump)
         break
+      }
       case 'return':
         if (forwarding?.tail) {
           lines.push('do return ... end')
@@ -1442,6 +1515,14 @@ const planBody = (
     }
     mark?.(null)
     if (guarded) lines.push('end')
+  }
+  if (labelLines.size) {
+    let write = 0
+    for (const [index, line] of lines.entries()) {
+      const block = labelLines.get(index)
+      if (block === undefined || targets.has(block)) lines[write++] = line
+    }
+    lines.length = write
   }
   mark?.(null, true)
   if (dispatch) lines.push('end', 'end')

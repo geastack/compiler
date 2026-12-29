@@ -70,6 +70,18 @@ assert(pairs.a==3 and pairs.b==2)
   )
 })
 
+test('literal fields keep independent attributes and explicitly undefined own values', () => {
+  run(
+    `export function create() {
+       const items = [{ name: 'first', value: undefined }, { name: 'second', value: undefined }]
+       Object.defineProperty(items[0], 'value', { enumerable: false })
+       return [Object.keys(items[0]).length, Object.keys(items[1]).length,
+         Object.hasOwn(items[0], 'value') ? 1 : 0, Object.hasOwn(items[1], 'value') ? 1 : 0]
+     }`,
+    'assert(x[0]==1 and x[1]==2 and x[2]==1 and x[3]==1)'
+  )
+})
+
 test('an inferred descriptor return retains the data descriptor and undefined value', () => {
   run(
     `export function create() {
@@ -364,4 +376,53 @@ test('Function-valued fields survive an any rest parameter without changing iden
      }`,
     'assert(x==true)'
   )
+})
+
+test('plain data uses native tables without spilling constant temporaries or losing JS key order', () => {
+  const rows = Array.from({ length: 50 }, (_, i) => `{ "end": ${i}, z: undefined, "2": false, a: "value" }`)
+  const source = `const data = [${rows.join(',')}]
+    export function keys(i:number) { return Object.keys(data[i]) }
+    export function create() { return data }`
+  const result = compile({ target: 'lua', projectFileName: null, rootFileNames: [entry], sourceOverlay: new Map([[entry, source]]) })
+  assert.ok(result.luaSource, JSON.stringify(result.refusals))
+  assert.match(result.luaSource, /= object\.data\(\{/)
+  assert.doesNotMatch(result.luaSource, /__spill/)
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: `local mod=(function()\n${result.luaSource}\nend)()
+local a=mod.create()
+assert(a.length==50 and a[0]["end"]==0 and a[49]["end"]==49 and a[0]~=a[1])
+local keys=mod.keys(7)
+assert(keys.length==4 and keys[0]=="2" and keys[1]=="end" and keys[2]=="z" and keys[3]=="a")`
+  })
+})
+
+test('typed named field reads preserve false values and structural accessor receivers', () => {
+  const source = `type Row={ visible:boolean }
+    export function visible(row:Row){ return row.visible }
+    export function keys(row:Row){ return Object.keys(row) }
+    export function create(){return {visible:false}}
+    export function accessor(){return {flag:true, get visible(){return this.flag}}}`
+  const result = compile({ target: 'lua', projectFileName: null, rootFileNames: [entry], sourceOverlay: new Map([[entry, source]]) })
+  assert.ok(result.luaSource, JSON.stringify(result.refusals))
+  assert.match(result.luaSource, /= object\.field\(/)
+  runLuaPython(['import sys; from lupa.lua54 import LuaRuntime; LuaRuntime().execute(sys.stdin.read())'], {
+    input: `local factory=(function()\n${result.luaSource}\nend)()
+local x=factory.create()
+assert(factory.visible(x)==false)
+x.visible=true
+assert(factory.visible(x)==true)
+local y=factory.accessor()
+assert(factory.visible(y)==true)
+y.flag=false
+assert(factory.visible(y)==false)`
+  })
+})
+
+test('Nested required records in arrays use direct fields and independent storage', () => {
+  const source = `const data={rows:[{label:'first',active:false},{label:'second',active:true}]};
+    export function create(){data.rows[0].active=true;return data.rows}`
+  const result = compile({ target: 'lua', projectFileName: null, rootFileNames: [entry], sourceOverlay: new Map([[entry, source]]) })
+  assert.ok(result.luaSource, JSON.stringify(result.refusals))
+  assert.doesNotMatch(result.luaSource, /function object\.(field|data)\(/)
+  run(source, 'assert(x[0].active and x[1].active and x[0].label=="first" and x[1].label=="second")')
 })
