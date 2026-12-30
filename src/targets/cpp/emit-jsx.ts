@@ -863,26 +863,10 @@ const isNodeChild = (representation: Representation): boolean =>
   (representation.kind === 'native-record-ref' && representation.native === 'gea::embedded::ui::NodeHandle')
 
 /**
- * A CONDITIONAL subtree child -- `{companion.view === 7 && <div class="page"/>}`
- * -- whose value is either one node or nothing.
- *
- * A third node-shaped carrier, distinct from `isNodeChild` and needing its own
- * apply, because "nothing" is a state the program asked for: the subtree has to
- * come DOWN when the condition goes false, which a rule written for a component
- * invocation (whose thunk always produces a node) has no case for.
- *
- * The screen is deliberately exact rather than "a union that mentions a node",
- * because what makes the binding correct is that every OTHER arm renders
- * nothing. `gea::jsx::child`'s own rules are the authority for which those are:
- * a `bool` arm is dropped ("JSX drops a boolean child rather than printing
- * it"), and an absent optional appends nothing. A `string` or number arm is not
- * one of them -- `{name && <Row/>}` over a string really does render the string
- * when it is non-empty -- so such a union falls through to the once-only path
- * rather than being bound to a rule that would silently drop its other half.
- * That is a stated gap, not a refusal, and it is the same gap it was before.
- *
- * Exactly one node arm, for the same reason: two would make "which subtree is
- * on screen" a question the apply cannot answer from a handle alone.
+ * A conditional slot can hold a single node, text, or nothing. In particular
+ * `src && <img src={src}/>` retains the string arm of &&. The slot itself
+ * must subscribe even when that arm is initially empty, before the image
+ * exists to subscribe to its own props. Keep this in sync with nodeOfArm.
  */
 const isOptionalNodeChild = (representation: Representation): boolean => {
   if (representation.kind === 'optional') return representation.payload.kind === 'native-handle'
@@ -895,7 +879,7 @@ const isOptionalNodeChild = (representation: Representation): boolean => {
       continue
     }
     if (value.kind === 'null' || value.kind === 'undefined' || value.kind === 'void') continue
-    if (value.kind === 'scalar' && value.domain === 'boolean') continue
+    if (value.kind === 'string' || (value.kind === 'scalar' && value.domain !== 'bigint')) continue
     return false
   }
   return nodes === 1

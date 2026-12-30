@@ -1,10 +1,16 @@
 # Lua 5.4 target
 
-Build geatsc with `npm run build`. Compile a TypeScript entry with
-`geatsc compile view.ts --target lua --no-project --out-dir dist`.
-The compiler writes `dist/view.lua`. For newer standard library declarations
-use a project with an appropriate `lib` or a TypeScript triple-slash lib
-reference. Without a project the frontend defaults to ES2022.
+Use this target to call TypeScript code from a Lua application. The
+compiler checks your program, lowers it to the same intermediate
+representation used for native builds, and emits a Lua module.
+
+For a complete XTEINK application, follow the
+[InkApp guide](https://github.com/geastack/cli/blob/main/docs/inkapp.md).
+The Gea CLI also builds the interface and packages the app for XTOS.
+
+## Call TypeScript from Lua
+
+Save this example as `view.ts`.
 
 ```ts
 export class Meter {
@@ -18,6 +24,19 @@ export function twice(n: number) {
 }
 ```
 
+From a compiler checkout, run `npm run build` first. With `geatsc` on
+your PATH, compile the file and start Lua in the output directory so
+`require` can find `view.lua`.
+
+```sh
+geatsc compile view.ts --target lua --no-project --out-dir dist
+cd dist
+lua
+```
+
+At the Lua prompt, construct a meter and pass its updated value to
+the exported function.
+
 ```lua
 local m = require("view")
 local meter = m.Meter(2)
@@ -25,14 +44,22 @@ meter:raise()
 assert(m.twice(meter.level) == 6)
 ```
 
-Public bindings are roots for reachability and IR shaking. The entry
+Without a project, the frontend defaults to ES2022. For newer library
+declarations, use a project with an appropriate `lib` or a TypeScript
+triple-slash library reference.
+
+The compiler keeps public bindings and the code they depend on. The entry
 returns a read-only table with live export lookups. Call exported functions
 with dot syntax and instance methods with colon syntax. Indices in emitted
 arrays start at zero. Use `.length` for their logical length. An exported
 async function returns a promise. Call `p:drain()` at host event boundaries
 to run pending jobs. The module drains initialization jobs once.
 
-InkApp uses a separate entry convention. In a single unexported module with a
+## How InkApp loads a component
+
+InkApp component trees use ordinary modules with live exports for slot
+bindings and frame callbacks. Self-contained reactive components use a
+separate factory convention. In a single unexported module with a
 straight-line body ending in a zero-argument class construction, the final
 construction becomes a factory. Call `require("view").create()` to make each
 instance. Use explicit exports for ordinary modules with initialization effects.
@@ -40,6 +67,19 @@ The Gea plugin projects component IR into this input shape. The CLI supplies
 the XTOS layout and event adapter. The example and emulator test are in the
 CLI's `docs/inkapp.md`. A compiler feature alone does not extend the set of
 component trees or CSS properties supported by that adapter.
+
+## Reading generated Lua
+
+A straight-line function can reuse a local after its last read. A closure
+keeps its captured bindings, and each call gets its own storage if the
+function exceeds the local register budget. In ordinary control flow,
+execution can continue directly into the next block after any simultaneous
+assignments. Source maps and protected calls can require explicit jumps.
+
+Records with required fields can use plain Lua tables, including nested
+records and simple arrays. When the program needs property descriptors,
+the runtime checks for a stored field before looking up an accessor or an
+inherited value. A stored `false` counts as a present field.
 
 ## TypeScriptToLua compatibility options
 
@@ -286,8 +326,11 @@ promise tests check the actual completion values, timing and rejection paths.
   opt-in fallback values.
 - An exported generic with several specializations can share an implementation
   if its capture-free functions have identical plans. Distinct plans require
-  runtime dispatch and are refused. Functions that exceed Lua's local-variable
-  budget can also be refused.
+  runtime dispatch and are refused.
+- Lua reserves direct locals for function parameters and binding cells before
+  assigning SSA temporaries. Large functions spill excess values into a private
+  table per call, so recursion and captured variables keep independent storage.
+  A parameter list that exhausts the local budget can still be refused.
 - The frontend lowers local legacy class, property, method and parameter
   decorator calls, including local factories. The replacement class case
   requires a known compatible constructor. Imported decorators, arbitrary

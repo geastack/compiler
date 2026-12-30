@@ -776,6 +776,12 @@ export function emitArray(
     const carrier = representationKey(rep.element)
     let result = ''
     let slots: string[] = []
+    // Lua numbers list fields from one. Spell just the JS zero slot
+    // explicitly, and leave register headroom on very large constructors.
+    const addSlot = (expression: string) => {
+      const index = slots.length
+      slots.push(index > 0 && index <= 32 ? expression : '[' + index + ']=' + expression)
+    }
     const flush = () => {
       if (!slots.length && result) return
       const part = 'array.literal({length=' + slots.length + '.0,' + slots.join(',') + '})'
@@ -783,9 +789,9 @@ export function emitArray(
       slots = []
     }
     for (const item of op.elements) {
-      if (item.kind === 'hole') slots.push('[' + slots.length + ']=array.hole')
+      if (item.kind === 'hole') addSlot('array.hole')
       else if (item.kind === 'element' && directLuaConversion(item.value.representation, rep.element)) {
-        slots.push('[' + slots.length + ']=' + value(item.value))
+        addSlot(value(item.value))
       } else if (
         item.kind === 'spread' &&
         item.value.representation.kind === 'array-object' &&

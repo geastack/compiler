@@ -3,6 +3,7 @@
 | Document                                                 | What it covers                                                                                                                            |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | [ARCHITECTURE.md](ARCHITECTURE.md)                       | The pipeline a program passes through, which layer owns which question, and the three constraints the design answers to. Read this first. |
+| [LUA.md](LUA.md)                                         | Compiling TypeScript for Lua 5.4, calling exported functions, and understanding target limits.                                            |
 | [MODULE-RESOLUTION.md](MODULE-RESOLUTION.md)             | How imports find executable package implementations, and what the compiler asks TypeScript's resolver.                                    |
 | [NODE-PROJECTS.md](NODE-PROJECTS.md)                     | Running `geatsc` in an existing Node project: entry discovery, dependency install, and where the executables and generated C++ land.      |
 | [CLI-PLUGINS.md](CLI-PLUGINS.md)                         | Writing a compiler plugin and loading it with `--plugin`: the module shape, the hooks, and what a plugin may replace.                     |

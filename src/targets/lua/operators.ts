@@ -65,13 +65,22 @@ const truth = (r: Representation, x: string): string | null => {
   return null
 }
 
-// Modulo in Lua is floor-based. Use that here to wrap a truncated finite
-// number into the signed range before any native bitwise operation. The
-// reduction also handles Lua hosts with 32-bit integers and double floats.
-const word = (x: string) => {
-  const truncated = '(math.abs(' + x + ') < math.huge and math.modf(' + x + ') or 0)'
-  return '((' + truncated + ' % 4294967296.0 + 2147483648.0) % 4294967296.0 - 2147483648.0)'
-}
+// Keep bit patterns in the VM's integer domain. On a float32 Lua build
+// adding 2^31 before reduction erases even 1 | 2, and converting a result
+// back to float discards the low bits before a subsequent mask.
+export const wordPrelude = `local function jsWord(x)
+  if math.type(x) == "integer" then return (x & 0x7fffffff) - (x & 0x80000000) end
+  if not (math.abs(x) < math.huge) then return 0 end
+  if x < -2147483648.0 or x >= 2147483648.0 then
+    x = math.fmod(x,4294967296.0)
+    x = math.modf(x)
+    if x < -2147483648.0 then x = x + 4294967296.0
+    elseif x >= 2147483648.0 then x = x - 4294967296.0 end
+  end
+  return (math.modf(x))
+end`
+
+const word = (x: string) => 'jsWord(' + x + ')'
 
 const bitwise = (operator: string, a: string, b: string): string | null => {
   const x = word(a)
@@ -81,13 +90,15 @@ const bitwise = (operator: string, a: string, b: string): string | null => {
     case '&':
     case '|':
     case '^':
-      return '(' + x + ' ' + (operator === '^' ? '~' : operator) + ' ' + y + ') * 1.0'
+      return '(' + x + ' ' + (operator === '^' ? '~' : operator) + ' ' + y + ')'
     case '<<':
-      return '((' + x + ' << ' + shift + ') & 0x7fffffff) * 1.0 - (((' + x + ' << ' + shift + ') >> 31) & 1) * 2147483648.0'
+      return word(x + ' << ' + shift)
     case '>>':
-      return 'math.floor(' + x + ' / (2.0 ^ ' + shift + ')) * 1.0'
+      return `(${x} < 0 and ~((~${x}) >> ${shift}) or (${x} >> ${shift}))`
     case '>>>':
-      return 'math.floor((' + x + ' % 4294967296.0) / (2.0 ^ ' + shift + ')) * 1.0'
+      // Logical right shift fills with zeros on both 32- and 64-bit Lua.
+      // Only a zero shift can leave a negative int32 needing unsigned promotion.
+      return `(${shift} == 0 and ${x} < 0 and (${x} + 4294967296.0) or ((${x} & 0xffffffff) >> ${shift}))`
     default:
       return null
   }
@@ -127,7 +138,7 @@ export function luaOperator(op: ComputeOperation | TestOperation, value: (operan
     if (!numeric(left)) return null
     if (operator === '-') return '-(' + x + ' * 1.0)'
     if (operator === '+') return x + ' * 1.0'
-    if (operator === '~') return '(~' + word(x) + ') * 1.0'
+    if (operator === '~') return '(~' + word(x) + ')'
     return null
   }
   if (!b || op.operands.length !== 2) return null

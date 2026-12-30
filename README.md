@@ -1,9 +1,9 @@
 # geatsc
 
-geatsc compiles TypeScript ahead of time to C++. The output contains no
-JavaScript engine or interpreter. A C++ toolchain builds it into a native
-binary for the target: ESP32 or RP2350 firmware, a macOS, iOS, Linux or Windows
-app, an Xbox game, or a server executable.
+geatsc compiles TypeScript ahead of time to C++ or [Lua 5.4](docs/LUA.md).
+Use the default C++ target to build native firmware, desktop and mobile
+apps, games, or servers without embedding a JavaScript engine. Use the Lua
+target when the host already runs Lua, as on an XTEINK reader.
 
 The input is an ordinary TypeScript program, type-checked by the TypeScript
 compiler. geatsc uses those types to pick native C++ representations: classes
@@ -171,6 +171,22 @@ node scripts/probe-carriers.mjs test/fixtures/language.ts
 
 Prints the carrier and C++ spelling chosen for every declaration, and counts
 unresolved and boxed carriers. Exits non-zero when either count is not zero.
+
+## Emitting Lua
+
+To compile a TypeScript module for an existing Lua host, run
+
+```sh
+geatsc compile view.ts --target lua --no-project --out-dir dist
+```
+
+Load `dist/view.lua` with `require` from Lua. TypeScript exports become
+fields on the returned module. The [Lua guide](docs/LUA.md) shows how to
+call functions, construct classes, and work with arrays and promises.
+
+For a Gea app on the XTEINK X4 Pro, use `gea build --target inkapp` from
+the app directory. The [InkApp guide](https://github.com/geastack/cli/blob/main/docs/inkapp.md)
+covers the UI renderer, emulator, and installation.
 
 ## Emitting C++
 

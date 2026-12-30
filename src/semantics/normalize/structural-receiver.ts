@@ -439,6 +439,9 @@ export const createReceiverResolver = (
       if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
         const keyword = firstOwnThisKeyword(declaration.body)
         const receiver = keyword && checker.getTypeAtLocation(keyword)
+        // Contextual this on a replacement method is the instance the
+        // assignment targets. Its body reads that same receiver slot.
+        if (receiver && receiver === checker.getTypeAtLocation(target.expression) && receiver.isClass()) return receiver
         const literal = receiver?.getSymbol()?.valueDeclaration
         if (literal && ts.isObjectLiteralExpression(literal) && receiver === checker.getTypeAtLocation(target.expression)) {
           const key = ts.isPropertyAccessExpression(target) ? target.name : target.argumentExpression

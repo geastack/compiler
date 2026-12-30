@@ -108,6 +108,11 @@ test('Lua primitive operators match JavaScript including NaN, signed zero, fmod 
   )
   const words = [
     [-1, 0],
+    [1, 2],
+    [-1, 1],
+    [-2147483648.25, 30],
+    [-2147483649.75, 4],
+    [0x7fffffff, -1],
     [2 ** 31, 31],
     [2 ** 32 + 3, 35],
     [-9.5, -31.4],
@@ -122,6 +127,47 @@ test('Lua primitive operators match JavaScript including NaN, signed zero, fmod 
   add('union', pair, 'return x | y', words, (x, y) => x | y)
   add('xor', pair, 'return x ^ y', words, (x, y) => x ^ y)
   run(members, checks)
+})
+
+test('Lua bit masks retain exact integer storage across shifts, OR and XOR on narrow hosts', () => {
+  const entry = resolve(import.meta.dirname, 'lua-operators.ts')
+  const program = `
+    export function bits(width: number) {
+      let mask = 0
+      for (let x = 0; x < width; x++) mask |= 1 << x
+      return mask
+    }
+    export function low(value: number) { return (((value | (1 << 30)) ^ 2) >> 1) & 7 }
+  `
+  const result = compile({
+    target: 'lua',
+    projectFileName: null,
+    rootFileNames: [entry],
+    sourceOverlay: new Map([[entry, program]])
+  })
+  assert.ok(result.luaSource, JSON.stringify([result.refusals, result.diagnostics.diagnostics]))
+  // Checking the value alone on a desktop VM misses the float32 rounding
+  // introduced by forcing the result of a native operator through * 1.0.
+  runLuaPython(
+    [
+      `
+import sys
+from lupa.lua54 import LuaRuntime
+vm = LuaRuntime()
+m = vm.execute(sys.stdin.read())
+vm.execute('''
+  local m = ...
+  for width=1,31 do
+    local mask = m.bits(width)
+    assert(math.type(mask) == "integer" and mask == (1 << width) - 1)
+  end
+  assert(m.bits(32) == -1)
+  assert(m.low(13) == 7)
+''', m)
+`
+    ],
+    { input: result.luaSource }
+  )
 })
 
 test('Lua typeof handles literal operands without any bindings of their types', () => {

@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { recordWithOptionalExtras } from './field-bindings.js'
 import { inheritedAccessorOfAssignment } from '../inherited-accessor.js'
 import type { ValueFlowIndex } from './flow/model.js'
 import { functionLocalBindingWritesAreComplete } from './flow/value-provenance.js'
@@ -97,6 +98,38 @@ export const recordStorageFamilies = (
     const inferred = parameters.typeAt(field.initializer)
     return inferred && (inferred.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 ? inferred : raw
   }
+  // The holder's slot must give back what the source view declares, not
+  // merely accept it: a read through the source view is the slot's value
+  // narrowed by absence, and a literal reads back as its own primitive. A
+  // slot typed by a looser record -- `{ element?: { kind: string } }` holding
+  // a union arm's `element: Rep` -- accepts every arm yet has dropped the
+  // rest of `Rep`, so the source view's own field read would need a
+  // conversion from the looser record back to the union, which cannot exist.
+  const givesBack = (to: ts.Type, property: ts.Symbol): boolean => {
+    const slot = to.getProperty(property.name)
+    if (!slot) return false
+    const declared = checker.getBaseTypeOfLiteralType(memberStorageType(property))
+    const held = memberStorageType(slot)
+    const arms = held.isUnion() ? held.types : [held]
+    // An absent arm -- `undefined`, or the `null` a nullable slot holds -- is
+    // the absence the view's read already answers, not a value to give back.
+    return arms.every(
+      (arm) => (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0 || checker.isTypeAssignableTo(arm, declared)
+    )
+  }
+  const retains = (from: ts.Type, to: ts.Type): boolean => {
+    const keys = new Set(to.getProperties().map((p) => p.name))
+    return (
+      from.getProperties().every((p) => keys.has(p.name)) &&
+      checker.isTypeAssignableTo(from, to) &&
+      from.getProperties().every((p) => givesBack(to, p))
+    )
+  }
+  const adopt = (from: ts.Type, to: ts.Type): void => {
+    parents.set(from, to)
+    const symbol = sharedSymbolOf(from)
+    if (symbol && symbol !== to.getSymbol()) symbolParents.set(symbol, to)
+  }
   const pairs = new Map<ts.Type, Set<ts.Type>>()
   const connect = (source: ts.Type, target: ts.Type, depth = 0): void => {
     source = root(source)
@@ -123,38 +156,6 @@ export const recordStorageFamilies = (
       return
     }
     if (!plain(source) || !plain(target)) return
-    // The holder's slot must give back what the source view declares, not
-    // merely accept it: a read through the source view is the slot's value
-    // narrowed by absence, and a literal reads back as its own primitive. A
-    // slot typed by a looser record -- `{ element?: { kind: string } }` holding
-    // a union arm's `element: Rep` -- accepts every arm yet has dropped the
-    // rest of `Rep`, so the source view's own field read would need a
-    // conversion from the looser record back to the union, which cannot exist.
-    const givesBack = (to: ts.Type, property: ts.Symbol): boolean => {
-      const slot = to.getProperty(property.name)
-      if (!slot) return false
-      const declared = checker.getBaseTypeOfLiteralType(memberStorageType(property))
-      const held = memberStorageType(slot)
-      const arms = held.isUnion() ? held.types : [held]
-      // An absent arm -- `undefined`, or the `null` a nullable slot holds -- is
-      // the absence the view's read already answers, not a value to give back.
-      return arms.every(
-        (arm) => (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0 || checker.isTypeAssignableTo(arm, declared)
-      )
-    }
-    const retains = (from: ts.Type, to: ts.Type): boolean => {
-      const keys = new Set(to.getProperties().map((p) => p.name))
-      return (
-        from.getProperties().every((p) => keys.has(p.name)) &&
-        checker.isTypeAssignableTo(from, to) &&
-        from.getProperties().every((p) => givesBack(to, p))
-      )
-    }
-    const adopt = (from: ts.Type, to: ts.Type): void => {
-      parents.set(from, to)
-      const symbol = sharedSymbolOf(from)
-      if (symbol && symbol !== to.getSymbol()) symbolParents.set(symbol, to)
-    }
     if (retains(source, target)) adopt(source, target)
     // A return or narrowed read can describe a stricter view of an already
     // wider physical holder. Keep that holder; do not drop its optional slots.
@@ -175,6 +176,60 @@ export const recordStorageFamilies = (
       target = setter?.parameters[0] ? typeAt(setter.parameters[0]) : typeAt(write.naming)
     }
     if (target) connect(typeAt(write.value), target)
+  }
+  // The checker can absorb a richer array into the fallback's narrower
+  // element type at ?? before either reaches a readonly parameter. Join
+  // their storage here, while both actual allocation types are visible.
+  const elementOf = (type: ts.Type) => {
+    const array = checker.getNonNullableType(type)
+    if (!checker.isArrayType(array)) return
+    const item = checker.getIndexTypeOfType(array, ts.IndexKind.Number)
+    if (
+      !item ||
+      !(item.flags & ts.TypeFlags.Object) ||
+      item.isClass() ||
+      item.isIntersection() ||
+      item.aliasTypeArguments?.length ||
+      item.getCallSignatures().length ||
+      item.getConstructSignatures().length ||
+      checker.getIndexInfosOfType(item).length ||
+      !item.getProperties().length ||
+      !item.getProperties().every((p) => p.flags & ts.SymbolFlags.Property)
+    )
+      return
+    return item
+  }
+  for (const site of flow?.calls ?? []) {
+    const args = site.call.arguments
+    if (!args) continue
+    for (const arg of args) {
+      if (!ts.isIdentifier(arg)) continue
+      const decl = checker.getSymbolAtLocation(arg)?.valueDeclaration
+      if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)) continue
+      const expr = decl.initializer
+      if (!expr || !ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) continue
+      const context = checker.getContextualType(arg)
+      if (!context || checker.getNonNullableType(context).getSymbol()?.name !== 'ReadonlyArray') continue
+      const view = elementOf(context),
+        rich = elementOf(typeAt(expr.left)),
+        fallback = elementOf(typeAt(expr.right))
+      if (!view || !rich || !fallback || rich === fallback || !rich.isClassOrInterface() || !view.isClassOrInterface() || !plain(fallback))
+        continue
+      if (
+        !checker.isTypeAssignableTo(rich, view) ||
+        !checker.isTypeAssignableTo(fallback, view) ||
+        !fallback.getProperties().every((p) => view.getProperty(p.name) && rich.getProperty(p.name)) ||
+        !view.getProperties().every((p) => rich.getProperty(p.name))
+      )
+        continue
+      if ([rich, fallback, view].some((t) => root(t) !== t)) continue
+      const storage = recordWithOptionalExtras(checker, view, rich)
+      if (!storage || ![rich, fallback, view].every((type) => retains(type, storage))) continue
+      for (const type of [rich, fallback, view]) {
+        if (type === storage) continue
+        adopt(type, storage)
+      }
+    }
   }
   let initializers: Map<ts.Symbol, Set<ts.Identifier>> | undefined
   const dataMembers = new Map<ts.Declaration, Set<ts.Symbol>>()
