@@ -2434,27 +2434,37 @@ test('a host construction argument closes only when the census carries it native
   const number: Representation = { kind: 'scalar', domain: 'number' }
   const element = record('host-construct-element', [{ key: 'id', value: number }])
   const elements: Representation = { kind: 'array-object', element, ownership: 'shared-refcount', extension: null }
-  const set: Representation = { kind: 'keyed-collection', family: 'set', key: element, value: null, ownership: 'shared-refcount' }
-  const callee = hostConstructor('SetConstructor')
-  const frameFor = (formal: Representation) => ({
-    parameters: [{ value: formal, ownership: 'owned' as const, passing: 'by-value' as const }],
-    restFrom: null,
-    receiver: null,
-    result: set
-  })
-  const demand = (formal: Representation) =>
-    reflectionExposureOf(
-      [bodyOf([hostConstruct(callee, set, [operand('elements', elements)], { hostFrame: frameFor(formal) })])],
+  const boxed: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
+  const holder = record('host-construct-holder', [{ key: 'size', value: number }])
+  const demand = (protocol: string, formal: Representation, result: Representation) => {
+    const callee = hostConstructor(protocol)
+    const hostFrame = {
+      parameters: [{ value: formal, ownership: 'owned' as const, passing: 'by-value' as const }],
+      restFrom: null,
+      receiver: null,
+      result
+    }
+    return reflectionExposureOf(
+      [bodyOf([hostConstruct(callee, result, [operand('elements', elements)], { hostFrame })])],
       new Map(),
       null,
-      { representations: [callee, set, elements, element], shakeComplete: true }
+      { representations: [callee, result, elements, element], shakeComplete: true }
     ).records.get('host-construct-element' as never)?.level
-  assert.equal(demand(elements), 'keys-only', 'the pre-existing array reaches its formal in its own native carrier')
-  assert.equal(
-    demand({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }),
-    'full',
-    'an argument whose formal would box it is an open boundary'
-  )
+  }
+  assert.equal(demand('HolderConstructor', elements, holder), 'keys-only', 'the pre-existing array reaches its formal in its own carrier')
+  assert.equal(demand('HolderConstructor', boxed, holder), 'full', 'an argument whose formal would box it is an open boundary')
+
+  // A collection never enters its ambient formal: emission walks the source, so
+  // what each element becomes in the collection decides, whatever the formal is.
+  const setOf = (key: Representation): Representation => ({
+    kind: 'keyed-collection',
+    family: 'set',
+    key,
+    value: null,
+    ownership: 'shared-refcount'
+  })
+  assert.equal(demand('SetConstructor', boxed, setOf(element)), 'keys-only', 'the walk stores each element in its own carrier')
+  assert.equal(demand('SetConstructor', boxed, setOf(boxed)), 'full', 'a set of boxed values boxes each element')
 
   // A handle that states its own joined convention is asked for that one:
   // `ErrorConstructor`'s `(message?: string)` receives a string through the

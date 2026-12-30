@@ -20,6 +20,7 @@ import { hostObjectWalkedSourcesOf } from './host-template-conversions.js'
 import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
 import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
+import { nativeArrayCallbackFrameOf } from './native-array-callback-frame.js'
 import { iterableTemplateReadsOf } from './native-method-frames.js'
 import { hostTemplateFrameOf, nativeCallFrameOf, nativeIteratorMethodFrameOf, receivedCallArguments } from './call-entry.js'
 import { censusClassStaticFieldSlots, staticFieldSlotOf } from './class-static-fields.js'
@@ -38,6 +39,7 @@ import { nativeGenericCallEntriesOf } from './generic-call-entry.js'
 import { nativeSuperInitializationOf } from './native-class-initialization.js'
 import { nativeClassAccessorEntryOf } from './native-class-accessor.js'
 import { nativeClassConstructionOf } from './native-class-construction.js'
+import { nativeCollectionSeedOf } from './native-collection-seed.js'
 import { nativeHostConstructionOf } from './native-host-construction.js'
 import { closePhysicalClassReflection } from './physical-class-reflection.js'
 import { absentClassArmRead, classFamilyLacksKey } from './absent-class-arm.js'
@@ -1015,8 +1017,8 @@ export const reflectionExposureOf = (
       }
     }
     promote(rows, representation, reason, classes, deriver, expandedFull, publishedChildrenCache, observe)
-    // Only a promotion that newly publishes a surface is a site worth fixing;
-    // most boundary promotions reach nothing new or no object surface at all.
+    // Every site is named, including one that publishes nothing new: fixing
+    // the first site that publishes a type only moves it to the next one.
     if (before !== null && currentOperation !== null) {
       const added = [...unrestricted].filter((key) => !before.has(key))
       const addedWatch = process.env.GEA_REFLECTION_ADDED
@@ -1026,14 +1028,11 @@ export const reflectionExposureOf = (
           `[REFLECTION-ADDED] reason=${reason} op=${currentOperation.kind} lineage=${String(currentOperation.lineage)} ` +
             `carrier=${representationKey(representation).slice(0, 160)} added=${named.map((key) => key.slice(0, 80)).join(' ; ')}`
         )
-      if (added.length > 0)
-        console.error(
-          `[REFLECTION-SITE] reason=${reason} op=${currentOperation.kind} lineage=${String(currentOperation.lineage)} new=${added.length} ` +
-            `carrier=${representationKey(representation).slice(0, 160)} first=${added
-              .slice(0, 3)
-              .map((key) => key.slice(0, 80))
-              .join(' ; ')}`
-        )
+      const first = added.slice(0, 3).map((key) => key.slice(0, 80))
+      console.error(
+        `[REFLECTION-SITE] reason=${reason} op=${currentOperation.kind} lineage=${String(currentOperation.lineage)} new=${added.length} ` +
+          `carrier=${representationKey(representation).slice(0, 160)}${first.length > 0 ? ` first=${first.join(' ; ')}` : ''}`
+      )
     }
   }
   /**
@@ -1627,8 +1626,10 @@ export const reflectionExposureOf = (
   // intentionally not evidence that its function object escaped.
   const materializedRepresentations = new Set<string>()
   const observedValues = new Set<IrValueId>()
+  const definitions = new Map<IrValueId, IrOperation>()
   for (const operation of operations) {
     const result = resultOfIrOperation(operation)
+    if (result) definitions.set(result.id, operation)
     if (result && !nativeDefinitionCallees.has(result.id)) materializedRepresentations.add(representationKey(result.representation))
     for (const operand of operandsOfIrOperation(operation)) {
       if (!nativeDefinitionCallees.has(operand.value)) materializedRepresentations.add(representationKey(operand.representation))
@@ -1793,8 +1794,10 @@ export const reflectionExposureOf = (
     // walk, so its frame is the whole proof, exactly as for a sealed native
     // call: `new WeakMap()` in a property-cache class publishes a fresh
     // empty collection, not the per-object bags it will later hold.
-    // See `nativeHostConstructionOf` for what stays open.
-    if (nativeHostConstructionOf(operation, options.conversions) !== null) {
+    // See `nativeHostConstructionOf` for what stays open. A collection filled
+    // from a source never enters that frame; `nativeCollectionSeedOf` asks for
+    // the element edges its walk runs instead.
+    if (nativeHostConstructionOf(operation, options.conversions) !== null || nativeCollectionSeedOf(operation, options.conversions)) {
       closedConstructOperations.add(operation)
       continue
     }
@@ -1970,6 +1973,12 @@ export const reflectionExposureOf = (
     const template = hostTemplateFrameOf(operation, options.conversions, deriver, classes, 'native-field-protocol')
     if (template !== undefined) {
       if (template) closedCallOperations.add(operation)
+      continue
+    }
+    // An Array callback method is printed from a runtime template too. Where
+    // its frame is not proved, the declared convention still decides.
+    if (nativeArrayCallbackFrameOf(operation, (value) => definitions.get(value) ?? null, classes, deriver, options.conversions)) {
+      closedCallOperations.add(operation)
       continue
     }
     const abi = unwrappedCallableAbi(operation.callee.representation)
