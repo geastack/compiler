@@ -145,7 +145,7 @@ const nativeDefaultCapability = (capability: ConversionCapability | undefined): 
     capability.materializer.nativeFieldProtocol === 'unused')
 
 /** Whether the census carries `source` into `target` under this proof. */
-const carriedNatively = (
+export const carriedNatively = (
   source: Representation,
   target: Representation,
   proof: CallFrameMatch,
