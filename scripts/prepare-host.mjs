@@ -5,7 +5,9 @@ import { vcpkgInstalled, vcpkgPackages, vcpkgRoot, vcpkgTriplet } from './host-t
 
 const step = (cwd, [command, ...args]) =>
   execFileSync(command, args, { cwd, stdio: 'inherit', shell: command === 'npm' && process.platform === 'win32' })
-if (!existsSync('dist/cli.js')) step(process.cwd(), ['npm', 'run', 'build'])
+// A clean gate starts without dist. release:check owns its full build and
+// contract checks. Standalone setup still needs to provide a usable CLI.
+if (process.env.GEA_RELEASE_CHECK_FOLLOWS !== '1' && !existsSync('dist/cli.js')) step(process.cwd(), ['npm', 'run', 'build'])
 
 if (process.platform === 'win32') {
   const vcpkg = vcpkgInstalled()
