@@ -94,17 +94,7 @@ type TaggedUnion = Extract<Representation, { kind: 'tagged-union' }>
 /** Where one target field's value comes from. */
 export type RecordFieldRead =
   /** A class method stored in a receiverless member frame; each call supplies its logical receiver. */
-  | {
-      readonly kind: 'bound-method'
-      /**
-       * The member's frame IS the method's own -- the same parameter
-       * carriers, and a result that is either the method's own or dropped
-       * (`void`) -- so the finite adapter forwards the arguments in that
-       * native frame (`boundMethodFrameIsNative`). The function retains its
-       * evaluated identity rather than capturing the source instance.
-       */
-      readonly nativeFrame?: true
-    }
+  | { readonly kind: 'bound-method' }
   /**
    * A class method the target stores with its receiver still a formal: the
    * prototype's own function object, unbound. `{ write: Stream['write'] }`
@@ -381,37 +371,124 @@ export type PairConvertible = (source: Representation, target: Representation, r
  */
 export type FamilyMemberKeys = ReadonlyMap<string, ReadonlySet<string>>
 
-/**
- * Effects of an already-admitted view, not another conversion predicate.
- * Copying a held carrier (including an already-dynamic cell) reads native
- * storage directly. A converted field, bound method or expando needs its own
- * transport contract before this view can dispense with dynamic field hooks.
- */
-/**
- * Whether a native class method fills a view member without converting
- * anything: every parameter carrier is the method's own, and the result is the
- * method's own or discarded by a `void` member. The finite callable view
- * passes the arguments through their native frame and retains the original
- * Function object. Its logical receiver is supplied by each invocation. A
- * member declaring `unknown` where the method returns `this` publishes that
- * result through the dynamic boundary.
- */
-const boundMethodFrameIsNative = (member: CallableAbi, own: CallableAbi | null): boolean => {
-  // Narrowed as a local: a narrowed read of the `result` field path is not
-  // the field's own carrier in a native build.
-  const result = member.result
-  return (
-    own !== null &&
-    member.restFrom === own.restFrom &&
-    member.argumentsFrame === own.argumentsFrame &&
-    member.parameters.length === own.parameters.length &&
-    member.parameters.every((parameter, index) => {
-      const held = own.parameters[index]
-      return held !== undefined && representationKey(held.value) === representationKey(parameter.value)
-    }) &&
-    (result.kind === 'void' || representationKey(result) === representationKey(own.result))
-  )
+type CarrierPair = readonly [from: Representation, to: Representation]
+
+/** What only the backend's registry and the program's layouts can say about a view's cost. Unanswered, a read or an arm keeps its boundary. */
+export interface RecordViewCosts {
+  /** The conventions of the class members a view reads. */
+  readonly layouts?: RecordLayoutPolicy
+  /**
+   * What the registry's own conversion of a pair still needs from reflection:
+   * nothing (`[]`), the carriers it names, or `null` for an open boundary.
+   */
+  readonly pairResidual?: (source: Representation, target: Representation) => readonly Representation[] | null
 }
+
+/** The cost of a sum's arm the registry converts without a view (`via: 'convert'`, or a home with no payload). */
+const convertedArmResidual = (
+  source: Representation | undefined,
+  target: Representation | undefined,
+  costs: RecordViewCosts | undefined
+): readonly Representation[] | null => {
+  if (source === undefined || target === undefined) return null
+  if (representationKey(source) === representationKey(target)) return []
+  return costs?.pairResidual?.(source, target) ?? null
+}
+
+const dispatchTargetOf = (plan: Extract<RecordViewPlan, { kind: 'dispatch' }>): Representation =>
+  plan.target.kind === 'optional' ? plan.target.payload : plan.target
+
+/**
+ * The carriers a finite method adapter converts when a call written against
+ * `member` runs a method whose own frame is `own` (`callableViewPlan`): each
+ * argument into its formal, each argument a rest Array packs, and the result
+ * unless a `void` member drops it. An argument the method has no formal for is
+ * dropped unread, and a formal the member has no argument for is `undefined`,
+ * so neither converts anything.
+ *
+ * `null` where the adapter is not that finite list, or where a receiver that
+ * is not a class handle would itself be converted.
+ */
+const methodFrameConversions = (member: CallableAbi, own: CallableAbi): CarrierPair[] | null => {
+  if (own.receiver !== null && own.receiver.kind !== 'class-ref') return null
+  if (member.argumentsFrame !== own.argumentsFrame) return null
+  if (member.argumentsFrame !== undefined && member.parameters.length !== own.parameters.length) return null
+  const out: CarrierPair[] = []
+  if (member.restFrom === own.restFrom) {
+    if (own.restFrom !== null && member.parameters.length !== own.parameters.length) return null
+    member.parameters.forEach((parameter, index) => {
+      const formal = own.parameters[index]
+      if (formal !== undefined) out.push([parameter.value, formal.value])
+    })
+  } else {
+    if (member.restFrom !== null || own.restFrom === null) return null
+    const from = own.restFrom
+    const rest = own.parameters[from]?.value
+    if (rest === undefined || rest.kind !== 'array-object') return null
+    member.parameters.forEach((parameter, index) => {
+      const formal = index < from ? own.parameters[index]?.value : rest.element
+      if (formal !== undefined) out.push([parameter.value, formal])
+    })
+  }
+  const result = member.result
+  if (result.kind !== 'void' && own.result.kind !== 'void') out.push([own.result, result])
+  return out
+}
+
+/**
+ * Every pair of carriers a class member read converts between, or `null` where
+ * that is not a closed list this module can state: a method entering a dynamic
+ * slot, a member some class of the family publishes in another convention this
+ * cannot follow, or a policy that does not answer.
+ *
+ * A method read selects the live allocation's own method and brings it to the
+ * static class's convention before the member's, so an override's frame is
+ * converted too. A getter's body runs against the instance itself, and only
+ * its answer is converted; a store through the view hands the setter the
+ * member's carrier.
+ */
+const classMemberConversions = (
+  layouts: RecordLayoutPolicy | undefined,
+  source: RecordViewSource,
+  field: RecordField,
+  read: Extract<RecordFieldRead, { kind: 'bound-method' | 'method-value' | 'class-accessor' }>
+): readonly CarrierPair[] | null => {
+  if (layouts === undefined || source.kind !== 'class-ref') return null
+  if (read.kind === 'class-accessor') {
+    const family = layouts.classSubtreeOf?.(source.declaration)
+    const setterOf = layouts.classAccessorSetterFor
+    if (family === undefined || family === null || setterOf === undefined) return null
+    const published = representationKey(read.value)
+    for (const entry of family) {
+      const answer = layouts.classAccessorFor?.(entry.declaration, field.key) ?? null
+      if (answer === null || representationKey(answer) !== published) return null
+    }
+    const written = setterOf(source.declaration, field.key)
+    return [[read.value, field.value], ...(written === null ? [] : [[field.value, written] as const])]
+  }
+  const member = abiOf(optionalMethodPayloadOf(field.value))
+  const own = layouts.classMethodAbiFor?.(source.declaration, field.key) ?? null
+  if (member === null || own === null) return null
+  const adapted = methodFrameConversions(member, own)
+  if (adapted === null) return null
+  const selected =
+    layouts.classMethodValueSourcesFor?.(source.declaration, field.key, { kind: 'function-value-dispatch', abi: own }) ?? null
+  if (selected === null) return null
+  const out = [...adapted]
+  for (const candidate of selected) {
+    const held = abiOf(candidate)
+    const converted = held === null ? null : methodFrameConversions(own, held)
+    if (converted === null) return null
+    out.push(...converted)
+  }
+  return out
+}
+
+/** The pairs of `conversions` that need the field protocol: neither one carrier nor a conversion the registry claims native. */
+const unprovenPairs = (conversions: readonly CarrierPair[], heldPairUnused: PairConvertible | undefined): readonly CarrierPair[] =>
+  conversions.filter(
+    ([from, to]) => representationKey(from) !== representationKey(to) && (heldPairUnused === undefined || !heldPairUnused(from, to))
+  )
 
 /**
  * `heldPairUnused(from, to)`: the conversion registry's claim that converting a
@@ -422,27 +499,47 @@ const fieldReadIsDirect = (
   field: RecordField,
   read: RecordFieldRead,
   direct: (plan: RecordViewPlan) => boolean,
-  heldPairUnused: PairConvertible | undefined
-): boolean =>
-  read.kind === 'absent' ||
-  // Installing a descriptor forwarder performs no Get. Actual observations
-  // need their own source/all-writer receipt and conversion citations.
-  read.kind === 'native-descriptor' ||
-  (read.kind === 'held' && read.nativeRecursive === true) ||
-  (read.kind === 'held' &&
-    (representationKey(read.held.value) === representationKey(field.value) ||
-      (heldPairUnused !== undefined && heldPairUnused(read.held.value, field.value)))) ||
-  (read.kind === 'view' && direct(read.plan)) ||
-  (read.kind === 'subclass-field' &&
-    read.arms.every(
-      (arm) =>
-        representationKey(arm.held.value) === representationKey(field.value) ||
-        (heldPairUnused !== undefined && heldPairUnused(arm.held.value, field.value))
-    )) ||
-  (read.kind === 'bound-method' && read.nativeFrame === true)
+  heldPairUnused: PairConvertible | undefined,
+  source: RecordViewSource,
+  layouts: RecordLayoutPolicy | undefined
+): boolean => {
+  if (read.kind === 'bound-method' || read.kind === 'method-value' || read.kind === 'class-accessor') {
+    const conversions = classMemberConversions(layouts, source, field, read)
+    return conversions !== null && unprovenPairs(conversions, heldPairUnused).length === 0
+  }
+  return (
+    read.kind === 'absent' ||
+    // Installing a descriptor forwarder performs no Get. Actual observations
+    // need their own source/all-writer receipt and conversion citations.
+    read.kind === 'native-descriptor' ||
+    (read.kind === 'held' && read.nativeRecursive === true) ||
+    (read.kind === 'held' &&
+      (representationKey(read.held.value) === representationKey(field.value) ||
+        (heldPairUnused !== undefined && heldPairUnused(read.held.value, field.value)))) ||
+    (read.kind === 'view' && direct(read.plan)) ||
+    (read.kind === 'subclass-field' &&
+      read.arms.every(
+        (arm) =>
+          representationKey(arm.held.value) === representationKey(field.value) ||
+          (heldPairUnused !== undefined && heldPairUnused(arm.held.value, field.value))
+      ))
+  )
+}
 
-export const recordViewUsesOnlyDirectFields = (plan: RecordViewPlan, heldPairUnused?: PairConvertible): boolean => {
-  const direct = (inner: RecordViewPlan): boolean => recordViewUsesOnlyDirectFields(inner, heldPairUnused)
+/**
+ * Effects of an already-admitted view, not another conversion predicate.
+ * Copying a held carrier (including an already-dynamic cell) reads native
+ * storage directly. A converted field, bound method or expando needs its own
+ * transport contract before this view can dispense with dynamic field hooks.
+ */
+export const recordViewUsesOnlyDirectFields = (
+  plan: RecordViewPlan,
+  heldPairUnused?: PairConvertible,
+  costs?: RecordViewCosts
+): boolean => {
+  const direct = (inner: RecordViewPlan): boolean => recordViewUsesOnlyDirectFields(inner, heldPairUnused, costs)
+  const converts = (from: Representation | undefined, to: Representation | undefined): boolean =>
+    convertedArmResidual(from, to, costs)?.length === 0
   switch (plan.kind) {
     case 'owned':
       return true
@@ -451,51 +548,72 @@ export const recordViewUsesOnlyDirectFields = (plan: RecordViewPlan, heldPairUnu
       return direct(plan.payload)
     case 'arm': {
       const arm = plan.target.arms[plan.index]
-      return plan.payload !== null
-        ? direct(plan.payload)
-        : arm !== undefined && representationKey(plan.source) === representationKey(arm.value)
+      return plan.payload !== null ? direct(plan.payload) : converts(plan.source, arm?.value)
     }
     case 'recast-union':
-      return plan.arms.every((arm) => arm.via === 'exact' || (arm.via !== 'convert' && direct(arm.via)))
+      return plan.arms.every(
+        (arm, index) =>
+          arm.via === 'exact' ||
+          (arm.via === 'convert' ? converts(plan.source.arms[index]?.value, plan.target.arms[arm.index]?.value) : direct(arm.via))
+      )
     case 'iterator-result':
     case 'present-field':
       return dispatchedHomesOf(plan).every((home) => {
         const arm = plan.target.arms[home.index]
-        return home.payload !== null
-          ? direct(home.payload)
-          : arm !== undefined && representationKey(plan.source) === representationKey(arm.value)
+        return home.payload !== null ? direct(home.payload) : converts(plan.source, arm?.value)
       })
     case 'dispatch':
-      return plan.arms.every((arm) => arm.via === 'exact' || arm.via === 'absent' || (arm.via !== 'convert' && direct(arm.via)))
+      return plan.arms.every(
+        (arm, index) =>
+          arm.via === 'exact' ||
+          arm.via === 'absent' ||
+          (arm.via === 'convert' ? converts(plan.source.arms[index]?.value, dispatchTargetOf(plan)) : direct(arm.via))
+      )
     case 'fields':
       return (
         !plan.expando &&
         plan.indexes.length === 0 &&
-        plan.fields.every(({ field, read }) => fieldReadIsDirect(field, read, direct, heldPairUnused))
+        plan.fields.every(({ field, read }) => fieldReadIsDirect(field, read, direct, heldPairUnused, plan.source, costs?.layouts))
       )
   }
 }
 
-/** Diagnostic twin of `recordViewUsesOnlyDirectFields`: `key:readKind` for each read keeping a plan indirect. */
 /**
  * What an INDIRECT view still needs from reflection. `emit-record-view.ts`
  * builds every `fields` view from the source's own C++ members and its
  * identity-keyed sidecar -- never through the source's field protocol -- so a
  * read that is not direct costs only its own per-field conversion: a sidecar
  * read adopts the dynamic value into the view's field (`field.value`), a held
- * read converts `held.value` into `field.value`. Those carriers are the
+ * read converts `held.value` into `field.value`, a class method converts the
+ * arguments and result its frame does not share with the member's, and a class
+ * accessor converts its getter's answer. Those carriers are the
  * residual; the source record itself stays out of it. A
  * `conn.command(ns, cmd, options)` call views an options record into a shared
  * options record, and treating that view as an unknown boundary published the
  * options' `session` -- and every object graph behind it -- to full
  * reflection.
  *
+ * A class kept behind an interface it does not name with `implements` is the
+ * same case: one method leaving out an argument the interface passes published
+ * the class and everything reachable from it.
+ *
  * `null` where a read's cost is not a per-field conversion this function
- * knows (an expando or index sidecar copy, a bound method, a class accessor,
- * a converting union arm): the caller keeps the whole-operand boundary.
+ * knows (an expando or index sidecar copy, a method entering a dynamic slot,
+ * a class member without a closed list of conversions, a union arm whose
+ * conversion the registry leaves open): the caller keeps the whole-operand boundary.
  */
-export const recordViewResidualReflection = (plan: RecordViewPlan, heldPairUnused?: PairConvertible): Representation[] | null => {
+export const recordViewResidualReflection = (
+  plan: RecordViewPlan,
+  heldPairUnused?: PairConvertible,
+  costs?: RecordViewCosts
+): Representation[] | null => {
   const out: Representation[] = []
+  const converts = (from: Representation | undefined, to: Representation | undefined): boolean => {
+    const residual = convertedArmResidual(from, to, costs)
+    if (residual === null) return false
+    out.push(...residual)
+    return true
+  }
   const walk = (inner: RecordViewPlan): boolean => {
     switch (inner.kind) {
       case 'owned':
@@ -506,23 +624,32 @@ export const recordViewResidualReflection = (plan: RecordViewPlan, heldPairUnuse
       case 'arm': {
         if (inner.payload !== null) return walk(inner.payload)
         const arm = inner.target.arms[inner.index]
-        return arm !== undefined && representationKey(inner.source) === representationKey(arm.value)
+        return converts(inner.source, arm?.value)
       }
       case 'recast-union':
-        return inner.arms.every((arm) => arm.via === 'exact' || (arm.via !== 'convert' && walk(arm.via)))
+        return inner.arms.every(
+          (arm, index) =>
+            arm.via === 'exact' ||
+            (arm.via === 'convert' ? converts(inner.source.arms[index]?.value, inner.target.arms[arm.index]?.value) : walk(arm.via))
+        )
       case 'dispatch':
-        return inner.arms.every((arm) => arm.via === 'exact' || arm.via === 'absent' || (arm.via !== 'convert' && walk(arm.via)))
+        return inner.arms.every(
+          (arm, index) =>
+            arm.via === 'exact' ||
+            arm.via === 'absent' ||
+            (arm.via === 'convert' ? converts(inner.source.arms[index]?.value, dispatchTargetOf(inner)) : walk(arm.via))
+        )
       case 'iterator-result':
       case 'present-field':
         return dispatchedHomesOf(inner).every((home) => {
           if (home.payload !== null) return walk(home.payload)
           const arm = inner.target.arms[home.index]
-          return arm !== undefined && representationKey(inner.source) === representationKey(arm.value)
+          return converts(inner.source, arm?.value)
         })
       case 'fields':
         if (inner.expando || inner.indexes.length > 0) return false
         for (const { field, read } of inner.fields) {
-          if (fieldReadIsDirect(field, read, () => false, heldPairUnused)) continue
+          if (fieldReadIsDirect(field, read, () => false, heldPairUnused, inner.source, costs?.layouts)) continue
           if (read.kind === 'view') {
             if (!walk(read.plan)) return false
           } else if (read.kind === 'sidecar') {
@@ -532,7 +659,11 @@ export const recordViewResidualReflection = (plan: RecordViewPlan, heldPairUnuse
             out.push(inner.source, field.value)
           } else if (read.kind === 'held') out.push(read.held.value, field.value)
           else if (read.kind === 'subclass-field') for (const arm of read.arms) out.push(arm.held.value, field.value)
-          else return false
+          else if (read.kind === 'bound-method' || read.kind === 'method-value' || read.kind === 'class-accessor') {
+            const conversions = classMemberConversions(costs?.layouts, inner.source, field, read)
+            if (conversions === null) return false
+            for (const pair of unprovenPairs(conversions, heldPairUnused)) out.push(...pair)
+          } else return false
         }
         return true
     }
@@ -540,18 +671,20 @@ export const recordViewResidualReflection = (plan: RecordViewPlan, heldPairUnuse
   return walk(plan) ? out : null
 }
 
-export const recordViewIndirectReads = (plan: RecordViewPlan, heldPairUnused?: PairConvertible): string[] => {
+/** Diagnostic twin of `recordViewUsesOnlyDirectFields`: `key:readKind` for each read keeping a plan indirect. */
+export const recordViewIndirectReads = (plan: RecordViewPlan, heldPairUnused?: PairConvertible, costs?: RecordViewCosts): string[] => {
   switch (plan.kind) {
     case 'optional':
     case 'assert':
-      return recordViewIndirectReads(plan.payload, heldPairUnused)
+      return recordViewIndirectReads(plan.payload, heldPairUnused, costs)
     case 'fields': {
       const out: string[] = []
       if (plan.expando) out.push('<expando>')
       if (plan.indexes.length > 0) out.push('<indexes>')
       for (const { field, read } of plan.fields) {
-        if (read.kind === 'view') out.push(...recordViewIndirectReads(read.plan, heldPairUnused).map((inner) => `${field.key}.${inner}`))
-        else if (!fieldReadIsDirect(field, read, () => true, heldPairUnused))
+        if (read.kind === 'view')
+          out.push(...recordViewIndirectReads(read.plan, heldPairUnused, costs).map((inner) => `${field.key}.${inner}`))
+        else if (!fieldReadIsDirect(field, read, () => true, heldPairUnused, plan.source, costs?.layouts))
           out.push(
             read.kind === 'held'
               ? `${field.key}:held[${representationKey(read.held.value).slice(0, 90)} => ${representationKey(field.value).slice(0, 90)}]`
@@ -561,7 +694,7 @@ export const recordViewIndirectReads = (plan: RecordViewPlan, heldPairUnused?: P
       return out
     }
     default:
-      return recordViewUsesOnlyDirectFields(plan, heldPairUnused) ? [] : [`<${plan.kind}>`]
+      return recordViewUsesOnlyDirectFields(plan, heldPairUnused, costs) ? [] : [`<${plan.kind}>`]
   }
 }
 
@@ -1036,8 +1169,7 @@ export const structuralRecordViewPlan = (
       layouts.classMethodFor?.(source.declaration, field.key) === true &&
       restForwards(abi, layouts.classMethodAbiFor?.(source.declaration, field.key) ?? null, convertible)
     ) {
-      const nativeFrame = boundMethodFrameIsNative(abi, layouts.classMethodAbiFor?.(source.declaration, field.key) ?? null)
-      fields.push({ field, read: nativeFrame ? { kind: 'bound-method', nativeFrame: true } : { kind: 'bound-method' } })
+      fields.push({ field, read: { kind: 'bound-method' } })
       continue
     }
     if (

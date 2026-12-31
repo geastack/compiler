@@ -869,6 +869,7 @@ const cppNamedEscapes: ReadonlyMap<string, string> = new Map([
 const needsCppEscape = (content: string): boolean => {
   for (let index = 0; index < content.length; index += 1) {
     const code = content.charCodeAt(index)
+    if (code === 0x3f && content.charCodeAt(index + 1) === 0x3f) return true
     if (code < 0x20 || code === 0x22 || code === 0x5c || code === 0x7f || (code >= 0xd800 && code <= 0xdfff)) return true
   }
   return false
@@ -894,9 +895,13 @@ const needsCppEscape = (content: string): boolean => {
  */
 const rawCppStringLiteral = (content: string): string => {
   if (!needsCppEscape(content)) return `"${content}"`
+  // GCC still diagnoses trigraphs in C++20, including nullish assignments
+  // in function source strings. Escape every question mark in a run so
+  // overlapping pairs cannot form a new trigraph.
+  const escapeQuestions = content.includes('??')
   let quoted = '"'
   for (const character of content) {
-    if (character === '"' || character === '\\') {
+    if (character === '"' || character === '\\' || (escapeQuestions && character === '?')) {
       quoted += `\\${character}`
       continue
     }

@@ -189,10 +189,20 @@ export interface IntegerStorageQuestion {
    * The body a guarded member call is compiled to try first
    * (`ir/callable-member-candidates.ts`), keyed by `callableMemberSlot`. A
    * candidate is not a proof that the member holds it, so a result read
-   * through one is integral only under the emitter's check -- see
+   * through one is judged by every body stored or declared under its key, and
+   * integral only under the emitter's check -- see
    * `IntegerStorageFacts.guarded`.
    */
   readonly memberCandidates: ReadonlyMap<string, FunctionId>
+  /**
+   * Every class body a member call by this key can run when a class instance
+   * (or a class with a static member) is viewed as the record the call reads,
+   * or `null` when a class answers the key with something that is not a method
+   * of this compilation: an accessor or a field.
+   */
+  readonly classMemberBodies: (key: string) => readonly FunctionId[] | null
+  /** A class over a runtime container (`extends Map`, `extends Promise`), whose inherited members are not bodies of this compilation. */
+  readonly runtimeBackedClass: (declaration: DeclarationId) => boolean
   /**
    * The body a `class key` member call reaches, keyed `"<declaration> <key>"`.
    *
@@ -452,6 +462,10 @@ interface BodyScan {
   readonly reads: Map<IrValueId, string>
   /** The subset of `reads` that are guarded member-call results (`IntegerStorageQuestion.memberCandidates`). */
   readonly guardedReads: ReadonlySet<IrValueId>
+  /** The bodies this body stores under each member key, or `null` where one stored callable has no name. */
+  readonly memberBodies: ReadonlyMap<string, ReadonlySet<string> | null>
+  /** Record structs this body gives a member the census cannot name: a computed key, a spread or a view of a foreign object. */
+  readonly openMemberStructs: ReadonlySet<string>
   /**
    * Reads of a cell that holds nothing but one slot's value.
    *
@@ -578,7 +592,46 @@ export const emptyIntegerStorageCensus: IntegerStorageCensus = {
   entryCheckedFactsOf: () => emptyFacts
 }
 
-const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: Set<string>): BodyScan => {
+/** The members guarded calls read, each under the slot its answers settle in. */
+interface GuardedMembers {
+  readonly slotOf: (struct: string, key: string) => string
+  readonly bySlot: ReadonlyMap<string, { readonly struct: string; readonly key: string }>
+}
+
+const guardedMembers = (): GuardedMembers => {
+  const slots = new Map<string, Map<string, string>>()
+  const bySlot = new Map<string, { readonly struct: string; readonly key: string }>()
+  return {
+    bySlot,
+    slotOf: (struct, key) => {
+      const keys = slots.get(struct) ?? new Map<string, string>()
+      slots.set(struct, keys)
+      const known = keys.get(key)
+      if (known !== undefined) return known
+      // An ordinal, not the key: a slot's own `#` and space are its grammar.
+      const slot = `member:${bySlot.size}#result`
+      keys.set(key, slot)
+      bySlot.set(slot, { struct, key })
+      return slot
+    }
+  }
+}
+
+/** The values a carrier hands over whole, without the types a callable's signature merely mentions. */
+const heldCarriersOf = (representation: Representation): readonly Representation[] => {
+  if (representation.kind === 'optional') return heldCarriersOf(representation.payload)
+  if (representation.kind === 'tagged-union') return representation.arms.flatMap((arm) => heldCarriersOf(arm.value))
+  if (representation.kind === 'array-object') return heldCarriersOf(representation.element)
+  return [representation]
+}
+
+/** Carriers a view takes no callable member from. */
+const memberlessCarriers: ReadonlySet<string> = new Set(['scalar', 'string', 'symbol', 'null', 'undefined', 'void'])
+
+const mayHoldCallable = (representation: Representation): boolean =>
+  heldCarriersOf(representation).some((held) => callableCarriers.has(held.kind) || held.kind === 'dynamic' || held.kind === 'unresolved')
+
+const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: Set<string>, members: GuardedMembers): BodyScan => {
   const owner = String(body.sourceOwner)
   const constantTexts = new Map<IrValueId, string>()
   const reads = new Map<IrValueId, string>()
@@ -591,6 +644,8 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
   const memberReads = new Map<IrValueId, { readonly receiver: Representation; readonly key: IrValueId }>()
   const stringKeys = new Map<IrValueId, string>()
   const guardedReads = new Set<IrValueId>()
+  const memberBodies = new Map<string, Set<string> | null>()
+  const openMemberStructs = new Set<string>()
   const cellWrites = new Map<DeclarationId, IrValueId[]>()
   const slotCells = new Map<IrValueId, string>()
   let returns: IrValueId | null = null
@@ -730,6 +785,46 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
     const held = into === null ? undefined : question.directCallees.get(into)
     if (held !== undefined && owners.length === 1 && owners[0] === String(held)) return
     for (const owner of owners) escapedCallables.add(owner)
+  }
+
+  /** A value stored under a member key is one more answer a call by that key can get, whatever record type it is read through. */
+  const storeMember = (key: string, value: IrOperand): void => {
+    if (!mayHoldCallable(value.representation)) return
+    const known = memberBodies.get(key)
+    if (known === null) return
+    const owners = calleeOwners(value)
+    if (owners === null) {
+      memberBodies.set(key, null)
+      return
+    }
+    const stored = known ?? new Set<string>()
+    for (const owner of owners) stored.add(owner)
+    memberBodies.set(key, stored)
+  }
+  const openMembers = (representation: Representation): void => {
+    for (const held of heldCarriersOf(representation)) {
+      const name = question.structNameOf(held)
+      if (name !== null) openMemberStructs.add(name)
+    }
+  }
+  const accountMembers = (operation: IrNonTerminatorOperation): void => {
+    if (operation.kind === 'set' || operation.kind === 'define-own-property') {
+      const key = constantTexts.get(operation.key.value)
+      if (key !== undefined) storeMember(key, operation.value)
+      else if (mayHoldCallable(operation.value.representation)) openMembers(operation.receiver.representation)
+    } else if (operation.kind === 'allocate-record') {
+      for (const field of operation.fields) storeMember(field.key, field.value)
+      for (const accessor of operation.accessorImplementations ?? []) memberBodies.set(accessor.key, null)
+    } else if (operation.kind === 'spread-copy' || operation.kind === 'convert') {
+      // A record's or a class instance's members were stored under their own
+      // keys; anything else brings callables no operation here names.
+      const foreign = heldCarriersOf(operation.source.representation).some((held) => {
+        if (memberlessCarriers.has(held.kind) || held.kind === 'record' || held.kind === 'record-with-index') return false
+        if (held.kind === 'class-ref') return question.runtimeBackedClass(held.declaration)
+        return held.kind !== 'native-record-ref' || held.native !== null
+      })
+      if (foreign) openMembers(operation.kind === 'convert' ? operation.result.representation : operation.receiver.representation)
+    }
   }
 
   const slotOf = (receiver: IrOperand, key: IrOperand): string | null => {
@@ -921,6 +1016,7 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
     if (!block) continue
     for (const operation of block.operations) {
       account(operation)
+      accountMembers(operation)
       if (operation.kind === 'compute' && operation.form === 'binary') {
         const [left, right] = operation.operands
         if (left && right) steps.set(operation.result.id, { operator: operation.operator, left: left.value, right: right.value })
@@ -940,8 +1036,15 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
           member === undefined || memberKey === undefined
             ? undefined
             : question.memberCandidates.get(callableMemberSlot(member.receiver, memberKey))
-        if (candidate !== undefined && operation.result !== null && isNumberScalar(operation.result.representation)) {
-          reads.set(operation.result.id, integerResultSlot(candidate))
+        const memberStruct = member === undefined ? null : question.structNameOf(member.receiver)
+        if (
+          candidate !== undefined &&
+          memberKey !== undefined &&
+          memberStruct !== null &&
+          operation.result !== null &&
+          isNumberScalar(operation.result.representation)
+        ) {
+          reads.set(operation.result.id, members.slotOf(memberStruct, memberKey))
           guardedReads.add(operation.result.id)
           continue
         }
@@ -1033,6 +1136,8 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
     owner,
     reads,
     guardedReads,
+    memberBodies,
+    openMemberStructs,
     slotCells,
     writes,
     returns: returnCount === 1 ? returns : null,
@@ -1051,7 +1156,8 @@ const scanBody = (body: IrBody, question: IntegerStorageQuestion, disqualified: 
 export const integerStorageCensusOf = (question: IntegerStorageQuestion): IntegerStorageCensus => {
   const disqualified = new Set<string>()
   const scans = new Map<string, BodyScan>()
-  for (const body of question.bodies) scans.set(String(body.sourceOwner), scanBody(body, question, disqualified))
+  const members = guardedMembers()
+  for (const body of question.bodies) scans.set(String(body.sourceOwner), scanBody(body, question, disqualified, members))
 
   // Program-wide single-literal cells ride on every facts object handed out,
   // so a body that only READS a module constant still sees its value.
@@ -1147,18 +1253,46 @@ export const integerStorageCensusOf = (question: IntegerStorageQuestion): Intege
   }
 
   // A result read through a guarded member call is a question about the
-  // candidate body's returns alone: every caller the escape walk could not see
-  // still reaches that body with formals it keeps as doubles, so what the body
-  // returns is what it returns for ANY arguments. The slot's storage is not
+  // returns of every body the member can hold: every caller the escape walk
+  // could not see still reaches those bodies with formals they keep as doubles,
+  // so what they return is what they return for ANY arguments. No storage is
   // narrowed -- the callable the member holds keeps its `double` convention --
   // only the read is, and only under the emitter's check (`guarded` below).
-  const guardedCandidates = new Set<string>()
-  for (const scan of scans.values())
-    for (const value of scan.guardedReads) {
-      const slot = scan.reads.get(value)
-      if (slot === undefined || disqualified.has(slot) || boxedSlots.has(slot) || question.excludedSignatureSlots.has(slot)) continue
-      if (scans.get(slot.slice(0, slot.lastIndexOf('#')))?.returnsNumber === true) guardedCandidates.add(slot)
+  //
+  // The bodies are joined by KEY, over every record and class of the program:
+  // an object reaches a call through any record type it can be viewed as, so the
+  // type a member was stored through does not say which calls it answers. One
+  // answer without a name leaves the read a double.
+  const answersOf = (key: string): readonly string[] | null => {
+    const declared = question.classMemberBodies(key)
+    if (declared === null) return null
+    const answers = new Set<string>(declared.map(String))
+    for (const scan of scans.values()) {
+      const stored = scan.memberBodies.get(key)
+      if (stored === null) return null
+      if (stored !== undefined) for (const owner of stored) answers.add(owner)
     }
+    return [...answers]
+  }
+  const openMemberStructs = new Set<string>(boxedStructNames)
+  for (const scan of scans.values()) for (const name of scan.openMemberStructs) openMemberStructs.add(name)
+  const guardedCandidates = new Set<string>()
+  for (const [slot, member] of members.bySlot) {
+    if (boxedSlots.has(slot) || openMemberStructs.has(member.struct)) continue
+    const answers = answersOf(member.key)
+    if (answers === null || answers.length === 0) continue
+    const results = answers.map((owner) => integerResultSlot(owner as FunctionId))
+    const integralAnswers = results.every(
+      (result, index) =>
+        !disqualified.has(result) &&
+        !boxedSlots.has(result) &&
+        !question.excludedSignatureSlots.has(result) &&
+        scans.get(answers[index]!)?.returnsNumber === true
+    )
+    if (!integralAnswers) continue
+    for (const result of results) for (const write of bySlot.get(result) ?? []) record(slot, write)
+    guardedCandidates.add(slot)
+  }
 
   // The census a settle answers with, including the premised facts an integer
   // version of a body is rendered under -- which a program with no integral

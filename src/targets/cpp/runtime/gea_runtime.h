@@ -30263,7 +30263,8 @@ struct DynamicConstructSignature<ConstructorObject<Constructed(Arguments...)>> {
 
  private:
   template <std::size_t... Positions>
-  static Value invoke(const ConstructorObject<Constructed(Arguments...)>& constructor, const Value* arguments, std::size_t count,
+  static Value invoke(const ConstructorObject<Constructed(Arguments...)>& constructor,
+                      [[maybe_unused]] const Value* arguments, [[maybe_unused]] std::size_t count,
                       std::index_sequence<Positions...>) {
     return DynamicCallableCarrier<Constructed>::out(
       constructor.construct(DynamicCallableCarrier<Arguments>::in(dynamicCallArgument(arguments, count, Positions), Positions)...));

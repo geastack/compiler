@@ -1,9 +1,9 @@
-// The same guarded integer read as `guarded-member-call-integer-result`, with
-// the member rewritten to a callable that answers a fraction. The census read
-// the candidate, not this one, so the checked read stops the program rather
-// than rounding 1.5 into the integer cursor.
-//! expect-abort
+// The same integer read as `guarded-member-call-integer-result`, with the member
+// rewritten to a callable that answers a fraction. The rewrite is one more body
+// the call can run, so the read stays a double and 1.5 reaches the cursor.
 //! expect: before 4
+//! expect: after 3.5
+//! emitted-lacks: gea::requireIntegralCallResult(
 
 interface Codec {
   readLength(bytes: Uint8Array, at: number): number

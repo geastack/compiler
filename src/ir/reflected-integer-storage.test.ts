@@ -65,6 +65,8 @@ const census = (demand: Pick<ReflectionDemand, 'level' | 'fieldOperations'>, wri
     fieldSeeds: new Map(),
     directCallees: new Map(),
     memberCandidates: new Map(),
+    classMemberBodies: () => [],
+    runtimeBackedClass: () => false,
     methodBodies: new Map(),
     classStructNameOf: () => struct,
     excludedFormalOwners: new Set(),

@@ -27,7 +27,12 @@ import {
 } from '../../conversion/array-view.js'
 import { composedDocumentRecordViewPlanOf } from '../../conversion/document-record-view.js'
 import { certifiedIteratorObjectViewPlan } from '../../conversion/certified-iterator-object-view.js'
-import { chainFieldProtocolUnused, chainPayloadNeedsSourceGuard, nativeSumNarrowingTransports } from './native-narrowing-transport.js'
+import {
+  chainFieldProtocolUnused,
+  chainPayloadNeedsSourceGuard,
+  chainResidualReflection,
+  nativeSumNarrowingTransports
+} from './native-narrowing-transport.js'
 import {
   classRefDomainsOverlap,
   classifierDomainsOverlap,
@@ -111,6 +116,7 @@ import {
   recordViewDispatchesArms,
   recordViewResidualReflection,
   recordViewUsesOnlyDirectFields,
+  type RecordViewCosts,
   type FamilyMemberKeys,
   type RecordViewPlan
 } from '../../conversion/record-view.js'
@@ -718,7 +724,8 @@ export const createCppConversionRegistry = (layouts: RecordLayoutPolicy = defaul
     (source, payload) => ({
       ...(chainFieldProtocolUnused(registry, source, payload) ? { nativeFieldProtocol: 'unused' as const } : {}),
       ...(chainPayloadNeedsSourceGuard(registry, source, payload) ? { requiresSourceGuard: true as const } : {})
-    })
+    }),
+    (source, target) => chainResidualReflection(registry, source, target)
   )
   return registry
 }
@@ -731,18 +738,20 @@ export const createCppConversionRegistry = (layouts: RecordLayoutPolicy = defaul
  * obligation on the cycle is still asked in its own frame.
  */
 const heldPairsInProgress = new Set<string>()
+const askedPair = <T>(from: Representation, to: Representation, revisited: T, ask: () => T): T => {
+  const pair = `${representationKey(from)}->${representationKey(to)}`
+  if (heldPairsInProgress.has(pair)) return revisited
+  heldPairsInProgress.add(pair)
+  try {
+    return ask()
+  } finally {
+    heldPairsInProgress.delete(pair)
+  }
+}
 const heldPairUnusedOf =
   (wrapped: (source: Representation, payload: Representation) => NativeNarrowingContract) =>
-  (from: Representation, to: Representation): boolean => {
-    const pair = `${representationKey(from)}->${representationKey(to)}`
-    if (heldPairsInProgress.has(pair)) return true
-    heldPairsInProgress.add(pair)
-    try {
-      return wrapped(from, to).nativeFieldProtocol === 'unused'
-    } finally {
-      heldPairsInProgress.delete(pair)
-    }
-  }
+  (from: Representation, to: Representation): boolean =>
+    askedPair(from, to, true, () => wrapped(from, to).nativeFieldProtocol === 'unused')
 
 // A pair's classifier and materializer name their domain with ONE string
 // (`pairedDomain`). The conversion layer checks the two are equal, and V8
@@ -753,14 +762,16 @@ const heldPairUnusedOf =
 const cppConversionTables = (
   layouts: RecordLayoutPolicy,
   nativeNarrowing: (source: Representation, target: Representation) => NativeNarrowingContract,
-  nativeWrappedPayload: (source: Representation, payload: Representation) => NativeNarrowingContract
+  nativeWrappedPayload: (source: Representation, payload: Representation) => NativeNarrowingContract,
+  pairResidual: (source: Representation, target: Representation) => readonly Representation[] | null
 ): ConversionRuntimeRegistry => {
   // A rebuilt view's claim: native when every read is direct, otherwise the
   // per-field conversions it still performs (`recordViewResidualReflection`).
   const viewProtocolOf = (plan: RecordViewPlan): Pick<MaterializerContract, 'nativeFieldProtocol' | 'residualReflection'> => {
     const heldUnused = heldPairUnusedOf(nativeWrappedPayload)
-    if (recordViewUsesOnlyDirectFields(plan, heldUnused)) return { nativeFieldProtocol: 'unused' }
-    const residual = recordViewResidualReflection(plan, heldUnused)
+    const costs: RecordViewCosts = { layouts, pairResidual: (from, to) => askedPair(from, to, [], () => pairResidual(from, to)) }
+    if (recordViewUsesOnlyDirectFields(plan, heldUnused, costs)) return { nativeFieldProtocol: 'unused' }
+    const residual = recordViewResidualReflection(plan, heldUnused, costs)
     return residual === null ? {} : { residualReflection: residual }
   }
   return {
