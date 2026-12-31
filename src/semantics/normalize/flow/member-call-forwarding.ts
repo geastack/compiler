@@ -645,6 +645,22 @@ const classConstructorKeepsInstanceUncached = (
    * decided collapse this direction exists to remove. A cell already in the set
    * is a cell already scheduled, so a cycle simply converges.
    */
+  const unimportedRecordMember = (use: ts.Expression): boolean => {
+    const member = use.parent
+    if (
+      !(ts.isShorthandPropertyAssignment(member) && member.name === use) &&
+      !(ts.isPropertyAssignment(member) && member.initializer === use)
+    )
+      return false
+    const holder = outermostErasureOf(member.parent).parent
+    if (ts.isExportAssignment(holder)) return !holder.isExportEquals && inProgramImportReferencesOf(checker, flow, holder)?.length === 0
+    if (!ts.isVariableDeclaration(holder) || (ts.getCombinedNodeFlags(holder) & ts.NodeFlags.Const) === 0) return false
+    for (const reference of flow.referencesToDeclaration(holder)) {
+      if (reference === holder.name || isTypePositionReference(reference) || ts.isExportSpecifier(reference.parent)) continue
+      if (!ts.isExportAssignment(reference.parent) || reference.parent.isExportEquals) return false
+    }
+    return inProgramImportReferencesOf(checker, flow, holder)?.length === 0
+  }
   const referenceUsesAreClosed = (declaration: ts.Node, declaredName: ts.Node | undefined, type: ts.InterfaceType): boolean => {
     const pending: { readonly declaration: ts.Node; readonly declaredName: ts.Node | undefined }[] = [{ declaration, declaredName }]
     const scheduled = new Set<ts.Node>([declaration])
@@ -707,6 +723,7 @@ const classConstructorKeepsInstanceUncached = (
           (ts.isExportSpecifier(parent) && !ts.isVariableDeclaration(cell.declaration))
         )
           continue
+        if (unimportedRecordMember(use)) continue
         if (sourceClassStaticDataUseOf(checker, flow, use)) continue
         if (
           (ts.isClassDeclaration(cell.declaration) || ts.isClassExpression(cell.declaration)) &&

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import ts from 'typescript'
 import { indexValueFlow } from './value-flow.js'
 import { wholeProgram } from '../reachability.js'
+import { attachStatedModuleSet } from './targets.js'
 import { classConstructorKeepsInstanceOf } from './member-call-forwarding.js'
 
 const closed = (members = '', extra = '', base = '') => {
@@ -22,6 +23,32 @@ const closed = (members = '', extra = '', base = '') => {
   const checker = program.getTypeChecker()
   const file = program.getSourceFile(entry)!
   const flow = indexValueFlow(checker, [file], wholeProgram)
+  const owner = flow.classDeclarations.find((declaration) => declaration.name?.text === 'Subject')!
+  const type = checker.getTypeAtLocation(owner)
+  assert.ok(type.isClassOrInterface())
+  return classConstructorKeepsInstanceOf(checker, flow, type)
+}
+
+const closedAcrossModules = (library: string, entry = '', entries: readonly string[] = ['entry']) => {
+  const path = (name: string) => resolve(`test/fixtures/source-class-instanceof-${name}.ts`)
+  const contents = new Map([
+    [path('library'), `export class Subject {}\nconst value = new Subject();\nconst result = value instanceof Subject;\n${library}`],
+    [path('entry'), entry]
+  ])
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, types: [] }
+  const host = ts.createCompilerHost(options)
+  const original = host.getSourceFile.bind(host)
+  host.getSourceFile = (name, version, ...rest) => {
+    const text = contents.get(resolve(name))
+    return text === undefined ? original(name, version, ...rest) : ts.createSourceFile(name, text, version, true)
+  }
+  host.resolveModuleNames = (names, containingFile) =>
+    names.map((name) => ({ resolvedFileName: resolve(dirname(containingFile), `${name}.ts`), extension: ts.Extension.Ts }))
+  const program = ts.createProgram([...contents.keys()], options, host)
+  const checker = program.getTypeChecker()
+  const files = [...contents.keys()].map((name) => program.getSourceFile(name)!)
+  const flow = indexValueFlow(checker, files, wholeProgram)
+  attachStatedModuleSet(flow, { files, entries: entries.map((name) => program.getSourceFile(path(name))!) })
   const owner = flow.classDeclarations.find((declaration) => declaration.name?.text === 'Subject')!
   const type = checker.getTypeAtLocation(owner)
   assert.ok(type.isClassOrInterface())
@@ -75,4 +102,45 @@ test('the intrinsic inherited hasInstance hook cannot be changed through a Funct
   )
   assert.equal(Reflect.deleteProperty(prototype, Symbol.hasInstance), false)
   assert.equal(Object.getOwnPropertyDescriptor(prototype, Symbol.hasInstance)!.value, descriptor.value)
+})
+
+test('a type spelled through import() names the class without holding its constructor', () => {
+  assert.equal(closedAcrossModules(''), true)
+  assert.equal(closedAcrossModules("type Alias = import('./source-class-instanceof-library').Subject;"), true)
+  assert.equal(closedAcrossModules('', "type Alias = import('./source-class-instanceof-library').Subject;"), true)
+})
+
+test('a default-exported record publishes its constructors only to the modules that import it', () => {
+  assert.equal(closedAcrossModules('export default { Subject };'), true)
+  assert.equal(closedAcrossModules('export default { Made: Subject };'), true)
+  assert.equal(closedAcrossModules('export default { Subject } as const;'), true)
+  assert.equal(
+    closedAcrossModules(
+      'export default { Subject };',
+      "import library from './source-class-instanceof-library'; globalThis.external(library.Subject);"
+    ),
+    false
+  )
+  assert.equal(
+    closedAcrossModules(
+      'export default { Subject };',
+      "import * as library from './source-class-instanceof-library'; globalThis.external(library.default);"
+    ),
+    false
+  )
+  assert.equal(closedAcrossModules('export default { Subject };', '', ['entry', 'library']), false)
+  assert.equal(closedAcrossModules('const record = { Subject }; export default record;'), true)
+  assert.equal(closedAcrossModules('const record: Record<string, unknown> = { Subject }; export { record };'), true)
+  assert.equal(closedAcrossModules('const record = { Subject }; export default record; globalThis.external(record);'), false)
+  assert.equal(closedAcrossModules('let record = { Subject }; export default record;'), false)
+  assert.equal(
+    closedAcrossModules(
+      'const record = { Subject }; export default record;',
+      "import library from './source-class-instanceof-library'; globalThis.external(library);"
+    ),
+    false
+  )
+  assert.equal(closedAcrossModules('const record = { Subject }; globalThis.external(record);'), false)
+  assert.equal(closedAcrossModules('const record = { Subject };'), true)
+  assert.equal(closedAcrossModules('const record = { Subject }; export default record; globalThis.external(record.Subject);'), false)
 })

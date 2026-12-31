@@ -213,6 +213,10 @@ const typeOnlyMention = (reference: ts.Identifier): boolean =>
 
 const exportedSymbolOf = (checker: ts.TypeChecker, specifierOrDeclaration: ts.ExportSpecifier | ts.Declaration): ts.Symbol | undefined => {
   if (ts.isExportSpecifier(specifierOrDeclaration)) return checker.getExportSpecifierLocalTargetSymbol(specifierOrDeclaration)
+  if (ts.isExportAssignment(specifierOrDeclaration)) {
+    const module = checker.getSymbolAtLocation(specifierOrDeclaration.getSourceFile())
+    return module && checker.getExportsOfModule(module).find((symbol) => symbol.declarations?.includes(specifierOrDeclaration))
+  }
   const name = ts.getNameOfDeclaration(specifierOrDeclaration)
   return name ? checker.getSymbolAtLocation(name) : undefined
 }

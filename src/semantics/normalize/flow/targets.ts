@@ -363,6 +363,7 @@ export const isTypePositionReference = (reference: ts.Node): boolean => {
   if (!parent) return false
   if (ts.isTypeReferenceNode(parent)) return parent.typeName === reference
   if (ts.isTypeQueryNode(parent)) return parent.exprName === reference
+  if (ts.isImportTypeNode(parent)) return parent.qualifier === reference
   if (ts.isQualifiedName(parent)) return isTypePositionReference(parent)
   return false
 }
