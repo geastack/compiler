@@ -110,7 +110,7 @@ struct IndexedOwner : Owner {
   }
 };
 static int viewSerializerCalls = 0;
-void gea_json_write(std::string& out, const View&) {
+void gea_json_write(gea::json::Writer& out, const View&) {
   ++viewSerializerCalls;
   out += "\"inert view\"";
 }

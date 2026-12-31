@@ -2376,6 +2376,100 @@ template <typename... Pieces> requires(sizeof...(Pieces) > 0)
 #endif
 }
 
+namespace json {
+/**
+ * The text `JSON.stringify` is writing: a cursor into a string's own buffer,
+ * so a separator, a key or a digit is a store in the caller.
+ *
+ * A document is written a few bytes at a time, and libc++'s `append` and
+ * `push_back` are calls into its shared library that re-derive the size and
+ * the capacity and rewrite the terminator every time. Those calls and their
+ * copies, not the values, were most of stringifying an array of booleans.
+ *
+ * The buffer comes from the destination and goes back when this dies, also
+ * when a value refuses part way (a BigInt throws). In between its whole
+ * capacity counts as elements, which is what makes the bytes past the text
+ * writable, so the destination must not be the one holding it: a getter the
+ * document runs can read the very cell it is assigned to, and finds an empty
+ * string there rather than unwritten bytes.
+ */
+class Writer {
+ public:
+  explicit Writer(std::string& target) : target_(target), buffer_(std::move(target)) {
+    target_.clear();
+    open(buffer_.size());
+  }
+  Writer(const Writer&) = delete;
+  Writer& operator=(const Writer&) = delete;
+  ~Writer() {
+    buffer_.resize(size());
+    target_ = std::move(buffer_);
+  }
+  /** A temporary as the lvalue every `gea_json_write` takes; it lives to the end of the call's full expression. */
+  Writer& text() && { return *this; }
+
+  std::size_t size() const { return static_cast<std::size_t>(at_ - begin_); }
+  /**
+   * Room for `total` bytes of text in all. Growth at least doubles even here:
+   * every array in a document asks for its own few bytes, and an exact fit
+   * would copy the whole text once per array.
+   */
+  void reserve(std::size_t total) {
+    if (total > buffer_.size()) grow(total - size());
+  }
+  /** Where the next bytes go, with room for `length`; `advance` says how many were written. */
+  [[gnu::always_inline]] char* room(std::size_t length) {
+    if (static_cast<std::size_t>(end_ - at_) < length) [[unlikely]] grow(length);
+    return at_;
+  }
+  [[gnu::always_inline]] void advance(std::size_t length) { at_ += length; }
+  [[gnu::always_inline]] void append(const char* data, std::size_t length) {
+    copyPieceBytes(room(length), data, length);
+    at_ += length;
+  }
+  [[gnu::always_inline]] Writer& operator+=(char byte) {
+    *room(1) = byte;
+    ++at_;
+    return *this;
+  }
+  /** A literal, whose length is a constant here: a key the emitter spelled, a `null`. */
+  template <std::size_t Size>
+  [[gnu::always_inline]] Writer& operator+=(const char (&literal)[Size]) {
+    std::memcpy(room(Size - 1), literal, Size - 1);
+    at_ += Size - 1;
+    return *this;
+  }
+  Writer& operator+=(const std::string& text) {
+    append(text.data(), text.size());
+    return *this;
+  }
+
+ private:
+  [[gnu::always_inline]] void open(std::size_t used) {
+    detail::overwriteString(buffer_, buffer_.capacity(), [](char*, std::size_t count) { return count; });
+    begin_ = buffer_.data();
+    at_ = begin_ + used;
+    end_ = begin_ + buffer_.size();
+  }
+  [[gnu::noinline]] void grow(std::size_t length) {
+    const std::size_t used = size();
+    const std::size_t limit = buffer_.max_size();
+    std::size_t total = used;
+    detail::addStringLength(total, length, limit);
+    total = std::max(total, buffer_.size() > limit / 2 ? limit : buffer_.size() * 2);
+    // Shortened first, so the text alone is copied and not the unwritten rest.
+    buffer_.resize(used);
+    buffer_.reserve(total);
+    open(used);
+  }
+  std::string& target_;
+  std::string buffer_;
+  char* begin_ = nullptr;
+  char* at_ = nullptr;
+  char* end_ = nullptr;
+};
+}  // namespace json
+
 // `head + pieces` where nothing reads `head` afterwards: the pieces go into the
 // buffer `head` already owns (`concatStringsInto` leaves room for a short tail)
 // rather than all of it being copied into a new allocation.
@@ -34731,8 +34825,9 @@ const NativeDocumentOps* nativeDocumentOpsFor();
 }  // namespace detail
 
 namespace json {
+class Writer;
 template <typename Source>
-void writeNativeViewSource(std::string& out, const gea::Ref<void>& source);
+void writeNativeViewSource(Writer& out, const gea::Ref<void>& source);
 }
 
 namespace record {
@@ -34755,7 +34850,7 @@ struct NativeViewOrigin {
   bool documentEntries = false;
   // Serialization observes the original native allocation, never this view's
   // default-initialized slots and never a boxed copy of the typed source.
-  void (*writeJSON)(std::string&, const gea::Ref<void>&) = nullptr;
+  void (*writeJSON)(json::Writer&, const gea::Ref<void>&) = nullptr;
 
   // An indexed record materialized with all of its fields and index owns
   // these slots. It retains the original for identity and lifetime, but has
@@ -46713,7 +46808,7 @@ struct StringObject {
  * (Only one of each: a global overload with the same signature would be found
  * by ordinary lookup at every emitted call site and make it ambiguous.)
  */
-inline void gea_json_write(std::string& out, const Date& value) {
+inline void gea_json_write(gea::json::Writer& out, const Date& value) {
   if (!std::isfinite(value.getTime())) {
     out += "null";
     return;
@@ -46723,7 +46818,7 @@ inline void gea_json_write(std::string& out, const Date& value) {
   out += '"';
 }
 
-inline void gea_json_write(std::string& out, const gea::Ref<Date>& value) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Ref<Date>& value) {
   if (!value) {
     out += "null";
     return;
@@ -56209,25 +56304,29 @@ inline constexpr std::size_t shortArrayCapacity = 4;
 
 }  // namespace gea::json
 
-inline void gea_json_write(std::string& out, std::nullptr_t) { out += "null"; }
+inline void gea_json_write(gea::json::Writer& out, std::nullptr_t) { out += "null"; }
 // `undefined` written where JSON gives it a spelling at all -- an array
 // element, as `null`. A record member that can only hold `undefined` is
 // omitted by its generated writer before it gets here.
-inline void gea_json_write(std::string& out, gea::Undefined) { out += "null"; }
+inline void gea_json_write(gea::json::Writer& out, gea::Undefined) { out += "null"; }
 
-template <typename T> inline void gea_json_write(std::string& out, const gea::Optional<T>& value);
-template <typename T> inline void gea_json_write(std::string& out, const gea::Dictionary<T>& value);
-template <typename T> inline void gea_json_write(std::string& out, const gea::Ref<T>& value);
-template <typename T> inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<T>>& value);
+template <typename T> inline void gea_json_write(gea::json::Writer& out, const gea::Optional<T>& value);
+template <typename T> inline void gea_json_write(gea::json::Writer& out, const gea::Dictionary<T>& value);
+template <typename T> inline void gea_json_write(gea::json::Writer& out, const gea::Ref<T>& value);
+template <typename T> inline void gea_json_write(gea::json::Writer& out, const gea::Ref<gea::ArrayObject<T>>& value);
 
-inline void gea_json_write(std::string& out, bool value) { out += value ? "true" : "false"; }
+inline void gea_json_write(gea::json::Writer& out, bool value) {
+  // One eight-byte store whichever it is, so there is no branch to mispredict.
+  std::memcpy(out.room(8), value ? "true\0\0\0" : "false\0\0", 8);
+  out.advance(value ? 4 : 5);
+}
 
 /** ECMA-262 `JSON.stringify`'s own number rule: a non-finite value (`NaN`, `+-Infinity`) serializes as `null` -- there is no JSON literal for either. Every finite value is the same shortest-round-trip decimal `ToString(Number)` (`gea::host::detail::toString`, above) already produces; JSON's number grammar admits every string that rule can produce. */
 /** Everything a JSON number can be that is not a plain integer: a fraction, an exponent, a magnitude past 2^53, and the non-finite values ECMA-262 writes as `null`. Out of line, so the integral case above stays small enough to inline into its callers. */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-inline void gea_json_write_number_general(std::string& out, double value) {
+inline void gea_json_write_number_general(gea::json::Writer& out, double value) {
   if (!std::isfinite(value)) {
     out += "null";
     return;
@@ -56235,7 +56334,7 @@ inline void gea_json_write_number_general(std::string& out, double value) {
   out += gea::host::detail::toString(value);
 }
 
-inline void gea_json_write(std::string& out, double value) {
+inline void gea_json_write(gea::json::Writer& out, double value) {
   // The integral band -- what a JSON number array is almost entirely made of --
   // is written straight into `out`, digits and all.
   //
@@ -56248,6 +56347,43 @@ inline void gea_json_write(std::string& out, double value) {
   if (value >= -9007199254740992.0 && value <= 9007199254740992.0) {
     const long long asInteger = static_cast<long long>(value);
     if (static_cast<double>(asInteger) == value) {
+      static const char pairs[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+      if (asInteger >= 0 && asInteger < 100000000) {
+        const auto n = static_cast<unsigned>(asInteger);
+        // Short numbers branch on their length. The word below computes it, and
+        // the next write then waits for that arithmetic to learn where it goes:
+        // `[1,2,3]` took longer than it did through `std::string::append`.
+        if (n < 10000) {
+          char* const to = out.room(4);
+          if (n < 10) {
+            *to = static_cast<char>('0' + n);
+            out.advance(1);
+          } else if (n < 100) {
+            std::memcpy(to, pairs + n * 2, 2);
+            out.advance(2);
+          } else if (n < 1000) {
+            *to = static_cast<char>('0' + n / 100);
+            std::memcpy(to + 1, pairs + n % 100 * 2, 2);
+            out.advance(3);
+          } else {
+            std::memcpy(to, pairs + n / 100 * 2, 2);
+            std::memcpy(to + 2, pairs + n % 100 * 2, 2);
+            out.advance(4);
+          }
+          return;
+        }
+        // Five to eight digits are one word formatted in a register and stored whole.
+        const gea::host::detail::NumberText digits(asInteger);
+        const std::uint64_t word = digits.digitWord();
+        std::memcpy(out.room(8), &word, 8);
+        out.advance(digits.digitCount());
+        return;
+      }
       // Two digits per step, off a table, rather than `std::to_chars`. That is
       // the identical text, but `to_chars` is a general routine that first has
       // to decide how many digits the value has. Measured on
@@ -56257,12 +56393,6 @@ inline void gea_json_write(std::string& out, double value) {
       // fifths of that fixture and this is a third of it.
       //
       // `-asInteger` cannot overflow: the range test above bounds it by 2^53.
-      static const char pairs[201] =
-        "0001020304050607080910111213141516171819"
-        "2021222324252627282930313233343536373839"
-        "4041424344454647484950515253545556575859"
-        "6061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
       char digits[24];
       char* cursor = digits + sizeof digits;
       unsigned long long magnitude =
@@ -56292,7 +56422,7 @@ inline void gea_json_write(std::string& out, double value) {
 // Such a value converts equally well to bool and double without this overload.
 template <typename I>
   requires(std::is_integral_v<I> && !std::is_same_v<I, bool>)
-inline void gea_json_write(std::string& out, I value) {
+inline void gea_json_write(gea::json::Writer& out, I value) {
   gea_json_write(out, static_cast<double>(value));
 }
 
@@ -56311,7 +56441,7 @@ inline void gea_json_write(std::string& out, I value) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-inline void gea_json_write_string_runs(std::string& out, const std::string& value, std::size_t run) {
+inline void gea_json_write_string_runs(gea::json::Writer& out, const std::string& value, std::size_t run) {
   for (;;) {
     const char* data = value.data();
     const std::size_t size = value.size();
@@ -56338,24 +56468,15 @@ inline void gea_json_write_string_runs(std::string& out, const std::string& valu
   }
 }
 
-inline void gea_json_write(std::string& out, const std::string& value) {
-  out += '"';
+inline void gea_json_write(gea::json::Writer& out, const std::string& value) {
   const char* const data = value.data();
   const std::size_t size = value.size();
-  // The clean prefix is found here and appended in one piece; only a value that
-  // actually carries an escape leaves this function.
+  // The clean prefix is found here and copied in one piece, quotes and all;
+  // only a value that actually carries an escape leaves this function.
   //
-  // A value shorter than a word is scanned a BYTE at a time, and that is not a
-  // micro-optimization. The word scan materializes three SWAR constants as
-  // ten-byte immediates before its first test, and for a five-byte value -- a
-  // property key, a name, a tag -- that setup is the whole cost of writing it.
-  // The two scans have to sit in different branches for clang to keep the setup
-  // off the short one: gating INSIDE `jsonScan`, or putting a byte loop ahead of
-  // the word loop in one straight line, both get merged back byte for byte.
-  //
-  // Measured, stringifying small records (four short strings per record, four
-  // million writes) 112.2 ms -> 97.7 ms, and stringifying a string array
-  // (twenty-two bytes each, so the word scan is the one that pays) unchanged.
+  // A value shorter than two words is scanned a BYTE at a time: the word scan
+  // materializes its SWAR constants before its first test, and for a property
+  // key, a name or a tag that setup is most of the cost of writing it.
   std::size_t at;
   if (size < 16) {
     at = 0;
@@ -56363,27 +56484,25 @@ inline void gea_json_write(std::string& out, const std::string& value) {
     // (C++11 21.4.7.1) and NUL is a control character, so the sentinel stops a
     // clean value at exactly `size` -- and a value that really does contain a
     // NUL stops there and takes the escaping tail, which writes it as `\u0000`.
-    // Dropping the bound is a compare and a branch off every byte of every
-    // short string a document holds.
     while (!gea::json::detail::jsonDirtyBytes.value[static_cast<unsigned char>(data[at])]) ++at;
-    // The whole short clean value, in one append and one return. Sharing the
-    // tail below instead costs stringifying small records 6 ms: it is the shape
-    // such a document writes four million times.
-    if (at == size) {
-      out.append(data, size);
-      out += '"';
-      return;
-    }
   } else {
     at = gea::json::jsonEscapeScan(data, size, 0);
   }
-  if (at != 0) out.append(data, at);
-  if (at != size) gea_json_write_string_runs(out, value, at);
+  char* const to = out.room(at + 2);
+  *to = '"';
+  gea::copyPieceBytes(to + 1, data, at);
+  if (at == size) {
+    to[at + 1] = '"';
+    out.advance(at + 2);
+    return;
+  }
+  out.advance(at + 1);
+  gea_json_write_string_runs(out, value, at);
   out += '"';
 }
 
 /** String literals decay to `const char*`; keep overload resolution from selecting the Boolean writer. */
-inline void gea_json_write(std::string& out, const char* value) { gea_json_write(out, std::string(value)); }
+inline void gea_json_write(gea::json::Writer& out, const char* value) { gea_json_write(out, std::string(value)); }
 
 #if defined(GEA_TSTL_NATIVE_OBSERVER)
 namespace gea::json {
@@ -56391,12 +56510,12 @@ namespace gea::json {
 // particular, JSON.stringify inside the observed program stays ordinary JS.
 inline thread_local bool observingErrors = false;
 inline void observeErrors(bool enabled) { observingErrors = enabled; }
-inline void writeErrorFields(std::string& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first);
+inline void writeErrorFields(gea::json::Writer& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first);
 }
 #endif
 
 /** JSON over a value whose source type is genuinely dynamic (`any`, `unknown`, or unasserted JSON.parse). */
-inline void gea_json_write(std::string& out, const gea::Value& value) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Value& value) {
   switch (value.tag()) {
     case gea::Value::Tag::Null:
     case gea::Value::Tag::Undefined:
@@ -56473,7 +56592,7 @@ namespace gea::json {
  * accessor would need its receiver, which the struct writer does not hold.
  * `first` is whether nothing has been written inside the braces yet.
  */
-inline void writeNativeExpandoMembers(std::string& out, const void* address, bool first) {
+inline void writeNativeExpandoMembers(gea::json::Writer& out, const void* address, bool first) {
   GEA_PARALLEL_SIDE_TABLE
   if (gea::detail::nativeExpandos().empty()) return;
   const gea::DynamicObject* expando = gea::detail::findNativeExpando(address);
@@ -56500,7 +56619,7 @@ inline void writeNativeExpandoMembers(std::string& out, const void* address, boo
 }  // namespace gea::json
 
 /** A Document/Record string dictionary is already JSON's ordinary object shape. */
-inline void gea_json_write(std::string& out, const gea::Dictionary<gea::Value>& table) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Dictionary<gea::Value>& table) {
   // A view serializes as the object it views, `toJSON` and all.
   if (table.alias() != nullptr) {
     gea_json_write(out, table.alias()->object);
@@ -56525,7 +56644,7 @@ inline void gea_json_write(std::string& out, const gea::Dictionary<gea::Value>& 
 }
 
 namespace gea::json {
-inline bool writeDocumentJSONOverride(std::string& out, const Ref<void>& owner, const gea::detail::NativeDocumentOps* operations) {
+inline bool writeDocumentJSONOverride(gea::json::Writer& out, const Ref<void>& owner, const gea::detail::NativeDocumentOps* operations) {
   Value method;
   if (!operations->read(owner, PropertyKey::string("toJSON"), method) || method.tag() != Value::Tag::Function) return false;
   NativeCallReceiver receiver;
@@ -56538,7 +56657,7 @@ inline bool writeDocumentJSONOverride(std::string& out, const Ref<void>& owner, 
 }
 }
 
-inline void gea_json_write(std::string& out, const gea::Ref<gea::Dictionary<gea::Value>>& table) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Ref<gea::Dictionary<gea::Value>>& table) {
   if (table) {
     const auto* owner = table->nativeOwner();
     const auto held = owner == nullptr ? gea::Ref<void>(table) : owner->held;
@@ -56555,13 +56674,13 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::Dictionary<gea:
 }
 
 template <typename T>
-inline void gea_json_write(std::string& out, const gea::Optional<T>& value) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Optional<T>& value) {
   if (value.has_value()) gea_json_write(out, *value);
   else out += "null";
 }
 
 template <typename T>
-inline void gea_json_write(std::string& out, const gea::Dictionary<T>& table) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Dictionary<T>& table) {
   out += '{';
   bool first = true;
   for (const std::string& key : table.enumerableKeys()) {
@@ -56585,7 +56704,8 @@ inline std::string indentGap(double value) {
 
 inline std::string indentGap(const std::string& value) { return value.substr(0, std::min<std::size_t>(10, value.size())); }
 
-inline void appendJsonIndent(std::string& out, const std::string& gap, std::size_t depth) {
+template <typename Text>
+inline void appendJsonIndent(Text& out, const std::string& gap, std::size_t depth) {
   for (std::size_t at = 0; at < depth; ++at) out += gap;
 }
 
@@ -56660,7 +56780,7 @@ inline std::string indentCompact(const std::string& compact, const std::string& 
  */
 template <typename Replacer>
 bool writeJsonReplaced(
-    std::string& out,
+    Writer& out,
     const gea::Value& holder,
     const std::string& key,
     const Replacer& replacer,
@@ -56714,14 +56834,15 @@ bool writeJsonReplaced(
   bool first = true;
   for (const std::string& memberKey : value.ownEnumerableStringKeys()) {
     std::string member;
-    if (!writeJsonReplaced(member, value, memberKey, replacer, gap, depth + 1)) continue;
+    if (!writeJsonReplaced(Writer(member).text(), value, memberKey, replacer, gap, depth + 1)) continue;
     if (!first) out += ',';
     if (pretty) {
       out += '\n';
       appendJsonIndent(out, gap, depth + 1);
     }
     ::gea_json_write(out, memberKey);
-    out += pretty ? ": " : ":";
+    out += ':';
+    if (pretty) out += ' ';
     out += member;
     first = false;
   }
@@ -56738,7 +56859,7 @@ std::string stringifyWithReplacer(const gea::Value& root, const Replacer& replac
   gea::Value holder = gea::Value::object();
   holder.setProperty(gea::PropertyKey::string(""), root);
   std::string out;
-  if (!writeJsonReplaced(out, holder, "", replacer, gap, 0)) {
+  if (!writeJsonReplaced(Writer(out).text(), holder, "", replacer, gap, 0)) {
     gea::host::throwRuntimeError("TypeError", "JSON.stringify replacer returned a root value that has no string representation");
   }
   return out;
@@ -56791,7 +56912,7 @@ gea::Value parseWithReviver(const std::string& text, const Reviver& reviver) {
 
 /** An Array position: a hole and a stored `undefined` both serialize as `null` -- ECMA-262's own rule for an array, and the one JSON position `undefined` has any spelling at all (an *object property* holding `undefined` is omitted instead -- `emit-json.ts`'s generated struct writer does that, not this template, because only it knows which member is which). */
 template <typename Element>
-inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Element>>& array) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Ref<gea::ArrayObject<Element>>& array) {
   out += '[';
   bool first = true;
   // What the first element cost to write sizes the buffer for the rest.
@@ -56808,7 +56929,7 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Ele
   const std::size_t count = array->size();
   // The array's own storage facts are read ONCE, ahead of the loop. Nothing
   // here can mutate the array -- this only appends to `out` -- but the compiler
-  // cannot know that: `out.append` is a call it must assume may reach anything,
+  // cannot know that: growing `out` is a call it must assume may reach anything,
   // so `cells.data()` and `holes.size()` were reloaded for every element, and
   // the presence test could not be hoisted out of an array that has no holes at
   // all (the shape `present()` is written to make free).
@@ -56839,12 +56960,12 @@ inline void gea_json_write(std::string& out, const gea::Ref<gea::ArrayObject<Ele
  * `native-record-ref` are always `shared-refcount` in the plans this compiler
  * derives). `emit-json.ts` generates the one overload of this name that
  * actually reads the pointee's own fields
- * (`gea_json_write(std::string&, const gea_record_...&)`, beside that
+ * (`gea_json_write(gea::json::Writer&, const gea_record_...&)`, beside that
  * record's struct declaration); this indirection is the one piece every such
  * pointer shares, so it lives here once instead of once per generated struct.
  */
 template <typename Pointee>
-inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& pointee) {
+inline void gea_json_write(gea::json::Writer& out, const gea::Ref<Pointee>& pointee) {
   if (const auto* document = gea::record::documentViewRoute(gea::Ref<void>(pointee))) {
     if (gea::json::writeDocumentJSONOverride(out, document->held, document->document)) return;
     out += '{';
@@ -56926,7 +57047,7 @@ inline void gea_json_write(std::string& out, const gea::Ref<Pointee>& pointee) {
 
 namespace gea::json {
 template <typename Source>
-void writeNativeViewSource(std::string& out, const gea::Ref<void>& source) {
+void writeNativeViewSource(gea::json::Writer& out, const gea::Ref<void>& source) {
   if constexpr (requires(const Source& value) { gea_json_write(out, value); }) {
     gea_json_write(out, source.template staticCast<Source>());
   } else {
@@ -56934,6 +57055,15 @@ void writeNativeViewSource(std::string& out, const gea::Ref<void>& source) {
   }
 }
 }
+
+/**
+ * A document appended to a plain string, for native code that calls the
+ * writer itself. Emitted code opens its own `Writer` instead: its overloads are
+ * declared after this template, which finds only those argument-dependent
+ * lookup reaches.
+ */
+template <typename T>
+inline void gea_json_write(std::string& out, const T& value) { gea_json_write(gea::json::Writer(out).text(), value); }
 
 inline void gea_json_read(gea::json::Reader& reader, double& out) { out = reader.readNumberField(); }
 
@@ -58350,7 +58480,7 @@ struct Error {
 }  // namespace gea::runtime
 
 #if defined(GEA_TSTL_NATIVE_OBSERVER)
-inline void gea::json::writeErrorFields(std::string& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first) {
+inline void gea::json::writeErrorFields(gea::json::Writer& out, const gea::Value& value, const std::vector<std::string>& keys, bool& first) {
   const auto error = gea::host::runtimeErrorOf(value);
   if (!error) return;
   // A subclass or sidecar can override these properties. Leave all

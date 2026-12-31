@@ -279,6 +279,12 @@ node scripts/measure-native-compute.mjs
 node scripts/measure-native-compute.mjs 01022ee9ef0d1a76904762c0d7c67fdba315d5a9 300
 ```
 
+A change that touches both the emitter and the runtime cannot be measured that
+way: the current emission does not compile against the older runtime.
+`node scripts/compare-compute.mjs <base>` builds both commits in clean
+temporary checkouts, runs the benchmarks repository's fixtures (`--only
+<regex>`, JSON by default) with each and with Node, and prints a table.
+
 These are host-side compiler and native compute measurements. They do
 not cover device frame rates, flash use, battery life, application launch,
 the full Linux Node benchmark suite or every shared compiler path.

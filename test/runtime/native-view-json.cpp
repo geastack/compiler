@@ -12,7 +12,7 @@ namespace gea::detail {
 template <> struct NativeViewTarget<Alarm> : std::true_type {};
 template <> struct NativeViewTarget<NarrowAlarm> : std::true_type {};
 }
-void gea_json_write(std::string& out, const Alarm& alarm) {
+void gea_json_write(gea::json::Writer& out, const Alarm& alarm) {
   out += "{\"id\":";
   gea_json_write(out, alarm.id);
   out += ",\"hour\":";
@@ -21,7 +21,7 @@ void gea_json_write(std::string& out, const Alarm& alarm) {
   gea_json_write(out, alarm.enabled);
   out += '}';
 }
-void gea_json_write(std::string& out, const NarrowAlarm& alarm) {
+void gea_json_write(gea::json::Writer& out, const NarrowAlarm& alarm) {
   out += "{\"hour\":";
   gea_json_write(out, alarm.hour);
   out += '}';
