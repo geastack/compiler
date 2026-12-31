@@ -36,6 +36,8 @@ const units = [
   'host-array-snapshot',
   'host-numeric-argument',
   'lent-array-buffer',
+  'string-relational-literal-operand',
+  'string-relational-board-build',
   'jsx-numeric-style',
   'native-view-json',
   'dictionary-read-snapshot',
