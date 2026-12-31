@@ -1298,7 +1298,7 @@ populated-record-late-fields.js.cpp 2a67d2df0367
 predicate-false-branch-keeps-the-predicated-arm.runtime.js.cpp 5486a8a9cd81
 present-payload-of-an-unassigned-union-let-into-a-wider-union.runtime.ts.cpp 09fbe1ec0a08
 primitive-field-narrowed-to-class-is-dead.runtime.ts.cpp 1cd888cc854f
-printer-drift.txt 48e911938564
+printer-drift.txt 0e469e16f582
 private-names-are-not-own-properties.ts.cpp d47a29eaf489
 promise-all-array-literal-settles-into-fixed-tuple.runtime.ts.cpp da2a6a964cfd
 promise-all-fixed-heterogeneous-tuple.runtime.ts.cpp 6d134838e5e6
