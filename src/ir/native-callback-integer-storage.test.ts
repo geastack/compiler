@@ -210,6 +210,8 @@ function census(
     fieldSeeds: new Map(),
     directCallees: new Map(options.recursive ? [['decl|callback' as DeclarationId, owner]] : []),
     memberCandidates: new Map(),
+    classMemberBodies: () => [],
+    runtimeBackedClass: () => false,
     methodBodies: new Map(),
     classStructNameOf: () => '',
     excludedFormalOwners: new Set(),

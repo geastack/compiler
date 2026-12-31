@@ -2516,6 +2516,26 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
       current = current.base === null ? undefined : input.classes.get(current.base)
     }
   }
+  const classMemberBodies = (key: string): readonly FunctionId[] | null => {
+    const bodies = new Set<FunctionId>()
+    for (const layout of input.classes.values()) {
+      const named = (member: { readonly key: string }): boolean => member.key === key
+      if ([layout.fields, layout.staticFields, layout.accessors, layout.staticAccessors].some((declared) => declared.some(named)))
+        return null
+      for (const method of [...layout.methods, ...layout.staticMethods].filter(named)) {
+        if (method.callable !== null) bodies.add(method.callable)
+        else if (method.abstract !== true) return null
+      }
+    }
+    return [...bodies]
+  }
+  const runtimeBackedClass = (declaration: DeclarationId): boolean => {
+    for (let layout = input.classes.get(declaration); layout !== undefined;) {
+      if (layout.nativeBase !== null) return layout.nativeBase.instance.kind !== 'native-record-ref'
+      layout = layout.base === null ? undefined : input.classes.get(layout.base)
+    }
+    return false
+  }
   // A signature slot may only be narrowed where the ABI says the slot holds a
   // number. Every other slot is excluded by name: the census reads call-site
   // arguments to decide a formal is integral, and an argument widened into a
@@ -2610,6 +2630,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     fieldSeeds,
     directCallees: directCallables,
     memberCandidates: callableMemberCandidates,
+    classMemberBodies,
+    runtimeBackedClass,
     methodBodies,
     classStructNameOf: cppClassName,
     excludedFormalOwners,
