@@ -56,6 +56,8 @@ export const citedValueTypeAt = (context: ProducerContext, node: ts.Expression):
       const truth =
         sourceForValue(context, unwrapped.condition).kind === 'result' ? (context.conditionTruthAt?.(unwrapped.condition) ?? null) : null
       if (truth !== null) return citedValueTypeAt(context, truth ? unwrapped.whenTrue : unwrapped.whenFalse)
+      const cell = absorbingCellTypeAt(context, unwrapped)
+      if (cell !== null) return cell
       return conditionalMergeTypeOf(
         context.table,
         citedValueTypeAt(context, unwrapped.whenTrue),
@@ -93,6 +95,33 @@ export const citedValueTypeAt = (context: ProducerContext, node: ts.Expression):
     }
   }
   return context.types.typeAt(node)
+}
+
+/**
+ * The cell type a conditional publishes when it initializes a variable whose
+ * union the checker reduced by folding a callable arm into a callable
+ * constituent of another type (`const encode = absent ? escapeAny :
+ * options.encode`, where `escapeAny` takes `string | number | boolean` and the
+ * cell keeps only `Encode`). The arms then convert into the cell each on its
+ * own path, where an arm naming its function is adapted on the environment it
+ * already has; a merge of the cited arm types joined them first and recast the
+ * joined value through a heap adapter that no longer knew the function.
+ */
+export const absorbingCellTypeAt = (context: ProducerContext, conditional: ts.ConditionalExpression): StructuralTypeId | null => {
+  let outer: ts.Expression = conditional
+  while (ts.isParenthesizedExpression(outer.parent) && ts.getJSDocTypeTag(outer.parent) === undefined) outer = outer.parent
+  const declaration = outer.parent
+  if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== outer) return null
+  if (inferredPropertyLocalTypeAt(context, declaration) !== null) return null
+  const checker = context.checker
+  const cell = checker.getTypeAtLocation(declaration)
+  const arms = [conditional.whenTrue, conditional.whenFalse].map((arm) => checker.getTypeAtLocation(arm))
+  if (!arms.every((arm) => checker.isTypeAssignableTo(arm, cell))) return null
+  const kept = cell.isUnion() ? cell.types : [cell]
+  const folded = arms
+    .flatMap((arm) => (arm.isUnion() ? arm.types : [arm]))
+    .some((arm) => arm.getCallSignatures().length > 0 && !kept.includes(arm))
+  return folded ? context.types.typeAt(declaration) : null
 }
 
 /** The normal value computed by a plain assignment and supplied to its PutValue. */
