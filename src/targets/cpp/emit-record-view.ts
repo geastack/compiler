@@ -881,6 +881,12 @@ const liveRecordFieldsText = (
         )
         const erased = held === null ? null : namedConversionText(ctx, 'live-view:method', recipe.method, held)
         got = erased === null ? null : namedConversionText(ctx, 'live-view:method-frame', recipe.adaptation, erased)
+        // A method that leaves out trailing parameters converts by the
+        // callable's own constructor, which this text leaves implicit. The
+        // route's `assign` deduces the stored type from its argument, so the
+        // member's carrier is named here or the reader refuses the answer.
+        if (got !== null && representationKey(recipe.adaptation.source) !== representationKey(recipe.adaptation.target))
+          got = `${cppTypeOf(method)}(${got})`
       }
       if (got !== null && method !== field.value) got = `${cppTypeOf(field.value)}(${got})`
     }

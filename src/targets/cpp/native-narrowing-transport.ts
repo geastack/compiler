@@ -153,6 +153,26 @@ export const chainFieldProtocolUnused = (registry: ConversionRuntimeRegistry, so
   )
 }
 
+/**
+ * What the census's own answer for one pair still needs from reflection: the
+ * carriers its materializer names, nothing when it reads no field protocol, or
+ * `null` when it states neither. The pair is asked as `chainFieldProtocolUnused`
+ * asks it, for a consumer that can publish the named carriers instead of the
+ * pair.
+ */
+export const chainResidualReflection = (
+  registry: ConversionRuntimeRegistry,
+  source: Representation,
+  target: Representation
+): readonly Representation[] | null => {
+  if (representationKey(source) === representationKey(target)) return []
+  if (narrowsToDescendantClassUnion(source, target)) return null
+  const installed = registry.narrowing(source, target) ?? registry.widening(source, target) ?? registry.recasting(source, target)
+  const materializer = installed ? installed.materializer : registry.staticRecipe(source, target)
+  if (materializer === null || materializer === undefined || materializer.nativeSelection !== undefined) return null
+  return materializer.nativeFieldProtocol === 'unused' ? [] : (materializer.residualReflection ?? null)
+}
+
 /** An ordinary wrapper cannot turn its selected payload's partial domain into a total store conversion. */
 export const chainPayloadNeedsSourceGuard = (
   registry: ConversionRuntimeRegistry,
