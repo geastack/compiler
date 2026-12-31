@@ -234,7 +234,7 @@ export const hostJsonMemberValueText = (member: string, representation: Represen
     }
     const argument = abi.parameters[0]
     if (argument === undefined || !jsonRuntimeDeclaredCarrier(argument.value)) return null
-    return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${only}); return gea_json_out; }()`
+    return `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${only}); return gea_json_out; }()`
   })
 }
 

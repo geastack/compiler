@@ -377,7 +377,7 @@ const renderJsonMemberWriter = <F extends { readonly key: string; readonly value
   undecoded: ReadonlySet<string> = new Set()
 ): string => {
   const lines = [
-    `inline bool gea_json_write_member(std::string& out, const ${structName}& value, const gea::PropertyKey& key, bool& first) {`
+    `inline bool gea_json_write_member(gea::json::Writer& out, const ${structName}& value, const gea::PropertyKey& key, bool& first) {`
   ]
   for (const field of fields) {
     if (undecoded.has(field.key)) continue
@@ -412,7 +412,7 @@ const renderJsonMemberWriter = <F extends { readonly key: string; readonly value
  */
 const renderJsonClassOverload = (entry: JsonClassEntry): string => {
   const lines = [
-    `inline void gea_json_write(std::string& out, const ${entry.structName}& value) {`,
+    `inline void gea_json_write(gea::json::Writer& out, const ${entry.structName}& value) {`,
     `  out += '{';`,
     `  bool gea_json_first = true;`
   ]
@@ -818,7 +818,7 @@ const jsonUnsupportedReason = (
 const renderJsonNullableUnionOverloads = (entry: JsonNullableUnionEntry): string => {
   const payloadType = cppTypeOf(entry.payload)
   const write = [
-    `inline void gea_json_write(std::string& out, const ${entry.typeName}& value) {`,
+    `inline void gea_json_write(gea::json::Writer& out, const ${entry.typeName}& value) {`,
     `  if (value.is<${entry.presentIndex}>()) { gea_json_write(out, value.get<${entry.presentIndex}>()); return; }`,
     `  out += "null";`,
     `}`
@@ -844,7 +844,7 @@ const renderJsonNullableUnionOverloads = (entry: JsonNullableUnionEntry): string
  * and leaves `out` as it was -- the shape-mismatch rule every generated reader follows.
  */
 const renderJsonValueUnionOverloads = (entry: JsonValueUnionEntry): string => {
-  const write = [`inline void gea_json_write(std::string& out, const ${entry.typeName}& value) {`]
+  const write = [`inline void gea_json_write(gea::json::Writer& out, const ${entry.typeName}& value) {`]
   for (const arm of entry.arms) {
     if (arm.kind !== 'null') write.push(`  if (value.is<${arm.index}>()) { gea_json_write(out, value.get<${arm.index}>()); return; }`)
   }
@@ -882,7 +882,7 @@ const renderJsonRecursiveContainerOverloads = (entry: JsonRecursiveContainerEntr
   const name = entry.name
   if (entry.container === 'dictionary') {
     return [
-      `inline void gea_json_write(std::string& out, const gea::Ref<${name}>& value) {`,
+      `inline void gea_json_write(gea::json::Writer& out, const gea::Ref<${name}>& value) {`,
       `  if (!value) { out += "null"; return; }`,
       `  gea_json_write(out, static_cast<const ${name}::Base&>(*value));`,
       `}`,
@@ -894,7 +894,7 @@ const renderJsonRecursiveContainerOverloads = (entry: JsonRecursiveContainerEntr
     ].join('\n')
   }
   return [
-    `inline void gea_json_write(std::string& out, const gea::Ref<${name}>& value) {`,
+    `inline void gea_json_write(gea::json::Writer& out, const gea::Ref<${name}>& value) {`,
     `  if (!value) { out += "null"; return; }`,
     `  gea_json_write(out, gea::Ref<${name}::Base>(value));`,
     `}`,
@@ -949,7 +949,7 @@ const isPlainAsciiKey = (key: string): boolean => {
   return true
 }
 
-/** The `gea_json_write(std::string&, const StructName&)` / `gea_json_read(gea::json::Reader&, StructName&)` overload pair for one record struct, walking its real fields -- never a boxed intermediate. */
+/** The `gea_json_write(gea::json::Writer&, const StructName&)` / `gea_json_read(gea::json::Reader&, StructName&)` overload pair for one record struct, walking its real fields -- never a boxed intermediate. */
 /**
  * The overload pair for a positional tuple struct: an Array to JSON.
  *
@@ -961,7 +961,7 @@ const isPlainAsciiKey = (key: string): boolean => {
  * array. The reader is the positional mirror: element N decodes into slot N.
  */
 const renderJsonTupleOverloads = (entry: JsonStructEntry): string => {
-  const writeLines = [`inline void gea_json_write(std::string& out, const ${entry.structName}& value) {`, `  out += '[';`]
+  const writeLines = [`inline void gea_json_write(gea::json::Writer& out, const ${entry.structName}& value) {`, `  out += '[';`]
   const readLines = [
     `inline void gea_json_read(gea::json::Reader& reader, ${entry.structName}& out) {`,
     `  if (!reader.consumeIf('[')) {`,
@@ -1035,7 +1035,7 @@ const renderJsonRecordOverloads = (entry: JsonStructEntry): string => {
   }
   const anyOmittable = entry.fields.some(omittable) || entry.accessors.length > 0
   let staticFirst: boolean | null = true
-  const writeLines = [`inline void gea_json_write(std::string& out, const ${entry.structName}& value) {`, `  out += '{';`]
+  const writeLines = [`inline void gea_json_write(gea::json::Writer& out, const ${entry.structName}& value) {`, `  out += '{';`]
   if (anyOmittable) writeLines.push(`  bool gea_json_first = true;`)
   // The body that reads ONE field's value, rendered once and used by both key
   // chains below.
@@ -1422,12 +1422,12 @@ export const renderJsonStructDeclarations = (
   // two lines per struct and the alternative is a second rule deciding when
   // they are needed.
   const forwardPair = (name: string): string[] => [
-    `inline void gea_json_write(std::string& out, const ${name}& value);`,
+    `inline void gea_json_write(gea::json::Writer& out, const ${name}& value);`,
     `inline void gea_json_read(gea::json::Reader& reader, ${name}& out);`
   ]
   const forwards = [...names, ...recursiveNames.map((name) => `gea::Ref<${name}>`)].flatMap(forwardPair)
   const unionForwards = [...unionNames, ...valueUnionNames].flatMap(forwardPair)
-  const classForwards = classNames.map((name) => `inline void gea_json_write(std::string& out, const ${name}& value);`)
+  const classForwards = classNames.map((name) => `inline void gea_json_write(gea::json::Writer& out, const ${name}& value);`)
   const declarations = [
     ...forwards,
     ...classForwards,
@@ -1583,7 +1583,9 @@ const optionalDictionaryJson = (ctx: EmitContext, argument: IrOperand): string |
     return null
   }
   const body = write(argument.representation, 'root', 0)
-  return body && omitted ? `[&]() { const auto& root = ${operandText(ctx, argument)}; std::string out; ${body} return out; }()` : null
+  return body && omitted
+    ? `[&]() { const auto& root = ${operandText(ctx, argument)}; std::string gea_json_out; { gea::json::Writer out(gea_json_out); ${body} } return gea_json_out; }()`
+    : null
 }
 
 /**
@@ -1601,7 +1603,7 @@ const absentWhenUnserializableText = (ctx: EmitContext, operation: CallOperation
   const argument = operation.arguments[0] as IrOperand
   const resultType = cppTypeOf(result)
   const writeText = (value: string): string =>
-    `std::string gea_json_out; gea_json_write(gea_json_out, ${value}); return ${resultType}(std::move(gea_json_out));`
+    `std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${value}); return ${resultType}(std::move(gea_json_out));`
   const representation = argument.representation
   // An optional whose payload has a native writer is the payload's document
   // or `undefined`; asked first, because the optional carrier itself has no
@@ -1665,7 +1667,7 @@ const nullishReplacerStringifyText = (ctx: EmitContext, operation: CallOperation
   const replacer = operation.arguments[1]
   if (replacer === undefined || (replacer.representation.kind !== 'null' && replacer.representation.kind !== 'undefined')) return null
   const space = operation.arguments[2]
-  const compact = `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${valueText}); return gea_json_out; }()`
+  const compact = `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${valueText}); return gea_json_out; }()`
   if (space === undefined) return compact
   return (
     `([&]() { const auto& __gea_space = ${operandText(ctx, space)}; ` +
@@ -1694,7 +1696,7 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
         )
       }
       const replaced = `${cppBodyName(toJson.callable)}(${operandText(ctx, argument)})`
-      return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${replaced}); return gea_json_out; }()`
+      return `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${replaced}); return gea_json_out; }()`
     }
     const reason = jsonUnsupportedReason(jsonWorldOf(ctx), argument.representation, emptyJsonCollected(), new Set(), 'write')
     if (reason !== null) {
@@ -1702,7 +1704,8 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
       if (native) return native
       refuseBoxingProvenDataTree(ctx, operation, reason)
       const boxed = operation.arguments.length === 1 ? boxedJsonArgumentText(ctx, argument) : null
-      if (boxed !== null) return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${boxed}); return gea_json_out; }()`
+      if (boxed !== null)
+        return `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${boxed}); return gea_json_out; }()`
       throw createCppEmitBlockedError(
         'host-member-call:JSON.stringify',
         `JSON.stringify cannot serialize this argument natively: ${reason}`
@@ -1747,7 +1750,7 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
         )
       }
       if (callable.length === 0) {
-        return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${valueText}); return gea_json_out; }()`
+        return `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${valueText}); return gea_json_out; }()`
       }
       const space = operation.arguments[2]
       const gap = space === undefined ? 'std::string()' : jsonGapText(space.representation, '__gea_space')
@@ -1777,10 +1780,10 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
         `return gea::json::stringifyWithReplacer(${root}, ` +
         `[&](const gea::Value& __gea_holder, const std::string& __gea_key, const gea::Value& __gea_member) { ` +
         `return ${invoke}; }, __gea_gap); } ` +
-        `std::string gea_json_out; gea_json_write(gea_json_out, __gea_value); return gea_json_out; })()`
+        `std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), __gea_value); return gea_json_out; })()`
       )
     }
-    return `[&]() { std::string gea_json_out; gea_json_write(gea_json_out, ${valueText}); return gea_json_out; }()`
+    return `[&]() { std::string gea_json_out; gea_json_write(gea::json::Writer(gea_json_out).text(), ${valueText}); return gea_json_out; }()`
   }
   if (operation.arguments.length === 2) return jsonParseWithReviverText(ctx, operation)
   if (operation.arguments.length !== 1) {
@@ -2005,7 +2008,7 @@ export const jsonStringifyFillLines = (ctx: EmitContext, operation: CallOperatio
     ctx.declaredBindings.add(declaration)
   }
   lines.push(`${target}.clear();`)
-  lines.push(`gea_json_write(${target}, ${valueText});`)
+  lines.push(`gea_json_write(gea::json::Writer(${target}).text(), ${valueText});`)
   // The result IS the cell now, so the write that follows recognizes its own
   // storage on both sides and renders nothing (`emit-bindings.ts`).
   defineValueAlias(ctx, operation.result, target)
