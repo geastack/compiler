@@ -20,7 +20,7 @@
  * taken again over a name, bound in an immediately invoked lambda: the operand
  * initializes a local of its own, so it evaluates once, before the rendering.
  *
- * The binding is a LOCAL `auto&&` of a non-generic lambda, not a generic
+ * The binding is a LOCAL of a non-generic lambda, not a generic
  * lambda's `auto&&` parameter. A parameter of a generic lambda has a DEPENDENT
  * type, and a rendering that names a member template on it -- a tagged union's
  * `(*gea_once).is<0>()` -- then needs the `template` disambiguator C++ demands
@@ -109,6 +109,19 @@ export const namesMoreThanOnce = (rendered: string, text: string): boolean =>
   !isTrivialOperandText(text) && occurrencesOf(rendered, text, 2) >= 2
 
 /**
+ * A checked projection may return a reference to the payload of a temporary
+ * Optional. Keep the payload itself when a rendering reads it in another
+ * statement. Ordinary storage and prvalues can still bind without copying.
+ */
+export const pastedOperandBinding = (text: string): 'auto' | 'auto&&' =>
+  text.includes('gea::host::presentOrUndefined(') || text.includes('gea::host::presentOrThrow(') ? 'auto' : 'auto&&'
+
+const boundRendering = (text: string, body: string): string => {
+  const name = EVALUATED_ONCE_NAME
+  return `([&]() { ${pastedOperandBinding(text)} ${name}_value = ${text}; auto&& ${name} = ${name}_value; return ${body}; }())`
+}
+
+/**
  * `render(text)`, with `text` evaluated exactly once in the result. A renderer
  * that refuses (`null`) refuses either way.
  */
@@ -123,12 +136,12 @@ export const evaluatedOnceText = <Rendered extends string | null>(text: string, 
   if (text.length > LONG_OPERAND && !isTrivialOperandText(text)) {
     const bound = render(EVALUATED_ONCE_NAME)
     if (bound !== null && occurrencesOf(bound, EVALUATED_ONCE_NAME, 2) >= 2) {
-      return `([&]() { auto&& ${EVALUATED_ONCE_NAME}_value = ${text}; auto&& ${EVALUATED_ONCE_NAME} = ${EVALUATED_ONCE_NAME}_value; return ${bound}; }())` as Rendered
+      return boundRendering(text, bound) as Rendered
     }
   }
   const direct = render(text)
   if (direct === null || !namesMoreThanOnce(direct, text)) return direct
   const bound = render(EVALUATED_ONCE_NAME)
   if (bound === null) return direct
-  return `([&]() { auto&& ${EVALUATED_ONCE_NAME}_value = ${text}; auto&& ${EVALUATED_ONCE_NAME} = ${EVALUATED_ONCE_NAME}_value; return ${bound}; }())` as Rendered
+  return boundRendering(text, bound) as Rendered
 }

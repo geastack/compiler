@@ -70,7 +70,7 @@ import type { EmitReturnAtYield } from './emit-exceptions.js'
 import { allOperationsOf } from '../../ir/model.js'
 import { operandsOfIrOperation, resultOfIrOperation } from '../../ir/queries.js'
 import { deferredMethodValuesOf } from '../../ir/native-method-frames.js'
-import { namesMoreThanOnce } from './evaluated-once.js'
+import { namesMoreThanOnce, pastedOperandBinding } from './evaluated-once.js'
 import type { CallableAbi, Representation } from '../../representation/model.js'
 import { carriesNativeUndefined, isOpenDocument, representationKey } from '../../representation/model.js'
 import { classFamilyMayAllocate, classFieldAccessorArmsOf } from '../../projection/dispatch.js'
@@ -2715,10 +2715,7 @@ const bindPastedOperandsOnce = (ctx: EmitContext, lines: string[], lineMark: num
     if (!namesMoreThanOnce(lines.slice(lineMark).join('\n'), text)) continue
     bound.add(operand.value)
     for (let index = lineMark; index < lines.length; index += 1) lines[index] = substitutePasted(lines[index]!, text, name)
-    // A checked presence projection can refer into a temporary Optional.
-    // Own its payload across the pasted call's next statement.
-    const binding = text.includes('gea::host::presentOrUndefined(') || text.includes('gea::host::presentOrThrow(') ? 'auto' : 'auto&&'
-    lines.splice(lineMark, 0, `{ ${binding} ${name} = ${text};`)
+    lines.splice(lineMark, 0, `{ ${pastedOperandBinding(text)} ${name} = ${text};`)
     lines.push('}')
   }
 }

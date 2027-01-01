@@ -1686,7 +1686,11 @@ const fixedFieldReadText = (ctx: EmitContext, operation: GetOperation, fieldName
       fieldReadText(ctx, operation.receiver.representation, fieldName, `gea_read_receiver${accessor}`),
       `gea_read_receiver${accessor}${cppRecordFieldPresenceName(fieldName)}${enumerable}`
     )
-    return `([&]() { const auto& gea_read_receiver = ${receiver}; return ${read}; })()`
+    // A deferred receiver can borrow from a temporary Optional. Pass it as
+    // an argument so that temporary lives through both the presence check
+    // and the load, just as it does for a native field-view read. A local
+    // reference inside the lambda would dangle after its initializer.
+    return `([&](const auto& gea_read_receiver) { return ${read}; })(${receiver})`
   }
   return narrowedFieldReadText(
     ctx,
