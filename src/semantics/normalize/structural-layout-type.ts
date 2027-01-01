@@ -22,6 +22,7 @@ import { emptyParameterBindingCensus, type ParameterBindingCensus } from './para
 import { unsharedArrayResultBodyOf } from './unshared-array-result.js'
 import { memoizedTypeAt } from '../stable-checker.js'
 import { KeySet } from './nullable-memo.js'
+import { standardArrayMember } from './flow/intrinsic-array-callback-frames.js'
 import { concreteMethodReadOf, concreteMethodReceiverFieldOf } from './class-instance-record-statement.js'
 
 /**
@@ -730,18 +731,38 @@ export const createLayoutTypeResolver = (
     return null
   }
 
+  // FlattenIntoArray consumes the fresh outer list returned by the callback.
+  // When U is itself a tuple, the checker may type the two outer literals
+  // as [U] and []. Both are allocations of U[], and neither can be observed
+  // through an alias before flattening. Keep the inner tuple type intact.
+  const flatMapListType = (expression: ts.Expression, populated: ts.ArrayLiteralExpression): ts.Type | null => {
+    const parent = expression.parent
+    const callback = ts.isReturnStatement(parent) && ts.isBlock(parent.parent) ? parent.parent.parent : parent
+    if (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback)) return null
+    if (callback.body !== expression && (!ts.isReturnStatement(parent) || callback.body !== parent.parent)) return null
+    const call = callback.parent
+    if (!ts.isCallExpression(call) || call.arguments[0] !== callback) return null
+    const callee = call.expression
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'flatMap') return null
+    const declaration = checker.getResolvedSignature(call)?.getDeclaration()
+    if (!declaration || !standardArrayMember(checker, callee.expression, declaration)) return null
+    const result = checker.getTypeAtLocation(call)
+    if (!checker.isArrayType(result) || isArrayPlaceholderType(result)) return null
+    return checker.isTypeAssignableTo(checker.getTypeAtLocation(populated), result) ? result : null
+  }
+
   /**
-   * The one array carrier a spread-only conditional requires when one arm is
+   * The one array carrier an immediately consumed conditional requires when one arm is
    * syntactically empty: `...(condition ? [value] : [])`.
    *
    * The empty arm contributes no element that could disagree with the other
    * arm, and the conditional is consumed immediately as an iterable, so both
-   * allocations can use the populated arm's array type. Keeping the check on
-   * the enclosing SpreadElement matters: a conditional stored for later can
+   * allocations can use the populated arm's array type. Checking the
+   * enclosing consumer matters: a conditional stored for later can
    * retain its union identity and be narrowed or mutated as either arm, while
    * this value has no operation between selection and iteration.
    */
-  const spreadConditionalArrayTypeOf = (node: ts.Node): ts.Type | null => {
+  const consumedConditionalArrayTypeOf = (node: ts.Node): ts.Type | null => {
     const conditional = ts.isConditionalExpression(node)
       ? node
       : ts.isArrayLiteralExpression(node) && ts.isConditionalExpression(node.parent)
@@ -750,12 +771,13 @@ export const createLayoutTypeResolver = (
     if (!conditional) return null
     let consumed: ts.Expression = conditional
     while (ts.isParenthesizedExpression(consumed.parent) && consumed.parent.expression === consumed) consumed = consumed.parent
-    if (!ts.isSpreadElement(consumed.parent) || consumed.parent.expression !== consumed) return null
     const trueEmpty = ts.isArrayLiteralExpression(conditional.whenTrue) && conditional.whenTrue.elements.length === 0
     const falseEmpty = ts.isArrayLiteralExpression(conditional.whenFalse) && conditional.whenFalse.elements.length === 0
     if (trueEmpty === falseEmpty) return null
-    if (ts.isArrayLiteralExpression(node) && node.elements.length !== 0) return null
     const populated = trueEmpty ? conditional.whenFalse : conditional.whenTrue
+    if (!ts.isSpreadElement(consumed.parent) || consumed.parent.expression !== consumed)
+      return ts.isArrayLiteralExpression(populated) ? flatMapListType(consumed, populated) : null
+    if (ts.isArrayLiteralExpression(node) && node.elements.length !== 0) return null
     const type = layoutTypeAt(populated)
     return checker.isArrayType(type) ? type : null
   }
@@ -1066,8 +1088,8 @@ export const createLayoutTypeResolver = (
         if (method) return method
       }
     }
-    const spreadConditionalArray = spreadConditionalArrayTypeOf(node)
-    if (spreadConditionalArray) return spreadConditionalArray
+    const consumedArray = consumedConditionalArrayTypeOf(node)
+    if (consumedArray) return consumedArray
     // ...and the member reads THROUGH it. A narrowed parameter that nothing
     // follows is half a narrowing: `compose( middleware )` reads
     // `middleware[ i ][ 0 ]`, and the checker answers those from the
@@ -1261,6 +1283,34 @@ export const createLayoutTypeResolver = (
     // the arity rule below states -- reconciling the two rebuilds arrays.
     const parameterOfInitializer = ts.isParameter(node.parent) && node.parent.initializer === node ? node.parent : null
     const narrowedSlot = parameterOfInitializer ? parameters.statedTypeAt(parameterOfInitializer) : null
+    // A satisfies clause checks the initializer but does not declare the
+    // storage of an inferred variable. Keep its actual named fields, including
+    // nested literals, instead of allocating the constraint's index signature.
+    let enclosingValue: ts.Node = node
+    while (ts.isArrayLiteralExpression(enclosingValue.parent) || ts.isPropertyAssignment(enclosingValue.parent)) {
+      const parent = enclosingValue.parent
+      if (ts.isPropertyAssignment(parent) && parent.initializer !== enclosingValue) break
+      enclosingValue = ts.isPropertyAssignment(parent) ? parent.parent : parent
+    }
+    while (
+      ts.isParenthesizedExpression(enclosingValue.parent) ||
+      ((ts.isAsExpression(enclosingValue.parent) || ts.isTypeAssertionExpression(enclosingValue.parent)) &&
+        ts.isConstTypeReference(enclosingValue.parent.type))
+    )
+      enclosingValue = enclosingValue.parent
+    const checked = enclosingValue.parent
+    if (ts.isSatisfiesExpression(checked) && ts.isReturnStatement(checked.parent)) {
+      const owner = ts.findAncestor(checked.parent, ts.isFunctionLike)
+      if (owner && !owner.type && !ts.getJSDocReturnType(owner)) return own
+    }
+    if (
+      ts.isSatisfiesExpression(checked) &&
+      ts.isVariableDeclaration(checked.parent) &&
+      checked.parent.initializer === checked &&
+      !checked.parent.type &&
+      ts.isIdentifier(checked.parent.name)
+    )
+      return own
     const checkerContext = checker.getContextualType(node)
     // A call argument fills the same parameter cell as its default does.
     // In particular [] contributes no element evidence of its own; its

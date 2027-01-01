@@ -2758,6 +2758,7 @@ const createSession = (
   const nativeProjectedResultOrigins = new WeakMap<Value, { receiver: ts.Identifier; host: HostOwnedDeclaration; member: string }>()
   const nativeCallbackPayloads = new WeakSet<Value>()
   const nativeIndexedResults = new WeakMap<Value, Map<HostOwnedDeclaration, Value>>()
+  const nativeNullableElements = new WeakMap<Value, Map<HostOwnedDeclaration, Value>>()
   const nativeNamedIndexedResults = new WeakSet<Value>()
   const nativeResultOriginOf = (root: Value) => {
     const projected = nativeProjectedResultOrigins.get(root)
@@ -41202,7 +41203,7 @@ const createSession = (
               const key = nativeMethod.name.text
               const methods = ledger?.guard(
                 () => {
-                  const results = new Set<HostResultMethod['result']>()
+                  const results = new Set<Exclude<HostResultMethod['result'], { readonly nullableElement: string }>>()
                   const sourceBodies = new Set<ts.SignatureDeclaration>()
                   const sourceLookups = new Set<Query>()
                   const indexed: Array<{ host: HostOwnedDeclaration; receiver: ts.Identifier; member: string; producer?: string }> = []
@@ -41220,6 +41221,22 @@ const createSession = (
                       const method = host && (origin ? sourceNativeResultMethodOf(host, key) : sourceNativeSingletonMethodOf(host, key))
                       const result = method?.result
                       if (result === undefined || (typeof result === 'object' && call.arguments.some(ts.isSpreadElement))) return null
+                      if (typeof result === 'object' && 'nullableElement' in result) {
+                        const member = result.nullableElement
+                        if (!receiver || !host?.resultsInitiallyClosedPropertySurface?.includes(member)) return null
+                        // Like an indexed lookup, expose the element and null separately.
+                        // The result itself does not have a numeric index signature.
+                        let elements = nativeNullableElements.get(call)
+                        if (!elements) nativeNullableElements.set(call, (elements = new Map()))
+                        let element = elements.get(host)
+                        if (!element) {
+                          element = ts.factory.createOmittedExpression()
+                          elements.set(host, element)
+                          nativeProjectedResultOrigins.set(element, { host, receiver, member })
+                        } else if (nativeProjectedResultOrigins.get(element)?.member !== member) return null
+                        lookedUpElements.add(element)
+                        continue
+                      }
                       if (typeof result === 'object' && 'indexedElement' in result) {
                         const member = result.indexedElement
                         if (!receiver || !host?.resultsInitiallyClosedPropertySurface?.includes(member)) return null
@@ -51239,8 +51256,23 @@ const createSession = (
       // can hide a present member. The surrounding call's result may escape
       // through a getter without exposing the literal being copied.
       const literal = unwrapErasedExpression(expression)
-      const spelled = isSourceRecordAllocation(literal) ? plainLiteralDataKeys(literal) : null
-      const completeLiteralKeys = spelled !== null && spelled.length === declared.size && spelled.every((key) => declared.has(key))
+      // Method definitions also install enumerable own data on an immediate
+      // literal. Copying one does not invoke it. Other plain-data proofs
+      // require an initializer expression, so keep their narrower inventory.
+      const spelled =
+        isSourceRecordAllocation(literal) &&
+        literal.properties.every(
+          (property) =>
+            (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property) || ts.isMethodDeclaration(property)) &&
+            !ts.isComputedPropertyName(property.name)
+        )
+          ? literalSpelledKeys(literal)
+          : null
+      const completeLiteralKeys =
+        spelled !== null &&
+        new Set(spelled).size === spelled.length &&
+        spelled.length === declared.size &&
+        spelled.every((key) => declared.has(key))
       // A source typed with a string index of `any` entries types none of its
       // undeclared keys: whatever a held literal adds is one of those entries,
       // copied as its Value like every other run-time key.

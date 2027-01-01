@@ -476,7 +476,7 @@ const cppUppercaseLetters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 const cppLowercaseLetters = 'abcdefghijklmnopqrstuvwxyz'
 
 /**
- * The lowercase names a libc / POSIX / macOS / newlib header the emitted
+ * The lowercase names a libc / POSIX / macOS / newlib / Windows SDK header the emitted
  * translation unit includes defines as an object- or function-like macro. A
  * member spelled with one of these is rewritten by the preprocessor before the
  * compiler sees it (`errno` becomes `(*__error())`, `stdin` becomes
@@ -489,20 +489,25 @@ const cppLowercaseLetters = 'abcdefghijklmnopqrstuvwxyz'
 const cppLowercaseLibraryMacros = new Set([
   'alloca',
   'assert',
+  'cdecl', // Windows SDK legacy calling conventions.
   'errno',
   'far', // Windows SDK legacy pointer qualifiers expand to empty tokens.
   'h_addr',
+  'hyper', // Windows SDK rpcndr.h rewrites hyper and small as integer types.
   'i386',
+  'interface', // COM headers rewrite this to a struct specifier.
   'linux',
   'major',
   'makedev',
   'minor',
   'near',
   'offsetof',
+  'pascal',
   'sa_handler',
   'sa_sigaction',
   'setjmp',
   'si_value',
+  'small',
   'st_atime',
   'st_birthtime',
   'st_ctime',
@@ -957,6 +962,12 @@ export const fieldPropertyKeyText = (key: string): string =>
     ? `gea::PropertyKey::symbol(gea::Symbol(gea::detail::declaredSymbolId<${cppStringLiteral(key)}>()))`
     : literalPropertyKeyText(key)
 
+/** Delay constructing a PropertyKey until a live field view actually needs it. */
+export const liveKeyText = (key: string): string =>
+  cppRecordFieldKeyIsSymbol(key)
+    ? fieldPropertyKeyText(key)
+    : `gea::record::LiteralFieldKey{${cppStringLiteral(key)}, ${new TextEncoder().encode(key).length}}`
+
 /** The emitted class name for a nominal class declaration. */
 export const cppClassName = (declaration: DeclarationId): string => `gea_class_${linkName('nominal', 'decl_', declaration)}`
 
@@ -1227,6 +1238,8 @@ const unionAliasing: {
  */
 export interface UnitFunction {
   readonly name: string
+  /** Small arithmetic and sum conversions benefit from visibility at their call site. */
+  readonly keepInline?: true
   /** Source text belongs to its function's module in a split program. */
   readonly sourceOwner?: FunctionId
   /** `R name(P p)`, without linkage or a terminator. */
@@ -1274,18 +1287,29 @@ export const withoutUnitFunctions = <T>(probe: () => T): T => {
   }
 }
 
-export const unitFunctionName = (stem: string, signatureOf: (name: string) => string, body: string, owner?: FunctionId): string | null => {
+export const unitFunctionName = (
+  stem: string,
+  signatureOf: (name: string) => string,
+  body: string,
+  owner?: FunctionId | 'inline'
+): string | null => {
   if (!unionAliasing.active || unitFunctionProbeDepth > 0) return null
   // Equal source strings in two files must not couple their link names. An
   // edit to either declaration would otherwise rename the other file's call.
-  const sourceOwner = unionAliasing.split ? owner : undefined
+  const sourceOwner = unionAliasing.split && owner !== 'inline' ? owner : undefined
   const key = `${sourceOwner ?? ''}\u0000${signatureOf('\u0000')}\u0000${body}`
   const existing = unionAliasing.functions.get(key)
   if (existing !== undefined) return existing.name
   const seen = unionAliasing.functionStems.get(stem) ?? 0
   unionAliasing.functionStems.set(stem, seen + 1)
   const name = seen === 0 ? stem : `${stem}_${seen}`
-  unionAliasing.functions.set(key, { name, signature: signatureOf(name), body, ...(sourceOwner === undefined ? {} : { sourceOwner }) })
+  unionAliasing.functions.set(key, {
+    name,
+    signature: signatureOf(name),
+    body,
+    ...(sourceOwner === undefined ? {} : { sourceOwner }),
+    ...(owner === 'inline' ? { keepInline: true } : {})
+  })
   return name
 }
 

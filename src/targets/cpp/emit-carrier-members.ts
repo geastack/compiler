@@ -488,6 +488,8 @@ const integerElementRead = (ctx: EmitContext, element: TypedArrayElementDomain, 
 export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key: IrOperand, result: IrResult | null): string | null => {
   if (receiver.representation.kind !== 'typed-array') return null
   const receiverText = operandText(ctx, receiver)
+  const bitwise = result !== null && ctx.bitwiseFieldReads.has(result.id) && integerTypedArrayElements.has(receiver.representation.element)
+  if (result !== null && ctx.numericComparisonReads.has(result.id)) return `${receiverText}->elementForNumber(${operandText(ctx, key)})`
   const staticKey = ctx.staticKeyTexts.get(key.value)
   if (staticKey === 'length') return `${receiverText}->length()`
   if (staticKey !== undefined) {
@@ -496,6 +498,7 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
     if (index !== null) {
       const absentCapable = absentCapableNumericElementText(receiverText, index, result, 'hasElementAtIndex', 'elementAtIndex')
       if (absentCapable !== null) return absentCapable
+      if (bitwise) return `${receiverText}->elementForBitwise(${index})`
       return integerElementRead(ctx, receiver.representation.element, result)
         ? `${receiverText}->elementIntegerAtIndex(${index})`
         : `${receiverText}->elementAtIndex(${index})`
@@ -578,11 +581,14 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   if (integerKey && result !== null && integerElementRead(ctx, receiver.representation.element, result)) {
     const data = ctx.stableIndexLimits.get(result.id)
     if (data?.view?.mask === null)
-      return `gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readColumn(${receiverText}, ${data.name}, ${data.name}_size, ${keyText})`
-    if (data?.view)
-      return `(GEA_LIKELY(${data.view.flag ?? `${data.name} != nullptr`}) ? gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readIntegerInBounds(${data.name}, static_cast<std::size_t>(${keyText})) : ${receiverText}->readMaskedFallback(${keyText}))`
-    return `${receiverText}->elementIntegerAtIndex(${keyText})`
+      return `gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readColumn${bitwise ? '<true>' : ''}(${receiverText}, ${data.name}, ${data.name}_size, ${keyText})`
+    if (data?.view) {
+      const fallback = bitwise ? 'elementForBitwise' : 'readMaskedFallback'
+      return `(GEA_LIKELY(${data.view.flag ?? `${data.name} != nullptr`}) ? gea::TypedArray<${cppScalarType(receiver.representation.element)}>::readIntegerInBounds(${data.name}, static_cast<std::size_t>(${keyText})) : ${receiverText}->${fallback}(${keyText}))`
+    }
+    return `${receiverText}->${bitwise ? 'elementForBitwise' : 'elementIntegerAtIndex'}(${keyText})`
   }
+  if (bitwise) return `${receiverText}->elementForBitwise(${keyText})`
   return `${receiverText}->${reader}(${keyText})`
 }
 

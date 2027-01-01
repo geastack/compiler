@@ -1743,8 +1743,15 @@ const arrayFromText = (ctx: EmitContext, operation: CallOperation): string => {
     // A sum of typed-array views -- a field typed as any of the nine element
     // kinds -- is copied by the arm it holds: each arm is the same
     // `fromTypedArray` the single-view source takes, and every one builds
-    // `ArrayObject<double>`. A mapper would have to instantiate once per arm
-    // with a different element type, so only the mapper-free copy renders.
+    // `ArrayObject<double>`. A mapper receives a number for every numeric
+    // view kind; dispatch before invoking it to select only the active view.
+    if (carrier.kind === 'tagged-union' && mapper !== null) {
+      const leaves = unionPropertyLeaves(carrier, 'gea_from_view')
+      if (leaves.length > 0 && leaves.every((leaf) => leaf.representation.kind === 'typed-array')) {
+        const branches = leaves.map((leaf) => `gea::runtime::array::fromTypedArray(${leaf.text}, gea_mapper)`)
+        return `([&]() { const auto& gea_from_view = ${sourceText}; const auto& gea_mapper = ${mapper}; return ${dispatchedLeafExpression(leaves, branches)}; }())`
+      }
+    }
     if (
       carrier.kind === 'tagged-union' &&
       !callback &&
@@ -1912,11 +1919,14 @@ const typedArrayFromText = (ctx: EmitContext, operation: CallOperation): string 
   if (!callback && carrier.kind === 'iterator' && carrier.element.kind === 'scalar' && carrier.element.domain === 'number') {
     return `gea::runtime::array::typedArrayFromArray<${target}>(gea::runtime::array::fromIterator(${args}))`
   }
-  if (!callback && carrier.kind === 'tagged-union') {
+  if (carrier.kind === 'tagged-union') {
     const leaves = unionPropertyLeaves(carrier, 'gea_from_view')
     if (leaves.length > 0 && leaves.every((leaf) => leaf.representation.kind === 'typed-array')) {
-      const branches = leaves.map((leaf) => `gea::runtime::array::typedArrayFromTypedArray<${target}>(${leaf.text})`)
-      return `([&]() { const auto& gea_from_view = ${args}; return ${dispatchedLeafExpression(leaves, branches)}; }())`
+      const branches = leaves.map(
+        (leaf) => `gea::runtime::array::typedArrayFromTypedArray<${target}>(${leaf.text}${callback ? ', gea_mapper' : ''})`
+      )
+      const bind = callback ? `const auto& gea_mapper = ${operandText(ctx, callback)}; ` : ''
+      return `([&]() { const auto& gea_from_view = ${operandText(ctx, source)}; ${bind}return ${dispatchedLeafExpression(leaves, branches)}; }())`
     }
   }
   throw createCppEmitBlockedError(

@@ -629,7 +629,15 @@ export const bodyValueOriginsOf = (
         // creation order is no longer known here.
         if (operation.kind === 'spread-copy') {
           const created = createdThrough.get(operation.receiver.value)
-          if (receiverFresh && created !== undefined && created.keys.size > 0) spreadPriorKeys.set(operation, [...created.keys])
+          // A leading spread into indexed storage starts with no keys. The
+          // generated struct already reserves required fields, including keys
+          // introduced only by a subsequent spread.
+          if (
+            receiverFresh &&
+            created !== undefined &&
+            (created.keys.size > 0 || operation.receiver.representation.kind === 'record-with-index')
+          )
+            spreadPriorKeys.set(operation, [...created.keys])
           createdThrough.delete(operation.receiver.value)
         }
         for (const operand of operandsOfIrOperation(operation)) if (operand !== operation.receiver) fresh.delete(operand.value)

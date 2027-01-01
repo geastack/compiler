@@ -3,6 +3,7 @@ import test from 'node:test'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 import { wholeProgram } from '../reachability.js'
+import { retainedCallableDeclarations } from '../retained-callables.js'
 import { indexValueFlow } from './value-flow.js'
 import { sourceNumberCompletion } from './number-completion.js'
 import {
@@ -1680,6 +1681,32 @@ test('a passive installed method and its private helper have no entry through a 
   assert.deepEqual(check('null', 'Handle.prototype.read.call({ value: 1 });'), [null, null])
   assert.deepEqual(check('null', '', true), [null, null])
   assert.deepEqual(check('null', '', false, false), [null, null])
+})
+
+test('returned methods retain their captured callees without reviving dead callers or excluded edges', () => {
+  const { file, checker } = inspect(`
+    function factory() {
+      function record() {}
+      function reset() { record() }
+      function advance() { reset(); if (false) skipped() }
+      function skipped() {}
+      function unrelated() {}
+      function loader() { unrelated() }
+      function a() { b() }
+      function b() { a() }
+      return { advance, restart: reset }
+    }
+    factory().advance()
+  `)
+  const factory = file.statements.find(ts.isFunctionDeclaration)!
+  const unentered = new Set(factory.body!.statements.filter(ts.isFunctionDeclaration))
+  const loader = [...unentered].find((body) => body.name?.text === 'loader')!
+  unentered.delete(loader)
+  const excluded = (site: ts.Expression) => !!ts.findAncestor(site, ts.isIfStatement)
+  const retained = retainedCallableDeclarations(unentered, checker, excluded)
+  assert.deepEqual([...retained].map((body) => body.name!.text).sort(), ['advance', 'record', 'reset'])
+  unentered.add(factory)
+  assert.equal(retainedCallableDeclarations(unentered, checker, excluded).size, 0)
 })
 
 test('a stored function can remain observable without an executable entry', () => {

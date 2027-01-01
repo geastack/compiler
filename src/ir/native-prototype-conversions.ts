@@ -18,6 +18,12 @@ export const nativePrototypeConversionInputsOf = (
   for (const claim of claims) {
     const carrier = claim.carrier
     if (claim.nativeReceiver) add('native-base-view', claim.nativeReceiver, carrier)
+    if (carrier.kind === 'typed-array' && (claim.member === 'some' || claim.member === 'every' || claim.member === 'map')) {
+      const callback = operation.arguments[0]?.representation
+      const input = callback?.kind === 'function-value-dispatch' ? callback.abi.parameters[0]?.value : undefined
+      if (input?.kind === 'dynamic' && input.reason === 'declared-any-never-narrowed')
+        add('prototype-callback', { kind: 'scalar', domain: 'number' }, input)
+    }
     if (carrier.kind !== 'keyed-collection') continue
     // Set algebra receives the other collection itself, never a key to
     // convert into the receiver's element slot.

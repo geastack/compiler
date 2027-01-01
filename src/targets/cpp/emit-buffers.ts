@@ -1,7 +1,7 @@
 export { dataViewPrototypeMethods, typedArrayPrototypeMethods } from '../../representation/prototype-domains.js'
 import { nativePrototypeMethodOf } from '../../ir/native-prototype-calls.js'
 import { binaryToStringTagOf, nativeDataPropertyOf, type NativeDataProperty } from '../../representation/native-data-properties.js'
-import type { ConstructOperation, GetOperation, IrOperand } from '../../ir/model.js'
+import type { CallOperation, ConstructOperation, GetOperation, IrOperand } from '../../ir/model.js'
 import { nativeBufferMethodDescriptorOf } from '../../conversion/native-buffer-method.js'
 import { operationConversionText } from './emit-certified-conversion.js'
 import { nativeMethodValueRecipeText } from './emit-native-method.js'
@@ -686,8 +686,9 @@ export const typedArrayCallText = (
   member: string,
   receiver: string,
   element: string,
-  args: readonly IrOperand[]
+  operation: CallOperation
 ): string => {
+  const args = operation.arguments
   if (member === 'toBase64') {
     if (element !== 'uint8_t' || args.length !== 0) {
       throw createCppEmitBlockedError(
@@ -723,14 +724,32 @@ export const typedArrayCallText = (
     }
     return `gea::runtime::array::join(${receiver})`
   }
-  if (member === 'some' || member === 'map') {
+  if (member === 'some' || member === 'every' || member === 'map') {
     // The callback sees the live view, with the original length fixed at entry.
     // Only accept frames whose arguments and result already have the required
     // carriers. A thisArg or an adapter needs a separate conversion receipt.
     const callback = args[0]
     const carrier = callback?.representation
     const abi = carrier?.kind === 'function-value-dispatch' ? carrier.abi : null
-    const expected = member === 'some' ? 'scalar(boolean)' : 'scalar(number)'
+    const expected = member === 'map' ? 'scalar(number)' : 'scalar(boolean)'
+    // Number predicates may accept an unknown input. Use the selected
+    // numeric conversion and retain the original callback across the walk.
+    const input = abi?.parameters[0]?.value
+    if (
+      callback &&
+      args.length === 1 &&
+      abi &&
+      abi.receiver === null &&
+      abi.restFrom === null &&
+      abi.parameters.length === 1 &&
+      input?.kind === 'dynamic' &&
+      input.reason === 'declared-any-never-narrowed' &&
+      representationKey(abi.result) === expected
+    ) {
+      const actual = operationConversionText(ctx, operation, 'prototype-callback', { kind: 'scalar', domain: 'number' }, input, 'gea_item')
+      if (actual !== null)
+        return `gea::TypedArray<${element}>::${member}<1>(${receiver}, [gea_fn = ${operandText(ctx, callback)}](double gea_item) { return gea_fn(${actual}); })`
+    }
     if (
       !callback ||
       args.length !== 1 ||
@@ -747,7 +766,7 @@ export const typedArrayCallText = (
     ) {
       throw createCppEmitBlockedError(
         `host-member-call:TypedArray.${member}`,
-        `TypedArray.${member} requires a compatible numeric callback`
+        `TypedArray.${member} requires a compatible numeric callback, received ${carrier ? representationKey(carrier) : 'no callback'}`
       )
     }
     return `gea::TypedArray<${element}>::${member}<${abi.parameters.length}>(${receiver}, ${operandText(ctx, callback)})`

@@ -131,6 +131,67 @@ export const recordStorageFamilies = (
     if (symbol && symbol !== to.getSymbol()) symbolParents.set(symbol, to)
   }
   const pairs = new Map<ts.Type, Set<ts.Type>>()
+  const dictionaryOfEntry = new Map<ts.Type, ts.Type>()
+  // A dictionary built from named slots stores the same objects as the
+  // source record. A write through its entry type must still reach a slot
+  // originally inferred from a narrower initializer. Adopt only an exact
+  // data layout where the old payload is a complete arm of the new slot:
+  // its read can then select that arm without rebuilding a nested value.
+  const connectDictionaryValues = (source: ts.Type, target: ts.Type, mode: 'table' | 'entry' = 'table'): void => {
+    if (target.getProperties().length) return
+    const indexed = checker.getIndexTypeOfType(target, ts.IndexKind.String)
+    if (!indexed) return
+    const entry = root(indexed)
+    if (!plain(source)) {
+      // Spreading a table with both named entries and a string index
+      // preserves the named objects as well as the index signature.
+      if (mode !== 'table' || source.isClass() || !source.getProperties().length) return
+      const sourceIndex = checker.getIndexTypeOfType(source, ts.IndexKind.String)
+      if (!sourceIndex || root(sourceIndex) !== entry || source.getProperties().some((field) => !(field.flags & ts.SymbolFlags.Property)))
+        return
+    }
+    if (
+      !(entry.flags & ts.TypeFlags.Object) ||
+      entry.isClass() ||
+      entry.getCallSignatures().length ||
+      entry.getConstructSignatures().length ||
+      checker.getIndexInfosOfType(entry).length
+    )
+      return
+    const slots = entry.getProperties()
+    if (
+      !slots.length ||
+      !slots.every((slot) => slot.valueDeclaration && ts.isPropertySignature(slot.valueDeclaration) && !slot.valueDeclaration.questionToken)
+    )
+      return
+    for (const input of mode === 'entry' ? [source] : source.getProperties().map(memberStorageType)) {
+      const literalType = root(input)
+      if (literalType === entry || !plain(literalType) || literalType.getProperties().length !== slots.length) continue
+      const symbol = sharedSymbolOf(literalType)
+      const literal = symbol?.declarations?.[0]
+      if (!symbol || !literal) continue
+      const inferred = ts.isObjectLiteralExpression(literal) && literal.properties.every(isPlainNamedLiteralDataMember)
+      const declared =
+        ts.isTypeLiteralNode(literal) &&
+        literal.members.every((member) => ts.isPropertySignature(member) && !member.questionToken && ts.isIdentifier(member.name))
+      if (!inferred && !declared) continue
+      const matches = slots.every((slot) => {
+        const field = literalType.getProperty(slot.name)
+        if (!field) return false
+        const original = checker.getBaseTypeOfLiteralType(memberStorageType(field))
+        const storage = memberStorageType(slot)
+        // The checker represents boolean as the union of true and false.
+        const arms = original.isUnion() ? original.types : [original]
+        return storage.isUnion() && arms.every((arm) => storage.types.includes(arm))
+      })
+      if (!matches || !checker.isTypeAssignableTo(literalType, entry)) continue
+      dictionaryOfEntry.set(entry, target)
+      parents.set(literalType, entry)
+      // Only fresh/regular pairs of a literal need the common symbol.
+      // Distinct instantiations of a type literal may share a declaration.
+      if (inferred) symbolParents.set(symbol, entry)
+    }
+  }
   const connect = (source: ts.Type, target: ts.Type, depth = 0): void => {
     source = root(source)
     target = root(target)
@@ -155,14 +216,42 @@ export const recordStorageFamilies = (
       for (const from of fromElements) for (const to of toElements) connect(from, to, depth + 1)
       return
     }
-    if (!plain(source) || !plain(target)) return
+    if (!plain(source) || !plain(target)) {
+      if (target.flags & ts.TypeFlags.Object) connectDictionaryValues(source, target)
+      return
+    }
     if (retains(source, target)) adopt(source, target)
     // A return or narrowed read can describe a stricter view of an already
     // wider physical holder. Keep that holder; do not drop its optional slots.
     else if (retains(target, source)) adopt(target, source)
   }
   const typeAt = (node: ts.Node): ts.Type => parameters.typeAt(node) ?? checker.getTypeAtLocation(node)
+  // An inline dictionary in a call or nested initializer can have no
+  // separate variable binding. Its contextual type describes the table
+  // that receives these shared entries.
+  for (const spread of flow?.objectSpreads ?? []) {
+    const target = checker.getContextualType(spread.parent)
+    if (target) connectDictionaryValues(typeAt(spread.expression), checker.getNonNullableType(target))
+  }
   for (const write of flow?.allWrites ?? []) {
+    // Both a named insert and an indexed insert put the original object in
+    // the same entry slot. Include these edges even when no entire table
+    // ever crosses a declaration or parameter boundary.
+    if (
+      write.value &&
+      write.naming &&
+      (write.slot === 'member' || write.slot === 'element') &&
+      (write.edge === 'property-assignment' || write.edge === 'index-assignment')
+    ) {
+      connectDictionaryValues(typeAt(write.value), typeAt(write.naming), 'entry')
+      continue
+    }
+    // Object.assign copies each member reference, just like a spread into
+    // the same declared dictionary, while retaining the outer target.
+    if (write.edge === 'object-assign' && write.value && write.naming) {
+      connectDictionaryValues(typeAt(write.value), typeAt(write.naming))
+      continue
+    }
     if (!write.value || write.slot !== 'whole') continue
     const declaration = write.target.declaration
     let target: ts.Type | null = null
@@ -176,6 +265,28 @@ export const recordStorageFamilies = (
       target = setter?.parameters[0] ? typeAt(setter.parameters[0]) : typeAt(write.naming)
     }
     if (target) connect(typeAt(write.value), target)
+  }
+  // A parameter may expose a subset of a table's named entries without
+  // an index signature. The subset is a view, not a second allocation.
+  // Follow the same named slot only after collecting dictionary crossings,
+  // so an earlier call sees the same layout as a later spread.
+  if (dictionaryOfEntry.size) {
+    for (const [source, targets] of pairs) {
+      if (!plain(source)) continue
+      for (const target of targets) {
+        const declaration = target.getSymbol()?.declarations?.[0]
+        if (!declaration || !ts.isTypeLiteralNode(declaration) || !ts.isParameter(declaration.parent) || !plain(target)) continue
+        for (const field of target.getProperties()) {
+          const actual = source.getProperty(field.name)
+          if (!actual) continue
+          const held = memberStorageType(actual)
+          const dictionary = dictionaryOfEntry.get(root(held))
+          if (!dictionary) continue
+          const view = memberStorageType(field)
+          if (checker.isTypeAssignableTo(held, view)) connectDictionaryValues(view, dictionary, 'entry')
+        }
+      }
+    }
   }
   // The checker can absorb a richer array into the fallback's narrower
   // element type at ?? before either reaches a readonly parameter. Join

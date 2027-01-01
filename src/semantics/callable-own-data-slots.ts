@@ -473,6 +473,13 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       // ToBoolean on a branch condition never invokes or publishes the
       // Function. The expression producing the condition has its own row.
       if (operation.family === 'control' && operation.form === 'branch' && target.role === 'condition') continue
+      if (operation.family === 'computation' && operation.form === 'conditional' && target.role === 'condition') continue
+      if (operation.family === 'computation' && operation.form === 'unary' && operation.operator === '!' && target.role === 'operand')
+        continue
+      // A Function is truthy, so it cannot be the short-circuit result of
+      // && on the left. The right operand still has its own exposure check.
+      if (operation.family === 'computation' && operation.form === 'logical' && operation.operator === '&&' && target.role === 'left')
+        continue
       if (operation.family === 'control' && operation.form === 'return' && native?.closedReturns.has(operation.id)) continue
       if (
         native?.closedInstallations?.has(operation.id) &&
@@ -492,9 +499,16 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
       if (
         (operation.family === 'invocation' ||
           (operation.family === 'control' && operation.form === 'await' && target.role === 'operand') ||
+          (operation.family === 'destructuring' &&
+            operation.form === 'default-value' &&
+            (target.role === 'extracted' || target.role === 'fallback')) ||
           (operation.family === 'computation' &&
             operation.form === 'conditional' &&
-            (target.role === 'consequent' || target.role === 'alternate'))) &&
+            (target.role === 'consequent' || target.role === 'alternate')) ||
+          (operation.family === 'computation' &&
+            operation.form === 'logical' &&
+            operation.operator === '??' &&
+            (target.role === 'left' || target.role === 'right'))) &&
         native?.closedOperandTransfers?.has(operation.id)
       )
         continue
@@ -546,6 +560,14 @@ const inventoryOf = (graph: SemanticGraph, native: CallableOwnDataOriginInput | 
     if (write.kind !== 'set' && write.kind !== 'define-own-property' && write.kind !== 'reflect-set') continue
     const targets = sourcesOf(write.result)
     for (const functionId of sourcesOf(write.value.source.result)) {
+      // Closed record transfers preserve the identity of a Function decorated
+      // entirely by bulk copies. Those copies retain a lazy observation
+      // callback for every field. Ordinary writes still need the wider
+      // publication domain to decide if that callback must be installed.
+      if (write.kind === 'define-own-property' && native?.closedInstallations?.has(write.operation.id)) {
+        const fields = owned.get(functionId)
+        if (fields && [...fields.values()].every((rows) => rows.every(({ mutation }) => mutation.copiedSlot !== undefined))) continue
+      }
       const keys = selfKeys.get(functionId)
       if (keys === null) continue
       if (write.key === null || targets.length !== 1 || targets[0] !== functionId) selfKeys.set(functionId, null)

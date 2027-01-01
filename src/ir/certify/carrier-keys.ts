@@ -197,6 +197,15 @@ export const iteratorMethodCarrierKeyOf = (
   // A sum whose every arm is an Array or a Set (`string[] | HostAddress[]`,
   // `any[] | Set<any>`) walks whichever arm is live with that arm's own
   // storage cursor; any other sum keeps the bare, unclaimed `tagged-union` key.
+  if (
+    kind === 'tagged-union' &&
+    representation?.kind === 'tagged-union' &&
+    element?.kind === 'scalar' &&
+    element.domain === 'number' &&
+    representation.arms.length > 0 &&
+    representation.arms.every((arm) => arm.value.kind === 'typed-array')
+  )
+    return 'tagged-union(typed-array-arms)'
   if (kind === 'tagged-union') return representation && isSequenceSum(representation) ? 'tagged-union(sequences)' : kind
   if (kind !== 'record' && kind !== 'native-record-ref') return kind
   if (!representation) return `${kind}(no-iterator-method)`

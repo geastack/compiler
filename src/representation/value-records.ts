@@ -179,6 +179,34 @@ const isFlatTupleData = (graph: SemanticGraph, shape: Extract<StructuralShape, {
 
 export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<StructuralTypeId> => {
   const disqualified = new Set<StructuralTypeId>()
+  // An open tuple such as [pointLiteral, ...points] has ONE array store.
+  // Its prefix and rest may name distinct tuple ids, even though a reader
+  // sees both as the same point type. A by-value prefix alongside a shared
+  // rest would require projecting a tagged record as an array reference.
+  // Match deriveTuple's expansion of variadic positions before deciding
+  // which closed tuples can be stored by value.
+  for (const { shape } of graph.structuralTypes.values()) {
+    if (shape.kind !== 'tuple' && shape.kind !== 'array') continue
+    if (shape.kind === 'tuple' && !shape.elements.some((entry) => entry.rest || entry.variadic)) continue
+    if (shape.kind === 'array' && graph.structuralTypes.get(bodyOf(graph, shape.element))?.shape.kind !== 'union') continue
+    const alternatives = new Set<StructuralTypeId>()
+    const collect = (id: StructuralTypeId): void => {
+      for (const core of objectHoldersOf(graph, id)) {
+        if (graph.structuralTypes.get(core)?.shape.kind === 'tuple') alternatives.add(core)
+      }
+    }
+    if (shape.kind === 'tuple') {
+      for (const entry of shape.elements) {
+        if (!entry.variadic) collect(entry.type)
+        else {
+          const spread = graph.structuralTypes.get(bodyOf(graph, entry.type))?.shape
+          if (spread?.kind === 'array') collect(spread.element)
+          if (spread?.kind === 'tuple') for (const inner of spread.elements) collect(inner.type)
+        }
+      }
+    } else collect(shape.element)
+    if (alternatives.size > 1) for (const id of alternatives) disqualified.add(id)
+  }
   // Binding initialization and assignment preserve object identity, even
   // when their two checker views use different structural ids. Connect all
   // reads/writes of the exact declaration before propagating copy failures.
@@ -353,11 +381,85 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
     if (join) connect([...held, ...objectHoldersOf(graph, destination)])
     const from = graph.structuralTypes.get(bodyOf(graph, source))?.shape
     const to = graph.structuralTypes.get(bodyOf(graph, destination))?.shape
-    if (from?.kind === 'array' && to?.kind === 'array') entersView(from.element, to.element, join)
+    // Two separately named by-value tuples use distinct native struct
+    // layouts even when their fields match. A shared outer array cannot
+    // change the layout of its slots when it crosses that boundary.
+    const enterElement = (element: StructuralTypeId, slot: StructuralTypeId): void => {
+      if (element === slot) return
+      for (const id of [element, slot]) {
+        const body = bodyOf(graph, id)
+        if (graph.structuralTypes.get(body)?.shape.kind === 'tuple') disqualified.add(body)
+      }
+      entersView(element, slot, join)
+    }
+    // A native slot widened by assignment may retain more than one live
+    // array layout. Reading the declared array type through a local alias
+    // still reaches the elements in every possible source array.
+    if (join && from?.kind === 'union' && to?.kind === 'array') {
+      for (const core of held) if (graph.structuralTypes.get(core)?.shape.kind === 'array') entersView(core, destination)
+    }
+    if (from?.kind === 'array' && join) {
+      // The assignment may put a non-optional source into a defaulted
+      // parameter. Its present array still aliases the caller's storage.
+      for (const core of objectHoldersOf(graph, destination)) {
+        const view = graph.structuralTypes.get(core)?.shape
+        if (view?.kind !== 'array') continue
+        const held = bodyOf(graph, from.element)
+        const seen = bodyOf(graph, view.element)
+        if (held !== seen) {
+          for (const id of [held, seen]) if (graph.structuralTypes.get(id)?.shape.kind === 'object') disqualified.add(id)
+        }
+        enterElement(from.element, view.element)
+      }
+    } else if (from?.kind === 'array' && to?.kind === 'array') enterElement(from.element, to.element)
+    if (
+      from?.kind === 'tuple' &&
+      to?.kind === 'tuple' &&
+      !from.elements.some((entry) => entry.rest || entry.variadic) &&
+      !to.elements.some((entry) => entry.rest || entry.variadic)
+    ) {
+      from.elements.forEach((entry, index) => {
+        const slot = to.elements[index]
+        if (slot) enterElement(entry.type, slot.type)
+      })
+    }
     if (from?.kind === 'object' && to?.kind === 'object')
       for (const member of from.members) {
         const slot = to.members.find((candidate) => sameKey(candidate.key, member.key))
         if (slot) entersView(member.type, slot.type, join)
+      }
+    // A structural formal widened to include the caller's class can still
+    // project an array field through the public arm. Its element must retain
+    // native identity even if the remaining fields are all primitives.
+    if (join && from?.kind === 'object' && to?.kind === 'union')
+      for (const member of from.members) {
+        if (graph.structuralTypes.get(bodyOf(graph, member.type))?.shape.kind !== 'array') continue
+        for (const arm of to.members) {
+          const view = graph.structuralTypes.get(bodyOf(graph, arm))?.shape
+          if (view?.kind !== 'object') continue
+          const slot = view.members.find((candidate) => sameKey(candidate.key, member.key))
+          if (slot) entersView(member.type, slot.type)
+        }
+      }
+    // A named field entering an index-only table still names the same
+    // object. In particular a write into an optional table can publish a
+    // wider entry type through which a later read observes a mutated slot.
+    if (join && from?.kind === 'object' && !from.index.length && from.members.length)
+      for (const core of objectHoldersOf(graph, destination)) {
+        const view = graph.structuralTypes.get(core)?.shape
+        if (view?.kind !== 'object' || view.members.length) continue
+        const entry = view.index.find((index) => index.key === 'string' && !index.finite)
+        if (!entry || graph.structuralTypes.get(bodyOf(graph, entry.value))?.shape.kind !== 'object') continue
+        const destinationBody = bodyOf(graph, entry.value)
+        for (const member of from.members) {
+          const memberBody = bodyOf(graph, member.type)
+          if (member.key.kind === 'symbol' || graph.structuralTypes.get(memberBody)?.shape.kind !== 'object') continue
+          if (memberBody !== destinationBody) {
+            disqualified.add(memberBody)
+            disqualified.add(destinationBody)
+          }
+          entersView(member.type, entry.value)
+        }
       }
     const [fromCall] = signatureShapesOf(source)
     const [toCall] = signatureShapesOf(destination)
@@ -389,6 +491,8 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
           ? parameterTypeAt(graph, operation.selectedSignature.parameters, operand.ordinal)
           : undefined
         if (declared !== undefined && isDynamic(graph, declared)) exposeToDynamic(operand.type)
+        else if (declared !== undefined && join && graph.structuralTypes.get(bodyOf(graph, operand.type))?.shape.kind === 'array')
+          entersView(operand.type, declared)
       }
     }
   }
@@ -458,6 +562,15 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
         // prototype. Unlike a fixed data-field read this lookup needs the
         // object's identity table. Tuples keep their own index representation.
         if (operation.keyIsComputed && key?.kind !== 'constant' && operation.normalResult !== 'undefined') {
+          // A runtime index across several tuple layouts needs the shared
+          // array carrier, not a separate positional struct for each arm.
+          const shape = graph.structuralTypes.get(bodyOf(graph, receiver.type))?.shape
+          if (shape?.kind === 'union') {
+            const tuples = shape.members
+              .map((id) => bodyOf(graph, id))
+              .filter((id) => graph.structuralTypes.get(id)?.shape.kind === 'tuple')
+            if (tuples.length > 1) for (const id of tuples) disqualified.add(id)
+          }
           for (const core of objectHoldersOf(graph, receiver.type)) {
             if (graph.structuralTypes.get(core)?.shape.kind === 'object') disqualified.add(core)
           }
@@ -469,6 +582,23 @@ export const valueRecordTypesOf = (graph: SemanticGraph): ReadonlySet<Structural
       // that table cannot transport an unboxed structural copy.
       if (value && operation.internalMethod === 'set' && signatureShapesOf(receiver.type).length > 0)
         objectCoresOf(graph, value.type, disqualified)
+      if (value && operation.internalMethod === 'set' && value.source.kind === 'result') {
+        // A Set operand already states the destination's contextual type.
+        // Its producer is the earlier boundary where each named object
+        // enters the dictionary, including an optional table.
+        const result = value.source.result
+        const producer = graph.results.get(result)
+        const produced = producer && graph.operations.get(producer)?.results.find((candidate) => candidate.id === result)
+        if (
+          produced &&
+          produced.type !== value.type &&
+          objectHoldersOf(graph, value.type).some((id) => {
+            const view = graph.structuralTypes.get(id)?.shape
+            return view?.kind === 'object' && !view.members.length && view.index.some((index) => index.key === 'string' && !index.finite)
+          })
+        )
+          entersView(produced.type, value.type)
+      }
       if (value)
         for (const slot of slotTypesOf(graph, receiver.type, key?.kind === 'constant' ? key.text : null)) entersView(value.type, slot)
       // `define-own-property` is how an object LITERAL installs its own fields,

@@ -48,6 +48,8 @@ import {
   cppStringLiteral,
   cppTypeOf,
   cppUndefinedIn,
+  fieldPropertyKeyText,
+  liveKeyText,
   unitFunctionName
 } from './types.js'
 
@@ -544,6 +546,15 @@ const recordFieldsBuiltText = (
     sourceFields === null ? `${text}${arrow}${cppRecordFieldName(key)}` : tailAwareFieldReadText(sourceFields, key, `${text}${arrow}`)
   const targetFields = target.kind === 'record' ? target.fields : ctx.layouts.forShape(target.shapeId)
   const targetTailed = targetFields !== null && tailFieldsOf({ fields: targetFields }).size > 0
+  // An owned projection takes a snapshot, including when its source is
+  // itself a live structural view. Such a view stores no values in its
+  // physical slots. Ask for the held field exactly as the plan declares it
+  // and only then apply the projection's leaf (e.g. Optional<T> -> T).
+  const copyFromView =
+    target.ownership !== 'shared-refcount' &&
+    source.ownership === 'shared-refcount' &&
+    source.kind !== 'class-ref' &&
+    ctx.liveFieldTarget?.(source.shapeId)
   let orderSensitive = false
   for (const { field, read } of plan.fields) {
     // An optional method member uses its present callable payload, then the
@@ -674,7 +685,11 @@ const recordFieldsBuiltText = (
     }
     if (read.kind === 'held' && read.nativeRecursive === true) return null
     const held = read.held
-    const heldText = heldTextOf(field.key)
+    const plain = heldTextOf(field.key)
+    const heldText = copyFromView
+      ? `gea::record::readLiveFieldExact<${cppTypeOf(held.value)}, ${nativeFieldPolicyType(held.value)}>(${text}, ${liveKeyText(field.key)}, ` +
+        `[&]() -> ${cppTypeOf(held.value)} { return ${plain}; })`
+      : plain
     const converted =
       read.kind === 'view' ? recordViewText(ctx, read.plan, heldText) : structuralLeafText(ctx, held.value, field.value, heldText)
     if (converted === null) return null
@@ -685,7 +700,11 @@ const recordFieldsBuiltText = (
     }
     reads.push(memberCast(field, held.value, converted))
     if (!field.required) {
-      presences.push([field.key, held.required ? 'true' : `${text}${arrow}${cppRecordFieldPresenceName(field.key)}`])
+      const flag = `${text}${arrow}${cppRecordFieldPresenceName(field.key)}`
+      const presence = copyFromView
+        ? `(gea::record::isLiveFieldViewReceiver(${text}) ? gea::record::hasOwnFieldView(${text}, ${fieldPropertyKeyText(field.key)}) : ${flag})`
+        : flag
+      presences.push([field.key, held.required ? 'true' : presence])
     }
   }
   if (source.kind === 'record-with-index') {

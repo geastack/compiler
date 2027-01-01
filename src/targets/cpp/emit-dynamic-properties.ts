@@ -42,7 +42,14 @@ import { classPrototypeReadOf } from '../../projection/class-prototype.js'
 import { intrinsicMemberValueOf } from './host/emit-host-object.js'
 import { toStringText } from './emit-tostring.js'
 import { typeofAnswersFor } from './emit-typeof.js'
-import { alignedValueText, dynamicCarrierBoxText, dynamicTagFor, recipeText, unboxedLoadText } from './emit-narrowing.js'
+import {
+  alignedValueText,
+  dynamicCarrierBoxText,
+  dynamicTagFor,
+  recipeText,
+  unboxedLoadText,
+  unboxedPropertyUnionText
+} from './emit-narrowing.js'
 import { certifiedConversionText, operationConversionText } from './emit-certified-conversion.js'
 import { dictionaryTableOf } from './emit-properties.js'
 import { keyedTableKeyText, memberAccessOperator, recordIndexSidecarTableOf, recordIndexAttributeKeyText } from './emit-carrier-members.js'
@@ -728,7 +735,8 @@ function derivedRecordRead(
   read: string,
   site: string
 ): string {
-  if (key === undefined) return unboxedReadText(result, read, site)
+  const decode = (text: string) => unboxedReadText(result, text, site, false, true)
+  if (key === undefined) return decode(read)
   const arms = new Map<string, string>()
   const value = 'gea_derived_value'
   for (const source of derivedRecordFieldsOf(ctx.classes, receiver, key, result)) {
@@ -740,11 +748,11 @@ function derivedRecordRead(
     const type = cppTypeOf(payload)
     arms.set(type, `if (${value}.payloadType() == gea::detail::payloadTypeTagFor<${type}>()) return ${converted};`)
   }
-  if (!arms.size) return unboxedReadText(result, read, site)
+  if (!arms.size) return decode(read)
   return (
     `([&]() -> ${cppTypeOf(result)} { const gea::Value ${value} = ${read}; ` +
     `if (${value}.tag() == gea::Value::Tag::Object) { ${[...arms.values()].join(' ')} } ` +
-    `return ${unboxedReadText(result, value, site)}; })()`
+    `return ${decode(value)}; })()`
   )
 }
 
@@ -772,7 +780,13 @@ function derivedRecordRead(
  * route ITS constant, non-`length` keys through the identical
  * box/unbox machinery this pair already implements, rather than duplicate it.
  */
-export const unboxedReadText = (produced: Representation, text: string, site: string, freshObject = false): string => {
+export const unboxedReadText = (
+  produced: Representation,
+  text: string,
+  site: string,
+  freshObject = false,
+  nativeProperty = false
+): string => {
   if (produced.kind === 'dynamic') return text
   // Undefined and null have no payload type.  `unboxAs<T>` is intentionally
   // stricter for payload-bearing values, but applying it to these two tags
@@ -795,7 +809,7 @@ export const unboxedReadText = (produced: Representation, text: string, site: st
     // one sidecar result first so an accessor-backed callable property is read
     // once, just as [[Get]] requires.
     const value = '__gea_sidecar_value'
-    const decoded = unboxedLoadText(produced, value)
+    const decoded = unboxedLoadText(produced, value) ?? (nativeProperty ? unboxedPropertyUnionText(produced, value) : null)
     if (decoded !== null) {
       return `([&]() -> ${cppTypeOf(produced)} { const gea::Value ${value} = ${text}; return ${decoded}; })()`
     }

@@ -78,6 +78,40 @@ const fixture = (mode: 'read' | 'write' | 'return' | 'capture' | 'call' | 'unkno
   return { root, alias, parameter, id, inputs }
 }
 
+test('a live array projection needs its own closed proof, including every store through a local alias', () => {
+  const array: Representation = { kind: 'array-object', element: string, ownership: 'shared-refcount', extension: null }
+  const bodyId = 'readonly-array-body' as PhysicalBodyId
+  for (const mode of ['read', 'replace', 'escape'] as const) {
+    const builder = createIrBodyBuilder(bodyId, owner, {
+      ...abi,
+      parameters: [{ value: array, passing: 'by-value', ownership: 'shared-refcount' }]
+    })
+    const block = builder.openBlock()
+    const root = builder.parameter(block, lineage('array'), 0, array)
+    builder.bindingWrite(block, lineage('store'), cell, operand(root, array))
+    const alias = builder.bindingRead(block, lineage('load'), cell, array)
+    const key = builder.constant(block, lineage('index'), '0', 'string', string)
+    const value = builder.get(block, lineage('element'), operand(alias, array), operand(key, string), string)
+    if (mode === 'replace')
+      builder.set(block, lineage('replace'), operand(alias, array), operand(key, string), operand(value, string), true, null)
+    builder.return(block, null, mode === 'escape' ? operand(alias, array) : null)
+    const placements = new Map<DeclarationId, BindingPlacement>([[cell, { storage: { kind: 'local', owner }, representation: array }]])
+    const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+    const authority = createReadOnlyDictionaryAuthority({
+      bodies: new Map([[bodyId, builder.seal()]]),
+      placements,
+      conversions,
+      classes: new Map()
+    })
+    const proof = authority.proofOf(root)
+    if (mode === 'read') {
+      assert.ok(proof)
+      assert.ok(proof.aliases.includes(alias))
+      assert.equal(authority.matches(root, { ...proof, consumers: [] }), false)
+    } else assert.equal(proof, null, mode)
+  }
+})
+
 test('a header initializer merge seals a complete readonly dispatch for both its live cache and fallback dictionary', () => {
   const result = compile({
     rootFileNames: [resolve('test/runtime/merge-arm-dictionary-into-header-union.ts')],

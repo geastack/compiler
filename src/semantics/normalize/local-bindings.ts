@@ -11,6 +11,7 @@ import {
   annotationStatesNothing,
   exactEmptyObjectLiteralType,
   arrayPredicateNarrowedElementTypeOf,
+  arrayTypeWithElement,
   derivedExpressionType,
   disjointUnionMembersOf,
   disjointUnionTypeOf,
@@ -1674,6 +1675,48 @@ export const censusLocalBindings = (
     return other !== null && (checker.getTypeAtLocation(other).flags & ts.TypeFlags.Undefined) !== 0
   }
 
+  // An immediate filter can observe an indexed read through its array
+  // literal, even when unchecked indexing gave the whole literal number[].
+  // Carry that absence through the input and callback, leaving the output
+  // to the predicate's narrowing.
+  const registerFilteredIndexedAbsence = (array: ts.ArrayLiteralExpression): void => {
+    const member = array.parent
+    if (!ts.isPropertyAccessExpression(member) || member.expression !== array || member.name.text !== 'filter') return
+    const call = member.parent
+    if (!ts.isCallExpression(call) || call.expression !== member || !checker.isArrayType(checker.getTypeAtLocation(array))) return
+    if (!checker.getResolvedSignature(call)?.getDeclaration()?.getSourceFile().hasNoDefaultLib) return
+    const predicate = call.arguments[0]
+    if (!predicate || !(ts.isArrowFunction(predicate) || ts.isFunctionExpression(predicate)) || predicate.parameters.length !== 1) return
+    const parameter = predicate.parameters[0]!
+    if (!ts.isIdentifier(parameter.name) || parameter.type || parameter.initializer || parameter.dotDotDotToken) return
+    const signature = checker.getSignatureFromDeclaration(predicate)
+    if (!signature || !checker.getTypePredicateOfSignature(signature)) return
+    const value = checker.getTypeAtLocation(parameter)
+    if (!(value.flags & ts.TypeFlags.Number)) return
+    const observing = flow.referencesToDeclaration(parameter).filter(ts.isIdentifier).filter(directUndefinedComparison)
+    if (!observing.length) return
+    const reads: ts.ElementAccessExpression[] = []
+    const collect = (node: ts.Expression): void => {
+      if (ts.isParenthesizedExpression(node)) return collect(node.expression)
+      if (ts.isConditionalExpression(node)) {
+        collect(node.whenTrue)
+        collect(node.whenFalse)
+      }
+      if (!ts.isElementAccessExpression(node) || !(checker.getTypeAtLocation(node.argumentExpression).flags & ts.TypeFlags.NumberLike))
+        return
+      const source = checker.getTypeAtLocation(node.expression)
+      if (!checker.getIndexTypeOfType(source, ts.IndexKind.Number)) return
+      if (checker.getTypeAtLocation(node).flags & ts.TypeFlags.NumberLike) reads.push(node)
+    }
+    for (const element of array.elements) collect(element)
+    if (!reads.length) return
+    const optional = checker.getNullableType(value, ts.TypeFlags.Undefined)
+    const list = arrayTypeWithElement(checker, optional)
+    if (!list) return
+    observedIndexedAbsence.set(array, list)
+    for (const node of [parameter, parameter.name, ...observing, ...reads]) observedIndexedAbsence.set(node, optional)
+  }
+
   const registerObservedIndexedAbsence = (declaration: ts.VariableDeclaration): void => {
     if (declaration.type || ts.getJSDocType(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer) return
     let initializer: ts.Expression = declaration.initializer
@@ -2854,6 +2897,7 @@ export const censusLocalBindings = (
    */
   const visit = (node: ts.Node): void => {
     if (reachable.memberIsPruned(node)) return
+    if (ts.isArrayLiteralExpression(node)) registerFilteredIndexedAbsence(node)
     if (ts.isVariableDeclaration(node)) {
       registerObservedIndexedAbsence(node)
       registerCorrectedSnapshot(node)

@@ -116,6 +116,20 @@ export const presentReturnTypeOf = (checker: ts.TypeChecker, signature: ts.Signa
   // An explicitly void signature has no type parameters in its result to
   // instantiate, so its declaration is also the exact present-branch answer.
   if (declared && (declared.getReturnType().flags & ts.TypeFlags.Void) !== 0) return declared.getReturnType()
+  // The checker represents a class's polymorphic this as a type parameter.
+  // Its constraint is the instance, so on the taken branch the result keeps
+  // the instantiated receiver type even through an inherited method.
+  if (
+    declaration &&
+    ts.isMethodDeclaration(declaration) &&
+    ts.isClassLike(declaration.parent) &&
+    declaration.type &&
+    ts.isThisTypeNode(declaration.type) &&
+    declared &&
+    declared.getReturnType().isTypeParameter() &&
+    declared.getReturnType().getConstraint()?.isClass()
+  )
+    return checker.getNonNullableType(returned)
   if (!declared || !excludesNullish(declared.getReturnType())) return returned
   return checker.getNonNullableType(returned)
 }

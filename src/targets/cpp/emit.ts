@@ -156,6 +156,7 @@ import {
   isConstantExpression
 } from './emit-arrays.js'
 import type { IntegerMagnitude, IntegerStorageFacts } from '../../ir/integers.js'
+import { numericComparisonReadsOf } from '../../ir/integers.js'
 import { noInstantiationFacts, type InstantiationFacts } from '../../ir/instantiation.js'
 import { observesEveryCallableIdentity, type CallableIdentityDemand } from '../../ir/callable-identity-demand.js'
 import { stringConstantsOf } from '../../ir/dead-values.js'
@@ -2714,7 +2715,10 @@ const bindPastedOperandsOnce = (ctx: EmitContext, lines: string[], lineMark: num
     if (!namesMoreThanOnce(lines.slice(lineMark).join('\n'), text)) continue
     bound.add(operand.value)
     for (let index = lineMark; index < lines.length; index += 1) lines[index] = substitutePasted(lines[index]!, text, name)
-    lines.splice(lineMark, 0, `{ auto&& ${name} = ${text};`)
+    // A checked presence projection can refer into a temporary Optional.
+    // Own its payload across the pasted call's next statement.
+    const binding = text.includes('gea::host::presentOrUndefined(') || text.includes('gea::host::presentOrThrow(') ? 'auto' : 'auto&&'
+    lines.splice(lineMark, 0, `{ ${binding} ${name} = ${text};`)
     lines.push('}')
   }
 }
@@ -3465,7 +3469,8 @@ export const emitBody = (
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
   safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
   recordReuse: ReadonlyMap<IrValueId, RecordReuse> | null = new Map(),
-  transferFreshFields = true
+  transferFreshFields = true,
+  liveFieldTarget?: (shape: string) => boolean
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3543,6 +3548,7 @@ export const emitBody = (
   // than retained and released (`nativeFieldViewBorrowedReadText`).
   const fieldReadUses = new Map<IrValueId, number>()
   const memberReceivers = new Set<IrValueId>()
+  const bitwiseOperands = new Set<IrValueId>()
   const fieldReads = new Set<IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of allOperationsOf(block)) {
@@ -3553,6 +3559,14 @@ export const emitBody = (
           allocationFieldKeys.set(operation.result.id, cell.keys)
       }
       for (const operand of operandsOfIrOperation(operation)) fieldReadUses.set(operand.value, (fieldReadUses.get(operand.value) ?? 0) + 1)
+      if (
+        operation.kind === 'compute' &&
+        ((operation.form === 'binary' && integerBitwiseOperators.has(operation.operator)) ||
+          (operation.form === 'unary' && operation.operator === '~'))
+      ) {
+        for (const operand of operation.operands)
+          if (operand.representation.kind === 'scalar' && operand.representation.domain === 'number') bitwiseOperands.add(operand.value)
+      }
       if (operation.kind === 'get') {
         fieldReads.add(operation.result.id)
         if (operation.key.value !== operation.receiver.value) memberReceivers.add(operation.receiver.value)
@@ -3623,6 +3637,11 @@ export const emitBody = (
     allocationFieldKeys,
     deferredMethodValues: deferredMethodValuesOf(body),
     borrowedFieldReads: new Set([...fieldReads].filter((value) => memberReceivers.has(value) && fieldReadUses.get(value) === 1)),
+    bitwiseFieldReads: new Set([...bitwiseOperands].filter((value) => fieldReads.has(value) && fieldReadUses.get(value) === 1)),
+    numericComparisonReads: numericComparisonReadsOf(body, (cell) => {
+      const placement = placements.get(cell)
+      return placement?.storage.kind === 'local' && placement.storage.owner === body.sourceOwner && !captures.isCaptured(cell)
+    }),
     receiverValues,
     bindingWriteCounts,
     stableCellReads: stableCellReadsOf(body, (declaration) => placements.get(declaration)?.storage.kind === 'local'),
@@ -3723,7 +3742,8 @@ export const emitBody = (
     keyOrderUnobserved,
     conversionIsCertified,
     programConversionRecipes,
-    physicalIndexProtocols
+    physicalIndexProtocols,
+    liveFieldTarget
   )
   const ctx: EmitContext = debugSource === undefined ? baseCtx : { ...baseCtx, debugSource }
   // `ownedValues` stays a genuine render-time OUTPUT buffer (`EmitContext`'s

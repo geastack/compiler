@@ -1,5 +1,6 @@
 import { forwardedArgument } from '../forwarded-argument.js'
 import ts from '#typescript'
+import { isStandardInterfaceType } from '../derived-expression-type.js'
 import { bodyReadsThis } from '../structural-receiver.js'
 import { typedArrayInstanceInterfaceNames } from '../../host-protocols.js'
 import { containsArrayOperandArm, projectTextOperand } from './text-operand-view.js'
@@ -35,6 +36,7 @@ import { physicalGeneratorOverloadResultAt, physicalInheritedCallableReturnAt } 
 import {
   functionReturnsUnsharedArray,
   readOnlyArrayArgumentAt,
+  readingArrayCallbackOf,
   unsharedArrayResultBodyOf,
   unsharedArrayArgument,
   type ArgumentFormalOf
@@ -793,14 +795,46 @@ const readOnlyArrayArgumentsOf = (
     const readonly = !unshared && readOnlyArrayArgumentAt(context.checker, argument, formalOf)
     const shape = context.table.reusable(entry.type) && !context.table.isOpen(entry.type) ? context.table.get(entry.type).shape : null
     const guarded = shape?.kind === 'union' && context.hasArrayGuardAt?.(argument) === true
-    if (!unshared && !readonly && !guarded) return entry
+    const contextual =
+      shape?.kind === 'array' && ts.isPropertyAccessExpression(node.expression) && ts.isPropertyAccessExpression(argument)
+        ? context.checker.getContextualType(argument)
+        : undefined
+    const fieldInput = contextual && isStandardInterfaceType(context.checker, argument, 'ReadonlyArray', contextual)
+    if (!unshared && !readonly && !guarded && !fieldInput) return entry
     return {
       ...entry,
       ...(unshared && { unsharedFreshArray: true as const }),
       ...(readonly && { readOnlyArrayArgument: true as const }),
+      ...(fieldInput && { readonlyArrayFieldInput: true as const }),
       ...(guarded && { guardedArrayArgument: true as const })
     }
   })
+}
+
+const readingArrayCallbackFactOf = (
+  context: ProducerContext,
+  node: ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression
+): { readingArrayCallback?: FunctionId; tupleArrayIteration?: true } => {
+  const callback = ts.isCallExpression(node) ? readingArrayCallbackOf(context.checker, node) : null
+  const member = ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression : null
+  const declarations =
+    member &&
+    (member.name.text === 'map' || member.name.text === 'forEach' || member.name.text === 'findIndex') &&
+    context.checker.isTupleType(context.checker.getTypeAtLocation(member.expression))
+      ? context.checker.getSymbolAtLocation(member.name)?.declarations
+      : undefined
+  const tupleArrayIteration =
+    declarations?.length &&
+    declarations.every(
+      (d) =>
+        d.getSourceFile().hasNoDefaultLib &&
+        ts.isInterfaceDeclaration(d.parent) &&
+        (d.parent.name.text === 'Array' || d.parent.name.text === 'ReadonlyArray')
+    )
+  return {
+    ...(callback === null ? {} : { readingArrayCallback: context.identities.functionIdOf(callback) }),
+    ...(tupleArrayIteration && { tupleArrayIteration: true as const })
+  }
 }
 
 /** See `InvocationOperation.unsharedArrayResult`; asked only of a call whose own result is an Array. */
@@ -842,6 +876,53 @@ const unsharedFunctionArrayResultFactOf = (
  * answers its receiver (`sort`, `reverse`, `fill`, `copyWithin`) or no array.
  */
 const FRESH_ARRAY_MEMBERS = new Set(['map', 'filter', 'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed', 'toSpliced', 'with'])
+
+const freshEntryArrayFactOf = (
+  context: ProducerContext,
+  node: ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression
+): { freshEntryArrays?: readonly string[] } => {
+  if (!ts.isCallExpression(node) || ts.isOptionalChain(node) || node.arguments.length !== 2) return {}
+  const entry = node.arguments[1]
+  if (!entry || !ts.isCallExpression(entry) || ts.isOptionalChain(entry)) return {}
+  const method = context.checker.getResolvedSignature(node)?.declaration
+  if (
+    !method ||
+    !ts.isMethodSignature(method) ||
+    !method.getSourceFile().hasNoDefaultLib ||
+    !ts.isInterfaceDeclaration(method.parent) ||
+    method.parent.name.text !== 'Map' ||
+    !ts.isIdentifier(method.name) ||
+    method.name.text !== 'set'
+  )
+    return {}
+  const signature = context.checker.getResolvedSignature(entry)
+  if (!signature || exactFunctionTarget(context, entry, signature) === null) return {}
+  const declaration = sourceImplementationSignatureOf(context, signature, 'generic-too')?.declaration ?? signature.declaration
+  if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body) return {}
+  const last = declaration.body.statements.at(-1)
+  if (!last || !ts.isReturnStatement(last) || !last.expression || !ts.isObjectLiteralExpression(last.expression)) return {}
+  const earlierReturn = (child: ts.Node): boolean =>
+    child !== last && !ts.isFunctionLike(child) && (ts.isReturnStatement(child) || !!ts.forEachChild(child, earlierReturn))
+  if (earlierReturn(declaration.body)) return {}
+  const keys = new Set<string>()
+  const freshEntryArrays: string[] = []
+  for (const field of last.expression.properties) {
+    if (
+      !(ts.isShorthandPropertyAssignment(field) || ts.isPropertyAssignment(field) || ts.isMethodDeclaration(field)) ||
+      !ts.isIdentifier(field.name) ||
+      keys.has(field.name.text)
+    )
+      return {}
+    keys.add(field.name.text)
+    if (
+      ts.isPropertyAssignment(field) &&
+      ts.isCallExpression(field.initializer) &&
+      freshIntrinsicArrayResultFactOf(context, field.initializer).freshIntrinsicArrayResult
+    )
+      freshEntryArrays.push(field.name.text)
+  }
+  return freshEntryArrays.length ? { freshEntryArrays } : {}
+}
 
 /** See `InvocationOperation.freshIntrinsicArrayResult`. */
 const freshIntrinsicArrayResultFactOf = (
@@ -2795,8 +2876,10 @@ export const createInvocationProducer = (context: ProducerContext): FamilyProduc
       intrinsicPropertyCall === 'isExtensible'
         ? { intrinsicObservation: intrinsicPropertyCall }
         : {}),
+      ...readingArrayCallbackFactOf(context, node),
       ...unsharedArrayResultFactOf(context, node),
       ...unsharedFunctionArrayResultFactOf(context, node),
+      ...freshEntryArrayFactOf(context, node),
       ...freshIntrinsicArrayResultFactOf(context, node),
       ...freshIntrinsicArrayFactoryFactOf(context, node),
       ...deadEventCallFactOf(context, node),

@@ -469,6 +469,14 @@ const emitSequenceSumIterator = (
   const armCursors = source.arms.map((arm, index) => {
     const carrier = arm.value
     const signature = `std::function<bool(std::size_t, ${elementType}&)>`
+    if (carrier.kind === 'typed-array' && element.kind === 'scalar' && element.domain === 'number') {
+      return (
+        `${cursorType}(${signature}([gea_view = gea_sum.template get<${index}>()]` +
+        `(std::size_t gea_position, ${elementType}& gea_out) -> bool { ` +
+        'if (!gea_view || gea_position >= gea_view->size()) return false; ' +
+        'gea_out = static_cast<double>((*gea_view)[gea_position]); return true; }))'
+      )
+    }
     if (carrier.kind === 'array-object' && carrier.ownership === 'shared-refcount') {
       const read = `(gea_array->present(gea_position) ? gea_array->readElement(gea_position) : ${cppTypeOf(carrier.element)}{})`
       return (

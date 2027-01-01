@@ -15,14 +15,21 @@ import { createCppEmitBlockedError } from './emit-context.js'
  * is not an optimization: it is what presence means once a carrier has been
  * selected, and emitting a runtime test there would compute a constant.
  *
- * The three that do consult the value are the three that can hold absence: an
- * optional, whose flag is the whole answer; the `null` and `undefined`
- * carriers, which are absence; and a tagged union, which is present unless the
- * live arm is one of those.
+ * Optional and tagged carriers inspect their live payload as well as their
+ * own tags. Some native objects have an empty state of their own.
  */
 
 /** Carriers that are absence itself, so presence over one is the constant `false`. */
 const absent = new Set(['null', 'undefined', 'void'])
+
+// A declared field can be read before its first assignment even when its
+// annotation requires a function. CallableObject::requireCallable tests
+// this same entry. Reading it does not allocate a Function identity.
+const callableObject = (value: Representation): boolean =>
+  value.kind === 'function' ||
+  value.kind === 'function-family' ||
+  value.kind === 'function-value-family' ||
+  value.kind === 'function-value-dispatch'
 
 /**
  * Definedness: whether a value is `undefined`. The narrow half of presence.
@@ -43,6 +50,7 @@ const absent = new Set(['null', 'undefined', 'void'])
  * writing: presence over the `null` carrier is `false`, definedness is `true`.
  */
 export const definedTestText = (text: string, representation: Representation): string => {
+  if (callableObject(representation)) return presenceTestText(text, representation)
   if (representation.kind === 'undefined' || representation.kind === 'void') return 'false'
   if (representation.kind === 'borrowed-ref') return definedTestText(text, representation.referent)
   if (representation.kind === 'unresolved') {
@@ -86,6 +94,7 @@ export const definedTestText = (text: string, representation: Representation): s
 
 export const presenceTestText = (text: string, representation: Representation): string => {
   if (absent.has(representation.kind)) return 'false'
+  if (callableObject(representation)) return `((${text}).invoke != nullptr)`
   if (carriesNativeUndefined(representation)) return `static_cast<bool>(${text})`
   if (representation.kind === 'optional') {
     const payload = presenceTestText(`(*${text})`, representation.payload)
@@ -109,7 +118,8 @@ export const presenceTestText = (text: string, representation: Representation): 
     // helper key carries only the kind.
     const absentTests = representation.arms.flatMap((arm, index) => {
       if (absent.has(arm.value.kind)) return [`${text}.is<${index}>()`]
-      if (arm.value.kind === 'optional') return [`(${text}.is<${index}>() && !(${presenceTestText(`${text}.get<${index}>()`, arm.value)}))`]
+      if (arm.value.kind === 'optional' || callableObject(arm.value))
+        return [`(${text}.is<${index}>() && !(${presenceTestText(`${text}.get<${index}>()`, arm.value)}))`]
       if (carriesNativeUndefined(arm.value)) return [`(${text}.is<${index}>() && !static_cast<bool>(${text}.get<${index}>()))`]
       return []
     })
@@ -226,6 +236,8 @@ export const absenceComparisonText = (
 
   // `x == null` asks about absence itself, whichever value carries it.
   if (loose) return negate(`!(${presenceTestText(other.text, other.representation)})`)
+  if (callableObject(other.representation))
+    return negate(literal.representation.kind === 'undefined' ? `!(${presenceTestText(other.text, other.representation)})` : 'false')
 
   if (other.representation.kind === 'optional') {
     if (carriesUndefined(other.representation.payload) || carriesMergeAbsence(other.representation.payload)) {
@@ -370,6 +382,11 @@ export const booleanTestText = (text: string, representation: Representation, in
       // empty state and stays settled.
       if (representation.ownership === 'shared-refcount') return `static_cast<bool>(${text})`
       return 'true'
+    case 'function':
+    case 'function-family':
+    case 'function-value-family':
+    case 'function-value-dispatch':
+      return presenceTestText(text, representation)
     case 'proxy-object':
     case 'typed-array':
     case 'array-buffer':
@@ -377,10 +394,6 @@ export const booleanTestText = (text: string, representation: Representation, in
     case 'data-view':
     case 'promise':
     case 'keyed-collection':
-    case 'function':
-    case 'function-family':
-    case 'function-value-family':
-    case 'function-value-dispatch':
     case 'callable-identity':
     case 'constructor-identity':
     case 'error-constructor':

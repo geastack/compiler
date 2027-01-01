@@ -2,6 +2,7 @@ import type { DeclarationId, IrValueId } from '../identity/ids.js'
 import { controlFlowGraphOf, dominatorTreeOf, naturalLoopsOf } from './dominance.js'
 import type { Representation, TypedArrayElementDomain } from '../representation/model.js'
 import type { ComputeOperation, IrBlockId, IrBody, IrOperand } from './model.js'
+import { allOperationsOf, type IrOperation } from './model.js'
 import { numericIntrinsicsOf } from './numeric-intrinsics.js'
 import { operandsOfIrOperation } from './queries.js'
 
@@ -491,6 +492,69 @@ const integerText = (text: string): number | null => {
 const isNumberScalar = (operand: { readonly representation: Representation }): boolean =>
   operand.representation.kind === 'scalar' && operand.representation.domain === 'number'
 
+const relations = new Set(['<', '<=', '>', '>='])
+
+/** When the only observations of a local perform numeric coercion we can
+ * perform ToNumber at the read. An absent element then requires a double:
+ * all ordered comparisons against NaN are false. Equality, escape, captures
+ * and even a string on the other side of a comparison rule this out. */
+export const numericComparisonReadsOf = (body: IrBody, local?: (cell: DeclarationId) => boolean): ReadonlySet<IrValueId> => {
+  const candidates = new Set<IrValueId>()
+  const reads = new Map<IrValueId, DeclarationId>()
+  for (const block of body.blocks.values())
+    for (const op of block.operations) {
+      if (
+        op.kind === 'get' &&
+        op.receiver.representation.kind === 'typed-array' &&
+        typedArrayElementLimit.has(op.receiver.representation.element) &&
+        isNumberScalar(op.key) &&
+        isNumberScalar(op.result)
+      )
+        candidates.add(op.result.id)
+      if (op.kind === 'binding-read') reads.set(op.result.id, op.declaration)
+    }
+  if (!candidates.size) return candidates
+  const writers = new Map<IrValueId, DeclarationId>()
+  const compared = new Set<DeclarationId>()
+  const escaped = new Set<DeclarationId>()
+  const observe = (op: IrOperation, value: IrValueId, cell: DeclarationId): void => {
+    if (op.kind === 'compute' && op.operands.every(isNumberScalar)) {
+      if (op.form === 'binary' && relations.has(op.operator)) {
+        compared.add(cell)
+        return
+      }
+      if ((op.form === 'binary' || op.form === 'unary') && bitwiseOperators.has(op.operator)) return
+    }
+    if (
+      op.kind === 'call' &&
+      op.numericRestHostCall?.protocol === 'StringConstructor' &&
+      op.numericRestHostCall.member === 'fromCharCode' &&
+      !op.numericRestHostCall.wholeArray &&
+      op.arguments.some((arg) => arg.value === value) &&
+      op.receiver?.value !== value &&
+      op.callee.value !== value
+    )
+      return
+    escaped.add(cell)
+  }
+  for (const block of body.blocks.values())
+    for (const op of allOperationsOf(block)) {
+      for (const { value } of operandsOfIrOperation(op)) {
+        if (candidates.has(value)) {
+          if (op.kind === 'binding-write' && !writers.has(value)) writers.set(value, op.declaration)
+          else candidates.delete(value)
+        }
+        const cell = reads.get(value)
+        if (cell !== undefined) observe(op, value, cell)
+      }
+    }
+  for (const value of candidates) {
+    const cell = writers.get(value)
+    if (cell === undefined || !compared.has(cell) || escaped.has(cell) || (local && !local(cell))) candidates.delete(value)
+  }
+  return candidates
+}
+
 /**
  * The magnitude model for one body, and the narrowing it implies.
  *
@@ -626,6 +690,7 @@ export const narrowableIntegersOf = (body: IrBody, storage: IntegerStorageFacts 
       if (result) valueRepresentations.set(result.id, result.representation)
     }
   }
+  if (typedArrayReads.size) for (const id of numericComparisonReadsOf(body)) typedArrayReads.delete(id)
   const refinedReads = cellReadRefinementsOf(body, controlFlowGraphOf(body), readsCell, computes, constants, typedArrayReads)
   const isNumberScalarValue = (value: IrValueId): boolean => {
     const representation = valueRepresentations.get(value)

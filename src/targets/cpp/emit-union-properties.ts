@@ -42,9 +42,10 @@ import { nativeInheritedMemberOf } from '../../representation/prototype-domains.
 import { canonicalIndexLiteral, stringIndexText, isDeclaredStringPrototypeKey } from './emit-carrier-members.js'
 import { nativeDataPropertyOf } from '../../representation/native-data-properties.js'
 import { objectPrototypeMemberNames } from '../../representation/record-fields.js'
-import { classFamilyOverridesOf, classMemberOf } from './class-layout.js'
+import { classFamilyOverridesOf, classMemberOf, lazyArrowFieldPlanOf, lazyMaterializedFieldText } from './class-layout.js'
 import { classMethodOverrideOf, classStaticMemberOf, nativeBaseFieldOf } from '../../projection/fields.js'
-import { virtualDispatchKey } from '../../projection/dispatch.js'
+import { classFamilyMayAllocate, virtualDispatchKey } from '../../projection/dispatch.js'
+import { classLayoutOfCopy } from '../../projection/classes.js'
 import { cppVirtualMemberName } from './virtual-methods.js'
 import { abiOfCallee } from '../../projection/callee.js'
 import { recordAccessorsOfShape } from './records.js'
@@ -164,8 +165,12 @@ const armFieldSite = (
 ): { readonly text: string; readonly representation: Representation; readonly presence: string | null } | null => {
   const ownership = addressableArmOwnership(arm)
   if (ownership === null) return null
+  let lazy: ReturnType<typeof lazyArrowFieldPlanOf> = null
   if (arm.kind === 'class-ref') {
     const member = classMemberOf(ctx.classes, arm.declaration, key)
+    // The constructor skips lazy arrow initialization on every instance.
+    // Reading through a union must observe the same Function as a direct Get.
+    if (!write && member?.kind === 'field') lazy = lazyArrowFieldPlanOf(ctx.classes, member.owner, key)
     // A method some write shadows with an own property (an HTTP framework's routers'
     // `this.match = match`) has a physical override slot, and a STORE lands in
     // it: that slot is the field `declaredRecordFieldOf` answers, the one the
@@ -182,7 +187,7 @@ const armFieldSite = (
   const nativeBase = nativeBaseFieldOf(ctx.deriver, arm, key, ctx.classes)
   const generated = (arm.kind !== 'native-record-ref' || arm.native === null) && (!nativeBase || key === 'cause')
   return {
-    text: `${armExprText}${accessor}${cppRecordFieldName(key)}`,
+    text: lazy ? lazyMaterializedFieldText(armExprText, accessor, key, lazy) : `${armExprText}${accessor}${cppRecordFieldName(key)}`,
     representation: declared,
     presence: generated && field && !field.required ? `${armExprText}${accessor}${cppRecordFieldPresenceName(key)}` : null
   }
@@ -412,7 +417,9 @@ const armRuntimeFieldText = (
         )
       }
       const method = publishedMethodCopyOf(ctx, site.method, key, published)
-      if (method.callable === null || ctx.captures.of(method.callable).kind !== 'none') return null
+      // The selected instance carries its class's captured environment.
+      // Resolve it with the same checked method-state read as a direct Get.
+      if (method.callable === null) return null
       const converted = classMethodValueText(ctx, operation, key, method, published, armExprText, arm).text
       return converted
     }
@@ -1326,6 +1333,30 @@ export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation:
         const mapType = cppTypeOf(leaf.representation)
         return `${cppTypeOf(published)}(${fnType}(+[](void* __gea_env, gea::Value __gea_k) -> gea::Value { auto __gea_r = (*static_cast<${mapType}*>(__gea_env))->get(__gea_k); return __gea_r.has_value() ? *__gea_r : gea::Value{}; }, gea::packEnvironment(${leaf.text})))`
       }
+      // Shaking may retire a method while retaining the class as a type in
+      // a union. As for a direct class read, require a closed allocation
+      // proof for the entire family before marking this arm unreachable.
+      if (leaf.representation.kind === 'class-ref' && !leaf.representation.nativeBase) {
+        const owner = leaf.representation.declaration
+        const layout = classLayoutOfCopy(ctx.classes, owner)
+        // A type-only class has physical storage but no executable lifecycle.
+        // It can still receive a derived allocation, or a specialized copy.
+        // Only use the closed set of generated classes. A live arm may
+        // legitimately lack an optional method and must use its own recipe.
+        const callable = published.kind === 'optional' ? published.payload : published
+        const typeOnlyMethod =
+          !layout &&
+          callable.kind === 'function-value-dispatch' &&
+          leaves.every(({ representation }) => representation.kind === 'class-ref' && !representation.nativeBase) &&
+          leaves.some(
+            ({ representation }) => representation.kind === 'class-ref' && classFamilyMayAllocate(ctx.classes, representation.declaration)
+          )
+        if (
+          (typeOnlyMethod || (layout?.declaration === owner && (layout.allocationAbsent || layout.uninstantiable))) &&
+          !classFamilyMayAllocate(ctx.classes, owner)
+        )
+          return `gea::host::unreachableValue<${cppTypeOf(published)}>()`
+      }
       // No native recipe is not proof of absence: a prototype or accessor
       // may answer this key. Keep that case visible instead of inventing an
       // undefined result or boxing the typed receiver.
@@ -1355,7 +1386,10 @@ export const taggedUnionGetText = (ctx: EmitContext, lines: string[], operation:
       // `match()` method. The read preserves
       // the source Function; the later invocation supplies its own receiver.
       nativeMethodValueRecipeText(ctx, operation, key, site.representation, published, site.text, 'own', null) ??
-      alignedValueText(ctx, 'emit-union-properties.ts:788', site.representation, published, site.text)
+      (site.representation.kind === 'array-object' &&
+      (published.kind === 'array-object' || (published.kind === 'optional' && published.payload.kind === 'array-object'))
+        ? operationConversionText(ctx, operation, 'field-read', site.representation, published, site.text)
+        : alignedValueText(ctx, 'emit-union-properties.ts:788', site.representation, published, site.text))
     if (converted !== null) return converted
     throw createCppEmitBlockedError(
       'property-access:tagged-union:get:false',

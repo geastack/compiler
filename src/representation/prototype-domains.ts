@@ -218,6 +218,9 @@ export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set([
   'fill',
   'sort',
   'some',
+  'every',
+  'keys',
+  'entries',
   'map',
   'toString',
   'toBase64'
@@ -228,8 +231,6 @@ export const typedArrayPrototypeMethods: ReadonlySet<string> = new Set([
 const typedArrayInheritedMethods: ReadonlySet<string> = new Set([
   ...typedArrayPrototypeMethods,
   'at',
-  'entries',
-  'every',
   'filter',
   'find',
   'findIndex',
@@ -239,7 +240,6 @@ const typedArrayInheritedMethods: ReadonlySet<string> = new Set([
   'includes',
   'indexOf',
   'join',
-  'keys',
   'lastIndexOf',
   'reduce',
   'reduceRight',

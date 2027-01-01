@@ -528,6 +528,135 @@ test('awaiting cannot authenticate a thenable, an escaped callback or an indirec
 
 const guardedMethod = readFileSync(resolve('test/runtime/native-function-guarded-method-data.runtime.ts'), 'utf8')
 
+test('named record literals keep the exact Function identity through registration and the consumer', () => {
+  const result = compileSource(readFileSync(resolve('test/runtime/assigned-native-function-named-record.runtime.ts'), 'utf8'))
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  const { callableFlow } = nativeCallableDataSlotInputOf({
+    bodies: new Map((result.irBodies ?? []).map((body) => [body.owner, body])),
+    graph: result.graph,
+    deriver: result.representations.deriver,
+    placements: result.projection.placements,
+    classes: result.projection.classes,
+    conversions: result.conversionCensus,
+    nativeCallableData: result.representations.nativeCallableData,
+    programConversions: null
+  })
+  const definitions = [...(callableFlow.closedCallableFieldInstallations ?? [])].filter(
+    (op) => op.kind === 'define-own-property' && op.receiver.representation.kind === 'native-record-ref'
+  )
+  assert.equal(definitions.length, 3)
+  const slots = receiptsOf(result).filter(({ receipt }) => receipt.optionalRead)
+  assert.deepEqual(slots.map(({ receipt }) => receipt.key).sort(), ['driver', 'helper'])
+  assert.equal(slots[0]!.receipt.owner, slots[1]!.receipt.owner)
+})
+
+test('open optional receivers require an authenticated unique native installer, including on replay', () => {
+  const source = readFileSync(resolve('test/runtime/observed-optional-function-data.runtime.ts'), 'utf8')
+  const result = compileSource(source)
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+  const reads = receiptsOf(result).filter(({ receipt }) => receipt.optionalRead?.observedDescriptor)
+  assert.equal(reads.length, 4)
+  for (const { receipt } of reads) {
+    const { observedDescriptor: _discarded, ...optionalRead } = receipt.optionalRead!
+    const changed = { ...receipt, optionalRead }
+    assert.equal(nativeCallableDataSlotMatches(receipt, changed), false)
+  }
+  const second = compileSource(
+    source.replace(
+      'tick({ sample: (x, y) => x - y })',
+      'const changed: Sample = (x, y) => x - y; changed.above = (x, y) => y > x; tick({ sample: changed })'
+    )
+  )
+  assert.equal(second.certificate, null)
+  assert.ok(second.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a nullish alternative without present stores still selects the installed descriptor', () => {
+  const source = readFileSync(resolve('test/runtime/optional-function-data-transfer.runtime.ts'), 'utf8')
+  const result = compileSource(source.replace('tick({ sample: (x, y) => x - y })', 'tick({ sample: null })'))
+  assert.notEqual(result.certificate, null, JSON.stringify(result.refusals))
+  assert.notEqual(result.source, null, JSON.stringify(result.emissionRefusals))
+})
+
+test('a plain alternative selected by coalescing cannot contribute a second untracked descriptor', () => {
+  const source = readFileSync(resolve('test/runtime/optional-function-data-transfer.runtime.ts'), 'utf8')
+  const result = compileSource(
+    source.replace(
+      'tick({ sample: (x, y) => x - y })',
+      'const changed: Sample = (x, y) => x - y; changed.above = (x, y) => y > x; tick({ sample: changed })'
+    )
+  )
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a lexical receiver stays open if the enclosing class instance is published', () => {
+  const source = readFileSync(resolve('test/runtime/assigned-native-function-named-record.runtime.ts'), 'utf8')
+  const result = compileSource(source.replace('stage.warm()', 'console.log(stage)\n  stage.warm()'))
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('a reflective getter on a specialized optional member still opens the receiver', () => {
+  const source = readFileSync(resolve('test/runtime/assigned-native-function-named-record.runtime.ts'), 'utf8')
+  const result = compileSource(
+    source.replace('checkDirect({ stage })', "Object.defineProperty(stage, 'extra', { get() { return 1 } })\n  checkDirect({ stage })")
+  )
+  assert.equal(result.certificate, null)
+  assert.ok(result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'))
+})
+
+test('reading an optional record member from a constructor does not publish the captured receiver', () => {
+  const source = readFileSync(resolve('test/runtime/assigned-native-function-named-record.runtime.ts'), 'utf8')
+  const result = compileSource(
+    source.replace('enabled = available(this)', 'enabled: boolean\n  constructor() { this.enabled = available(this) }')
+  )
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ receipt }) => receipt.optionalRead)
+      .map(({ receipt }) => receipt.key)
+      .sort(),
+    ['driver', 'helper']
+  )
+})
+
+const assignedFactory = `
+function make(value: number) {
+  const task = () => value
+  const field = () => value + 1
+  return Object.assign(task, { field })
+}
+const task = make(2)
+console.log(task.field())
+`
+
+test('a closed factory copies the exact native field and observes it through each callable identity', () => {
+  const result = compileSource(assignedFactory)
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.match(result.source, /gea::callableNativeDataSet/)
+  assert.match(result.source, /gea::callableNativeDataGet/)
+  assert.equal(receiptsOf(result).filter(({ receipt }) => receipt.key === 'field').length, 1)
+})
+
+test('a copied field cannot borrow a factory proof after unrelated publication or descriptor replacement', () => {
+  for (const effect of [
+    "Reflect.deleteProperty(task, 'field')",
+    "Object.defineProperty(task, 'field', { value: () => 6 })",
+    'console.log(task)'
+  ]) {
+    const result = compileSource(assignedFactory.replace('console.log(task.field())', effect + '\nconsole.log(task.field())'))
+    assert.equal(result.certificate, null, effect)
+    assert.ok(
+      result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'),
+      effect
+    )
+  }
+})
+
 test('a guarded native method reads its own data from the same optional receiver', () => {
   const result = compileSource(guardedMethod)
   assert.equal(result.diagnostics.clean, true, JSON.stringify(result.diagnostics.diagnostics))

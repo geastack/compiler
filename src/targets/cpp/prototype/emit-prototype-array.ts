@@ -10,7 +10,7 @@ import { createCppEmitBlockedError, cppThunkName, operandText, type EmitContext 
 import { alignedValueText, type ConversionSite } from '../emit-narrowing.js'
 import { toStringRefusal, toStringText } from '../emit-tostring.js'
 import { toNumberText } from '../emit-tonumber.js'
-import { cppConstantLiteral, cppRecordFieldName, cppRecordStructName, cppTypeOf } from '../types.js'
+import { cppConstantLiteral, cppRecordFieldName, cppRecordFieldPresenceName, cppRecordStructName, cppTypeOf } from '../types.js'
 import { memberAccessOperator } from '../emit-carrier-members.js'
 import type { StructuralTypeId } from '../../../identity/ids.js'
 import { booleanTestText } from '../emit-presence.js'
@@ -377,6 +377,7 @@ export const elementAdaptedCallbackText = (
   const dynamicReceiver = carrier.abi.receiver?.kind === 'dynamic'
   if (carrier.abi.receiver !== null && !dynamicReceiver) return text
   const [first, index, array, ...beyond] = carrier.abi.parameters
+  const optionalIndex = index?.value.kind === 'optional' && representationKey(index.value.payload) === 'scalar(number)'
   const adaptsElement = first !== undefined && representationKey(first.value) !== representationKey(element)
   const produced = storedCarrier(carrier.abi.result)
   const minted = member === 'map' && result?.representation.kind === 'array-object' ? result.representation.element : null
@@ -388,7 +389,7 @@ export const elementAdaptedCallbackText = (
   const flattens = flattening !== null && !flattening.stated && !flattening.deduced ? flattening : null
   const adaptsResult =
     (predicateMembers.has(member) && representationKey(carrier.abi.result) !== 'scalar(boolean)') || mapped !== null || flattens !== null
-  if (!dynamicReceiver && !adaptsElement && !adaptsResult) return text
+  if (!dynamicReceiver && !adaptsElement && !adaptsResult && !optionalIndex) return text
   const refuse = (detail: string): never => {
     throw createCppEmitBlockedError(
       `runtime-helper:callback:${member}:${elementKey(element)}`,
@@ -407,7 +408,7 @@ export const elementAdaptedCallbackText = (
       ? alignedValueText(ctx, 'prototype/emit-prototype-array.ts:elementAdaptedCallbackText', element, first.value, '__gea_element')
       : '__gea_element'
   if (first && converted === null) refuse('no installed conversion reconciles them')
-  if (index && representationKey(index.value) !== 'scalar(number)')
+  if (index && !optionalIndex && representationKey(index.value) !== 'scalar(number)')
     refuse(`its index parameter carries "${representationKey(index.value)}", and the runtime passes a number`)
   if (array && (array.value.kind !== 'array-object' || representationKey(array.value.element) !== representationKey(element)))
     refuse(`its array parameter carries "${representationKey(array.value)}", and the runtime passes the receiver itself`)
@@ -419,7 +420,7 @@ export const elementAdaptedCallbackText = (
   }
   if (index) {
     formals.push('double __gea_index')
-    actuals.push('__gea_index')
+    actuals.push(optionalIndex ? `${cppTypeOf(index.value)}{__gea_index}` : '__gea_index')
   }
   if (array) {
     formals.push(`const ${cppTypeOf(array.value)}& __gea_array`)
@@ -457,6 +458,15 @@ export const elementAdaptedCallbackText = (
       return converted
     }
     const append = (valueText: string, from: Representation): string => {
+      if (from.kind === 'record' && from.tuple) {
+        const base = `(${valueText})${from.ownership === 'shared-refcount' ? '->' : '.'}`
+        return from.fields
+          .map((field) => {
+            const present = field.required ? '' : `if (${base}${cppRecordFieldPresenceName(field.key)}) `
+            return `${present}gea_flat->push(${into(base + cppRecordFieldName(field.key), field.value)});`
+          })
+          .join(' ')
+      }
       if (from.kind !== 'array-object') return `gea_flat->push(${into(valueText, from)});`
       if (!contributes.has(representationKey(from.element))) return ''
       return (
@@ -839,8 +849,8 @@ const concatText: ArrayCallRenderer = (ctx, receiverText, element, args, _result
  * checker's tuple derived to: a positional record, or an Array when both
  * halves share one carrier (`number[]`'s `[number, number]`).
  */
-const arrayIteratorText =
-  (member: 'entries' | 'keys' | 'values', clause: string): ArrayCallRenderer =>
+export const arrayIteratorText =
+  (member: 'entries' | 'keys' | 'values', clause: string, typed = false): ArrayCallRenderer =>
   (ctx, receiverText, element, args, result): string => {
     requireArity(member, clause, [0], args)
     const target = result?.representation
@@ -852,7 +862,9 @@ const arrayIteratorText =
     }
     const yielded = target.element
     const elementType = cppTypeOf(element)
-    const value = `(gea_array->present(gea_position) ? gea_array->readElement(gea_position) : ${elementType}{})`
+    const value = typed
+      ? 'static_cast<double>((*gea_array)[gea_position])'
+      : `(gea_array->present(gea_position) ? gea_array->readElement(gea_position) : ${elementType}{})`
     const index = 'static_cast<double>(gea_position)'
     const produced = ((): string | null => {
       if (member === 'keys')

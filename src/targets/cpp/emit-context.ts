@@ -866,6 +866,9 @@ export interface EmitBodyFacts {
   readonly allocationFieldKeys: ReadonlyMap<IrValueId, ReadonlySet<string>>
   /** See `EmitContext.borrowedFieldReads`. */
   readonly borrowedFieldReads: ReadonlySet<IrValueId>
+  /** See `EmitContext.bitwiseFieldReads`. */
+  readonly bitwiseFieldReads: ReadonlySet<IrValueId>
+  readonly numericComparisonReads: ReadonlySet<IrValueId>
   /** See `EmitContext.deferredMethodValues`. */
   readonly deferredMethodValues: ReadonlySet<IrValueId>
   /** See `EmitContext.receiverValues`. */
@@ -1072,6 +1075,10 @@ export interface EmitContext {
    * read can hand that read a reference instead of a retained handle.
    */
   readonly borrowedFieldReads: ReadonlySet<IrValueId>
+  /** Reads consumed solely by one number bitwise operation. An out-of-bounds
+   * integer TypedArray element is undefined, which that operator coerces to 0. */
+  readonly bitwiseFieldReads: ReadonlySet<IrValueId>
+  readonly numericComparisonReads: ReadonlySet<IrValueId>
   /**
    * Method reads consumed only as the callee of a resolved call
    * (`ir/native-method-frames.ts`'s `deferredMethodValuesOf`): no Function
@@ -1110,6 +1117,7 @@ export interface EmitContext {
   // conditional spread with every collection field optional, and a mutable
   // `Set` read back as optional has no conversion into a `ReadonlySet` slot.
   readonly conversionIsCertified?: ((id: string) => boolean) | undefined
+  readonly liveFieldTarget?: ((shape: string) => boolean) | undefined
   readonly programConversionRecipes?: readonly ProgramConversionRecipe[] | undefined
   readonly nativeSelectionHelpers?: ReadonlyMap<string, NativeSelectionHelper> | undefined
   /** Where each binding cell lives, projected once for the whole program. */
@@ -2381,7 +2389,8 @@ export const createEmitContext = (
   keyOrderUnobserved: ReadonlySet<string> = new Set<string>(),
   conversionIsCertified?: (id: string) => boolean,
   programConversionRecipes?: readonly ProgramConversionRecipe[],
-  physicalIndexProtocols?: ReadonlyMap<DeclarationId, boolean>
+  physicalIndexProtocols?: ReadonlyMap<DeclarationId, boolean>,
+  liveFieldTarget?: (shape: string) => boolean
 ): { readonly ctx: EmitContext; readonly prepass: EmitBodyPrepassFacts } => {
   const admission = captures.of(owner)
   const layouts = recordLayoutPolicyOf(deriver, classes, wellKnownSymbols, abiOfCallable)
@@ -2480,6 +2489,7 @@ export const createEmitContext = (
       conversions ??
       createConversionNodes({ registry: createCppConversionRegistry(layouts), nodes: new Map<ConversionNodeId, ConversionNode>() }),
     conversionIsCertified,
+    liveFieldTarget,
     programConversionRecipes,
     valueNames: new Map(),
     ownedValues: new Set<IrValueId>(),
@@ -2524,6 +2534,8 @@ export const createEmitContext = (
     plainAllocationValues: bodyFacts.plainAllocationValues,
     allocationFieldKeys: bodyFacts.allocationFieldKeys,
     borrowedFieldReads: bodyFacts.borrowedFieldReads,
+    bitwiseFieldReads: bodyFacts.bitwiseFieldReads,
+    numericComparisonReads: bodyFacts.numericComparisonReads,
     deferredMethodValues: bodyFacts.deferredMethodValues,
     virtualDispatch,
     directCallableBindings,

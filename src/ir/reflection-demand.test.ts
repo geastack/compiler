@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { IrBody, IrOperation } from './model.js'
-import { finalizeTypedComputedReads, reflectionExposureOf } from './reflection-demand.js'
+import { createReflectionAnalysis, finalizeTypedComputedReads, reflectionExposureOf } from './reflection-demand.js'
 import { representationKey, type Representation } from '../representation/model.js'
 import { createConversionNodes } from '../conversion/nodes.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
@@ -126,6 +126,51 @@ test('a finite native field-view receipt retains each named protocol without exp
   assert.equal(demand?.level, 'full')
   assert.deepEqual([...demand!.fieldOperations!.keys()].sort(), ['debug', 'error'])
   for (const operations of demand!.fieldOperations!.values()) assert.deepEqual([...operations], ['native-write'])
+})
+
+test('a computed read that installs a live record view retains the source protocols for just its projected fields', () => {
+  const source = record(
+    'lookup-source',
+    [
+      { key: 'name', value: { kind: 'string' } },
+      { key: 'extra', value: { kind: 'string' } }
+    ],
+    'shared-refcount'
+  )
+  const target = record('lookup-view', [{ key: 'name', value: { kind: 'string' } }], 'shared-refcount')
+  const table = record(
+    'lookup-table',
+    [
+      { key: 'first', value: source },
+      { key: 'last', value: source }
+    ],
+    'shared-refcount'
+  )
+  const conversions = createConversionNodes({ registry: createCppConversionRegistry(), nodes: new Map() })
+  const conversion = conversions.nodeFor(source, target).id
+  const read: IrOperation = {
+    kind: 'get',
+    lineage,
+    receiver: operand('table', table),
+    key: operand('key', { kind: 'string' }),
+    result: { id: 'view' as never, representation: target },
+    typedComputedRead: {
+      kind: 'closed-record',
+      receiver: representationKey(table),
+      result: representationKey(target),
+      arms: ['first', 'last'].map((key) => ({ key, source, conversion }))
+    }
+  }
+  const exposure = reflectionExposureOf([bodyOf([read])], new Map(), null, {
+    representations: [source, target, table],
+    conversions,
+    shakeComplete: true
+  })
+  const demand = exposure.records.get(source.shapeId as never)
+  assert.equal(demand?.level, 'full')
+  assert.deepEqual([...demand!.fieldOperations!.keys()], ['name'])
+  assert.deepEqual([...demand!.fieldOperations!.get('name')!].sort(), ['native-read', 'native-write'])
+  assert.equal(exposure.records.get(table.shapeId as never)?.level, 'keys-only')
 })
 
 test('retained uncalled native converters keep physical field hooks without publishing unrelated payloads', () => {
@@ -2042,11 +2087,18 @@ test('inherited reflection support does not expose siblings, but a later base es
       key: operand('dynamic-key', { kind: 'dynamic', reason: 'declared-any-never-narrowed' }),
       result: { id: `read-${representationKey(receiver)}`, representation: { kind: 'dynamic', reason: 'declared-any-never-narrowed' } }
     }) as never
-  const expose = (operations: readonly IrOperation[]) =>
-    reflectionExposureOf([bodyOf(operations)], classes, { layoutOf: (shapeId: string) => shapes.get(shapeId) } as never, {
-      representations: [...references, inheritedChild, siblingChild],
-      shakeComplete: true
-    })
+  const plan = { layoutOf: (shapeId: string) => shapes.get(shapeId) } as never
+  const options = { representations: [...references, inheritedChild, siblingChild], shakeComplete: true }
+  const analyze = createReflectionAnalysis(classes, plan)
+  const expose = (operations: readonly IrOperation[]) => reflectionExposureOf([bodyOf(operations)], classes, plan, options)
+  // New bodies can keep the same physical owner. A wider demand in a later
+  // round must neither be missed nor persist when that caller disappears.
+  const stable = bodyOf([read(left)])
+  const wider = bodyOf([read(left), read(root)])
+  for (const body of [stable, wider, stable])
+    assert.deepEqual(analyze([body], options), reflectionExposureOf([body], classes, plan, options))
+  const traced = { ...options, trace: true }
+  assert.deepEqual(analyze([stable], traced), reflectionExposureOf([stable], classes, plan, traced))
   const onlyLeft = expose([read(left)])
   for (const instance of [root, left, leaf]) assert.equal(onlyLeft.classes.get(instance.declaration)?.level, 'full')
   assert.equal(onlyLeft.classes.get(right.declaration)?.level, 'keys-only')

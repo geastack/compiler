@@ -1216,6 +1216,12 @@ export const propertyAccessKeysOf = (operation: IrOperation, ctx: CertifyContext
     case 'has-property':
       return [{ key: `runtime-helper:${hasPropertyRuntimeHelperKey(operation, ctx)}` }]
     case 'compute':
+      if (
+        operation.form === 'instanceof' &&
+        operation.classInstanceTest?.test.kind === 'constructor-dispatch' &&
+        operation.operands[1]?.representation.kind === 'constructor-value-dispatch'
+      )
+        return [{ key: 'runtime-helper:computation:instanceof:class-constructor-dispatch' }]
       return operation.form === 'instanceof' ? [{ key: `runtime-helper:${instanceofRuntimeHelperKey(operation.operands, ctx)}` }] : []
     case 'call':
       return [...atomicsDemandOf(operation, ctx), ...hostArgumentDemandOf(operation, ctx), ...reprototypeDemandOf(operation, ctx)]

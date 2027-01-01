@@ -70,6 +70,8 @@ const definitelyPrimitive = (representation: Representation): boolean =>
 /** Render the hierarchy census's recipe without rediscovering membership. */
 const classInstanceTestText = (test: ClassInstanceTest, text: string): string => {
   switch (test.kind) {
+    case 'constructor-dispatch':
+      throw new Error('Constructor dispatch requires the evaluated right operand')
     case 'constant':
       return `((void)(${text}), ${test.value ? 'true' : 'false'})`
     case 'throws-non-object':
@@ -458,6 +460,7 @@ const constructorFamilyLeftKinds: readonly string[] = [
 
 /** Every `computation:instanceof:*` key this file renders -- what `capabilities.ts` claims, derived from the tables above so the two cannot drift. */
 export const cppInstanceofHelperKeys: ReadonlySet<string> = new Set([
+  'computation:instanceof:class-constructor-dispatch',
   ...[...errorConstructorNames.keys()].map((protocol) => `computation:instanceof:dynamic:native-handle(${protocol})`),
   ...[...errorConstructorNames.keys()].map((protocol) => `computation:instanceof:native-record-ref:native-handle(${protocol})`),
   ...cppInstanceofLeftKinds.flatMap((left) => ['undefined', 'constant'].map((right) => `computation:instanceof:${left}:${right}`)),
@@ -569,6 +572,13 @@ export const instanceofText = (ctx: EmitContext, left: IrOperand, right: IrOpera
   // Tested through a local: `recipe.test` narrowed as a property path has no
   // native widening back to the whole test union the renderer takes.
   const test = recipe === undefined ? undefined : recipe.test
+  if (constructor.kind === 'constructor-value-dispatch' && test?.kind === 'constructor-dispatch') {
+    const branches = test.arms.map(
+      ({ declaration, test: member }) =>
+        `if (gea_class == &gea::nativeClassMethodDeclaration<${cppClassName(declaration)}>) return ${classInstanceTestText(member, operandText(ctx, left))}; `
+    )
+    return `([&]() { const void* gea_class = gea::constructorClassDeclaration(${operandText(ctx, right)}); ${branches.join('')}return false; })()`
+  }
   if (test !== undefined && test.kind === 'throws-non-object') return classInstanceTestText(test, operandText(ctx, left))
   if (constructor.kind === 'native-handle' && constructor.protocol === 'ObjectConstructor' && test?.kind === 'constant')
     return classInstanceTestText(test, operandText(ctx, left))

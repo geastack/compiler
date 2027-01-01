@@ -573,6 +573,8 @@ export type Representation =
     }
   | {
       readonly kind: 'record'
+      /** Positional tuple storage still denotes an Array for FlattenIntoArray. */
+      readonly tuple?: true
       readonly shapeId: string
       readonly fields: readonly RecordField[]
       /** Members read and written by calling a body rather than by touching storage. */

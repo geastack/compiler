@@ -829,7 +829,8 @@ const emitGetRendering = (ctx: EmitContext, lines: string[], operation: GetOpera
       const reads = leaves.map(({ representation, text }) =>
         representation.kind === 'null' || representation.kind === 'undefined'
           ? `gea::host::throwGetPropertyOfNullish<${cppTypeOf(operation.result.representation)}>("${representation.kind}")`
-          : `gea::callableNativeDataGet<${cppTypeOf(receipt.storage)}>(${text}, ${propertyKeyText(ctx, operation.key, 'native Function data read')})`
+          : (nativeCallableOptionalDataReadText(ctx, operation, text) ??
+            `gea::callableNativeDataGet<${cppTypeOf(receipt.storage)}>(${text}, ${propertyKeyText(ctx, operation.key, 'native Function data read')})`)
       )
       const read = dispatchedLeafExpression(leaves, reads)
       if (read === null) throw new Error('an optional Function field read lost its receiver arms')

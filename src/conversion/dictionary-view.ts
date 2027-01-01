@@ -95,6 +95,8 @@ const preservesReadValue = (capability: ConversionCapability): boolean => {
       }
       if (capability.materializer.documentRecordView !== undefined) return capability.materializer.nativeFieldViewProtocol === 'live'
       if (capability.materializer.nativeArrayView !== undefined) return true
+      // The Document step checks the source object and aliases its entries.
+      if (capability.materializer.dictionaryView?.step.kind === 'document') return true
       // A wrapper only tests the absence tag or an arm classifier before its
       // selected payload reader runs; what it hands back is that reader's.
       if (capability.materializer.dynamicWrapper !== undefined)
@@ -197,6 +199,7 @@ export const dictionaryEntryReadIsLive = (node: ConversionNode, resolve?: (id: s
     ('materializer' in node.capability &&
       (node.capability.materializer.dictionaryRead !== undefined ||
         node.capability.materializer.documentRecordView !== undefined ||
+        node.capability.materializer.dictionaryView?.step.kind === 'document' ||
         node.capability.materializer.nativeArrayView !== undefined))
   )
 }

@@ -94,6 +94,15 @@ export const callableFieldSlotsOf = (
       entry.keys.push(field.key)
       initializers.set(field.initializer, entry)
     }
+  // Build buckets after collecting the entire initializer map: its insertion
+  // order, not the order of the first matching key, determines source order.
+  const initializerIdsByKey = new Map<string, string[]>()
+  for (const [id, initializer] of initializers)
+    for (const key of new Set(initializer.keys)) {
+      const ids = initializerIdsByKey.get(key)
+      if (ids) ids.push(id)
+      else initializerIdsByKey.set(key, [id])
+    }
   const returns = new Map<string, readonly Extract<IrOperation, { kind: 'return' }>[] | null>()
   for (const body of bodies) {
     const values = [...body.blocks.values()].flatMap((block) => (block.terminator.kind === 'return' ? [block.terminator] : []))
@@ -105,27 +114,55 @@ export const callableFieldSlotsOf = (
     readonly value: IrOperand
     readonly operation: IrOperation
   }[] = []
+  const writesByKey = new Map<string, typeof writes>()
   for (const operation of operations) {
     if (operation.kind !== 'set' && operation.kind !== 'define-own-property') continue
     const owners = referencesOf(operation.receiver.representation)
     const key = keyOf(operation.key)
-    if (owners?.length && key !== null) writes.push({ owners, key, value: operation.value, operation })
+    if (!owners?.length || key === null) continue
+    const write = { owners, key, value: operation.value, operation }
+    writes.push(write)
+    const bucket = writesByKey.get(key)
+    if (bucket) bucket.push(write)
+    else writesByKey.set(key, [write])
+  }
+  // Conversion and exposure facts are fixed only for this invocation. A
+  // rejected relative rules out every key, but an accessor blocks just its key.
+  const families = new Map<DeclarationId, readonly DeclarationId[] | null>()
+  const closed = (layout: ClassLayout): boolean =>
+    layout.nativeStorage !== undefined &&
+    !convertedClasses.has(layout.declaration) &&
+    exposure.classes.get(layout.declaration)?.level === 'keys-only'
+  const closedFamily = (owner: DeclarationId): readonly DeclarationId[] | null => {
+    const cached = families.get(owner)
+    if (cached !== undefined) return cached
+    const family: DeclarationId[] = []
+    for (const layout of classes.values()) {
+      if (!related(owner, layout.declaration)) continue
+      if (!closed(layout)) {
+        families.set(owner, null)
+        return null
+      }
+      family.push(layout.declaration)
+    }
+    families.set(owner, family)
+    return family
   }
   const eligible = (owners: readonly DeclarationId[], key: string): boolean => {
     if (owners.length === 0) return false
-    return (
-      [...classes.values()]
-        .filter((layout) => owners.some((owner) => related(owner, layout.declaration)))
-        .every((layout) => {
-          const member = classMemberOf(classes, layout.declaration, key)
-          return (
-            layout.nativeStorage !== undefined &&
-            !convertedClasses.has(layout.declaration) &&
-            exposure.classes.get(layout.declaration)?.level === 'keys-only' &&
-            (member === null || member.kind === 'field')
-          )
-        }) && owners.every((owner) => classes.get(owner)?.nativeStorage?.fields.some((field) => field.key === key))
-    )
+    for (const owner of owners) {
+      const layout = classes.get(owner)
+      if (!layout || !closed(layout) || !layout.nativeStorage?.fields.some((field) => field.key === key)) return false
+    }
+    for (const owner of owners) {
+      const family = closedFamily(owner)
+      if (!family) return false
+      for (const declaration of family) {
+        const member = classMemberOf(classes, declaration, key)
+        if (member !== null && member.kind !== 'field') return false
+      }
+    }
+    return true
   }
   const sourceCache = new Map<string, readonly IrOperand[] | null>()
   const sourcesOf = (owners: readonly DeclarationId[], key: string): readonly IrOperand[] | null => {
@@ -135,10 +172,11 @@ export const callableFieldSlotsOf = (
       sourceCache.set(cacheKey, null)
       return null
     }
-    const sources = writes
-      .filter((write) => write.key === key && write.owners.some((source) => owners.some((owner) => related(owner, source))))
+    const sources = (writesByKey.get(key) ?? [])
+      .filter((write) => write.owners.some((source) => owners.some((owner) => related(owner, source))))
       .map((write) => write.value)
-    for (const [id, initializer] of initializers) {
+    for (const id of initializerIdsByKey.get(key) ?? []) {
+      const initializer = initializers.get(id)!
       if (
         !initializer.keys.some(
           (candidate, index) => candidate === key && owners.some((owner) => related(owner, initializer.owners[index]!))

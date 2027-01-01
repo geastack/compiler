@@ -1,4 +1,5 @@
 import ts from '#typescript'
+import { resolve } from 'node:path'
 import { declaredIntegerWidthOf } from './declared-integers.js'
 
 // Read the versioned unique-symbol payload through the checker. A user's
@@ -149,7 +150,7 @@ export function prepareFixedPoint(program: ts.Program): Map<string, string> {
       if (!math?.valueDeclaration?.getSourceFile().isDeclarationFile) throw new Error('fixed conversion requires the intrinsic Math object')
       return '(Math.round((' + render(node) + ') * ' + unit + ') | 0)'
     }
-    changed.set(file.fileName, file.text.slice(0, file.getStart(file)) + render(file))
+    changed.set(resolve(file.fileName), file.text.slice(0, file.getStart(file)) + render(file))
   }
   return changed
 }

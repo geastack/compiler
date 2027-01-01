@@ -1337,7 +1337,10 @@ const observablyAbsentElementTypeOf = (context: ProducerContext, node: AccessNod
   // [[Function]][]` is such a union, and asking `isArrayType` of the union answers no.
   const receiver = context.types.rawTypeAt(node.expression)
   const constituents = receiver.isUnion() ? receiver.types : [receiver]
-  const indexable = (one: ts.Type): boolean => context.checker.isArrayType(one) && !context.checker.isTupleType(one)
+  // A tuple guarantees its declared positions, not every number. The same
+  // dynamic index may select a stored slot or fall past the tuple's end.
+  const indexable = (one: ts.Type): boolean =>
+    context.checker.isTupleType(one) ? key !== null && !key.isNumberLiteral() : context.checker.isArrayType(one)
   if (!constituents.every(indexable)) return valueType
   if (!numeric) return valueType
   if (!excludesNullish(context.types.rawTypeAt(node))) return valueType
@@ -1749,6 +1752,58 @@ export const inferredPropertyLocalTypeAt = (
 ): StructuralTypeId | null => {
   const known = ts.isVariableDeclaration(node) ? node : context.checker.getSymbolAtLocation(node)?.valueDeclaration
   if (!known || !ts.isVariableDeclaration(known) || !known.initializer) return null
+  // Asserting a finite key set on a typed string dictionary leaves its
+  // storage unchanged. Keep one dictionary for the const and its reads
+  // when every asserted field accepts the entry and preserves its carrier.
+  if (
+    (ts.isAsExpression(known.initializer) || ts.isTypeAssertionExpression(known.initializer)) &&
+    known.type === undefined &&
+    ts.isIdentifier(known.name) &&
+    ts.isVariableDeclarationList(known.parent) &&
+    (known.parent.flags & ts.NodeFlags.Const) !== 0 &&
+    ts.getJSDocType(known) === undefined
+  ) {
+    const source = known.initializer.expression
+    const from = context.checker.getTypeAtLocation(source)
+    const entry = from.getStringIndexType()
+    if (
+      entry &&
+      !(entry.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) &&
+      !from.getProperties().length &&
+      !from.getCallSignatures().length &&
+      !from.getConstructSignatures().length
+    ) {
+      const asserted = context.checker.getTypeAtLocation(known.initializer)
+      const fields = asserted.getProperties()
+      if (
+        asserted.flags & ts.TypeFlags.Object &&
+        !asserted.getStringIndexType() &&
+        !asserted.getNumberIndexType() &&
+        !asserted.getCallSignatures().length &&
+        !asserted.getConstructSignatures().length &&
+        fields.length &&
+        fields.every((field) => {
+          if (field.flags & ts.SymbolFlags.Optional || field.name.startsWith('__@')) return false
+          const value = context.checker.getTypeOfSymbolAtLocation(field, known)
+          if (entry === value) return true
+          if (value.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false
+          if (!context.checker.isTypeAssignableTo(entry, value)) return false
+          if (context.checker.isTypeAssignableTo(value, entry)) return true
+          // A buffer parameter can widen while retaining the exact typed
+          // array constructor. Preserve the actual backing store.
+          const held = context.table.get(context.types.typeOf(entry)).shape
+          const read = context.table.get(context.types.typeOf(value)).shape
+          return (
+            held.kind === 'declared' &&
+            read.kind === 'declared' &&
+            held.declaration === read.declaration &&
+            context.typedArrayElements.has(held.declaration)
+          )
+        })
+      )
+        return context.types.typeAt(source)
+    }
+  }
   if (
     ts.isPropertyAccessExpression(known.initializer) &&
     known.initializer.name.text === 'constructor' &&
@@ -2047,23 +2102,40 @@ const buildOperations = (
     const projected = project(originalReceiverType)
     return records > 0 && !unsupported && projected !== originalReceiverType ? projected : null
   })()
-  // A direct call or typed array element access has the same receiver
+  // A direct call, data field or indexed element access has the same receiver
   // contract as reading the constructed value into a typed temporary first.
   // Keep the Get's full storage bound. Only the evaluated receiver enters
   // the existing checked native selection. A stated union, assertion,
   // detached method or attributed alias write remains arm-wise.
-  const mutableConstructedReceiver =
-    !receiverWasAsserted &&
-    !guardsReceiver &&
-    ts.isPropertyAccessExpression(receiverExpression) &&
-    context.table.get(originalReceiverType).shape.kind === 'union' &&
-    (ts.isElementAccessExpression(node)
-      ? (context.checker.getTypeAtLocation(node.argumentExpression).flags & ts.TypeFlags.NumberLike) !== 0
-      : intent.kind === 'get' &&
-        enclosingCallIfCallee(node) !== null &&
-        ((context.checker.getSymbolAtLocation(node.name)?.flags ?? 0) & ts.SymbolFlags.Method) !== 0)
-      ? context.types.mutableConstructedReceiverAt?.(receiverExpression, originalReceiverType, ts.isElementAccessExpression(node))
-      : null
+  const mutableConstructedReceiver = (() => {
+    if (
+      receiverWasAsserted ||
+      guardsReceiver ||
+      !ts.isPropertyAccessExpression(receiverExpression) ||
+      context.table.get(originalReceiverType).shape.kind !== 'union' ||
+      (intent.kind !== 'get' && intent.kind !== 'set')
+    )
+      return null
+    const project = (indexed: boolean) => context.types.mutableConstructedReceiverAt?.(receiverExpression, originalReceiverType, indexed)
+    if (ts.isPropertyAccessExpression(node)) {
+      const field = context.checker.getSymbolAtLocation(node.name)
+      if (field?.valueDeclaration && ts.isPropertyDeclaration(field.valueDeclaration)) return project(false)
+      return intent.kind === 'get' && enclosingCallIfCallee(node) !== null && ((field?.flags ?? 0) & ts.SymbolFlags.Method) !== 0
+        ? project(false)
+        : null
+    }
+    const key = context.checker.getTypeAtLocation(node.argumentExpression)
+    if (key.flags & ts.TypeFlags.NumberLike) return project(true)
+    // A computed key must name a declared data field in every alternative.
+    const receiver = context.checker.getTypeAtLocation(receiverExpression)
+    const keys = key.isUnion() ? key.types : [key]
+    for (const arm of keys) {
+      if (!arm.isStringLiteral()) return null
+      const field = context.checker.getPropertyOfType(receiver, arm.value)
+      if (!field?.valueDeclaration || !ts.isPropertyDeclaration(field.valueDeclaration)) return null
+    }
+    return keys.length ? project(false) : null
+  })()
   const receiverType = reflectedReceiverType ?? guardedObjectReceiverType ?? mutableConstructedReceiver ?? originalReceiverType
   const receiverShape = context.table.get(receiverType).shape
   const exactAbsentMemberArms =

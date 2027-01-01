@@ -52,6 +52,9 @@ export interface NativeCallableDataOwnerInput {
 
 /** @semanticCategory generic-primitive */
 export interface NativeCallableDataOwnerAuthority {
+  /** Full physical owner inventory, including closed factory returns and
+   * the actual targets of writes through class fields and local aliases. */
+  readonly schemas: ReturnType<typeof refineCallableOwnDataCensus>['schemas']
   readonly protocolAt: (
     operation: IrOperation,
     semantic: SemanticOperation,
@@ -124,18 +127,63 @@ const createOwnerAuthority = (
   // gives its conversions the merge lineage, but those are not the selection.
   const closedOptionalSelection = (operation: Extract<IrOperation, { kind: 'phi' }>, semantic: SemanticOperation): boolean => {
     const type = operation.result.representation
+    const coalesce = semantic.family === 'computation' && semantic.form === 'logical' && semantic.operator === '??'
+    const sources = flow.callableIdentityOrigins.get(operation.result.id)
+    if (!sources?.length) return false
+    // Both arms can also supply actual functions. A nullish selection can
+    // project its left operand, but must preserve each input identity and
+    // account for every selected result without publishing either input.
+    if (
+      coalesce &&
+      type.kind === 'function-value-dispatch' &&
+      resultOf(semantic, 'value')?.id === operation.lineage &&
+      operation.incoming.length === 2
+    ) {
+      const choices = [operandOf(semantic, 'left'), operandOf(semantic, 'right')]
+      const remaining = new Set(choices.flatMap((choice) => (choice?.source.kind === 'result' ? [choice.source.result] : [])))
+      if (remaining.size !== 2) return false
+      const selected = new Set<FunctionId>()
+      for (const { value } of operation.incoming) {
+        const producer = producers.get(value.value)
+        if (!producer || representationKey(value.representation) !== representationKey(type)) return false
+        let origin = producer.lineage
+        if (producer.kind === 'convert') {
+          if (
+            producer.lineage !== operation.lineage ||
+            !nativePayloadTransportMatches(producer.source.representation, type, input.conversions.nodeById(producer.conversionUse))
+          )
+            return false
+          origin = producers.get(producer.source.value)?.lineage ?? null
+        }
+        const origins = flow.callableIdentityOrigins.get(value.value)
+        if (!origin || !remaining.delete(origin)) return false
+        // A field with no present stores supplies no callable on the left.
+        // Unknowns propagate through every phi input and prevent the closed
+        // result inventory checked above. Require the exact left projection.
+        if (
+          !origins?.length &&
+          (producer.kind !== 'convert' ||
+            choices[0]?.source.kind !== 'result' ||
+            choices[0].source.result !== origin ||
+            !['optional', 'tagged-union'].includes(producer.source.representation.kind))
+        )
+          return false
+        for (const id of origins ?? []) selected.add(id)
+      }
+      return selected.size === sources.length && sources.every((id) => selected.has(id))
+    }
     if (
       semantic.family !== 'computation' ||
-      semantic.form !== 'conditional' ||
+      (semantic.form !== 'conditional' && !coalesce) ||
       resultOf(semantic, 'value')?.id !== operation.lineage ||
       type.kind !== 'optional' ||
       type.payload.kind !== 'function-value-dispatch' ||
       operation.incoming.length !== 2
     )
       return false
-    const sources = flow.callableIdentityOrigins.get(operation.result.id)
-    if (sources?.length !== 1) return false
-    const choices = [operandOf(semantic, 'consequent'), operandOf(semantic, 'alternate')]
+    const choices = coalesce
+      ? [operandOf(semantic, 'left'), operandOf(semantic, 'right')]
+      : [operandOf(semantic, 'consequent'), operandOf(semantic, 'alternate')]
     let present = false,
       absent = false
     for (const { value } of operation.incoming) {
@@ -172,15 +220,68 @@ const createOwnerAuthority = (
         absent = true
       else if (
         actual?.lineage &&
-        representationKey(transfer.source.representation) === representationKey(type.payload) &&
+        (representationKey(transfer.source.representation) === representationKey(type.payload) ||
+          (coalesce &&
+            transfer.source.representation.kind === 'tagged-union' &&
+            transfer.source.representation.arms.every(
+              ({ value }) =>
+                value.kind === 'null' || value.kind === 'undefined' || representationKey(value) === representationKey(type.payload)
+            ))) &&
         choices.some((choice) => choice?.source.kind === 'result' && choice.source.result === actual.lineage)
       ) {
         const inputSources = flow.callableIdentityOrigins.get(transfer.source.value)
-        if (inputSources?.length !== 1 || inputSources[0] !== sources[0]) return false
+        if (inputSources?.length !== sources.length || !inputSources.every((id) => sources.includes(id))) return false
         present = true
       } else return false
     }
     return present && absent
+  }
+  // A default parameter selects its supplied callable or the fallback
+  // factory result. The call itself has its own effect row. Only the exact
+  // two-input selection, preserving a single native owner, is a transfer.
+  const closedDefaultSelection = (operation: Extract<IrOperation, { kind: 'phi' }>, semantic: SemanticOperation): boolean => {
+    const type = operation.result.representation
+    if (
+      semantic.family !== 'destructuring' ||
+      semantic.form !== 'default-value' ||
+      resultOf(semantic, 'value')?.id !== operation.lineage ||
+      type.kind !== 'function-value-dispatch' ||
+      operation.incoming.length !== 2
+    )
+      return false
+    const supplied = operandOf(semantic, 'extracted')?.source
+    const fallback = operandOf(semantic, 'fallback')?.source
+    const owners = flow.callableIdentityOrigins.get(operation.result.id)
+    if (supplied?.kind !== 'result' || fallback?.kind !== 'result' || owners?.length !== 1) return false
+    let parameterSeen = false
+    let fallbackSeen = false
+    for (const { value } of operation.incoming) {
+      const producer = producers.get(value.value)
+      const incoming = flow.callableIdentityOrigins.get(value.value)
+      if (
+        incoming?.length !== 1 ||
+        incoming[0] !== owners[0] ||
+        (producer?.kind !== 'call' && producer?.kind !== 'convert') ||
+        producer.result?.id !== value.value ||
+        representationKey(value.representation) !== representationKey(type) ||
+        representationKey(producer.result.representation) !== representationKey(type)
+      )
+        return false
+      if (producer.kind === 'call' && producer.lineage === fallback.result) fallbackSeen = true
+      else if (producer.kind === 'convert' && producer.lineage === operation.lineage) {
+        const parameter = producers.get(producer.source.value)
+        const source = producer.source.representation
+        parameterSeen =
+          parameter?.kind === 'parameter' &&
+          parameter.lineage === supplied.result &&
+          source.kind === 'optional' &&
+          source.absence === 'undefined' &&
+          representationKey(parameter.result.representation) === representationKey(source) &&
+          representationKey(source.payload) === representationKey(type) &&
+          nativePayloadTransportMatches(source, type, input.conversions.nodeById(producer.conversionUse))
+      }
+    }
+    return parameterSeen && fallbackSeen
   }
   const origins = new Map<SemanticResultId, readonly FunctionId[]>()
   const closedOperandTransfers = new Set<OperationId>()
@@ -225,7 +326,8 @@ const createOwnerAuthority = (
       )
         closedOperandTransfers.add(semantic.id)
     }
-    if (operation.kind === 'phi' && closedOptionalSelection(operation, semantic)) closedOperandTransfers.add(semantic.id)
+    if (operation.kind === 'phi' && (closedOptionalSelection(operation, semantic) || closedDefaultSelection(operation, semantic)))
+      closedOperandTransfers.add(semantic.id)
     if (
       operation.kind === 'define-own-property' &&
       semantic.family === 'property' &&
@@ -353,14 +455,13 @@ const createOwnerAuthority = (
         ? callableProducerOf(lifted.source)
         : null)
     const source = actual === null ? undefined : semanticOf(actual)
-    // An arrow lifted from a declared class field may be invoked directly
+    // An arrow lifted from a declared class or record field may be invoked directly
     // through its owner. The callee and source call must name the same read
     // on that receiver. Only a closed frame which ignores that receiver may
     // qualify. A method, accessor, rebound function or foreign field cannot.
     const nativeFieldRead = (): boolean => {
       if (
         actual?.kind !== 'get' ||
-        actual.receiver.representation.kind !== 'class-ref' ||
         source?.family !== 'property' ||
         source.internalMethod !== 'get' ||
         semantic?.family !== 'invocation' ||
@@ -374,6 +475,19 @@ const createOwnerAuthority = (
       const methodReceiver = operandOf(semantic, 'receiver')
       const key = operandOf(source, 'key')
       const field = producers.get(actual.key.value)
+      const carrier = actual.receiver.representation
+      if (field?.kind !== 'constant' || field.literal !== 'string') return false
+      if (carrier.kind === 'class-ref') {
+        if (classMemberOf(input.classes, carrier.declaration, field.text)?.kind !== 'field') return false
+      } else {
+        // The flow intersection only contains fields every reaching heap
+        // supplies. A computed key, an accessor, or an adapted frame is not
+        // proof of a direct field call.
+        if (carrier.kind !== 'record' && carrier.kind !== 'native-record-ref') return false
+        const values = flow.nativeFieldStorageValues.get(actual.receiver.value)?.get(field.text)
+        if (!values?.length || !values.every((value) => representationKey(value) === representationKey(actual.result.representation)))
+          return false
+      }
       return (
         receiver?.source.kind === 'result' &&
         methodReceiver?.source.kind === 'result' &&
@@ -381,10 +495,7 @@ const createOwnerAuthority = (
         producers.get(actual.receiver.value)?.lineage === receiver.source.result &&
         key?.source.kind === 'constant' &&
         key.source.literal === 'string' &&
-        field?.kind === 'constant' &&
-        field.literal === 'string' &&
-        key.source.text === field.text &&
-        classMemberOf(input.classes, actual.receiver.representation.declaration, field.text)?.kind === 'field'
+        key.source.text === field.text
       )
     }
     const authentic =
@@ -919,7 +1030,7 @@ const createOwnerAuthority = (
     operation.key.value === key.value &&
     key.representation.kind === 'string' &&
     sourcesOf(receiver, semantic).length === 0
-  if (observedOperations !== undefined) return { protocolAt, storageAt, ownTableAt, dynamicObservationAt }
+  if (observedOperations !== undefined) return { schemas: census.schemas, protocolAt, storageAt, ownTableAt, dynamicObservationAt }
   const snapshots = new Map<IrOperation, NativeCallableDataOwnerAuthority | null>()
   const constructionTopology = [...input.bodies.values()]
   const definitions = new Map<IrValueId, IrOperation>()
@@ -1174,6 +1285,7 @@ const createOwnerAuthority = (
     return authority
   }
   return {
+    schemas: census.schemas,
     protocolAt: (operation, semantic, receiver, key) =>
       protocolAt(operation, semantic, receiver, key) ??
       snapshotAt(operation, receiver)?.protocolAt(operation, semantic, receiver, key) ??

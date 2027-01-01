@@ -397,7 +397,8 @@ export const toStringTextOver = (
   // Read each live slot once before invoking its conversion, which may
   // change subsequent slots. Holes and nullish values only add a separator.
   if (carrier.kind === 'array-object') {
-    const element = carrier.element
+    const optionalClass = carrier.element.kind === 'optional' && carrier.element.payload.kind === 'class-ref'
+    const element = optionalClass ? carrier.element.payload : carrier.element
     const scalarUnion =
       element.kind === 'tagged-union' && element.arms.every(({ value }) => value.kind === 'string' || value.kind === 'scalar')
     if (scalarUnion || element.kind === 'class-ref' || element.kind === 'record' || element.kind === 'record-with-index') {
@@ -411,7 +412,10 @@ export const toStringTextOver = (
         '([](const auto& items) { std::string joined; if (!items) return joined; ' +
         'for (std::size_t i = 0, n = items->size(); i < n; ++i) { ' +
         "if (i) joined += ','; if (!items->present(i) || items->elementIsUndefined(i)) continue; " +
-        `const ${scalarUnion ? cppTypeOf(element) : 'auto'} ${nullableClassReceiver} = items->readElementThroughStorage(i); ${skipNull}joined += ${converted}; ` +
+        (optionalClass
+          ? `const auto slot = items->readElementThroughStorage(i); if (!slot.has_value()) continue; const auto& ${nullableClassReceiver} = *slot; `
+          : `const ${scalarUnion ? cppTypeOf(element) : 'auto'} ${nullableClassReceiver} = items->readElementThroughStorage(i); `) +
+        `${skipNull}joined += ${converted}; ` +
         '} return joined; })(' +
         text +
         ')'

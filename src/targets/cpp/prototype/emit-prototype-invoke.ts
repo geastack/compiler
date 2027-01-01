@@ -28,7 +28,7 @@ import {
   type EmitContext,
   type PrototypeMethodRead
 } from '../emit-context.js'
-import { arrayMethods } from './emit-prototype-array.js'
+import { arrayIteratorText, arrayMethods } from './emit-prototype-array.js'
 import { dateCallText } from './emit-prototype-date.js'
 import { nativeErrorCallText } from './emit-prototype-error.js'
 import { unionToStringCallText } from '../emit-union-properties.js'
@@ -1570,7 +1570,15 @@ const renderPrototypeMethodCall = (
         `"${read.member}" was recorded as a deferred %TypedArray%.prototype read with no element spelling`
       )
     }
-    const invocation = typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation.arguments)
+    if (read.member === 'keys' || read.member === 'entries')
+      return arrayIteratorText(read.member, '23.2.3', true)(
+        ctx,
+        receiverText,
+        { kind: 'scalar', domain: 'number' },
+        operation.arguments,
+        operation.result
+      )
+    const invocation = typedArrayCallText(ctx, read.member, receiverText, read.receiverElement, operation)
     // The mixed-union caller owns its per-arm result conversion.
     if (mixedArm) return invocation
     // A generic function may specialize its receiver to one numeric view
@@ -1609,7 +1617,15 @@ const renderPrototypeMethodCall = (
         )
       }
       const receiver = `${receiverText}.get<${index}>()`
-      const invocation = typedArrayCallText(ctx, read.member, receiver, typedArrayElementSpelling(arm.value), operation.arguments)
+      if (read.member === 'keys' || read.member === 'entries')
+        return arrayIteratorText(read.member, '23.2.3', true)(
+          ctx,
+          receiver,
+          { kind: 'scalar', domain: 'number' },
+          operation.arguments,
+          operation.result
+        )
+      const invocation = typedArrayCallText(ctx, read.member, receiver, typedArrayElementSpelling(arm.value), operation)
       // Even discarded branches of a C++ conditional need a common type.
       // View-returning methods preserve each arm's own element width.
       if (operation.result === null || operation.result.representation.kind === 'void') return `static_cast<void>(${invocation})`
@@ -1618,7 +1634,7 @@ const renderPrototypeMethodCall = (
           ? { kind: 'undefined' }
           : read.member === 'toBase64' || read.member === 'toString'
             ? { kind: 'string' }
-            : read.member === 'some'
+            : read.member === 'some' || read.member === 'every'
               ? { kind: 'scalar', domain: 'boolean' }
               : arm.value
       const converted = alignedValueText(ctx, 'prototype/emit-prototype-invoke.ts:682', source, operation.result.representation, invocation)

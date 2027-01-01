@@ -1789,10 +1789,19 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
       `JSON.parse takes one or two arguments; this call passes ${operation.arguments.length}`
     )
   }
+  const textOperand = operation.arguments[0] as IrOperand
+  const textArgument = operandText(ctx, textOperand)
   if (operation.result === null) {
-    throw createCppEmitBlockedError(
-      'host-member-call:JSON.parse',
-      'this JSON.parse result is discarded; this backend only renders a parse whose value is used somewhere'
+    // Dead results still validate the complete input, including trailing
+    // tokens. No typed reader or object materialization is required.
+    const carrier = textOperand.representation
+    const optional = carrier.kind === 'optional' && carrier.payload.kind === 'string' && carrier.absence === 'undefined'
+    if (!optional && carrier.kind !== 'string')
+      throw createCppEmitBlockedError('host-member-call:JSON.parse', 'a discarded JSON.parse requires a string input')
+    const input = optional ? 'gea_json_arg.has_value() ? std::string(*gea_json_arg) : std::string("undefined")' : 'gea_json_arg'
+    return (
+      `[&]() { const auto& gea_json_arg = ${textArgument}; const std::string& gea_json_text = ${input}; ` +
+      `gea::json::Reader gea_json_reader(gea_json_text); gea_json_reader.skipValue(); gea_json_reader.finish(); }()`
     )
   }
   const resultRepresentation = operation.result.representation
@@ -1805,8 +1814,6 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
   )
   if (reason !== null)
     throw createCppEmitBlockedError('host-member-call:JSON.parse', `JSON.parse cannot decode natively into this asserted type: ${reason}`)
-  const textOperand = operation.arguments[0] as IrOperand
-  const textArgument = operandText(ctx, textOperand)
   const resultType = cppTypeOf(resultRepresentation)
   // `JSON.stringify(x)` is typed `string` and answers `undefined` for a value
   // JSON cannot represent, so its carrier here is `optional(string)`. Feeding
@@ -1842,13 +1849,7 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
  * checked conversion at each call; that is not rendered here.
  */
 const jsonParseWithReviverText = (ctx: EmitContext, operation: CallOperation): string => {
-  if (operation.result === null) {
-    throw createCppEmitBlockedError(
-      'host-member-call:JSON.parse',
-      'this JSON.parse result is discarded; this backend only renders a parse whose value is used somewhere'
-    )
-  }
-  if (operation.result.representation.kind !== 'dynamic') {
+  if (operation.result !== null && operation.result.representation.kind !== 'dynamic') {
     throw createCppEmitBlockedError(
       'host-member-call:JSON.parse',
       `JSON.parse with a reviver answers the revived dynamic tree, and this call's result carries "${representationKey(operation.result.representation)}"`

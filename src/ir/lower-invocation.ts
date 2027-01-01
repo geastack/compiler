@@ -41,6 +41,7 @@ import {
   convertTo,
   narrowedBindingRead,
   convertOrDrift,
+  elementCrossesByIdentity,
   jsonDecodeKeysOf
 } from './lower-operands.js'
 import type { CallOperation, IrBlockId, IrOperand, IrRecordFieldInit } from './model.js'
@@ -58,6 +59,74 @@ import { callArgumentSlotOf } from '../projection/slots.js'
 import { nativeMethodReceiverAdmitted } from '../conversion/native-method.js'
 import { nativeTotalSelectionStepOf } from '../conversion/native-selection.js'
 import { nativeArrayBulkRestAbiOf } from './native-prototype-calls.js'
+
+/** Rebuild only the two unshared containers. Every element and all other
+ * fields must retain identity, including closures captured in the record. */
+const freshEntryArguments = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  receiver: IrOperand | null,
+  args: readonly IrOperand[],
+  fresh: readonly string[]
+): readonly IrOperand[] => {
+  const map = receiver?.representation
+  const [key, entry] = args
+  if (map?.kind !== 'keyed-collection' || map.family !== 'map' || args.length !== 2 || !entry || !key) return args
+  const target = map.value
+  const source = entry.representation
+  if (
+    source.kind !== 'record' ||
+    target?.kind !== 'record' ||
+    source.ownership !== target.ownership ||
+    source.fields.length !== target.fields.length ||
+    source.accessors.length ||
+    target.accessors.length ||
+    ctx.program.conversions.nodeFor(source, target).capability.kind !== 'never'
+  )
+    return args
+  const fields: (() => IrRecordFieldInit)[] = []
+  for (const [index, field] of source.fields.entries()) {
+    const to = target.fields[index]
+    if (!field.required || !to?.required || to.key !== field.key) return args
+    const a = field.value,
+      b = to.value
+    const rebuild =
+      fresh.includes(field.key) &&
+      a.kind === 'array-object' &&
+      b.kind === 'array-object' &&
+      a.ownership === b.ownership &&
+      a.extension === null &&
+      b.extension === null
+    const node = rebuild ? ctx.program.conversions.nodeFor(a.element, b.element) : ctx.program.conversions.nodeFor(a, b)
+    if (!elementCrossesByIdentity(node, ctx.program.conversions.nodeById)) return args
+    fields.push(() => {
+      const property: IrOperand = {
+        value: ctx.builder.constant(block, lineage, field.key, 'string', { kind: 'string' }),
+        representation: { kind: 'string' }
+      }
+      const held: IrOperand = { value: ctx.builder.get(block, lineage, entry, property, a), representation: a }
+      const value = rebuild
+        ? ctx.builder.convert(block, lineage, node.id, held, b, 'unshared-array', undefined, undefined, true)
+        : node.capability.kind === 'identity'
+          ? held.value
+          : ctx.builder.convert(block, lineage, node.id, held, b)
+      return { key: field.key, value: { value, representation: b } }
+    })
+  }
+  return [
+    key,
+    {
+      value: ctx.builder.allocateRecord(
+        block,
+        lineage,
+        fields.map((init) => init()),
+        target
+      ),
+      representation: target
+    }
+  ]
+}
 
 /** A void call still evaluates to undefined when its optional expression is consumed. */
 const registerCallShortCircuit = (
@@ -225,6 +294,11 @@ const forwardedCallable = (
   return live
 }
 
+const forwardedBuiltinRead = (ctx: LoweringContext, operation: InvocationOperation) => {
+  const callee = namedOperand(operation, 'callee').source
+  return callee.kind === 'result' ? ctx.values.get(callee.result) : undefined
+}
+
 /** Enter the callable's own convention with the forwarded receiver and arguments. */
 const lowerDeferredFunctionCall = (
   ctx: LoweringContext,
@@ -285,7 +359,7 @@ const lowerDeferredFunctionCall = (
     undefined,
     undefined,
     undefined,
-    { member: 'call', shadowGuard: !!deferred.shadowGuard },
+    { member: 'call', shadowGuard: !!deferred.shadowGuard, read: forwardedBuiltinRead(ctx, operation) },
     thisArgument
   )
   registerResult(ctx, operation, returned)
@@ -443,7 +517,7 @@ const lowerDeferredFunctionApply = (
     undefined,
     undefined,
     undefined,
-    { member: 'apply', shadowGuard: !!deferred.shadowGuard },
+    { member: 'apply', shadowGuard: !!deferred.shadowGuard, read: forwardedBuiltinRead(ctx, operation) },
     thisArgument,
     undefined,
     undefined,
@@ -919,6 +993,17 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
   // loose arguments -- `...arguments` forwarding shims read off a dynamic key.
   const invoked = callee.representation.kind === 'optional' ? callee.representation.payload : callee.representation
   const calleeAbi = abiOfCallee(invoked)
+  // The merged signature of Promise<T> | Promise<U> may describe reaction
+  // handlers as a rest tuple. Native promise methods consume the individual
+  // handlers, not a user function's materialized rest array.
+  const memberReceiver = operandOf(operation, 'receiver', 0)
+  const memberCarrier = memberReceiver?.source.kind === 'result' ? ctx.plan.selected.get(memberReceiver.source.result) : undefined
+  const promiseHandlers =
+    operation.internalMethod === 'call' &&
+    (memberCarrier?.kind === 'promise' ||
+      (memberCarrier?.kind === 'tagged-union' && memberCarrier.arms.every((arm) => arm.value.kind === 'promise'))) &&
+    calleeAbi?.restFrom === 0 &&
+    evaluated.every((slot) => slot.kind !== 'spread')
   const nativeArrayRestAbi = (() => {
     if (nativeArrayRest?.kind !== 'array-object') return null
     // A native element can never be boxed simply to enter a rest pack.
@@ -1040,7 +1125,7 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
                 }
                 return slot.value
               })
-          : calleeReceiverIsIteratorCarrier(ctx, operation)
+          : promiseHandlers || calleeReceiverIsIteratorCarrier(ctx, operation)
             ? evaluated.map((slot) => {
                 if (slot.kind === 'spread') {
                   throw new IrLoweringBlockedError(
@@ -1190,7 +1275,7 @@ export const lowerInvocation = (ctx: LoweringContext, flow: FlowController, bloc
       lineage,
       callee,
       receiver,
-      args,
+      operation.freshEntryArrays ? freshEntryArguments(ctx, block, lineage, resolvedReceiver, args, operation.freshEntryArrays) : args,
       namespaceShape === null ? yielded : { kind: 'dynamic', reason: 'commonjs-module-boundary' },
       undefined,
       operation.builtinModuleLookup,

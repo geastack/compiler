@@ -88,6 +88,7 @@ export interface ConversionCensus {
   ) => ConversionNode | null
   readonly dictionaryReadFor: (source: Representation, target: Representation) => ConversionNode | null
   readonly readOnlyDictionaryFor: (source: Representation, target: Representation) => ConversionNode | null
+  readonly readOnlyArrayFor: (source: Representation, target: Representation) => ConversionNode | null
   readonly callArgumentFor: (source: Representation, target: Representation) => ConversionNode
   readonly fieldReadFor: (source: Representation, target: Representation) => ConversionNode
   /** The selected live view's checked primitive reader, replayed on its original native storage. */
@@ -550,7 +551,14 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
       }
       if (
         source.kind === 'dynamic' &&
-        (containsSharedStructuralRecord(target) || containsArray(target) || nullableOwnedRecordArm(target) !== null) &&
+        (containsSharedStructuralRecord(target) ||
+          containsArray(target) ||
+          nullableOwnedRecordArm(target) !== null ||
+          // Preserve the dictionary's live entry conversion through absence.
+          (target.kind === 'optional' &&
+            target.payload.kind === 'dictionary' &&
+            target.payload.key === 'string' &&
+            dictionaryEntriesAreSharedRecords(target.payload.value))) &&
         (target.kind === 'optional' || target.kind === 'promise' || target.kind === 'tagged-union') &&
         !nativeSumPayloadCapabilityMatches(source, target, capability) &&
         !('materializer' in capability && capability.materializer.documentRecordView) &&
@@ -800,6 +808,39 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
     const node: ConversionNode = { id, source, target, capability: { kind: 'static', materializer } }
     contextual.set(id, node)
     return node
+  }
+  const readOnlyArrayFor = (source: Representation, target: Representation): ConversionNode | null => {
+    if (source.kind === 'tagged-union' && target.kind === 'array-object') {
+      if (!source.arms.every(({ value }) => value.kind === 'array-object')) return null
+      const targetKey = representationKey(target)
+      const arms: ConversionNode[] = []
+      for (const { value } of source.arms) {
+        const leaf = representationKey(value) === targetKey ? nodeFor(value, target) : readOnlyArrayFor(value, target)
+        if (
+          !leaf ||
+          (leaf.capability.kind !== 'identity' &&
+            (leaf.capability.kind !== 'static' || leaf.capability.materializer.nativeArrayView?.write.kind !== 'read-only'))
+        )
+          return null
+        arms.push(leaf)
+      }
+      if (arms.every(({ capability }) => capability.kind === 'identity')) return null
+      return contextualNode(source, target, 'read-only-array-arms', {
+        id: 'view:array-arms',
+        domain: 'static:read-only-array-arms',
+        allocates: true,
+        nativeFieldProtocol: 'unused',
+        nativePayloadTransport: 'preserved',
+        dependencies: arms,
+        readOnlyArrayArms: arms
+      })
+    }
+    const array = target.kind === 'optional' ? target.payload : target
+    if (source.kind !== 'array-object' || array.kind !== 'array-object') return null
+    const materializer = input.registry.nativeArrayViewRecipe?.(source, array, nodeFor, dictionaryReadFor, nodeById, true)?.materializer
+    return materializer?.nativeArrayView?.write.kind !== 'read-only'
+      ? null
+      : contextualNode(source, target, 'read-only-array', materializer)
   }
   const readOnlyDictionaryFor = (source: Representation, target: Representation): ConversionNode | null => {
     const materializer = input.registry.readOnlyDictionaryRecipe?.(source, target, nodeFor, nodeById, dictionaryReadFor)
@@ -1480,6 +1521,7 @@ export const createConversionNodes = (input: ConversionCensusInput): ConversionC
     nativeDescriptorSnapshotFor,
     dictionaryReadFor,
     readOnlyDictionaryFor,
+    readOnlyArrayFor,
     callArgumentFor,
     fieldReadFor,
     checkedFieldReadFor,

@@ -144,6 +144,15 @@ export const finalizeTypedComputedReads = (
         const shapeId = typedComputedReadShapeOf(operation.receiver.representation)
         const demand = shapeId === null ? undefined : exposure.records.get(shapeId)
         const recipe = operation.typedComputedRead
+        // A numeric lookup on a dense tuple cannot name its synthetic
+        // length. Observing that length introduces neither a slot nor a write,
+        // even when a shared tuple retains the identity of nested records.
+        const numericTuple =
+          peeledReceiver.kind === 'record' &&
+          (peeledReceiver.ownership === 'owned' || peeledReceiver.ownership === 'shared-refcount') &&
+          operation.key.representation.kind === 'scalar' &&
+          operation.key.representation.domain === 'number' &&
+          peeledReceiver.fields.every((field, index) => field.required && field.key === String(index))
         // Metadata for native reads of this same layout cannot introduce
         // another key. Writes, alternate views and unrestricted exposure can.
         const readsOnly =
@@ -152,7 +161,9 @@ export const finalizeTypedComputedReads = (
           demand.reasons.has('named-field-operation') &&
           demand.representations.size === 1 &&
           demand.representations.has(receiverKey) &&
-          [...demand.fieldOperations.values()].every((uses) => uses.size === 1 && uses.has('native-read'))
+          [...demand.fieldOperations].every(
+            ([key, uses]) => uses.size === 1 && (uses.has('native-read') || (numericTuple && key === 'length' && uses.has('read')))
+          )
         if (
           exposure.complete &&
           recipe.kind === 'closed-record' &&
@@ -494,15 +505,41 @@ const keyOperandOf = (operation: IrOperation): IrOperand | null => {
   }
 }
 
-const extendsClass = (classes: ReadonlyMap<DeclarationId, ClassLayout>, candidate: DeclarationId, ancestor: DeclarationId): boolean => {
-  const seen = new Set<DeclarationId>()
-  let current: DeclarationId | null = candidate
-  while (current !== null && !seen.has(current)) {
-    if (current === ancestor) return true
-    seen.add(current)
-    current = classes.get(current)?.base ?? null
+interface ReflectionRelative {
+  readonly declaration: DeclarationId
+  readonly instance: Representation
+  readonly ancestor: boolean
+}
+
+// Named operations used to scan the program's entire class table twice per
+// field. Walk each inheritance chain once. A missing base can still be named
+// by a receiver, and cyclic input must terminate just like an ordinary chain.
+const familyIndexOf = (classes: ReadonlyMap<DeclarationId, ClassLayout>) => {
+  const index = new Map<DeclarationId, Map<DeclarationId, ReflectionRelative>>()
+  const order = new Map<DeclarationId, number>()
+  const add = (owner: DeclarationId, declaration: DeclarationId, ancestor: boolean): void => {
+    const instance = classes.get(declaration)?.instance
+    if (!instance) return
+    let family = index.get(owner)
+    if (!family) index.set(owner, (family = new Map()))
+    if (ancestor || !family.has(declaration)) family.set(declaration, { declaration, instance, ancestor })
   }
-  return false
+  for (const id of classes.keys()) {
+    order.set(id, order.size)
+    const seen = new Set<DeclarationId>()
+    for (let base: DeclarationId | null = id; base !== null && !seen.has(base); base = classes.get(base)?.base ?? null) {
+      seen.add(base)
+      add(id, base, true)
+      add(base, id, false)
+    }
+  }
+  const families = new Map<DeclarationId, readonly ReflectionRelative[]>()
+  for (const [id, family] of index)
+    families.set(
+      id,
+      [...family.values()].sort((a, b) => order.get(a.declaration)! - order.get(b.declaration)!)
+    )
+  return families
 }
 
 const valueRepresentationOf = (operation: IrOperation): Representation | null => {
@@ -663,8 +700,9 @@ const promote = (
   reason: string,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   deriver: RepresentationDeriver | null,
-  visited = new Set<string>(),
-  publishedChildrenCache = new Map<string, readonly Representation[]>(),
+  families: ReadonlyMap<DeclarationId, readonly ReflectionRelative[]>,
+  visited: Set<string>,
+  publishedChildrenCache: Map<string, readonly Representation[]>,
   observe?: (representation: string, parent: string | null) => void
 ): void => {
   const work: {
@@ -718,17 +756,16 @@ const promote = (
       if (visited.has(expansion)) continue
       visited.add(expansion)
       if (surface.kind === 'class-ref') {
-        for (const [declaration, layout] of classes) {
-          if (declaration === surface.declaration || !layout.instance) continue
-          if (extendsClass(classes, surface.declaration, declaration))
+        for (const relative of families.get(surface.declaration) ?? []) {
+          if (relative.declaration === surface.declaration) continue
+          if (relative.ancestor)
             work.push({
-              value: layout.instance,
+              value: relative.instance,
               reason: `${item.reason}:inherited-protocol`,
               parent: key,
               inheritedProtocolOnly: true
             })
-          else if (!item.inheritedProtocolOnly && extendsClass(classes, declaration, surface.declaration))
-            work.push({ value: layout.instance, reason: `${item.reason}:class-family`, parent: key })
+          else if (!item.inheritedProtocolOnly) work.push({ value: relative.instance, reason: `${item.reason}:class-family`, parent: key })
         }
       }
       const identity = representationKey(surface)
@@ -758,7 +795,7 @@ const writableCallableFieldInputsOf = (field: Representation): readonly Represen
   return abi === null ? [] : [...(abi.receiver ? [abi.receiver] : []), ...abi.parameters.map((parameter) => parameter.value)]
 }
 
-const declaredFieldOf = (
+const lookupDeclaredField = (
   surface: Representation,
   key: string,
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
@@ -914,16 +951,93 @@ const dynamicallyAdoptedRecords = (source: Representation, target: Representatio
   return record && target.ownership === 'shared-refcount' ? [target] : []
 }
 
+// The dispatcher preserves unchanged bodies by identity. Cache only facts
+// local to that immutable body, never its reachability or conversion verdict.
+const indexReflectionBody = (body: IrBody) => {
+  const operations: IrOperation[] = []
+  const typedReturnValues: string[] = []
+  const superReceivers: IrValueId[] = []
+  const frame = body.abi?.receiver
+  for (const id of body.blockOrder) {
+    const block = body.blocks.get(id)
+    if (!block) continue
+    for (const operation of block.operations) operations.push(operation)
+    const end = block.terminator
+    operations.push(end)
+    if (body.abi === null || returnsVoid(body.abi) || end.kind !== 'return' || end.value === null) continue
+    // An async body may return its settled payload without a conversion.
+    const returned = representationKey(end.value.representation)
+    const result = body.abi.result
+    if (
+      returned === representationKey(result) ||
+      (body.async === true && result.kind === 'promise' && returned === representationKey(result.value))
+    )
+      typedReturnValues.push(String(end.value.value))
+  }
+  // A super access has a receiver at the base class rather than its frame's.
+  if (frame?.kind === 'class-ref') {
+    for (const block of body.blocks.values())
+      for (const candidate of block.operations)
+        if (
+          candidate.kind === 'receiver' &&
+          candidate.result.representation.kind === 'class-ref' &&
+          candidate.result.representation.declaration !== frame.declaration
+        )
+          superReceivers.push(candidate.result.id)
+  }
+  return { operations, typedReturnValues, superReceivers, constants: constantsOf(operations) }
+}
+
+const reflectionCacheFor = (classes: ReadonlyMap<DeclarationId, ClassLayout>, deriver: RepresentationDeriver | null) => {
+  const fields = new WeakMap<Representation, Map<string, RecordField | null>>()
+  const declaredFieldOf = (surface: Representation, key: string): RecordField | null => {
+    let entries = fields.get(surface)
+    if (!entries) fields.set(surface, (entries = new Map()))
+    const known = entries.get(key)
+    if (known !== undefined) return known
+    const field = lookupDeclaredField(surface, key, classes, deriver)
+    entries.set(key, field)
+    return field
+  }
+  return {
+    declaredFieldOf,
+    families: familyIndexOf(classes),
+    directChildrenCache: new Map<string, readonly Representation[]>(),
+    publishedChildrenCache: new Map<string, readonly Representation[]>(),
+    propertyLayoutCache: new Map<string, boolean>(),
+    bodies: new WeakMap<IrBody, ReturnType<typeof indexReflectionBody>>()
+  }
+}
+
+/** One cache per sealed class/representation plan. A new compilation gets a
+ * fresh cache, even if it happens to reuse declaration and shape IDs. */
+export const createReflectionAnalysis = (classes: ReadonlyMap<DeclarationId, ClassLayout>, deriver: RepresentationDeriver | null) => {
+  const cache = reflectionCacheFor(classes, deriver)
+  return (bodies: readonly IrBody[], options: ReflectionExposureOptions): ReflectionExposure =>
+    analyzeReflection(bodies, classes, deriver, options, cache)
+}
+
 export const reflectionExposureOf = (
   bodies: readonly IrBody[],
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
   deriver: RepresentationDeriver | null,
   options: ReflectionExposureOptions
+): ReflectionExposure => createReflectionAnalysis(classes, deriver)(bodies, options)
+
+const analyzeReflection = (
+  bodies: readonly IrBody[],
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  deriver: RepresentationDeriver | null,
+  options: ReflectionExposureOptions,
+  cache: ReturnType<typeof reflectionCacheFor>
 ): ReflectionExposure => {
   const rows = new Map<string, { level: ReflectionDemandLevel; reasons: Set<string>; representations: Set<string> }>()
-  const directChildrenCache = new Map<string, readonly Representation[]>()
-  const publishedChildrenCache = new Map<string, readonly Representation[]>()
-  const propertyLayoutCache = new Map<string, boolean>()
+  const { directChildrenCache, publishedChildrenCache, propertyLayoutCache, families, declaredFieldOf } = cache
+  const indexed = (body: IrBody): ReturnType<typeof indexReflectionBody> => {
+    let result = cache.bodies.get(body)
+    if (!result) cache.bodies.set(body, (result = indexReflectionBody(body)))
+    return result
+  }
   const nativePropertyLayoutOf = (representation: Representation): boolean =>
     hasNativePropertyLayout(representation, deriver, classes, new Set<string>(), propertyLayoutCache)
   const certifiedComputedReadOf = (operation: IrOperation): boolean => {
@@ -1016,7 +1130,7 @@ export const reflectionExposureOf = (
         parents.set(key, sources)
       }
     }
-    promote(rows, representation, reason, classes, deriver, expandedFull, publishedChildrenCache, observe)
+    promote(rows, representation, reason, classes, deriver, families, expandedFull, publishedChildrenCache, observe)
     // Every site is named, including one that publishes nothing new: fixing
     // the first site that publishes a type only moves it to the next one.
     if (before !== null && currentOperation !== null) {
@@ -1128,7 +1242,7 @@ export const reflectionExposureOf = (
       (carrier.kind === 'native-record-ref' && carrier.native === null)
     ) {
       if (carrier.kind === 'record' && carrier.accessors.length !== 0) return null
-      if (declaredFieldOf(carrier, key, classes, deriver) !== null) return null
+      if (declaredFieldOf(carrier, key) !== null) return null
     } else return null
     if (viewSources.has(carrier.shapeId)) return null
     promoteNamedField(carrier, key, operation, 'define')
@@ -1156,12 +1270,7 @@ export const reflectionExposureOf = (
     const surfaces = new Map(objectSurfacesOf(receiver).map((surface) => [representationKey(surface), surface]))
     for (const surface of [...surfaces.values()]) {
       if (surface.kind !== 'class-ref') continue
-      for (const layout of classes.values())
-        if (
-          layout.instance &&
-          (extendsClass(classes, surface.declaration, layout.declaration) || extendsClass(classes, layout.declaration, surface.declaration))
-        )
-          surfaces.set(representationKey(layout.instance), layout.instance)
+      for (const relative of families.get(surface.declaration) ?? []) surfaces.set(representationKey(relative.instance), relative.instance)
     }
     for (const [identity, surface] of surfaces) {
       const row = rows.get(identity) ?? { level: 'keys-only', reasons: new Set<string>(), representations: new Set<string>() }
@@ -1172,8 +1281,8 @@ export const reflectionExposureOf = (
       const fields = fieldOperations.get(identity) ?? new Map<string, Set<ReflectionFieldOperation>>()
       const uses = fields.get(key) ?? new Set<ReflectionFieldOperation>()
       const nativeReflect =
-        operation?.kind === 'call'
-          ? nativeReflectFieldTransportOf(operation, declaredFieldOf(surface, key, classes, deriver), deriver)
+        nativeOperation === undefined && operation?.kind === 'call'
+          ? nativeReflectFieldTransportOf(operation, declaredFieldOf(surface, key), deriver)
           : null
       if (nativeOperation) uses.add(nativeOperation)
       else if (nativeReflect) uses.add(nativeReflect)
@@ -1189,7 +1298,7 @@ export const reflectionExposureOf = (
       fields.set(key, uses)
       fieldOperations.set(identity, fields)
       if (promotionWatch !== undefined && identity.includes(promotionWatch) && key === 'current' && operation?.kind === 'set') {
-        const held = declaredFieldOf(surface, key, classes, deriver)?.value
+        const held = declaredFieldOf(surface, key)?.value
         const stored = valueRepresentationOf(operation)
         console.error(
           `[REFLECTION-NAMED-SET] lineage=${String(operation.lineage)} receiver=${representationKey(receiver)} ` +
@@ -1210,7 +1319,7 @@ export const reflectionExposureOf = (
             (operation.intrinsicReflection === 'get' || operation.intrinsicReflection === 'getOwnPropertyDescriptor') &&
             nativeReflect === null))
       ) {
-        const field = declaredFieldOf(surface, key, classes, deriver)
+        const field = declaredFieldOf(surface, key)
         if (field) promoteFull(field.value, 'named-field-result')
         else if (
           surface.kind === 'array-object' &&
@@ -1257,20 +1366,22 @@ export const reflectionExposureOf = (
       )
     : null
   const enteredBodies = callableFlow?.enteredBodies ?? null
-  const retainedOperations = bodies.flatMap((body) =>
-    body.blockOrder.flatMap((blockId) => {
-      const block = body.blocks.get(blockId)
-      return block ? [...block.operations, block.terminator] : []
-    })
-  )
-  const operations = bodies
-    .filter((body) => enteredBodies === null || enteredBodies.has(body.owner))
-    .flatMap((body) =>
-      body.blockOrder.flatMap((blockId) => {
-        const block = body.blocks.get(blockId)
-        return block ? [...block.operations, block.terminator] : []
-      })
-    )
+  const retainedOperations: IrOperation[] = []
+  const operations: IrOperation[] = []
+  const constants = new Map<string, ConstantOperation>()
+  const typedReturnValues = new Set<string>()
+  const superReceivers = new Set<IrValueId>()
+  for (const body of bodies) {
+    const facts = indexed(body)
+    const entered = enteredBodies === null || enteredBodies.has(body.owner)
+    for (const operation of facts.operations) {
+      retainedOperations.push(operation)
+      if (entered) operations.push(operation)
+    }
+    if (entered) for (const [id, constant] of facts.constants) constants.set(id, constant)
+    for (const value of facts.typedReturnValues) typedReturnValues.add(value)
+    for (const id of facts.superReceivers) superReceivers.add(id)
+  }
   const enteredOperations = new Set(operations)
   // A native view's unknown-call receiver is lazily published as its original
   // object. Follow only the view recipes cited by reachable operations; a
@@ -1296,6 +1407,19 @@ export const reflectionExposureOf = (
   // Their exact native callback code must compile; boxed exposure below
   // remains restricted to bodies that can actually execute.
   for (const operation of retainedOperations) {
+    // A computed read converts the selected field inline, without a
+    // separate Convert operation. The emitted switch can install a live
+    // record view just like an explicit conversion. Its source protocol
+    // must exist even in a retained function with no observed entry.
+    if (operation.kind === 'get' && operation.typedComputedRead && certifiedComputedReadOf(operation)) {
+      const read = operation.typedComputedRead
+      const target = operation.result.representation
+      for (const arm of read.arms) {
+        citeViewNode(arm.conversion, arm.source, target, operation)
+        if (arm.absent !== undefined) citeViewNode(arm.absent, { kind: 'undefined' }, target, operation)
+      }
+      if (read.receiverBounded) citeViewNode(read.receiverBounded.missing, { kind: 'undefined' }, target, operation)
+    }
     if (operation.kind === 'call' && operation.nativeCallablePrototypeDescriptor?.materialization)
       citeViewNode(
         operation.nativeCallablePrototypeDescriptor.materialization,
@@ -1451,24 +1575,22 @@ export const reflectionExposureOf = (
   for (const body of bodies)
     for (const region of body.iteratorCloseRegions ?? []) {
       if (!region.nativeMethodRead) continue
-      const operation = body.blockOrder
-        .flatMap((id) => {
-          const block = body.blocks.get(id)
-          return block ? [...block.operations, block.terminator] : []
-        })
-        .find(
-          (operation) =>
-            resultOfIrOperation(operation)?.id === region.iterator.value ||
-            (operation.kind === 'iterator-next' && operation.iterator.value === region.iterator.value)
-        )
+      const operation = indexed(body).operations.find(
+        (operation) =>
+          resultOfIrOperation(operation)?.id === region.iterator.value ||
+          (operation.kind === 'iterator-next' && operation.iterator.value === region.iterator.value)
+      )
       if (!operation) continue
       if (enteredBodies === null || enteredBodies.has(body.owner))
         closeReadSites.push({ receiver: region.iterator.representation, method: region.nativeMethodRead, operation })
       for (const recipe of region.nativeMethodRead.read.sources)
         citeViewNode(recipe.conversion, recipe.source, region.nativeMethodRead.value, operation)
     }
-  for (const [root, operation] of viewNodeOperations)
-    for (const node of recipeClosureOf([root], options.conversions?.nodeById).values()) {
+  // A native read/write receipt contributes the same demand whichever site
+  // cited it. Walk shared dependencies once, retaining per-site paths for
+  // provenance and debug output.
+  const promoteViews = (roots: Iterable<ConversionNode>, operation: IrOperation | null): void => {
+    for (const node of recipeClosureOf(roots, options.conversions?.nodeById).values()) {
       if (!nativeFieldViewIdentityTransportOf(node) || !('materializer' in node.capability)) continue
       const fieldViews = node.capability.materializer.recordView?.fieldViews
       if (fieldViews === undefined) continue
@@ -1482,6 +1604,10 @@ export const reflectionExposureOf = (
           }
       }
     }
+  }
+  if (options.trace || promotionWatch !== undefined) {
+    for (const [root, operation] of viewNodeOperations) promoteViews([root], operation)
+  } else promoteViews(viewNodeOperations.keys(), null)
   for (const operation of retainedOperations) {
     if (enteredOperations.has(operation)) continue
     // One branch per receipt kind: a `?:` over the two merged carriers that
@@ -2068,45 +2194,6 @@ export const reflectionExposureOf = (
       if (!nativePropertyLayoutOf(surface)) markFullOnly(surface, 'unproven-layout-protocol')
     }
   }
-  const constants = constantsOf(operations)
-  const typedReturnValues = new Set<string>()
-  for (const body of bodies) {
-    // The body publishes its exact native ABI result. How callers expose it
-    // is owned by their call/conversion operations, including unknown calls;
-    // requiring a known direct invocation here conflates those boundaries.
-    if (body.abi === null) continue
-    for (const blockId of body.blockOrder) {
-      const block = body.blocks.get(blockId)
-      if (block?.terminator.kind === 'return' && block.terminator.value !== null && !returnsVoid(body.abi)) {
-        const returned = representationKey(block.terminator.value.representation)
-        // An async body settles its promise with the returned value itself
-        // (`emit-return.ts`'s `coroutineReturnOf` hands a payload-keyed value
-        // to `co_return` unconverted), so the payload, not the promise, is the
-        // exact frame an async `return` publishes.
-        if (
-          returned === representationKey(body.abi.result) ||
-          (body.async === true && body.abi.result.kind === 'promise' && returned === representationKey(body.abi.result.value))
-        )
-          typedReturnValues.add(String(block.terminator.value.value))
-      }
-    }
-  }
-  // `ir/lower.ts` mints a `super` access's `receiver` at the BASE's class, so a
-  // receiver value typed at any class other than its frame's is a super access
-  // (`targets/cpp/class-layout.ts`'s `dispatchesStatically`, the same predicate).
-  const superReceivers = new Set<IrValueId>()
-  for (const body of bodies) {
-    const frame = body.abi?.receiver
-    if (frame?.kind !== 'class-ref') continue
-    for (const block of body.blocks.values())
-      for (const candidate of block.operations)
-        if (
-          candidate.kind === 'receiver' &&
-          candidate.result.representation.kind === 'class-ref' &&
-          candidate.result.representation.declaration !== frame.declaration
-        )
-          superReceivers.add(candidate.result.id)
-  }
   for (const operation of operations) {
     currentOperation = operation
     // A callback the operation hands a value of its own (`map`'s element,
@@ -2366,7 +2453,7 @@ export const reflectionExposureOf = (
         objectSurfacesOf(receiver.representation).length > 0 &&
         operation.typedComputedWrite.keys.every((name) =>
           objectSurfacesOf(receiver.representation).every((surface) => {
-            const field = declaredFieldOf(surface, name, classes, deriver)
+            const field = declaredFieldOf(surface, name)
             const value = valueRepresentationOf(operation)
             return field !== null && value !== null && representationKey(field.value) === representationKey(value)
           })
@@ -2424,7 +2511,7 @@ export const reflectionExposureOf = (
             (operation.kind === 'get' && classPrototypeReadOf(classes, receiver.representation, key, value) !== null) ||
             (surfaces.length > 0 &&
               surfaces.every((surface) => {
-                const field = declaredFieldOf(surface, key, classes, deriver)
+                const field = declaredFieldOf(surface, key)
                 return (
                   (field !== null &&
                     (representationKey(field.value) === representationKey(value) ||
@@ -2691,9 +2778,7 @@ export const reflectionExposureOf = (
             const native =
               key !== null &&
               surfaces.length > 0 &&
-              surfaces.every(
-                (surface) => nativeReflectFieldTransportOf(operation, declaredFieldOf(surface, key, classes, deriver)) === 'native-write'
-              )
+              surfaces.every((surface) => nativeReflectFieldTransportOf(operation, declaredFieldOf(surface, key)) === 'native-write')
             if (!native) promoteFull(operation.arguments[2].representation, 'reflect-written-value')
           }
           continue
@@ -2765,7 +2850,7 @@ export const reflectionExposureOf = (
     if (operation.kind === 'allocate-record' && operation.result.representation.kind !== 'dynamic') {
       const converting = new Set<IrValueId>()
       for (const field of operation.fields) {
-        const declared = declaredFieldOf(operation.result.representation, field.key, classes, deriver)
+        const declared = declaredFieldOf(operation.result.representation, field.key)
         if (declared !== null && representationKey(declared.value) === representationKey(field.value.representation))
           nativeFieldInits.add(field.value.value)
         else converting.add(field.value.value)

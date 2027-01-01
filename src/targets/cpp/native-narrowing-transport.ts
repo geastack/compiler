@@ -192,6 +192,13 @@ export const nativeSumNarrowingTransports = (
   target: Representation
 ): boolean => {
   if (!isSum(source)) return false
+  // Selecting the single live Function arm beside null and undefined
+  // preserves its exact identity. Neither absence can create a callable.
+  const selected = target.kind === 'optional' ? target.payload : target
+  if (source.kind === 'tagged-union' && selected.kind === 'function-value-dispatch') {
+    const live = source.arms.filter(({ value }) => value.kind !== 'undefined' && value.kind !== 'null')
+    if (live.length === 1 && representationKey(live[0]!.value) === representationKey(selected)) return true
+  }
   const verdicts = verdictsOf(registry).sum
   const pair = `${representationKey(source)}->${representationKey(target)}`
   const known = verdicts.get(pair)

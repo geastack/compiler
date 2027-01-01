@@ -144,6 +144,16 @@ const appendFieldViewCitations = (ids: ConversionNodeId[], operation: IrOperatio
   if (operation.conversionRecipes) for (const recipe of operation.conversionRecipes) ids.push(recipe.conversion)
   switch (operation.kind) {
     case 'get':
+      // The selected key converts its slot inline. If that conversion
+      // installs a view, all consumers of the result must read through
+      // the original allocation, even after capture by another function.
+      if (operation.typedComputedRead) {
+        for (const arm of operation.typedComputedRead.arms) {
+          ids.push(arm.conversion)
+          if (arm.absent !== undefined) ids.push(arm.absent)
+        }
+        if (operation.typedComputedRead.receiverBounded) ids.push(operation.typedComputedRead.receiverBounded.missing)
+      }
       for (const recipe of operation.methodValueRecipes ?? []) ids.push(recipe.conversion)
       if (operation.nativeFieldViewRead) for (const id of nativeFieldViewReadConversionIds(operation.nativeFieldViewRead)) ids.push(id)
       break

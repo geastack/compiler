@@ -22,6 +22,25 @@ test('a type query names no runtime use, while a typeof expression still reads i
   assert.deepEqual(references.map(isTypePositionReference), [true, true, true, false])
 })
 
+test('import type qualifiers are erased while dynamic imports and class bases are runtime uses', () => {
+  const file = ts.createSourceFile(
+    'type-imports.ts',
+    `type State = import('./tools').Panel['state']
+     type Constructor = typeof import('./tools').ui.Panel
+     const active = (await import('./tools')).Panel
+     class Dialog extends Panel {}`,
+    ts.ScriptTarget.ES2022,
+    true
+  )
+  const references: ts.Identifier[] = []
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && (node.text === 'Panel' || node.text === 'ui')) references.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  assert.deepEqual(references.map(isTypePositionReference), [true, true, true, false, false])
+})
+
 test('erased assignment wrappers retain the actual named storage in the shared write inventory', () => {
   const entry = resolve('test/fixtures/erased-write-targets.ts')
   const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, types: [], noLib: true }

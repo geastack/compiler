@@ -33,6 +33,7 @@ export const closedRecordCallablesOf = (
   conversions?: Pick<ConversionCensus, 'nodeById'>,
   fieldContext?: CallableRecordFields
 ): ReadonlyMap<IrValueId, CallCalleeIdentity> => {
+  const started = process.env['GEA_STAGE_TIMING'] ? performance.now() : null
   const operations = bodies.flatMap((body) =>
     body.blockOrder.flatMap((id) => {
       const block = body.blocks.get(id)
@@ -173,6 +174,9 @@ export const closedRecordCallablesOf = (
   // and their unique owned bindings may contribute parameter sources here.
   const callers = new Map<FunctionId, IrOperation[]>()
   const receivedParameters = new Map<IrOperation, readonly IrValueId[]>()
+  // ABI matching is per call, but the ordinal-to-value mapping is fixed for
+  // this physical body. A missing formal rejects every matched entry to it.
+  const formals = new Map<IrBody, readonly IrValueId[] | null>()
   const unknownEntries = new Set<FunctionId>()
   // Base constructors also receive super-initialize and implicit-derived
   // entries, which are not represented by the ordinary caller map below.
@@ -225,22 +229,22 @@ export const closedRecordCallablesOf = (
             )
       }
       if (matched) {
-        const parameters = new Map<number, IrValueId>()
-        for (const block of body.blocks.values())
-          for (const parameter of block.operations)
-            if (parameter.kind === 'parameter') parameters.set(parameter.ordinal, parameter.result.id)
-        // No argument may disappear into an untracked formal. Extra fixed
-        // arguments are evaluated but the shared entry says the body ignores them.
-        if (abi.parameters.every((_, index) => parameters.has(index)))
-          receivedParameters.set(
-            operation,
-            abi.parameters.map((_, index) => parameters.get(index)!)
-          )
-        else matched = false
+        let ids = formals.get(body)
+        if (ids === undefined) {
+          const parameters = new Map<number, IrValueId>()
+          for (const block of body.blocks.values())
+            for (const parameter of block.operations)
+              if (parameter.kind === 'parameter') parameters.set(parameter.ordinal, parameter.result.id)
+          ids = abi.parameters.every((_, index) => parameters.has(index)) ? abi.parameters.map((_, index) => parameters.get(index)!) : null
+          formals.set(body, ids)
+        }
+        if (ids === null) matched = false
+        else receivedParameters.set(operation, ids)
       }
     }
     if (!matched) unknownEntries.add(callable)
   }
+  const fieldsStarted = started === null ? null : performance.now()
   const fieldSlots = callableFieldSlotsOf(
     bodies,
     operations,
@@ -252,6 +256,7 @@ export const closedRecordCallablesOf = (
     deriver,
     conversions
   )
+  if (fieldsStarted !== null) process.stderr.write(`[DISPATCH] field-slots ${(performance.now() - fieldsStarted).toFixed(0)}ms\n`)
   const rootCache = new Map<IrValueId, ReadonlySet<IrValueId> | null>()
   const rootsOf = (id: IrValueId, visiting = new Set<IrValueId>()): ReadonlySet<IrValueId> | null => {
     if (rootCache.has(id)) return rootCache.get(id)!
@@ -428,5 +433,6 @@ export const closedRecordCallablesOf = (
         functions.size === 1 ? { kind: 'exact', functionId: [...functions][0]! } : { kind: 'closed-family', functionIds: [...functions] }
       )
   }
+  if (started !== null) process.stderr.write(`[DISPATCH] closed-records ${(performance.now() - started).toFixed(0)}ms\n`)
   return result
 }

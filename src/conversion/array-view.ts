@@ -12,7 +12,8 @@ import { isOpenDocument, representationKey, type Representation } from '../repre
 type ArrayCarrier = Extract<Representation, { kind: 'array-object' }>
 type OpenDocument = Extract<Representation, { kind: 'dictionary' }>
 
-export type NativeArrayViewWriter = { readonly kind: 'conversion'; readonly conversion: ConversionNode } | NativeEntryWriter
+export type NativeArrayViewWriter =
+  { readonly kind: 'conversion'; readonly conversion: ConversionNode } | NativeEntryWriter | { readonly kind: 'read-only' }
 
 /** The exact source storage survives the view. This plan is not an array copy
  * and cannot be selected until the runtime's live read/write protocol exists.
@@ -44,7 +45,15 @@ const exact = (
     : null
 }
 
+// A deferred element callback has no dominating test of the entry's tag.
+// Preserving the selected arm's payload does not make the load total.
+const needsEntryTagTest = ({ source, capability }: ConversionNode): boolean =>
+  (source.kind === 'tagged-union' || (source.kind === 'optional' && source.payload.kind === 'tagged-union')) &&
+  'materializer' in capability &&
+  capability.materializer.armSelection === 'guarded-load'
+
 const liveRead = (node: ConversionNode, resolve: ConversionNodeResolver): boolean =>
+  !needsEntryTagTest(node) &&
   recipeHasNormalResult(node, resolve) &&
   recipeIsMaterializableWithoutPriorSourceGuard(node, resolve) &&
   (dictionaryEntryReadIsLive(node, resolve) ||
@@ -66,7 +75,8 @@ const arrayStorageViewPlanOf = (
   accepted: AcceptedConversion,
   readAccepted: AcceptedConversion,
   resolve: ConversionNodeResolver,
-  identicalStorage: boolean
+  identicalStorage: boolean,
+  readOnly = false
 ): NativeArrayViewPlan | null => {
   if (
     source.kind !== 'array-object' ||
@@ -93,6 +103,12 @@ const arrayStorageViewPlanOf = (
     [...recipeClosureOf([read], resolve).values()].some((child) => conversionRequiresSourceGuard(child.capability, resolve))
   )
     return null
+  // Only the contextual graph may request this plan. The final IR must
+  // separately prove all consumers remain in a closed read frame.
+  if (readOnly)
+    return source.element.kind === 'dynamic'
+      ? null
+      : { source, storage: source, target, read, write: { kind: 'read-only' }, dependencies: [read] }
   if (source.element.kind === 'dynamic') {
     const write = nativeEntryWriterOf(target.element, source.element, accepted, resolve)
     if (!write) return null
@@ -106,7 +122,51 @@ const arrayStorageViewPlanOf = (
     }
   }
   const write = exact(target.element, source.element, accepted, resolve)
-  if (!write || !totalNativeWrite(write, resolve) || !nativePayloadTransportMatches(target.element, source.element, write)) return null
+  if (!write || needsEntryTagTest(write)) return null
+  // A pair of shared structural projections with exact matching field
+  // storage is also a total replacement. Both projections keep the live
+  // allocation, including writes through an element kept by another alias.
+  const sameField = (left: Representation, right: Representation): boolean => {
+    if (representationKey(left) === representationKey(right)) return true
+    // Closed primitive tuples already proved by-value can differ in their
+    // declaration IDs. Their fields still have to agree position by position.
+    if (left.kind !== 'record' || right.kind !== 'record' || left.ownership !== 'owned' || right.ownership !== 'owned') return false
+    return (
+      left.accessors.length === 0 &&
+      right.accessors.length === 0 &&
+      left.fields.length === right.fields.length &&
+      left.fields.every((field, index) => {
+        const other = right.fields[index]
+        return (
+          other !== undefined &&
+          field.required &&
+          other.required &&
+          field.key === other.key &&
+          (field.value.kind === 'scalar' || field.value.kind === 'string') &&
+          representationKey(field.value) === representationKey(other.value)
+        )
+      })
+    )
+  }
+  const exactView = (node: ConversionNode): boolean => {
+    if (!nativeFieldViewIdentityTransportOf(node) || !('materializer' in node.capability)) return false
+    const plan = node.capability.materializer.recordView
+    if (plan?.view.kind !== 'fields' || plan.view.source.kind === 'class-ref') return false
+    return plan.view.fields.every(
+      ({ field, read }) => read.kind === 'held' && read.held.required === field.required && sameField(read.held.value, field.value)
+    )
+  }
+  if (
+    !(totalNativeWrite(write, resolve) && nativePayloadTransportMatches(target.element, source.element, write)) &&
+    !(
+      exactView(read) &&
+      exactView(write) &&
+      recipeIsMaterializableWithoutPriorSourceGuard(write, resolve) &&
+      recipeHasNormalResult(write, resolve) &&
+      ![...recipeClosureOf([write], resolve).values()].some((child) => conversionRequiresSourceGuard(child.capability, resolve))
+    )
+  )
+    return null
   return { source, storage: source, target, read, write: { kind: 'conversion', conversion: write }, dependencies: [read, write] }
 }
 
@@ -161,13 +221,16 @@ export const nativeArrayViewBasePlanOf = (
   target: Representation,
   accepted: AcceptedConversion,
   readAccepted: AcceptedConversion,
-  resolve: ConversionNodeResolver
+  resolve: ConversionNodeResolver,
+  readOnly = false
 ): NativeArrayViewPlan | null =>
-  source.kind === 'dynamic'
-    ? dynamicNativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
-    : isOpenDocument(source)
-      ? documentNativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
-      : nativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
+  readOnly
+    ? arrayStorageViewPlanOf(source, target, accepted, readAccepted, resolve, false, true)
+    : source.kind === 'dynamic'
+      ? dynamicNativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
+      : isOpenDocument(source)
+        ? documentNativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
+        : nativeArrayViewPlanOf(source, target, accepted, readAccepted, resolve)
 
 /** Unknown element observation remains a separate, selected lazy boundary. */
 export const nativeArrayViewWithObservation = (
@@ -219,11 +282,14 @@ export const nativeArrayViewPlanMatches = (
   target: Representation,
   resolve: ConversionNodeResolver
 ): boolean => {
+  // A non-optional source projected into an optional property always
+  // installs the present branch. The checked recipe is for its payload.
+  if (target.kind === 'optional' && plan.write.kind === 'read-only') target = target.payload
   if (representationKey(plan.source) !== representationKey(source) || representationKey(plan.target) !== representationKey(target))
     return false
   const selected = new Map(plan.dependencies.map((node) => [`${representationKey(node.source)}->${representationKey(node.target)}`, node]))
   const accepted: AcceptedConversion = (from, into) => selected.get(`${representationKey(from)}->${representationKey(into)}`) ?? null
-  const base = nativeArrayViewBasePlanOf(source, target, accepted, accepted, resolve)
+  const base = nativeArrayViewBasePlanOf(source, target, accepted, accepted, resolve, plan.write.kind === 'read-only')
   const observed =
     base !== null && plan.sourceObservation !== undefined ? nativeArrayViewWithObservation(base, plan.sourceObservation, resolve) : base
   const replay =
@@ -240,10 +306,12 @@ export const nativeArrayViewPlanMatches = (
   const writeMatches =
     replay.write.kind === 'conversion' && plan.write.kind === 'conversion'
       ? replay.write.conversion === plan.write.conversion
-      : replay.write.kind === 'native-entry' &&
-        plan.write.kind === 'native-entry' &&
-        replay.write.stored === plan.write.stored &&
-        replay.write.observation === plan.write.observation
+      : replay.write.kind === 'read-only'
+        ? plan.write.kind === 'read-only'
+        : replay.write.kind === 'native-entry' &&
+          plan.write.kind === 'native-entry' &&
+          replay.write.stored === plan.write.stored &&
+          replay.write.observation === plan.write.observation
   return (
     writeMatches &&
     replay.dependencies.length === plan.dependencies.length &&
@@ -262,6 +330,36 @@ export const nativeArrayViewPlansOf = (nodes: Iterable<ConversionNode>): readonl
   return [...plans]
 }
 
+/** A union of arrays may include the target itself and arrays of subtypes.
+ * The type of the destination proves nothing about which array was stored.
+ * Every leaf must retain the original storage and admit all its elements.
+ */
+export const readOnlyArrayArmsMatch = (node: ConversionNode, resolve: ConversionNodeResolver): boolean => {
+  const { source, target, capability } = node
+  if (capability.kind !== 'static' || source.kind !== 'tagged-union' || target.kind !== 'array-object') return false
+  const { readOnlyArrayArms: leaves, dependencies } = capability.materializer
+  if (!leaves || leaves.length !== source.arms.length || dependencies?.length !== leaves.length) return false
+  const targetKey = representationKey(target)
+  let views = 0
+  for (const [index, { value }] of source.arms.entries()) {
+    const leaf = leaves[index]
+    if (
+      value.kind !== 'array-object' ||
+      !leaf ||
+      dependencies[index] !== leaf ||
+      resolve(leaf.id) !== leaf ||
+      representationKey(leaf.source) !== representationKey(value) ||
+      representationKey(leaf.target) !== targetKey
+    )
+      return false
+    if (leaf.capability.kind === 'identity' && representationKey(value) === targetKey) continue
+    const view = leaf.capability.kind === 'static' && leaf.capability.materializer.nativeArrayView
+    if (!view || view.write.kind !== 'read-only' || !nativeArrayViewPlanMatches(view, value, target, resolve)) return false
+    ++views
+  }
+  return views !== 0
+}
+
 /** Root result selection is distinct from dependencies that merely install
  * an array reader in a field or callback of another object.
  */
@@ -273,6 +371,8 @@ export const nativeArrayRootViewPlansOf = (node: ConversionNode, resolve: Conver
     visited.add(current.id)
     const direct = current.capability.materializer.nativeArrayView
     if (direct && nativeArrayViewPlanMatches(direct, current.source, current.target, resolve)) plans.add(direct)
+    const arrays = current.capability.materializer.readOnlyArrayArms
+    if (arrays && readOnlyArrayArmsMatch(current, resolve)) for (const arm of arrays) visit(arm)
     const wrapper = current.capability.materializer.dynamicWrapper
     if (wrapper && dynamicWrapperPlanMatches(wrapper, current.source, current.target, resolve)) {
       if (wrapper.kind === 'union') for (const arm of wrapper.arms) visit(arm.conversion)

@@ -56,16 +56,23 @@ export const flatMapFlatteningOf = (produced: Representation, held: Representati
   const emptyByType = (value: Representation): boolean =>
     value.kind === 'array-object' && value.element.kind === 'undefined' && !stores(value.element)
   const arms = produced.kind === 'tagged-union' ? produced.arms.map((arm) => arm.value) : [produced]
+  const positional = arms.some((arm) => arm.kind === 'record' && arm.tuple)
   const stated =
+    !positional &&
     (produced.kind === 'tagged-union' || held.recursive !== undefined) &&
     arms.every((value) => (value.kind === 'array-object' ? stores(value.element) || value.element.kind === 'undefined' : stores(value)))
   const flattened = new Map<string, Representation>()
   for (const value of arms) {
+    if (value.kind === 'record' && value.tuple) {
+      for (const field of value.fields) flattened.set(representationKey(field.value), field.value)
+      continue
+    }
     if (emptyByType(value)) continue
     const contributed = value.kind === 'array-object' ? value.element : value
     flattened.set(representationKey(contributed), contributed)
   }
   const deduced =
+    !positional &&
     produced.kind !== 'tagged-union' &&
     held.recursive === undefined &&
     representationKey(produced.kind === 'array-object' ? produced.element : produced) === elementText
