@@ -88,7 +88,7 @@
     "test:inventory-regressions": "node --test --test-name-pattern=\"source invocation refusal settles\" dist/semantics/normalize/flow/invocation-dispatch.test.js && node test/inventory-reactive-fields.mjs && node scripts/run-runtime-tests.mjs --only jsx-derived-getter-local-binding,inventory-fractional-reducers --jobs 1 --runtime single"
   },
   "dependencies": {
-    "@geastack/node-compat": "1.0.26",
+    "@geastack/node-compat": "^1.0.26",
     "typescript": "^5.9.3"
   },
   "devDependencies": {
