@@ -1,7 +1,12 @@
 import { isNativeCallableCarrier } from '../representation/callable-object.js'
-import type { Representation } from '../representation/model.js'
-import { allOperationsOf, type IrBody, type SetOperation } from './model.js'
-import type { IrValueId } from '../identity/ids.js'
+import type { RepresentationDeriver } from '../representation/derive.js'
+import { representationKey, type Representation } from '../representation/model.js'
+import type { ClassLayout } from '../projection/classes.js'
+import { recordFieldsOfShape } from '../projection/fields.js'
+import { hostTemplateMemberOf } from './host-template-conversions.js'
+import { allOperationsOf, type IrBody, type IrOperation, type SetOperation } from './model.js'
+import { resultOfIrOperation } from './queries.js'
+import type { DeclarationId, IrValueId } from '../identity/ids.js'
 
 export interface FunctionReflectionDemand {
   readonly facts: boolean
@@ -12,6 +17,69 @@ const holdsCallable = (representation: Representation): boolean =>
   isNativeCallableCarrier(representation.kind) ||
   (representation.kind === 'optional' && holdsCallable(representation.payload)) ||
   (representation.kind === 'tagged-union' && representation.arms.some((arm) => holdsCallable(arm.value)))
+
+const constructorCarriers: ReadonlySet<Representation['kind']> = new Set(['constructor-family', 'constructor-value-dispatch'])
+
+export const isInspectedFunctionCarrier = (representation: Representation): boolean =>
+  isNativeCallableCarrier(representation.kind) || constructorCarriers.has(representation.kind)
+
+export interface InspectedLayouts {
+  readonly classes: ReadonlyMap<DeclarationId, ClassLayout>
+  readonly deriver: RepresentationDeriver
+}
+
+/** The carriers of every argument a program hands to `console`, whose inspection walks each one. */
+export const consoleArgumentsOf = (bodies: Iterable<IrBody>): readonly Representation[] => {
+  const inspected: Representation[] = []
+  for (const body of bodies) {
+    const operations = [...body.blocks.values()].flatMap(allOperationsOf)
+    const definitions = new Map<IrValueId, IrOperation>()
+    for (const operation of operations) {
+      const result = resultOfIrOperation(operation)
+      if (result) definitions.set(result.id, operation)
+    }
+    for (const operation of operations)
+      if (operation.kind === 'call' && hostTemplateMemberOf(operation, (value) => definitions.get(value) ?? null)?.protocol === 'Console')
+        inspected.push(...operation.arguments.map((argument) => argument.representation))
+  }
+  return inspected
+}
+
+const reachesFunction = (roots: readonly Representation[], { classes, deriver }: InspectedLayouts): boolean => {
+  const seen = new Set<string>()
+  const reaches = (representation: Representation): boolean => {
+    if (isInspectedFunctionCarrier(representation)) return true
+    const key = representationKey(representation)
+    if (seen.has(key)) return false
+    seen.add(key)
+    switch (representation.kind) {
+      case 'optional':
+        return reaches(representation.payload)
+      case 'borrowed-ref':
+        return reaches(representation.referent)
+      case 'tagged-union':
+        return representation.arms.some((arm) => reaches(arm.value))
+      case 'array-object':
+        return reaches(representation.element)
+      case 'dictionary':
+        return reaches(representation.value)
+      case 'keyed-collection':
+        return reaches(representation.key) || (representation.value !== null && reaches(representation.value))
+      case 'record':
+      case 'record-with-index':
+        return representation.fields.some((field) => reaches(field.value))
+      case 'native-record-ref':
+        return (recordFieldsOfShape(deriver, representation.shapeId) ?? []).some((field) => reaches(field.value))
+      case 'class-ref':
+        for (let current: DeclarationId | null = representation.declaration; current !== null; current = classes.get(current)?.base ?? null)
+          if (classes.get(current)?.fields.some((field) => field.representation !== null && reaches(field.representation))) return true
+        return false
+      default:
+        return false
+    }
+  }
+  return roots.some(reaches)
+}
 
 const reflectiveObjectMembers: ReadonlySet<string> = new Set([
   'getOwnPropertyDescriptor',
@@ -36,9 +104,15 @@ const reflectiveObjectMembers: ReadonlySet<string> = new Set([
  */
 export const functionReflectionDemandOf = (
   bodies: Iterable<IrBody>,
-  hostTakesOperand: (store: SetOperation, key: string) => boolean = () => false
+  hostTakesOperand: (store: SetOperation, key: string) => boolean = () => false,
+  inspectedLayouts?: InspectedLayouts
 ): FunctionReflectionDemand => {
+  if (inspectedLayouts && reachesFunction(consoleArgumentsOf(bodies), inspectedLayouts)) return { facts: true, sources: true }
   let facts = false
+  const boxed = new Map<string, Representation>()
+  const noteBoxed = (source: Representation, target: Representation): void => {
+    if (!facts && target.kind === 'dynamic') boxed.set(representationKey(source), source)
+  }
   for (const body of bodies) {
     const operations = [...body.blocks.values()].flatMap(allOperationsOf)
     const keys = new Map(
@@ -61,6 +135,8 @@ export const functionReflectionDemandOf = (
           operation.result.representation.kind === 'dynamic')
       )
         return { facts: true, sources: true }
+      for (const recipe of operation.conversionRecipes ?? []) noteBoxed(recipe.source, recipe.target)
+      if (operation.kind === 'convert') noteBoxed(operation.source.representation, operation.result.representation)
       if (operation.kind === 'call') {
         const logical = operation.thisArgument ?? operation.receiver
         if (logical && holdsCallable(logical.representation)) return { facts: true, sources: true }
@@ -104,5 +180,5 @@ export const functionReflectionDemandOf = (
         return { facts: true, sources: true }
     }
   }
-  return { facts, sources: false }
+  return { facts: facts || (inspectedLayouts !== undefined && reachesFunction([...boxed.values()], inspectedLayouts)), sources: false }
 }

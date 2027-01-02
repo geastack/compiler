@@ -846,3 +846,31 @@ export const prototypeReadHooks = (
   }
   return { membersByStruct, definitions }
 }
+
+/** The class names `console` prints: the evaluation's own, and the one a boxed instance answers for its allocated class. */
+export const constructorNameMembers = (
+  classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  readDynamically: (declaration: DeclarationId) => boolean
+): ReadonlyMap<string, readonly string[]> => {
+  const answers = (declaration: DeclarationId): boolean =>
+    !!classes.get(declaration)?.name && classes.get(declaration)?.instance !== null && readDynamically(declaration)
+  const extended = new Set([...classes.values()].flatMap((layout) => (layout.base === null ? [] : [layout.base])))
+  const overridesAncestor = (declaration: DeclarationId): boolean => {
+    for (let base = classes.get(declaration)?.base ?? null; base !== null; base = classes.get(base)?.base ?? null)
+      if (answers(base)) return true
+    return false
+  }
+  const members = new Map<string, readonly string[]>()
+  for (const [declaration, layout] of classes) {
+    if (!layout.name) continue
+    const overrides = overridesAncestor(declaration)
+    const lead = !overrides && extended.has(declaration) ? 'virtual ' : ''
+    members.set(cppClassName(declaration), [
+      `  static constexpr const char* gea_class_name = ${cppStringLiteral(layout.name)};`,
+      ...(answers(declaration)
+        ? [`  ${lead}const char* gea_constructorName() const${overrides ? ' override' : ''} { return gea_class_name; }`]
+        : [])
+    ])
+  }
+  return members
+}

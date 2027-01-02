@@ -20,6 +20,7 @@ import { hostObjectWalkedSourcesOf } from './host-template-conversions.js'
 import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
 import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import { nativePayloadTransportMatches } from '../conversion/native-payload-transport.js'
+import { nativeFieldViewBodyCitationsOf } from './native-field-view-facts.js'
 import { nativeArrayCallbackFrameOf } from './native-array-callback-frame.js'
 import { iterableTemplateReadsOf } from './native-method-frames.js'
 import { hostTemplateFrameOf, nativeCallFrameOf, nativeIteratorMethodFrameOf, receivedCallArguments } from './call-entry.js'
@@ -1679,6 +1680,15 @@ const analyzeReflection = (
       }
     }
   }
+  const boxedArrayViewStoragesOf = (body: IrBody): readonly Representation[] => {
+    const conversions = options.conversions
+    if (!conversions) return []
+    const cited = nativeFieldViewBodyCitationsOf(body).flatMap((id) => conversions.nodeById(id) ?? [])
+    return [...recipeClosureOf(cited, conversions.nodeById).values()].flatMap(({ capability }) => {
+      const view = 'materializer' in capability ? capability.materializer.nativeArrayView : undefined
+      return view !== undefined && view.target.element.kind === 'dynamic' && view.storage.element.kind !== 'dynamic' ? [view.storage] : []
+    })
+  }
   const promoteCitedConversion = (id: string, source: Representation, target: Representation, reason: string): void => {
     const node = options.conversions?.nodeById(id)
     if (
@@ -2194,6 +2204,9 @@ const analyzeReflection = (
       if (!nativePropertyLayoutOf(surface)) markFullOnly(surface, 'unproven-layout-protocol')
     }
   }
+  // An array viewed as `unknown[]` hands out its elements boxed, so a later
+  // dynamic read reaches the original elements through the view.
+  for (const body of bodies) for (const storage of boxedArrayViewStoragesOf(body)) promoteFull(storage, 'boxed-array-view-element')
   for (const operation of operations) {
     currentOperation = operation
     // A callback the operation hands a value of its own (`map`'s element,

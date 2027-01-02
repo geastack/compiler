@@ -118,10 +118,10 @@ import {
   representationNamesMintedStruct,
   withUnreadParametersUnnamed
 } from './records.js'
-import { prototypeReadHooks, virtualMethodEmission, virtualMethodFamiliesOf } from './virtual-methods.js'
+import { constructorNameMembers, prototypeReadHooks, virtualMethodEmission, virtualMethodFamiliesOf } from './virtual-methods.js'
 import { nativePrototypePresenceDemandOf } from '../../ir/native-prototype-presence-demand.js'
 import { virtualDispatchVerdictOf } from '../../projection/dispatch.js'
-import { functionReflectionDemandOf } from '../../ir/function-reflection-demand.js'
+import { consoleArgumentsOf, functionReflectionDemandOf } from '../../ir/function-reflection-demand.js'
 import {
   integerParameterSlot,
   integerResultSlot,
@@ -2343,8 +2343,10 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   })
   const nativeViewTargets = nativeViewTargetsOf(certifiedNodes)
   const liveFieldTargets = new Set(nativeFieldViewPlansOf(certifiedNodes).map((plan) => plan.target.shapeId))
-  const { facts: preserveFunctionFacts, sources: preserveFunctionSources } = functionReflectionDemandOf(input.bodies, (store, key) =>
-    nativeHostStoreTakesOperand(input.hosts.members, store, key)
+  const { facts: preserveFunctionFacts, sources: preserveFunctionSources } = functionReflectionDemandOf(
+    input.bodies,
+    (store, key) => nativeHostStoreTakesOperand(input.hosts.members, store, key),
+    { classes: input.classes, deriver }
   )
   // The facts every mint site of a function registers (`cppThunkEntryText`),
   // spelled once per body here rather than looked up through the thunk. Empty
@@ -2420,6 +2422,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   const structMembers = new Map<string, readonly string[]>(virtuals.membersByStruct)
   for (const [struct, members] of prototypeHooks.membersByStruct)
     structMembers.set(struct, [...(structMembers.get(struct) ?? []), ...members])
+  if (consoleArgumentsOf(input.bodies).length > 0)
+    for (const [struct, members] of constructorNameMembers(input.classes, (declaration) => classBoxable(input.classes, declaration)))
+      structMembers.set(struct, [...(structMembers.get(struct) ?? []), ...members])
   // Which record and class members may be held in a `long long`, decided before
   // the structs are rendered because it is what their storage is spelled from.
   //

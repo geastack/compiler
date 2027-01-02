@@ -63,6 +63,8 @@ export const ownedRecordMaterializationPlan = (
   if (source.kind !== 'record') return null
   if (standInRefuses(source, target)) return null
   if (target.kind === 'tagged-union') {
+    const everyArm = target.arms.map((_, index) => ({ index, payload: null }))
+    if (iteratorResultHomes(layouts, source, target, everyArm) !== null) return null
     const arms = target.arms.flatMap((arm, index) => {
       const payload = ownedRecordMaterializationPlan(source, arm.value, layouts)
       return payload === null ? [] : [{ kind: 'arm' as const, target, index, payload }]

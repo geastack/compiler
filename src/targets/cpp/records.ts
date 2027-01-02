@@ -57,6 +57,7 @@ import {
 import { cppClassIndexProtocols, createCppEmitBlockedError, storedEnvironmentText } from './emit-context.js'
 import {
   boxedText,
+  holdsNullAbsentElements,
   dynamicCarrierBoxText,
   dynamicTagFor,
   dynamicValueLoadText,
@@ -2511,12 +2512,12 @@ const renderFieldDispatcher = (
     // SAME dynamic protocol every other field already answers through -- see
     // `selfText` below, this file's own precedent for recovering a retained
     // `this` handle inside one of these `const` dispatch methods.
-    const boxed =
-      access.tag === 'Function'
-        ? lazyPlan !== undefined
-          ? `(${materializeText(lazyPlan, access.member)}, ${boxedText(field.value, access.tag, access.readMember)})`
-          : boxedText(field.value, access.tag, access.readMember)
-        : `gea::Value::box(gea::Value::Tag::${access.tag}, static_cast<${access.type}>(${access.readMember}))`
+    const representationBoxed = access.tag === 'Function' || holdsNullAbsentElements(field.value)
+    const boxed = representationBoxed
+      ? lazyPlan !== undefined
+        ? `(${materializeText(lazyPlan, access.member)}, ${boxedText(field.value, access.tag, access.readMember)})`
+        : boxedText(field.value, access.tag, access.readMember)
+      : `gea::Value::box(gea::Value::Tag::${access.tag}, static_cast<${access.type}>(${access.readMember}))`
     // A `Function` tag boxes through `boxedText`, whose recipe is not a tag and
     // a cast but a choice among three `gea::Value` constructors made from the
     // field's own REPRESENTATION -- a method thunk, a rest-aware callable, or
@@ -2528,12 +2529,13 @@ const renderFieldDispatcher = (
     // slot pointer, with no room for the per-field initializer call the
     // materialize step above needs, so it keeps its own individual arm instead.
     if (lazyPlan === undefined && (fieldOperations === undefined || fieldOperations.get(field.key)?.has('read'))) {
-      const callable = access.tag === 'Function'
-      const slotType = callable ? cppTypeOf(field.value) : access.type
-      const groupKey = callable ? `Function|${representationKey(field.value)}` : `${access.tag}|${access.type}`
+      const slotType = representationBoxed ? cppTypeOf(field.value) : access.type
+      const groupKey = representationBoxed ? `${access.tag}|${representationKey(field.value)}` : `${access.tag}|${access.type}`
       const group = readGroups.get(groupKey) ?? {
         type: slotType,
-        box: callable ? boxedText(field.value, access.tag, '*gea_slot') : `gea::Value::box(gea::Value::Tag::${access.tag}, *gea_slot)`,
+        box: representationBoxed
+          ? boxedText(field.value, access.tag, '*gea_slot')
+          : `gea::Value::box(gea::Value::Tag::${access.tag}, *gea_slot)`,
         keys: [],
         branches: []
       }

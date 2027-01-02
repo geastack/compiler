@@ -1208,6 +1208,7 @@ export const dynamicTagFor = (representation: Representation): string | null => 
     // back. Missing here left `unknown`-held DataViews unrepresentable in a
     // box, and the reverse read an `instanceof DataView` guard narrows to.
     case 'data-view':
+    case 'iterator':
       return 'Object'
     // A `gea::Promise<T>` is a JS Object too -- `typeof new Promise(...) ===
     // 'object'` -- and `Value::box` needs nothing case-specific to hold one:
@@ -1295,6 +1296,11 @@ const restFromOf = (representation: Representation): number | null => {
   return null
 }
 
+const nullAbsent = (representation: Representation): boolean => representation.kind === 'optional' && representation.absence === 'null'
+
+export const holdsNullAbsentElements = (representation: Representation): boolean =>
+  representation.kind === 'array-object' && representation.ownership === 'shared-refcount' && nullAbsent(representation.element)
+
 /**
  * One value, boxed.
  *
@@ -1310,11 +1316,42 @@ const restFromOf = (representation: Representation): number | null => {
  */
 export const boxedText = (representation: Representation, tag: string, text: string): string => {
   const restFrom = restFromOf(representation)
-  const value = `static_cast<${cppTypeOf(representation)}>(${text})`
+  const typed = `static_cast<${cppTypeOf(representation)}>(${text})`
+  const value = holdsNullAbsentElements(representation) ? `gea::detail::observingNullElements(${typed})` : typed
   const abi = representation.kind === 'function-and-constructor' ? representation.call : 'abi' in representation ? representation.abi : null
-  if (abi?.receiver) return `gea::Value::boxMethod<${restFrom === null ? -1 : restFrom + 1}, ${abi.argumentsFrame === 'actual'}>(${value})`
-  if (restFrom === null) return `gea::Value::box(gea::Value::Tag::${tag}, ${value})`
-  return `gea::Value::boxCallable<${restFrom}, ${abi?.argumentsFrame === 'actual'}>(${value})`
+  const boxed = abi?.receiver
+    ? `gea::Value::boxMethod<${restFrom === null ? -1 : restFrom + 1}, ${abi.argumentsFrame === 'actual'}>(${value})`
+    : restFrom === null
+      ? `gea::Value::box(gea::Value::Tag::${tag}, ${value})`
+      : `gea::Value::boxCallable<${restFrom}, ${abi?.argumentsFrame === 'actual'}>(${value})`
+  if (representation.kind === 'constructor-family' || representation.kind === 'constructor-value-dispatch')
+    return restConstructText(representation.abi, cppTypeOf(representation), boxed)
+  return abi === null ? boxed : nullableFrameText(abi, cppTypeOf(representation), boxed)
+}
+
+const restConstructText = (abi: CallableAbi, constructorType: string, boxed: string): string =>
+  abi.restFrom === null || abi.restFrom !== abi.parameters.length - 1 || abi.parameters[abi.restFrom]?.value.kind !== 'array-object'
+    ? boxed
+    : `gea::Value::withRestConstruct<${constructorType}, ${abi.restFrom}>(${boxed})`
+
+const NULLABLE_RESULT_SLOT = 63
+
+/**
+ * `gea::Optional<T>` spells `T | null` and `T | undefined` alike, so a boxed
+ * callable states which of its slots read `null` as absence; without it a
+ * dynamic call refuses the `null` the parameter declares.
+ */
+export const nullableFrameText = (abi: CallableAbi, callableType: string, boxed: string): string => {
+  const shift = abi.receiver === null ? 0 : 1
+  const slots = abi.parameters.flatMap(({ value }, index) => {
+    const slot = index === abi.restFrom && value.kind === 'array-object' ? value.element : value
+    return nullAbsent(slot) && index + shift < NULLABLE_RESULT_SLOT ? [index + shift] : []
+  })
+  if (nullAbsent(abi.result)) slots.push(NULLABLE_RESULT_SLOT)
+  if (slots.length === 0) return boxed
+  const mask = slots.reduce((bits, slot) => bits | (1n << BigInt(slot)), 0n)
+  const restFrom = abi.restFrom === null ? -1 : abi.restFrom + shift
+  return `gea::Value::withNullableFrame<${mask}ULL, ${restFrom}, ${abi.argumentsFrame === 'actual'}, ${callableType}>(${boxed})`
 }
 
 /**
@@ -4296,12 +4333,12 @@ export const boxDiscriminantsOfArm = (arm: TaggedUnionArm): BoxDiscriminant[] | 
 }
 
 /**
- * The site string a failed unbox aborts with.
+ * The site string a failed unbox throws with.
  *
- * `gea::detail::refusePayloadMismatch` prints this verbatim, and in a release
- * build it is the ONLY evidence the abort carries: the generated C++ ships with
+ * `gea::detail::throwValueMismatch` carries this verbatim, and in a release
+ * build it is the ONLY evidence an uncaught one leaves: the generated C++ ships with
  * no debug info, so the backtrace names an enclosing function and nothing more.
- * A function that unboxes twice then has two indistinguishable aborts, and
+ * A function that unboxes twice then has two indistinguishable failures, and
  * finding which one fired costs a rebuild. Naming the carrier the read demanded
  * makes the message itself the answer.
  */
@@ -4460,7 +4497,7 @@ const unboxedLoadTextAt = (
     return (
       `[](const gea::Value& ${value}) -> ${type} { ` +
       `if (${value}.tag() != gea::Value::Tag::Function || !(${membership})) ` +
-      `gea::detail::refusePayloadMismatch("an assertion to an authenticated callable"); return ${load}; }(${text})`
+      `gea::detail::throwValueMismatch("an assertion to an authenticated callable"); return ${load}; }(${text})`
     )
   }
   // A class assertion is a checked projection of the authenticated allocation
@@ -4540,7 +4577,7 @@ const unboxedLoadTextAt = (
         const chosenLoad = unboxedLoadText(target.arms[chosenIdx]!.value, text)
         if (chosenLoad !== null) {
           const targetType = cppTypeOf(target)
-          return `(${text}.tag() == gea::Value::Tag::Function ? ${targetType}::ofArm<${chosenIdx}>(${chosenLoad}) : ([]() -> ${targetType} { gea::detail::refusePayloadMismatch("a dynamic value admitted by no union arm"); }()))`
+          return `(${text}.tag() == gea::Value::Tag::Function ? ${targetType}::ofArm<${chosenIdx}>(${chosenLoad}) : ([]() -> ${targetType} { gea::detail::throwValueMismatch("a dynamic value admitted by no union arm"); }()))`
         }
       }
     }
@@ -4640,7 +4677,7 @@ const unboxedLoadTextAt = (
     // would otherwise turn (for example) Boolean into whichever arm happens
     // to be last. A box matching no published member is invalid for this
     // union and refuses before any member coercion can run.
-    const refused = `([]() -> ${targetType} { gea::detail::refusePayloadMismatch("a dynamic value admitted by no union arm"); }())`
+    const refused = `([]() -> ${targetType} { gea::detail::throwValueMismatch("a dynamic value admitted by no union arm"); }())`
     const typed = target.arms.map((_, index) => index).filter((index) => index !== catchAll)
     let result = catchAll >= 0 ? armText(catchAll) : refused
     // A string-keyed dictionary arm also admits an ordinary dynamic object by
@@ -6179,7 +6216,7 @@ const dynamicWrapperTextAt = (ctx: ConversionSite, plan: DynamicWrapperPlan, nod
   const entrywise = plan.arms.filter((entry) => entry.byEntries)
   let result =
     shaped.length === 0 && elementwise.length === 0 && entrywise.length === 0
-      ? `([]() -> ${targetType} { gea::detail::refusePayloadMismatch("a dynamic value admitted by no union arm"); }())`
+      ? `([]() -> ${targetType} { gea::detail::throwValueMismatch("a dynamic value admitted by no union arm"); }())`
       : `([]() -> ${targetType} { gea::host::throwRuntimeError("TypeError", ${cppStringLiteral("a dynamic value is none of the union's object arms")}); }())`
   for (let index = shaped.length - 1; index >= 0; index--) {
     const entry = shaped[index]!
@@ -6306,7 +6343,7 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
       if (!checkedNativeFieldReadMismatchOf(node.source, node.target, materializer.checkedNativeFieldRead.checked)) return null
       return (
         `[&](const ${cppTypeOf(node.source)}& gea_checked_field) -> ${cppTypeOf(node.target)} { ` +
-        `(void)gea_checked_field; gea::detail::refusePayloadMismatch(${cppStringLiteral(assertionSite(node.target))}); }(${text})`
+        `(void)gea_checked_field; gea::detail::throwValueMismatch(${cppStringLiteral(assertionSite(node.target))}); }(${text})`
       )
     }
     if (materializer.id === SIBLING_CLASS_ARGUMENT)

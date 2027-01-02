@@ -21,15 +21,17 @@ inline void traceDocumentOverlay(const Dictionary<Value>* table, RefVisitor& vis
 }
 inline bool readDocumentOverlay(const Dictionary<Value>* table, std::string_view key, Value& out) {
   const auto overlay = documentOverlay(table);
+  if (!overlay) return false;
   const auto property = PropertyKey::string(std::string(key));
-  if (!overlay || (overlay->ownProperty(property) == nullptr && table->hasStoredKey(key)) || !overlay->hasProperty(property)) return false;
+  if ((overlay->ownProperty(property) == nullptr && table->hasStoredKey(key)) || !overlay->hasProperty(property)) return false;
   out = overlay->getWithNativeReceiver(property, NativeCallReceiver::object(documentRef(table)));
   return true;
 }
 inline bool hasDocumentOverlay(const Dictionary<Value>* table, std::string_view key, bool own) {
   const auto overlay = documentOverlay(table);
+  if (!overlay) return false;
   const auto property = PropertyKey::string(std::string(key));
-  return overlay && (own ? overlay->ownProperty(property) != nullptr : overlay->hasProperty(property));
+  return own ? overlay->ownProperty(property) != nullptr : overlay->hasProperty(property);
 }
 inline bool hasDocumentOverlayKeys(const Dictionary<Value>* table) {
   const auto overlay = documentOverlay(table);

@@ -15937,6 +15937,8 @@ class Dictionary {
   explicit Dictionary(std::shared_ptr<const detail::DictionaryViewSource<V>> view) : view_(std::move(view)) {}
   bool hasNativePropertyOverlay() const { return nativeOverlay_; }
   void noteNativePropertyOverlay() { nativeOverlay_ = true; }
+  bool hasNullPrototype() const { return nullPrototype_; }
+  void noteNullPrototype() { nullPrototype_ = true; }
   bool hasStoredKey(std::string_view key) const { return (first_ && first_->first == key) || findPosition(key) != npos; }
   const void* identity() const { return view_ ? view_->identity() : static_cast<const void*>(this); }
   Ref<void> viewAnchor() const { return view_ ? view_->anchor() : Ref<void>(); }
@@ -16726,6 +16728,7 @@ class Dictionary {
 
  private:
   bool nativeOverlay_ = false;
+  bool nullPrototype_ = false;
   /** 10.1.11's order, optionally filtered to 7.3.23's enumerable subset. */
   std::vector<std::string> orderedKeys(bool enumerableOnly) const {
     std::vector<std::string> keys;
@@ -19688,6 +19691,13 @@ class Iterator {
   bool done_ = false;
 };
 
+namespace detail {
+template <typename T>
+struct IsIteratorPayload : std::false_type {};
+template <typename E, typename TReturn, typename TNext>
+struct IsIteratorPayload<Iterator<E, TReturn, TNext>> : std::true_type {};
+}  // namespace detail
+
 // These layouts are used only after the emitter proves that the SSA cursor
 // is consumed exclusively by next/done operations. No observable iterator
 // identity or shared advancement is removed; escaped cursors still use Iterator.
@@ -22542,10 +22552,13 @@ inline std::vector<const void*>& promisePayloadTypes() {
  * it (ECMA-262 27.2.1.3.2) rather than fulfil with the promise object. Both
  * need `V`, which only the boxing site knows, so the box registers them.
  */
+struct PromiseInspection;
+
 struct BoxedPromiseOps {
   const void* payloadType;
   Value (*method)(const Value& self, const PropertyKey& key);
   void (*forward)(const Value& self, Promise<Value>& target);
+  PromiseInspection (*inspect)(const Value& self);
 };
 
 inline std::vector<BoxedPromiseOps>& boxedPromiseOps() {
@@ -22656,6 +22669,8 @@ struct IsNativeErrorRefPayload<gea::Ref<T>> : std::bool_constant<std::is_base_of
 // One descriptor for an erased payload type. Per-value storage keeps only
 // ownership, scalar data, JS flags, and the allocated class identity; none of
 // these immutable type facts needs to be copied through a dynamic traversal.
+enum class IntrinsicPrototype : unsigned char { Unmodeled, Object, Null, Class };
+
 struct ValueMetadata {
   const NativeFieldOps* fields;
   const NativePrototypeOps* prototype;
@@ -22673,8 +22688,23 @@ struct ValueMetadata {
   const void* (*hostOwnerIdentity)(const void*);
   bool (*nativeViewValue)(const void*, Value&);
   const NativeDocumentOps* document;
-  bool (*objectPrototype)(const void*) = nullptr;
+  IntrinsicPrototype (*intrinsicPrototype)(const void*) = nullptr;
+  const char* (*constructorName)(const void*) = nullptr;
+  std::string (*classText)(const void*) = nullptr;
+  const char* opaqueText = nullptr;
 };
+template <typename T>
+inline constexpr const char* opaqueTextOf = nullptr;
+template <typename K, typename V>
+inline constexpr const char* opaqueTextOf<gea::Ref<WeakMap<K, V>>> = "WeakMap { <items unknown> }";
+template <typename K>
+inline constexpr const char* opaqueTextOf<gea::Ref<WeakSet<K>>> = "WeakSet { <items unknown> }";
+template <typename T>
+struct IsConstructorPayload : std::false_type {};
+template <typename Signature>
+struct IsConstructorPayload<ConstructorObject<Signature>> : std::true_type {};
+template <typename T>
+std::string nativeClassText(const void* payload);
 inline constexpr ValueMetadata emptyValueMetadata{nullptr, nullptr, nullptr, nullptr, nullptr, -1, false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 /**
@@ -22699,19 +22729,25 @@ template <typename V>
 inline constexpr bool ordinaryRecordPayload<Dictionary<V>> = true;
 
 template <typename T>
-bool hasIntrinsicRecordPrototype(const void* payload) {
+IntrinsicPrototype intrinsicPrototypeOf(const void* payload) {
   const T& ref = *static_cast<const T*>(payload);
   using Target = typename T::element_type;
-  if constexpr (ordinaryRecordPayload<Target>) return true;
+  if constexpr (requires { ref->hasNullPrototype(); })
+    if (ref->hasNullPrototype()) return IntrinsicPrototype::Null;
+  if constexpr (ordinaryRecordPayload<Target>) return IntrinsicPrototype::Object;
   if constexpr (requires { ref->gea_method_state; }) {
     // A literal may borrow a class's data layout while retaining a distinct
     // allocation identity. A root class's prototype also inherits from Object.
-    if (refPayloadIdentity(ref) == &PlainObjectOperationsFor<Target>::table) return true;
+    if (refPayloadIdentity(ref) == &PlainObjectOperationsFor<Target>::table) return IntrinsicPrototype::Object;
     const auto& state = ref->gea_method_state;
-    return state && state->prototypeObject.get() == ref.get() && !state->parent;
+    const bool isRootPrototype = state && state->prototypeObject.get() == ref.get() && !state->parent;
+    return isRootPrototype ? IntrinsicPrototype::Object : IntrinsicPrototype::Class;
   }
-  return false;
+  return IntrinsicPrototype::Unmodeled;
 }
+
+template <typename T>
+bool iteratorViewValue(const void* payload, Value& out);
 
 template <typename T, int RestFrom = -1, bool ActualArguments = false>
 const ValueMetadata* valueMetadataFor() {
@@ -22724,10 +22760,18 @@ const ValueMetadata* valueMetadataFor() {
     bool (*viewValue)(const void*, Value&) = nullptr;
     const NativeDocumentOps* document = nullptr;
     const NativeArrayOps* elements = nullptr;
-    bool (*objectPrototype)(const void*) = nullptr;
+    IntrinsicPrototype (*intrinsicPrototype)(const void*) = nullptr;
+    const char* (*constructorName)(const void*) = nullptr;
+    std::string (*classText)(const void*) = nullptr;
+    if constexpr (IsConstructorPayload<T>::value) classText = &nativeClassText<T>;
     if constexpr (IsRefPayload<T>::value) {
+      if constexpr (requires(const T& ref) { ref->gea_constructorName(); })
+        constructorName = +[](const void* payload) -> const char* {
+          const T& ref = *static_cast<const T*>(payload);
+          return ref ? ref->gea_constructorName() : nullptr;
+        };
       if constexpr (ordinaryRecordPayload<typename T::element_type> || requires(const T& ref) { ref->gea_method_state; })
-        objectPrototype = &hasIntrinsicRecordPrototype<T>;
+        intrinsicPrototype = &intrinsicPrototypeOf<T>;
       if constexpr (!dynamicProtocolOmitted<typename T::element_type>) {
         document = nativeDocumentOpsFor<typename T::element_type>();
         elements = nativeArrayOpsFor<T>();
@@ -22754,16 +22798,21 @@ const ValueMetadata* valueMetadataFor() {
         return value->dynamicViewValue(out);
       };
     }
+    if constexpr (IsIteratorPayload<T>::value) viewValue = &iteratorViewValue<T>;
     return ValueMetadata{nativeFieldOpsFor<T>(), nativePrototypeOpsFor<T>(), calls,
                          elements, payloadTypeTagFor<T>(), RestFrom, ActualArguments,
                          IsArrayPayload<T>::value, IsMapPayload<T>::value, IsSetPayload<T>::value, IsNativeErrorRefPayload<T>::value,
-                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document, objectPrototype};
+                         nativeConstructFor<T>(), anchor, hostOwnerIdentity, viewValue, document, intrinsicPrototype, constructorName, classText, opaqueTextOf<T>};
   }();
   return &metadata;
 }
 
 template <typename T>
 const ValueMetadata* callableFrameMetadataFor(const NativeCallableFrame& frame);
+template <typename T, std::uint64_t NullableSlots, int RestFrom, bool ActualArguments>
+const ValueMetadata* nullableFrameMetadataFor(const ValueMetadata* plain);
+template <typename T, std::size_t RestFrom>
+const ValueMetadata* restConstructMetadataFor();
 }  // namespace detail
 
 namespace detail {
@@ -22829,6 +22878,11 @@ class Value {
       if (value && value->nativeOwner() != nullptr) return detail::observeNativeDocumentOwner(*value->nativeOwner());
       if (value && value->alias() != nullptr) return value->alias()->object;
     }
+    // A `never[]` is typed by what it holds so far, not by what a reader of
+    // `any` may push into it.
+    if constexpr (std::is_same_v<std::decay_t<T>, gea::Ref<gea::ArrayObject<gea::Undefined>>>) {
+      if (value && value->length() == 0) return box(tag, detail::neverTwinOf<Value>(value));
+    }
     // An empty `Ref` IS `null`: `optional.ts` collapses `C | null` onto the
     // bare `gea::Ref<C>`, whose default construction stands for the literal,
     // and every unbox of such a carrier already reads `Null` back as that
@@ -22870,6 +22924,8 @@ class Value {
         // real table, using `metadata_` (set just below) to recover them.
         result.functionObject_ = value.functionObjectIdentity();
       } else if constexpr (detail::IsNativeConstructorObject<std::decay_t<T>>::value) {
+        if (value.construct_ == nullptr && value.environment == nullptr)
+          gea::host::throwRuntimeError("ReferenceError", "Cannot access binding before initialization");
         // A constructor's function object is its class evaluation's
         // (`constructorEnvironmentIdentity`), so every box of one class --
         // and every native read of it -- sees one property table.
@@ -23174,6 +23230,25 @@ class Value {
     return result;
   }
 
+  /**
+   * The same function box, with the null-absent slots of its ABI stated.
+   *
+   * `Optional<T>` does not say whether its absence is `null` or `undefined`,
+   * so only the emitter can tell a dynamic call which slots read `null`.
+   * Bit N is physical argument N (the element type for a rest slot), and bit
+   * 63 is the result.
+   */
+  template <typename T, std::size_t RestFrom>
+  static Value withRestConstruct(Value boxed) {
+    boxed.metadata_ = detail::restConstructMetadataFor<T, RestFrom>();
+    return boxed;
+  }
+  template <std::uint64_t NullableSlots, int RestFrom, bool ActualArguments, typename T>
+  static Value withNullableFrame(Value boxed) {
+    boxed.metadata_ = detail::nullableFrameMetadataFor<T, NullableSlots, RestFrom, ActualArguments>(boxed.metadata_);
+    return boxed;
+  }
+
   /** The table behind a dynamic object, or `nullptr` for every other box -- including a `Tag::Object` box holding a record, a class instance or a host handle. */
   gea::Ref<class DynamicObject> asDynamicObject() const;
 
@@ -23280,8 +23355,15 @@ class Value {
   /** The original native object at an explicit dynamic boundary; typed payload recovery still names this view. */
   bool nativeViewValue(Value& out) const { return metadata_->nativeViewValue != nullptr && metadata_->nativeViewValue(payload(), out); }
   const detail::NativeDocumentOps* nativeDocumentOperations() const { return metadata_->document; }
-  bool hasIntrinsicRecordPrototype() const {
-    return metadata_->objectPrototype && metadata_->objectPrototype(payload());
+  std::optional<std::string> nativeClassText() const {
+    return metadata_->classText ? std::optional<std::string>(metadata_->classText(payload())) : std::nullopt;
+  }
+  const char* opaqueText() const { return metadata_->opaqueText; }
+  const char* nativeConstructorName() const {
+    return metadata_->constructorName ? metadata_->constructorName(payload()) : nullptr;
+  }
+  detail::IntrinsicPrototype intrinsicPrototype() const {
+    return metadata_->intrinsicPrototype ? metadata_->intrinsicPrototype(payload()) : detail::IntrinsicPrototype::Unmodeled;
   }
 
   /**
@@ -25292,6 +25374,7 @@ struct NativeClassMethodState {
     Ref<void> value;
   };
   const void* declaration = nullptr;
+  const char* className = nullptr;
   Ref<NativeClassMethodState> parent;
   Ref<void> prototypeObject;
   std::vector<std::pair<const void*, Ref<FunctionObjectIdentity>>> methods;
@@ -25334,9 +25417,21 @@ template <typename NativeClass>
 PackedEnvironment allocateNativeClassMethodEnvironment(Ref<NativeClassMethodState> parent = {}) {
   auto state = makeRef<NativeClassMethodState>();
   state->declaration = &nativeClassMethodDeclaration<NativeClass>;
+  if constexpr (requires { NativeClass::gea_class_name; }) state->className = NativeClass::gea_class_name;
   state->parent = std::move(parent);
   return nativeClassMethodEnvironment(std::move(state));
 }
+
+namespace detail {
+template <typename T>
+std::string nativeClassText(const void* payload) {
+  const auto* state = static_cast<const NativeClassMethodState*>(static_cast<const T*>(payload)->environment);
+  std::string text = "[class ";
+  text += state && state->className ? state->className : "(anonymous)";
+  if (state && state->parent && state->parent->className) text += std::string(" extends ") + state->parent->className;
+  return text + "]";
+}
+}  // namespace detail
 
 /**
  * Every `ConstructorObject` closes over a `NativeClassMethodState`: a program
@@ -26727,10 +26822,7 @@ inline bool dataViewPrototypeChainHas(const PropertyKey& key) {
 
 /** A write through the dynamic path whose boxed tag is not the one the named native field holds. */
 [[noreturn]] inline void refuseFieldTagMismatch(const char* structName, std::string_view field) {
-  std::fprintf(stderr, "gea: dynamic write of %s::", structName);
-  std::fwrite(field.data(), 1, field.size(), stderr);
-  std::fputs(" with a value of the wrong type\n", stderr);
-  gea::detail::abortAfterFlush();
+  gea::host::throwRuntimeError("TypeError", "dynamic write of " + std::string(structName) + "::" + std::string(field) + " with a value of the wrong type");
 }
 
 /**
@@ -27851,6 +27943,10 @@ const T& unboxField(const Value& value, Value::Tag expected, const char* structN
 }
 
 /** A dynamic property read landing in a concrete carrier: the same check, named by the site rather than by a struct field. */
+[[noreturn]] inline void throwValueMismatch(const char* site) {
+  gea::host::throwRuntimeError("TypeError", std::string(site) + " read a dynamic property whose value is not of the declared type");
+}
+
 [[noreturn]] inline void refusePayloadMismatch(const char* site) {
   std::fprintf(stderr, "gea: %s read a dynamic property whose value is not of the declared type\n", site);
   gea::detail::abortAfterFlush();
@@ -27869,7 +27965,7 @@ const T& unboxField(const Value& value, Value::Tag expected, const char* structN
  */
 template <typename T>
 const T& unboxAs(const Value& value, Value::Tag expected, const char* site) {
-  if (value.tag() != expected || value.payloadType() != payloadTypeTagFor<T>()) refusePayloadMismatch(site);
+  if (value.tag() != expected || value.payloadType() != payloadTypeTagFor<T>()) throwValueMismatch(site);
   return value.as<T>();
 }
 
@@ -27954,7 +28050,7 @@ gea::Ref<Target> unboxClassRef(const Value& value, const char* site) {
   // boxed it was this one.
   if (value.tag() != Value::Tag::Object || !value.classObject() ||
       (!classIdentityExtends(value.classIdentity(), target) && value.classIdentity() != &PlainObjectOperationsFor<Target>::table)) {
-    refusePayloadMismatch(site);
+    throwValueMismatch(site);
   }
   return value.classObject().template staticCast<Target>();
 }
@@ -27987,7 +28083,7 @@ gea::Ref<Target> unboxCaughtClassRef(const Value& value) {
  * narrowed to the one case it structurally cannot cover.
  */
 inline gea::Undefined unboxUndefinedValue(const Value& value, const char* site) {
-  if (value.tag() != Value::Tag::Undefined) refusePayloadMismatch(site);
+  if (value.tag() != Value::Tag::Undefined) throwValueMismatch(site);
   return gea::Undefined{};
 }
 
@@ -28013,13 +28109,13 @@ inline gea::Undefined unboxUndefinedValue(const Value& value, const char* site) 
  * the whole sum `never`. 15 of one large program's 74 unmet obligations were that arm.
  */
 inline std::nullptr_t unboxNullValue(const Value& value, const char* site) {
-  if (value.tag() != Value::Tag::Null) refusePayloadMismatch(site);
+  if (value.tag() != Value::Tag::Null) throwValueMismatch(site);
   return nullptr;
 }
 
 /** A Function-typed dynamic arm stays boxed; verify its runtime brand and preserve that exact Value. */
 inline gea::Value unboxFunctionValue(const Value& value, const char* site) {
-  if (value.tag() != Value::Tag::Function) refusePayloadMismatch(site);
+  if (value.tag() != Value::Tag::Function) throwValueMismatch(site);
   return value;
 }
 
@@ -28094,8 +28190,7 @@ Cursor enumerateIfPresent(const gea::Optional<T>& source) {
 
 /** A call through a box that omitted an argument a concrete parameter needs. */
 [[noreturn]] inline void refuseMissingCallArgument(std::size_t position) {
-  std::fprintf(stderr, "gea: a dynamic call omitted argument %zu, whose parameter has no absent state\n", position);
-  gea::detail::abortAfterFlush();
+  gea::host::throwRuntimeError("TypeError", "a dynamic call omitted argument " + std::to_string(position) + ", whose parameter has no absent state");
 }
 
 /**
@@ -28148,7 +28243,7 @@ struct DynamicCarrier<FunctionValue> {
   static bool accepts(const Value& value) { return value.tag() == Value::Tag::Function; }
   static FunctionValue in(const Value& value, std::size_t position) {
     if (value.tag() == Value::Tag::Undefined) refuseMissingCallArgument(position);
-    if (!accepts(value)) refusePayloadMismatch("a dynamic Function union argument");
+    if (!accepts(value)) throwValueMismatch("a dynamic Function union argument");
     return FunctionValue(value);
   }
 };
@@ -28208,7 +28303,7 @@ struct DynamicCarrier<Symbol> {
     return value.tag() == Value::Tag::Symbol && value.payloadType() == payloadTypeTagFor<Symbol>();
   }
   static Symbol in(const Value& value, std::size_t) {
-    if (!accepts(value)) refusePayloadMismatch("a dynamic symbol argument");
+    if (!accepts(value)) throwValueMismatch("a dynamic symbol argument");
     return value.as<Symbol>();
   }
 };
@@ -28440,7 +28535,7 @@ struct DynamicCarrier<Iterator<E, TReturn, TNext>> {
   static Self in(const Value& value, std::size_t position) {
     if (value.tag() == Value::Tag::Undefined) refuseMissingCallArgument(position);
     if (accepts(value)) return value.as<Self>();
-    if (value.tag() != Value::Tag::Object && value.tag() != Value::Tag::Function) refusePayloadMismatch("an iterator read out of a dynamic value");
+    if (value.tag() != Value::Tag::Object && value.tag() != Value::Tag::Function) throwValueMismatch("an iterator read out of a dynamic value");
     auto steps = gea::makeRef<typename Self::ProtocolSteps>();
     steps->next = [value](E& out, [[maybe_unused]] Completion& completion) -> bool {
       const Value result = value.getProperty(PropertyKey::string("next")).callWithReceiver(NativeCallReceiver::fromValue(value), {});
@@ -28471,7 +28566,7 @@ struct DynamicCarrier<gea::Undefined> {
   static Value out(const gea::Undefined&) { return Value(); }
   static bool accepts(const Value& value) { return value.tag() == Value::Tag::Undefined; }
   static gea::Undefined in(const Value& value, std::size_t) {
-    if (!accepts(value)) refusePayloadMismatch("a dynamic undefined argument");
+    if (!accepts(value)) throwValueMismatch("a dynamic undefined argument");
     return gea::Undefined{};
   }
 };
@@ -28483,7 +28578,7 @@ struct DynamicCarrier<std::nullptr_t> {
   static bool accepts(const Value& value) { return value.tag() == Value::Tag::Null; }
   static std::nullptr_t in(const Value& value, std::size_t position) {
     if (value.tag() == Value::Tag::Undefined) refuseMissingCallArgument(position);
-    if (!accepts(value)) refusePayloadMismatch("a dynamic null argument");
+    if (!accepts(value)) throwValueMismatch("a dynamic null argument");
     return nullptr;
   }
 };
@@ -28681,7 +28776,7 @@ struct DynamicCarrier<CallableObject<Result(Arguments...)>> {
                                  typename Self::RecordedEntry entry, const Environment& environment, bool targetActualArguments = false) {
     static_assert(supported, "a checked dynamic callable adapter requires an exact carrier for every frame position");
     if (value.tag() == Value::Tag::Undefined) refuseMissingCallArgument(position);
-    if (value.tag() != Value::Tag::Function) refusePayloadMismatch("a dynamic call argument");
+    if (value.tag() != Value::Tag::Function) throwValueMismatch("a dynamic call argument");
     // `(a, values: T[])` and `(a, ...values: T[])` have the same C++ type.
     // The boxed ABI metadata is therefore part of exact identity: returning a
     // non-rest payload for a rest target would pass the packed Array as one JS
@@ -28833,7 +28928,7 @@ template <std::size_t Index, typename Union, typename... Arms>
 Union armFromValue(const Value& value, std::size_t live, std::size_t position) {
   if constexpr (Index >= sizeof...(Arms)) {
     (void)live;
-    refusePayloadMismatch("a dynamic call argument");
+    throwValueMismatch("a dynamic call argument");
   } else {
     using Arm = typename TaggedUnionArmType<Index, Arms...>::type;
     if (live == Index) return Union::template ofArm<Index>(DynamicCarrier<Arm>::in(value, position));
@@ -28895,7 +28990,7 @@ template <std::size_t Index, typename Union, typename... Arms>
 Union callableArmFromValue(const Value& value, std::size_t live, std::size_t position) {
   if constexpr (Index >= sizeof...(Arms)) {
     (void)live;
-    refusePayloadMismatch("a dynamic callable union argument");
+    throwValueMismatch("a dynamic callable union argument");
   } else {
     using Arm = typename TaggedUnionArmType<Index, Arms...>::type;
     if (live == Index) return Union::template ofArm<Index>(DynamicCallableCarrier<Arm>::in(value, position));
@@ -28935,7 +29030,7 @@ struct DynamicCallableCarrier<TaggedUnion<Arms...>> {
     if (matches > 1) refusePayloadMismatch("a dynamic callable union argument matched overlapping arms");
     const std::size_t live =
       matches == 1 ? callableLiveArmOf<0, Arms...>(value) : callableRemainderArm<0, Arms...>();
-    if (live >= sizeof...(Arms)) refusePayloadMismatch("a dynamic callable union argument");
+    if (live >= sizeof...(Arms)) throwValueMismatch("a dynamic callable union argument");
     return callableArmFromValue<0, Self, Arms...>(value, live, position);
   }
 };
@@ -29041,7 +29136,7 @@ struct DynamicCarrier<TaggedUnion<Arms...>> {
   static TaggedUnion<Arms...> in(const Value& value, std::size_t position) {
     if (value.tag() == Value::Tag::Undefined) refuseMissingCallArgument(position);
     const std::size_t live = liveArmOf<0, Arms...>(value);
-    if (live >= sizeof...(Arms)) refusePayloadMismatch("a dynamic call argument");
+    if (live >= sizeof...(Arms)) throwValueMismatch("a dynamic call argument");
     return armFromValue<0, TaggedUnion<Arms...>, Arms...>(value, live, position);
   }
 };
@@ -29065,7 +29160,7 @@ struct DynamicFieldDescriptorAdapter<TaggedUnion<Arms...>> {
     if constexpr (Index >= sizeof...(Arms)) {
       (void)value;
       (void)live;
-      refusePayloadMismatch("a native field descriptor value");
+      throwValueMismatch("a native field descriptor value");
     } else {
       using Arm = typename TaggedUnionArmType<Index, Arms...>::type;
       if (live == Index) return TaggedUnion<Arms...>::template ofArm<Index>(DynamicFieldDescriptorAdapter<Arm>::in(value));
@@ -29076,7 +29171,7 @@ struct DynamicFieldDescriptorAdapter<TaggedUnion<Arms...>> {
  public:
   static TaggedUnion<Arms...> in(const Value& value) {
     const std::size_t live = liveArmOf<0, Arms...>(value);
-    if (live >= sizeof...(Arms)) refusePayloadMismatch("a native field descriptor value");
+    if (live >= sizeof...(Arms)) throwValueMismatch("a native field descriptor value");
     return arm<0>(value, live);
   }
 };
@@ -29640,7 +29735,7 @@ inline gea::Ref<Map<Value, Value>> unboxDynamicMap(const Value& value, const cha
     for (const BoxedMapOps& ops : boxedMapOps())
       if (ops.payloadType == value.payloadType()) return ops.view(value);
   }
-  refusePayloadMismatch(site);
+  throwValueMismatch(site);
 }
 
 /**
@@ -29726,7 +29821,7 @@ inline gea::Ref<Set<Value>> unboxDynamicSet(const Value& value, const char* site
     for (const BoxedSetOps& ops : boxedSetOps())
       if (ops.payloadType == value.payloadType()) return ops.view(value);
   }
-  refusePayloadMismatch(site);
+  throwValueMismatch(site);
 }
 
 /**
@@ -29780,7 +29875,7 @@ inline double arrayIndexFromDynamicKey(const Value& key) {
     case Value::Tag::Boolean:
       return 4294967295.0;
     default:
-      refusePayloadMismatch("an array element read keyed by an object, symbol or bigint needs ToPropertyKey, which is not performed here");
+      throwValueMismatch("an array element read keyed by an object, symbol or bigint needs ToPropertyKey, which is not performed here");
   }
 }
 
@@ -30067,8 +30162,36 @@ struct NativeDynamicReceiverArgument<TaggedUnion<Arms...>> {
   }
 };
 
-template <typename Callable, typename Result, typename Arguments, int RestFrom = -1, bool ActualArguments = false>
+inline constexpr std::size_t nullableResultSlot = 63;
+
+template <typename T>
+struct NullAbsentCarrier {
+  static Value out(const T& value) { return DynamicCallableCarrier<T>::out(value); }
+  static T in(const Value& value, std::size_t position) { return DynamicCallableCarrier<T>::in(value, position); }
+};
+template <typename T>
+struct NullAbsentCarrier<Optional<T>> {
+  static Value out(const Optional<T>& value) {
+    return value.has_value() ? DynamicCallableCarrier<T>::out(*value) : Value::box(Value::Tag::Null, nullptr);
+  }
+  static Optional<T> in(const Value& value, std::size_t position) {
+    if (value.tag() == Value::Tag::Null) return Optional<T>();
+    return DynamicCallableCarrier<Optional<T>>::in(value, position);
+  }
+};
+template <typename Element>
+struct NullAbsentCarrier<gea::Ref<gea::ArrayObject<Element>>> {
+  static gea::Ref<gea::ArrayObject<Element>> pack(const Value* arguments, std::size_t count, std::size_t from) {
+    auto rest = gea::makeRef<gea::ArrayObject<Element>>();
+    for (std::size_t at = from; at < count; at += 1) rest->push(NullAbsentCarrier<Element>::in(arguments[at], at));
+    return rest;
+  }
+};
+
+template <typename Callable, typename Result, typename Arguments, int RestFrom = -1, bool ActualArguments = false,
+          std::uint64_t NullableSlots = 0>
 struct NativeDynamicCallFrame {
+  static constexpr bool nullable(std::size_t slot) { return slot <= nullableResultSlot && ((NullableSlots >> slot) & 1) != 0; }
   template <std::size_t Position, bool PhysicalThis>
   static auto argument(const NativeCallReceiver& receiver, const Value* arguments, std::size_t count)
       -> std::tuple_element_t<Position, Arguments> {
@@ -30078,10 +30201,13 @@ struct NativeDynamicCallFrame {
       if (!value) host::throwRuntimeError("TypeError", "a logical receiver does not match the callable's authenticated physical frame");
       return std::move(*value);
     } else if constexpr (static_cast<int>(Position) == RestFrom) {
-      return DynamicRestArgument<Argument>::pack(arguments, count, ActualArguments ? 0 : Position - (PhysicalThis ? 1 : 0));
+      constexpr std::size_t from = ActualArguments ? 0 : Position - (PhysicalThis ? 1 : 0);
+      if constexpr (nullable(Position)) return NullAbsentCarrier<Argument>::pack(arguments, count, from);
+      else return DynamicRestArgument<Argument>::pack(arguments, count, from);
     } else {
       constexpr auto logicalPosition = Position - (PhysicalThis ? 1 : 0);
-      return DynamicCallableCarrier<Argument>::in(dynamicCallArgument(arguments, count, logicalPosition), logicalPosition);
+      using Carrier = std::conditional_t<nullable(Position), NullAbsentCarrier<Argument>, DynamicCallableCarrier<Argument>>;
+      return Carrier::in(dynamicCallArgument(arguments, count, logicalPosition), logicalPosition);
     }
   }
   template <bool PhysicalThis, std::size_t... Positions>
@@ -30092,6 +30218,7 @@ struct NativeDynamicCallFrame {
       else return callable.callWithReceiver(receiver, argument<Positions, false>(receiver, arguments, count)...);
     };
     if constexpr (std::is_void_v<Result>) { call(); return Value(); }
+    else if constexpr (nullable(nullableResultSlot)) return NullAbsentCarrier<Result>::out(call());
     else return DynamicCallableCarrier<Result>::out(call());
   }
   static Value call(const void* payload, const NativeCallReceiver& receiver,
@@ -30349,6 +30476,38 @@ NativeConstructThunk nativeConstructFor() {
   else return nullptr;
 }
 
+template <typename T, std::size_t RestFrom>
+struct RestConstructSignature;
+
+template <typename Constructed, typename... Arguments, std::size_t RestFrom>
+struct RestConstructSignature<ConstructorObject<Constructed(Arguments...)>, RestFrom> {
+  using Rest = std::tuple_element_t<RestFrom, std::tuple<Arguments...>>;
+
+  static Value construct(const void* payload, const Value* arguments, std::size_t count) {
+    return invoke(*static_cast<const ConstructorObject<Constructed(Arguments...)>*>(payload), arguments, count,
+                  std::make_index_sequence<RestFrom>{});
+  }
+
+ private:
+  template <std::size_t... Positions>
+  static Value invoke(const ConstructorObject<Constructed(Arguments...)>& constructor, const Value* arguments, std::size_t count,
+                      std::index_sequence<Positions...>) {
+    return DynamicCallableCarrier<Constructed>::out(constructor.construct(
+      DynamicCallableCarrier<std::tuple_element_t<Positions, std::tuple<Arguments...>>>::in(dynamicCallArgument(arguments, count, Positions), Positions)...,
+      DynamicRestArgument<Rest>::pack(arguments, count, RestFrom)));
+  }
+};
+
+template <typename T, std::size_t RestFrom>
+const ValueMetadata* restConstructMetadataFor() {
+  static const ValueMetadata metadata = [] {
+    ValueMetadata packed = *valueMetadataFor<T>();
+    if (packed.construct != nullptr) packed.construct = &RestConstructSignature<T, RestFrom>::construct;
+    return packed;
+  }();
+  return &metadata;
+}
+
 template <bool Shaped, typename Args>
 struct RestSlotOf {
   using type = void;
@@ -30556,6 +30715,61 @@ const NativeCallOps* nativeRestCallOpsFor() {
   } else {
     return nullptr;
   }
+}
+
+/** An array of `T | null` handed to a box: its absent elements read `null`, which `Optional<T>` alone cannot say. */
+template <typename Element>
+void observeNullElements(gea::ArrayObject<Element>& array) {
+  if constexpr (DynamicCarrier<Element>::supported)
+    if (array.elementObserver == nullptr) array.elementObserver = &NullAbsentCarrier<Element>::out;
+}
+
+template <typename Storage>
+gea::Ref<Storage> observingNullElements(gea::Ref<Storage> array) {
+  if (array) observeNullElements(*array);
+  return array;
+}
+
+template <typename Callable, std::uint64_t NullableSlots, int RestFrom, bool ActualArguments>
+struct NullableCallFrame;
+template <typename Result, typename... Arguments, std::uint64_t NullableSlots, int RestFrom, bool ActualArguments>
+struct NullableCallFrame<CallableObject<Result(Arguments...)>, NullableSlots, RestFrom, ActualArguments>
+    : NativeDynamicCallFrame<CallableObject<Result(Arguments...)>, Result, std::tuple<Arguments...>, RestFrom, ActualArguments,
+                             NullableSlots> {};
+template <typename Result, typename... Arguments, typename Constructed, typename... ConstructArguments, std::uint64_t NullableSlots,
+          int RestFrom, bool ActualArguments>
+struct NullableCallFrame<CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>, NullableSlots, RestFrom,
+                         ActualArguments>
+    : NativeDynamicCallFrame<CallableConstructorObject<Result(Arguments...), Constructed(ConstructArguments...)>, Result,
+                             std::tuple<Arguments...>, RestFrom, ActualArguments, NullableSlots> {};
+
+template <typename T, std::uint64_t NullableSlots, int RestFrom, bool ActualArguments>
+const ValueMetadata* nullableFrameMetadataFor(const ValueMetadata* plain) {
+  const auto* described = valueMetadataFor<T, RestFrom, ActualArguments>();
+  if (plain != described || plain->calls == nullptr || plain->calls->call == nullptr) return plain;
+  if constexpr ([] {
+                  if constexpr (RestFrom < 0) return DynamicCallSignature<T>::supported;
+                  else return DynamicRestCallSignature<T, static_cast<std::size_t>(RestFrom), ActualArguments>::supported;
+                }()) {
+    using Frame = NullableCallFrame<T, NullableSlots, RestFrom, ActualArguments>;
+    static const NativeCallOps calls = [] {
+      NativeCallOps ops = *valueMetadataFor<T, RestFrom, ActualArguments>()->calls;
+      ops.call = +[](const void* payload, const Value* arguments, std::size_t count) {
+        return Frame::call(payload, NativeCallReceiver::undefined(), arguments, count, false);
+      };
+      ops.callWithReceiver = +[](const void* payload, const Value& receiver, const Value* arguments, std::size_t count) {
+        return Frame::call(payload, NativeCallReceiver::fromValue(receiver), arguments, count, false);
+      };
+      ops.callWithNativeReceiver = &Frame::call;
+      return ops;
+    }();
+    static const ValueMetadata metadata = [] {
+      ValueMetadata nullable = *valueMetadataFor<T, RestFrom, ActualArguments>();
+      nullable.calls = &calls;
+      return nullable;
+    }();
+    return &metadata;
+  } else return plain;
 }
 
 /**
@@ -47396,6 +47610,17 @@ bool strictlyEqual(const Optional<T>& left, const Optional<T>& right) {
   return strictlyEqual(*left, *right);
 }
 
+/** A union element carrier (`(string | symbol)[]`): values of different arms are different, and one arm compares as itself. */
+template <typename... Arms>
+bool strictlyEqual(const gea::TaggedUnion<Arms...>& left, const gea::TaggedUnion<Arms...>& right) {
+  if (left.index() != right.index()) return false;
+  bool same = false;
+  [&]<std::size_t... Indices>(std::index_sequence<Indices...>) {
+    ((left.template is<Indices>() ? (same = strictlyEqual(left.template get<Indices>(), right.template get<Indices>()), 0) : 0), ...);
+  }(std::index_sequence_for<Arms...>{});
+  return same;
+}
+
 // The keyed collections' own SameValueZero, not a second copy: an element
 // type from namespace `gea` (a `CallableObject`, a `Ref`) finds that one by
 // argument-dependent lookup, and two identical templates are ambiguous.
@@ -50585,16 +50810,21 @@ namespace console {
  * One console argument's text. Node formats console arguments with
  * `util.inspect`, not ToString, and for a Number the two differ in exactly one
  * value: inspect prints negative zero as `-0`, where ECMA-262 Number::toString
- * answers `0` (`console.log(-0)` vs `console.log(String(-0))`). Every other
- * tag keeps the ToString it had, so this widens nothing else.
+ * answers `0` (`console.log(-0)` vs `console.log(String(-0))`). An object is
+ * laid out by `gea_inspect.h`.
  */
 inline std::string inspect(double value) {
   if (value == 0 && std::signbit(value)) return "-0";
   return detail::toString(value);
 }
 
+inline std::string inspectObject(const gea::Value& value);
+
 inline std::string inspect(const gea::Value& value) {
   if (value.tag() == gea::Value::Tag::Number) return inspect(value.as<double>());
+  if (value.tag() == gea::Value::Tag::Object || value.tag() == gea::Value::Tag::Function) return inspectObject(value);
+  if (value.tag() == gea::Value::Tag::BigInt) return value.as<gea::BigInt>().toString() + "n";
+  if (value.tag() == gea::Value::Tag::Symbol) return symbolToString(value.as<gea::Symbol>());
   return detail::toString(value);
 }
 
@@ -50976,6 +51206,26 @@ inline gea::Promise<gea::Value> promiseResolveDynamic(const gea::Value& value) {
   return resolved;
 }
 
+struct PromiseInspection {
+  enum class State { Pending, Fulfilled, Rejected };
+  State state;
+  gea::Value value;
+};
+
+inline gea::Value rejectionValue(const std::exception_ptr& reason) {
+  GEA_EH_TRY_VALUE(gea_eh_caught) {
+    std::rethrow_exception(reason);
+  } GEA_EH_CATCH_VALUE(gea_eh_caught, thrown) {
+    return thrown;
+  } GEA_EH_END
+}
+
+inline PromiseInspection inspectPromise(const gea::Value& promise) {
+  for (const BoxedPromiseOps& ops : boxedPromiseOps())
+    if (ops.payloadType == promise.payloadType()) return ops.inspect(promise);
+  return {PromiseInspection::State::Pending, gea::Value()};
+}
+
 template <typename P>
 BoxedPromiseOps boxedPromiseOpsFor() {
   using V = typename BoxedPromiseValue<P>::type;
@@ -51030,6 +51280,13 @@ BoxedPromiseOps boxedPromiseOpsFor() {
             promise,
             [settled](const gea::Value& value) mutable { settled.resolve(value); },
             [settled](const gea::Value& reason) mutable { settled.reject(boxedRejection(reason)); });
+      },
+      [](const gea::Value& self) -> PromiseInspection {
+        const P& promise = unboxAs<P>(self, gea::Value::Tag::Object, "a boxed promise inspection");
+        if (!promise.settled()) return {PromiseInspection::State::Pending, gea::Value()};
+        if (promise.rejected()) return {PromiseInspection::State::Rejected, rejectionValue(promise.rejection())};
+        if constexpr (std::is_void_v<V>) return {PromiseInspection::State::Fulfilled, gea::Value()};
+        else return {PromiseInspection::State::Fulfilled, boxedSettlement(promise.value())};
       }};
 }
 
@@ -55080,7 +55337,8 @@ inline gea::Value createNullPrototype() {
 template <typename T>
 inline gea::Ref<T> createNullPrototype() {
   auto result = gea::makeRef<T>();
-  gea::detail::expandoFor(result.template staticCast<void>(), true)->setPrototype({});
+  if constexpr (requires { result->noteNullPrototype(); }) result->noteNullPrototype();
+  else gea::detail::expandoFor(result.template staticCast<void>(), true)->setPrototype({});
   return result;
 }
 
@@ -55093,7 +55351,7 @@ inline bool hasObjectPrototype(const gea::Value& target) {
     return !ordinary->prototype() && !ordinary->hasExplicitNullPrototype();
   if (const auto* native = gea::detail::findNativeExpando(target.identity()))
     if (native->prototype() || native->hasExplicitNullPrototype()) return false;
-  return target.hasIntrinsicRecordPrototype();
+  return target.intrinsicPrototype() == gea::detail::IntrinsicPrototype::Object;
 }
 
 /** The `Object.keys` of a statically known shape: the emitter already knows the field list, so this only wraps it in the array carrier the result's `array-object<string>` names. */
@@ -55392,7 +55650,9 @@ inline gea::Value getPrototypeOf(const gea::Value& target) {
   const auto ordinary = target.asDynamicObject();
   const auto* native = !ordinary && target.tag() == gea::Value::Tag::Object
       ? gea::detail::findNativeExpando(target.identity()) : nullptr;
-  const auto& table = native && (native->prototype() || native->hasExplicitNullPrototype()) ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
+  const bool stated = native && (native->prototype() || native->hasExplicitNullPrototype());
+  if (!stated && target.intrinsicPrototype() == gea::detail::IntrinsicPrototype::Null) return gea::Value::box(gea::Value::Tag::Null, nullptr);
+  const auto& table = stated ? *native : gea::runtime::object::require(target, "Object.getPrototypeOf");
   const gea::Ref<gea::DynamicObject> proto = table.prototype();
   if (!proto) return gea::Value::box(gea::Value::Tag::Null, nullptr);
   return gea::DynamicObject::observePrototype(proto);
@@ -58507,7 +58767,7 @@ namespace gea::detail {
 inline gea::Ref<gea::runtime::Error> unboxNativeError(const Value& value, const char* site) {
   if (value.tag() == Value::Tag::Object && value.payloadType() == payloadTypeTagFor<gea::Ref<gea::runtime::Error>>())
     return value.as<gea::Ref<gea::runtime::Error>>();
-  if (value.tag() != Value::Tag::Object || !value.holdsNativeError() || !value.classObject()) refusePayloadMismatch(site);
+  if (value.tag() != Value::Tag::Object || !value.holdsNativeError() || !value.classObject()) throwValueMismatch(site);
   return value.classObject().template staticCast<gea::runtime::Error>();
 }
 }  // namespace gea::detail
@@ -58635,6 +58895,8 @@ inline bool isExtensible(const gea::Ref<gea::Dictionary<gea::Value>>& table) {
 #include "gea_document_view.h"
 #include "gea_dictionary_view.h"
 #include "gea_dynamic_proxy.h"
+#include "gea_iterator_helpers.h"
+#include "gea_inspect.h"
 
 #endif  // GEA_RUNTIME_H
 

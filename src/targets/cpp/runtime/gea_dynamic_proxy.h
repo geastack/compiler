@@ -201,6 +201,13 @@ inline double dynamicToNumber(const Value& input) {
   }
 }
 
+inline Ref<runtime::Date> dateFromDynamic(const Value& input) {
+  if (host::instanceOfDate(input)) return makeRef<runtime::Date>(input.as<Ref<runtime::Date>>()->ms);
+  const Value value = dynamicToPrimitive(input);
+  if (value.tag() == Value::Tag::String) return makeRef<runtime::Date>(value.as<std::string>());
+  return makeRef<runtime::Date>(dynamicToNumber(value));
+}
+
 inline Value dynamicAdd(const Value& left, const Value& right) {
   const Value a = dynamicToPrimitive(left);
   const Value b = dynamicToPrimitive(right);
@@ -686,6 +693,97 @@ inline bool dynamicProxyDescriptor(const Value& proxy, const PropertyKey& key, P
     host::throwRuntimeError("TypeError", "Proxy descriptor trap violated a protected property");
   return true;
 }
+
+namespace runtime::iterator {
+void installIteratorHelpers(Value& prototype);
+}
+
+namespace detail {
+/** %GeneratorPrototype% and the storage iterators' prototypes (ECMA-262 27.5.1, 23.1.5.2) over one native cursor type in a box. */
+template <typename E, typename TReturn, typename TNext>
+struct BoxedIteratorProtocol {
+  using Cursor = Iterator<E, TReturn, TNext>;
+  using Args = gea::Ref<ArrayObject<Value>>;
+  using Method = CallableObject<Value(Value, Args)>;
+  using Completion = typename Cursor::ReturnStorage;
+  static constexpr bool supported = DynamicCarrier<Cursor>::supported;
+
+  static Cursor& cursorOf(const Value& receiver) {
+    if (receiver.payloadType() != payloadTypeTagFor<Cursor>()) host::throwRuntimeError("TypeError", "next method called on incompatible receiver");
+    return const_cast<Cursor&>(receiver.as<Cursor>());
+  }
+  static Value argument(const Args& arguments) { return arguments->size() == 0 ? Value() : arguments->readElement(0); }
+
+  static Value step(Cursor& cursor, const E& entry) {
+    Value value;
+    if (!cursor.done()) value = DynamicCarrier<E>::out(entry);
+    else if constexpr (!std::is_void_v<TReturn>)
+      if (cursor.isGeneratorFrame()) value = DynamicCarrier<TReturn>::out(cursor.takeCompletionValue());
+    Value result = Value::object();
+    result.setProperty(PropertyKey::string("value"), std::move(value));
+    result.setProperty(PropertyKey::string("done"), Value::box(Value::Tag::Boolean, cursor.done()));
+    return result;
+  }
+  static Value next(void*, Value receiver, Args arguments) {
+    Cursor& cursor = cursorOf(receiver);
+    if constexpr (!std::is_void_v<TNext>) {
+      if (cursor.isGeneratorFrame() && arguments->size() > 0) {
+        if constexpr (DynamicCarrier<TNext>::supported) return step(cursor, cursor.resumeWith(DynamicCarrier<TNext>::in(argument(arguments), 0)));
+        else host::throwRuntimeError("TypeError", "a dynamic next() sent a value this generator's yield cannot receive");
+      }
+    }
+    return step(cursor, cursor.arrayNext());
+  }
+  static Value finish(void*, Value receiver, Args arguments) {
+    Cursor& cursor = cursorOf(receiver);
+    const Value sent = argument(arguments);
+    if constexpr (std::is_void_v<TReturn>) {
+      Value result = step(cursor, cursor.resumeReturn(Completion{}));
+      if (cursor.done()) result.setProperty(PropertyKey::string("value"), sent);
+      return result;
+    } else {
+      return step(cursor, cursor.resumeReturn(sent.tag() == Value::Tag::Undefined ? Completion{} : DynamicCarrier<TReturn>::in(sent, 0)));
+    }
+  }
+  static Value raise(void*, Value receiver, Args arguments) {
+    Cursor& cursor = cursorOf(receiver);
+    return step(cursor, cursor.resumeThrow(std::make_exception_ptr(argument(arguments))));
+  }
+
+  static Value prototype(bool generator) {
+    Value methods = Value::object();
+    const auto install = [&](const PropertyKey& key, typename Method::Invoke entry) {
+      PropertyDescriptor descriptor = PropertyDescriptor::assignment(Value::boxMethod<1>(Method(entry, nullptr)));
+      descriptor.enumerable = false;
+      methods.defineProperty(key, descriptor);
+    };
+    install(PropertyKey::string("next"), &next);
+    runtime::iterator::installIteratorHelpers(methods);
+    if (generator) {
+      install(PropertyKey::string("return"), &finish);
+      install(PropertyKey::string("throw"), &raise);
+    }
+    methods.freezeIntegrity();
+    return methods;
+  }
+};
+
+template <typename T>
+struct BoxedIteratorProtocolOf;
+template <typename E, typename TReturn, typename TNext>
+struct BoxedIteratorProtocolOf<Iterator<E, TReturn, TNext>> : BoxedIteratorProtocol<E, TReturn, TNext> {};
+
+template <typename T>
+bool iteratorViewValue(const void* payload, Value& out) {
+  using Protocol = BoxedIteratorProtocolOf<T>;
+  if constexpr (Protocol::supported) {
+    static const Value sequence = Protocol::prototype(false);
+    static const Value generator = Protocol::prototype(true);
+    out = static_cast<const T*>(payload)->isGeneratorFrame() ? generator : sequence;
+    return true;
+  } else return false;
+}
+}  // namespace detail
 
 inline void Value::freezeIntegrity() const {
   Value viewed;

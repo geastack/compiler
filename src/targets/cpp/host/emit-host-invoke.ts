@@ -1824,6 +1824,10 @@ const arrayFromText = (ctx: EmitContext, operation: CallOperation): string => {
       `if (${operandText(ctx, source)}) gea::appendSetRange(*gea_from, *${operandText(ctx, source)}); return gea_from; }())`
     )
   }
+  if (carrier.kind === 'dynamic' && (callback || result.element.kind === 'dynamic')) {
+    const gathered = `gea::runtime::iterator::gather(${sourceText})`
+    return mapper === null ? gathered : `gea::runtime::array::fromArray(${gathered}, ${mapper})`
+  }
   const sum = callback ? null : arrayFromSumText(operandText(ctx, source), carrier, result)
   if (sum !== null) return sum
   throw createCppEmitBlockedError(

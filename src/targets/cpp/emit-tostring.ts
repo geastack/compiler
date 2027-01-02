@@ -7,8 +7,9 @@ import {
   type Representation
 } from '../../representation/model.js'
 import { isNativeError } from './error-types.js'
-import { movedValueText } from './emit-narrowing.js'
+import { dynamicCarrierBoxText, movedValueText } from './emit-narrowing.js'
 import { isIntegerStorageValue, operandText, type EmitContext } from './emit-context.js'
+import { isInspectedFunctionCarrier } from '../../ir/function-reflection-demand.js'
 import type { ComputeOperation, IrOperand } from '../../ir/model.js'
 import type { DeclarationId } from '../../identity/ids.js'
 import type { ClassLayout } from '../../projection/classes.js'
@@ -518,37 +519,30 @@ const concatPieceText = (ctx: EmitContext, operand: IrOperand): string => {
   return celled ? `static_cast<const std::string&>(${text})` : text
 }
 
+/** Rendered pieces folded into one string, `separator` between every pair. No pieces is the empty string. */
+const joinedPiecesText = (pieces: readonly string[], separator: string | null): string => {
+  const first = pieces[0]
+  if (first === undefined) return cppConstantLiteral('', 'string', { kind: 'string' })
+  // The first piece is forced to `std::string` so the fold is string
+  // concatenation rather than pointer arithmetic between two `const char *`.
+  if (pieces.length === 1) return `std::string(${first})`
+  const separated = separator === null ? pieces : pieces.flatMap((piece, index) => (index === 0 ? [piece] : [separator, piece]))
+  return `gea::concatStrings({${separated.join(', ')}})`
+}
+
 /**
- * ToString over a list of operands, folded with `separator` inserted between
- * every pair -- the one machine behind two different joins: a template
- * literal's own adjacency (`separator: null`, `templateText` below) and
- * `console.log`'s single-space rule (`separator: 'std::string(" ")'`,
- * `consoleArgumentsText` below). Both need the identical per-operand
- * ToString and identical empty/singleton handling; only what sits between
- * pieces differs, so one function states the fold once instead of two copies
- * that could quietly disagree about what an empty operand list means.
+ * ToString over a list of operands, concatenated: a template literal's chunks
+ * and the string-concatenation `+` fold, which is why one binary `+`'s two
+ * operands and an N-piece template's chunks fold identically here.
  *
- * `null` is returned when an operand's carrier has no ToString, and the
- * caller names which one refused -- what differs between a template
- * substitution and a call argument is what the caller can say about *why*
- * the value is there, not the conversion rule itself.
- *
- * `emit.ts` has two callers today: a template literal's own chunks
- * (`templateText` below, `separator: null`) and the string-concatenation `+`
- * fold (`emit.ts`'s "`+` is string concatenation..." branch, also
- * `separator: null` via `templateText`) -- both pass `operation.operands`
- * directly, which is why one binary-`+`'s two operands and an N-piece
- * template's chunks fold identically here.
+ * `refused` names the operand whose carrier has no ToString; what the caller
+ * can say about *why* the value is there is its own.
  */
-const joinedToStringText = (
-  ctx: EmitContext,
-  operands: readonly IrOperand[],
-  separator: string | null
-): { text: string } | { refused: Representation } => {
+const joinedToStringText = (ctx: EmitContext, operands: readonly IrOperand[]): { text: string } | { refused: Representation } => {
   const pieces: string[] = []
   // A number among several pieces is formatted straight into the result
   // (`NumberText`) rather than through a `std::string` of its own.
-  const formatsInPlace = separator === null && operands.length > 1
+  const formatsInPlace = operands.length > 1
   for (const operand of operands) {
     const carrier = operand.representation
     if (formatsInPlace && carrier.kind === 'scalar' && carrier.domain !== 'boolean' && carrier.domain !== 'bigint') {
@@ -556,37 +550,25 @@ const joinedToStringText = (
       pieces.push(`gea::host::detail::NumberText(static_cast<${integral ? 'long long' : 'double'}>(${operandText(ctx, operand)}))`)
       continue
     }
-    // A template or `+` throws on a symbol; `console.log` inspects it instead, so only the
-    // separator-less fold may state that throw. The console fold also inspects its numbers.
-    const converted = toStringText(
-      concatPieceText(ctx, operand),
-      operand.representation,
-      ctx.classes,
-      ctx.deriver,
-      false,
-      false,
-      separator === null,
-      separator !== null
-    )
+    const converted = toStringText(concatPieceText(ctx, operand), operand.representation, ctx.classes, ctx.deriver, false, false, true)
     if (converted === null) return { refused: operand.representation }
     pieces.push(converted)
   }
-  // No operands is the empty string: a template with no text and no
-  // substitution, or `console.log()` with no arguments, both say nothing.
-  const first = pieces[0]
-  if (first === undefined) return { text: cppConstantLiteral('', 'string', { kind: 'string' }) }
-  // The first piece is forced to `std::string` so the fold is string
-  // concatenation rather than pointer arithmetic between two `const char *`.
-  if (pieces.length === 1) return { text: `std::string(${first})` }
   // A string head nothing reads afterwards lends its buffer: the rest is appended where it already sits instead
   // of copied with it into a fresh allocation (`prefix + (c ? 'a' : 'b')`, built across the branch).
-  const head = operands[0]!
-  if (separator === null && head.representation.kind === 'string' && first === operandText(ctx, head)) {
+  const head = operands[0]
+  const first = pieces[0]
+  if (
+    head !== undefined &&
+    first !== undefined &&
+    pieces.length > 1 &&
+    head.representation.kind === 'string' &&
+    first === operandText(ctx, head)
+  ) {
     const moved = movedValueText(ctx, head, null, first)
     if (moved !== first) return { text: `gea::appendedStrings(${moved}, {${pieces.slice(1).join(', ')}})` }
   }
-  const separated = separator === null ? pieces : pieces.flatMap((piece, index) => (index === 0 ? [piece] : [separator, piece]))
-  return { text: `gea::concatStrings({${separated.join(', ')}})` }
+  return { text: joinedPiecesText(pieces, null) }
 }
 
 /**
@@ -747,7 +729,7 @@ export const templateText = (ctx: EmitContext, operation: ComputeOperation): { t
     } else leaves.push(operand)
   }
   for (const operand of operation.operands) collect(operand)
-  return joinedToStringText(ctx, leaves, null)
+  return joinedToStringText(ctx, leaves)
 }
 
 /**
@@ -767,30 +749,49 @@ export const templateText = (ctx: EmitContext, operation: ComputeOperation): { t
  * `calleeReceiverIsNativeHandle`.
  */
 export const consoleArgumentsText = (ctx: EmitContext, operands: readonly IrOperand[]): { text: string } | { refused: Representation } => {
-  // A Date argument is refused HERE even though `toStringText` renders one,
-  // and the two are not in disagreement: they are different operations.
-  // `String(d)` and `${d}` are ECMA-262 7.1.17 and answer `d.toString()`;
-  // node's `console.log(d)` does not run ToString at all -- it inspects, and
-  // `util.inspect` prints a Date as its ISO form. Measured:
-  // `console.log(new Date(0))` prints `1970-01-01T00:00:00.000Z`, while
-  // `console.log(String(new Date(0)))` prints `Thu Jan 01 1970 ...`. Rendering
-  // the ToString here would print the second where node prints the first --
-  // a green line with the wrong text in it, which is the one outcome this
-  // backend refuses to produce.
-  // An open table is refused for the same reason: `String(doc)` is
-  // "[object Object]" (or the table's own `toString`), while node's
-  // `console.log(doc)` inspects it and prints `{ x: 1 }`.
+  const pieces: string[] = []
   for (const operand of operands) {
-    if (!consoleInspectable(operand.representation)) return { refused: operand.representation }
+    const inspected = consoleInspectionText(ctx, concatPieceText(ctx, operand), operand.representation)
+    if (inspected === null) return { refused: operand.representation }
+    pieces.push(inspected)
   }
-  return joinedToStringText(ctx, operands, 'std::string(" ")')
+  return { text: joinedPiecesText(pieces, 'std::string(" ")') }
 }
 
-const consoleInspectable = (carrier: Representation) => carrierWithADate(carrier) === null && carrierWithADictionary(carrier) === null
+const consoleToStringAgrees = (carrier: Representation) => carrierWithADate(carrier) === null && carrierWithADictionary(carrier) === null
+
+/** Whether node's `util.inspect` of a carrier is laid out by the runtime rather than spelled by this file's ToString table. */
+const consoleLaysOut = (carrier: Representation): boolean => {
+  switch (carrier.kind) {
+    case 'optional':
+      return consoleLaysOut(carrier.payload)
+    case 'tagged-union':
+      return carrier.arms.some((arm) => consoleLaysOut(arm.value))
+    case 'class-ref':
+      return !(carrier.nativeBase?.kind === 'native-record-ref' && isNativeError(carrier.nativeBase))
+    case 'native-record-ref':
+      return !isNativeError(carrier)
+    case 'record':
+    case 'record-with-index':
+    case 'dictionary':
+    case 'array-object':
+    case 'typed-array':
+    case 'keyed-collection':
+    case 'symbol':
+      return true
+    case 'scalar':
+      return carrier.domain === 'bigint'
+    default:
+      return isInspectedFunctionCarrier(carrier)
+  }
+}
 
 /** Inspect a console argument already evaluated into a native local. */
-export const consoleInspectionText = (ctx: EmitContext, text: string, carrier: Representation) =>
-  consoleInspectable(carrier) ? toStringText(text, carrier, ctx.classes, ctx.deriver, false, false, false, true) : null
+export const consoleInspectionText = (ctx: EmitContext, text: string, carrier: Representation): string | null => {
+  const boxed = consoleLaysOut(carrier) ? dynamicCarrierBoxText(carrier, text) : null
+  if (boxed !== null) return `gea::host::console::inspect(${boxed})`
+  return consoleToStringAgrees(carrier) ? toStringText(text, carrier, ctx.classes, ctx.deriver, false, false, false, true) : null
+}
 
 /** The Date inside a carrier -- itself, an optional's payload, or a union arm -- or `null`. */
 const carrierWithADate = (carrier: Representation): Representation | null => {

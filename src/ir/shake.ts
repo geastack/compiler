@@ -2,6 +2,7 @@ import type { DeclarationId, FunctionId, IrValueId, PhysicalBodyId, RegionId, Se
 import { isRegionId } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import type { ClassField, ClassLayout } from '../projection/classes.js'
+import { recordFieldsOfShape } from '../projection/fields.js'
 import type { RepresentationDeriver } from '../representation/derive.js'
 import {
   bodiesOfRecordAccessor,
@@ -302,8 +303,8 @@ interface BodySlice {
   readonly fieldHazardScopes: ReadonlySet<string>
   /** Class scopes and callable carriers a kept computed `get` can select by runtime name. */
   readonly computedMemberHazards: readonly ComputedMemberHazard[]
-  /** The carriers a kept `JSON.stringify` serializes -- expanded into field hazards by `jsonSerializedClassScopes`, which needs the class layouts this slice does not hold. */
-  readonly jsonSerialized: readonly Representation[]
+  /** The carriers a kept `JSON.stringify` or `console` call walks -- expanded into field hazards by `enumeratedClassScopes`, which needs the class layouts this slice does not hold. */
+  readonly enumerated: readonly Representation[]
   /** What a kept operation can instantiate. See `ConstructionDemand`. */
   readonly construction: ConstructionDemand
 }
@@ -508,7 +509,7 @@ const sliceBody = (
   // program naming it, so the call below roots that member on its argument's
   // class the way a coercion roots `toString`.
   const jsonStringifyCallees = new Set<IrValueId>()
-  const jsonSerialized: Representation[] = []
+  const enumerated: Representation[] = []
   for (const operation of kept) {
     if (operation.kind !== 'get') continue
     const receiver = operation.receiver.representation
@@ -634,6 +635,7 @@ const sliceBody = (
     // walk read the struct's default-constructed slot (`''`, `0`) instead.
     if (operation.kind === 'call') {
       const host = hostTemplateMemberOf(operation, (value) => definitions.get(value) ?? null)
+      if (host?.protocol === 'Console') for (const argument of operation.arguments) enumerated.push(argument.representation)
       if (host?.protocol === 'ObjectConstructor') {
         const walked =
           host.member === 'values' || host.member === 'entries' || host.member === 'getOwnPropertyDescriptors'
@@ -692,7 +694,7 @@ const sliceBody = (
       const argument = operation.arguments[0]
       if (argument)
         for (const scope of receiverClassScopes(argument.representation, structuralViewScopes)) spelledKeys.add(memberKey(scope, 'toJSON'))
-      if (argument) jsonSerialized.push(argument.representation)
+      if (argument) enumerated.push(argument.representation)
     }
     for (const operand of operandsOfIrOperation(operation)) carriers.push(operand.representation)
     const result = resultOfIrOperation(operation)
@@ -706,7 +708,7 @@ const sliceBody = (
     spelledKeys,
     fieldHazardScopes,
     computedMemberHazards,
-    jsonSerialized,
+    enumerated,
     construction: { constructors, classes: constructedClasses, evaluated: evaluatedClasses, open: openConstruction }
   }
 }
@@ -835,19 +837,20 @@ const receiverClassScopes = (
 }
 
 /**
- * The class scopes whose fields a `JSON.stringify` of `roots` reads.
+ * The class scopes whose fields a `JSON.stringify` or an inspection of `roots` reads.
  *
  * SerializeJSONObject (ECMA-262 25.5.2.5) is an enumeration: it reads every
  * own field of a class instance without spelling one, exactly like a spread,
  * and then serializes each field's value the same way -- so a class held in a
  * field, an array element or an optional is walked too. Each class reached is
  * a field hazard, or an elided initializer would leave the writer printing a
- * default the program never stored. A field whose carrier was not published
- * could hold anything, so it answers every class.
+ * default the program never stored. A dynamic value, like a field whose
+ * carrier was not published, could hold anything, so it answers every class.
  */
-const jsonSerializedClassScopes = (
+const enumeratedClassScopes = (
   roots: readonly Representation[],
   classes: ReadonlyMap<DeclarationId, ClassLayout>,
+  deriver: RepresentationDeriver,
   structuralViewScopes: ReadonlyMap<string, readonly string[]>
 ): readonly string[] => {
   const scopes: string[] = []
@@ -883,9 +886,21 @@ const jsonSerializedClassScopes = (
         return visit(representation.element)
       case 'dictionary':
         return visit(representation.value)
+      case 'keyed-collection':
+        visit(representation.key)
+        if (representation.value !== null) visit(representation.value)
+        return
+      case 'dynamic':
+        scopes.push(anyClassScope)
+        return
       case 'record':
       case 'record-with-index':
+        scopes.push(...receiverClassScopes(representation, structuralViewScopes))
         for (const field of representation.fields) visit(field.value)
+        return
+      case 'native-record-ref':
+        scopes.push(...receiverClassScopes(representation, structuralViewScopes))
+        for (const field of recordFieldsOfShape(deriver, representation.shapeId) ?? []) visit(field.value)
         return
       default:
         return
@@ -1553,7 +1568,7 @@ export const shakeProgram = (input: IrShakeInput): IrShakeResult => {
       if (liveKeys.size !== priorKeys) freshKeys = true
       for (const scope of [
         ...slice.fieldHazardScopes,
-        ...jsonSerializedClassScopes(slice.jsonSerialized, input.classes, structuralViewScopes)
+        ...enumeratedClassScopes(slice.enumerated, input.classes, input.deriver, structuralViewScopes)
       ]) {
         if (fieldHazards.has(scope)) continue
         fieldHazards.add(scope)

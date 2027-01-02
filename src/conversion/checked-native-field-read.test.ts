@@ -52,7 +52,7 @@ test('selected mismatch observes its native operand once and uses the exact dyna
   const emitted = recipeText(site, selected, 'originalGetter()')
   assert.ok(emitted)
   assert.equal(emitted.match(/originalGetter\(\)/g)?.length, 1)
-  assert.ok(emitted.includes('gea::detail::refusePayloadMismatch('))
+  assert.ok(emitted.includes('gea::detail::throwValueMismatch('))
   assert.ok(emitted.includes('an assertion out of a dynamic value to std::string'))
   assert.ok(!emitted.includes('Value::box'))
   assert.ok(!emitted.includes('unreachableValue'))
