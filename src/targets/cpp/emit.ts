@@ -25,7 +25,7 @@ import {
 } from '../../ir/construction-only-fields.js'
 import { everyStoreEffects, type WriteEffects } from '../../ir/write-effects.js'
 import { codeFreeGetOf } from '../../ir/plain-field-read.js'
-import { floatElementRead, isFloatHeldOperand } from './emit-carrier-members.js'
+import { floatElementRead, integerTypedArrayElements, isFloatHeldOperand } from './emit-carrier-members.js'
 import { borrowedIndexedCellsOf, borrowedWindowCellsOf, stableIntegerColumns } from '../../ir/borrowed-window-cells.js'
 import { borrowedFieldReadsOf } from '../../ir/borrowed-field-reads.js'
 import type { CodeFreeFieldRead } from '../../ir/field-read-reuse.js'
@@ -3547,8 +3547,20 @@ export const emitBody = (
   const memberReceivers = new Set<IrValueId>()
   const bitwiseOperands = new Set<IrValueId>()
   const fieldReads = new Set<IrValueId>()
+  const optionalIntegerReads = new Set<IrValueId>()
+  const numericProjectionSources = new Map<IrValueId, IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of allOperationsOf(block)) {
+      if (
+        operation.kind === 'convert' &&
+        operation.source.representation.kind === 'optional' &&
+        operation.source.representation.absence === 'undefined' &&
+        operation.source.representation.payload.kind === 'scalar' &&
+        operation.source.representation.payload.domain === 'number' &&
+        operation.result.representation.kind === 'scalar' &&
+        operation.result.representation.domain === 'number'
+      )
+        numericProjectionSources.set(operation.result.id, operation.source.value)
       const cell = operation.kind === 'binding-read' ? allocationCells.get(operation.declaration) : undefined
       if (cell !== undefined && operation.kind === 'binding-read') {
         plainAllocationValues.add(operation.result.id)
@@ -3562,10 +3574,26 @@ export const emitBody = (
           (operation.form === 'unary' && operation.operator === '~'))
       ) {
         for (const operand of operation.operands)
-          if (operand.representation.kind === 'scalar' && operand.representation.domain === 'number') bitwiseOperands.add(operand.value)
+          if (
+            (operand.representation.kind === 'scalar' && operand.representation.domain === 'number') ||
+            (operand.representation.kind === 'optional' &&
+              operand.representation.absence === 'undefined' &&
+              operand.representation.payload.kind === 'scalar' &&
+              operand.representation.payload.domain === 'number')
+          )
+            bitwiseOperands.add(operand.value)
       }
       if (operation.kind === 'get') {
         fieldReads.add(operation.result.id)
+        if (
+          operation.receiver.representation.kind === 'typed-array' &&
+          integerTypedArrayElements.has(operation.receiver.representation.element) &&
+          operation.result.representation.kind === 'optional' &&
+          operation.result.representation.absence === 'undefined' &&
+          operation.result.representation.payload.kind === 'scalar' &&
+          operation.result.representation.payload.domain === 'number'
+        )
+          optionalIntegerReads.add(operation.result.id)
         if (operation.key.value !== operation.receiver.value) memberReceivers.add(operation.receiver.value)
       }
       // Censused in the same pass, for `EmitBodyFacts.receiverValues`: a
@@ -3576,6 +3604,12 @@ export const emitBody = (
       if (operation.kind !== 'binding-write') continue
       bindingWriteCounts.set(operation.declaration, (bindingWriteCounts.get(operation.declaration) ?? 0) + 1)
     }
+  }
+  const bitwiseFieldReads = new Set([...bitwiseOperands].filter((value) => fieldReads.has(value) && fieldReadUses.get(value) === 1))
+  for (const value of bitwiseOperands) {
+    const source = numericProjectionSources.get(value)
+    if (source !== undefined && optionalIntegerReads.has(source) && fieldReadUses.get(source) === 1 && fieldReadUses.get(value) === 1)
+      bitwiseFieldReads.add(source)
   }
   const owningClass = classLayoutsConstructedBy(classes, body.sourceOwner)[0] ?? null
   const constructorOf = owningClass
@@ -3634,7 +3668,7 @@ export const emitBody = (
     allocationFieldKeys,
     deferredMethodValues: deferredMethodValuesOf(body),
     borrowedFieldReads: new Set([...fieldReads].filter((value) => memberReceivers.has(value) && fieldReadUses.get(value) === 1)),
-    bitwiseFieldReads: new Set([...bitwiseOperands].filter((value) => fieldReads.has(value) && fieldReadUses.get(value) === 1)),
+    bitwiseFieldReads,
     numericComparisonReads: numericComparisonReadsOf(body, (cell) => {
       const placement = placements.get(cell)
       return placement?.storage.kind === 'local' && placement.storage.owner === body.sourceOwner && !captures.isCaptured(cell)

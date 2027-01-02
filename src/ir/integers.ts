@@ -500,6 +500,7 @@ const relations = new Set(['<', '<=', '>', '>='])
  * and even a string on the other side of a comparison rule this out. */
 export const numericComparisonReadsOf = (body: IrBody, local?: (cell: DeclarationId) => boolean): ReadonlySet<IrValueId> => {
   const candidates = new Set<IrValueId>()
+  const optionalCandidates = new Set<IrValueId>()
   const reads = new Map<IrValueId, DeclarationId>()
   for (const block of body.blocks.values())
     for (const op of block.operations) {
@@ -508,16 +509,50 @@ export const numericComparisonReadsOf = (body: IrBody, local?: (cell: Declaratio
         op.receiver.representation.kind === 'typed-array' &&
         typedArrayElementLimit.has(op.receiver.representation.element) &&
         isNumberScalar(op.key) &&
-        isNumberScalar(op.result)
-      )
+        (isNumberScalar(op.result) ||
+          (op.result.representation.kind === 'optional' &&
+            op.result.representation.absence === 'undefined' &&
+            op.result.representation.payload.kind === 'scalar' &&
+            op.result.representation.payload.domain === 'number'))
+      ) {
         candidates.add(op.result.id)
+        if (!isNumberScalar(op.result)) optionalCandidates.add(op.result.id)
+      }
       if (op.kind === 'binding-read') reads.set(op.result.id, op.declaration)
     }
   if (!candidates.size) return candidates
   const writers = new Map<IrValueId, DeclarationId>()
   const compared = new Set<DeclarationId>()
   const escaped = new Set<DeclarationId>()
+  // Collect just the local cells the optional-read candidates write. Only a
+  // scalar projection of one of their reads can stand for ToNumber(undefined)
+  // at all numeric consumers; no other cell's proof changes.
+  const optionalCells = new Set<DeclarationId>()
+  if (optionalCandidates.size)
+    for (const block of body.blocks.values())
+      for (const op of block.operations)
+        if (op.kind === 'binding-write' && optionalCandidates.has(op.value.value)) optionalCells.add(op.declaration)
+  const projections = new Set<IrValueId>()
+  if (optionalCells.size)
+    for (const block of body.blocks.values())
+      for (const op of block.operations) {
+        if (op.kind !== 'convert') continue
+        const cell = reads.get(op.source.value)
+        if (
+          cell === undefined ||
+          !optionalCells.has(cell) ||
+          op.source.representation.kind !== 'optional' ||
+          op.source.representation.absence !== 'undefined' ||
+          op.source.representation.payload.kind !== 'scalar' ||
+          op.source.representation.payload.domain !== 'number' ||
+          !isNumberScalar(op.result)
+        )
+          continue
+        reads.set(op.result.id, cell)
+        projections.add(op.result.id)
+      }
   const observe = (op: IrOperation, value: IrValueId, cell: DeclarationId): void => {
+    if (op.kind === 'convert' && op.source.value === value && projections.has(op.result.id) && reads.get(op.result.id) === cell) return
     if (op.kind === 'compute' && op.operands.every(isNumberScalar)) {
       if (op.form === 'binary' && relations.has(op.operator)) {
         compared.add(cell)

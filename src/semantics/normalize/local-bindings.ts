@@ -27,6 +27,7 @@ import {
   intrinsicCopyCellType,
   objectAssignTargetType,
   isEmptyObjectType,
+  isStandardInterfaceType,
   synthesizedUnionArmsAt,
   unwrapExplicitThisCall,
   withoutUndefinedMember,
@@ -60,6 +61,7 @@ import { forEachReachableStatement, type ProgramReachability } from './reachabil
 import { emptyCommonJsModuleRecordCensus, type CommonJsModuleRecordCensus } from './commonjs-module-record.js'
 import { censusRefusal, type CensusRefusal } from './census-refusal.js'
 import { assertedReceiverArmMayLackMember } from './asserted-arm-absence.js'
+import { typedArrayInstanceInterfaceNames } from '../host-protocols.js'
 import { contextTypedLiteralThisOf } from './structural-receiver.js'
 import { NullableMemo } from './nullable-memo.js'
 import {
@@ -1720,10 +1722,23 @@ export const censusLocalBindings = (
   const registerObservedIndexedAbsence = (declaration: ts.VariableDeclaration): void => {
     if (declaration.type || ts.getJSDocType(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer) return
     let initializer: ts.Expression = declaration.initializer
-    while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression
+    let erasedPresence = false
+    while (ts.isParenthesizedExpression(initializer) || ts.isNonNullExpression(initializer)) {
+      if (ts.isNonNullExpression(initializer)) erasedPresence = true
+      initializer = initializer.expression
+    }
     if (!ts.isElementAccessExpression(initializer) && !ts.isPropertyAccessExpression(initializer)) return
     const key = ts.isElementAccessExpression(initializer) ? checker.getTypeAtLocation(initializer.argumentExpression) : null
     const receiver = checker.getTypeAtLocation(initializer.expression)
+    // `!` is erased JavaScript syntax. A typed-array element outside the view
+    // still evaluates to undefined, even when TypeScript narrows the local to
+    // number. Keep its actual carrier through every use of this binding.
+    const erasedTypedArrayElement =
+      erasedPresence &&
+      ts.isElementAccessExpression(initializer) &&
+      (receiver.isUnion() ? receiver.types : [receiver]).every((arm) =>
+        typedArrayInstanceInterfaceNames.some((name) => isStandardInterfaceType(checker, initializer.expression, name, arm))
+      )
     const stringIndex = key && stringIndexPresence(receiver, key)
     if (stringIndex === 'present') return
     const constituents = receiver.isUnion() ? receiver.types : [receiver]
@@ -1773,7 +1788,7 @@ export const censusLocalBindings = (
       const expected = checker.getContextualType(reference)
       return expected !== undefined && holdsUndefined(expected)
     })
-    if (!exportedIndex && observing.length === 0) return
+    if (!exportedIndex && !erasedTypedArrayElement && observing.length === 0) return
     if (untyped) {
       untypedObservedAbsence.push({ declaration, nodes: [declaration, declaration.name, ...observing] })
       return
@@ -1784,7 +1799,7 @@ export const censusLocalBindings = (
     observedIndexedAbsence.set(declaration.name, optional)
     observedIndexedAbsence.set(declaration.initializer, optional)
     observedIndexedAbsence.set(initializer, optional)
-    for (const reference of observing) observedIndexedAbsence.set(reference, optional)
+    for (const reference of erasedTypedArrayElement ? references : observing) observedIndexedAbsence.set(reference, optional)
     // With unchecked indexing the checker assumes a number[] lookup is
     // always a number. The other branch of a typeof test then narrows to
     // never even when it runs on an out-of-range lookup. An immutable

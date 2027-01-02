@@ -489,16 +489,34 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   if (receiver.representation.kind !== 'typed-array') return null
   const receiverText = operandText(ctx, receiver)
   const bitwise = result !== null && ctx.bitwiseFieldReads.has(result.id) && integerTypedArrayElements.has(receiver.representation.element)
-  if (result !== null && ctx.numericComparisonReads.has(result.id)) return `${receiverText}->elementForNumber(${operandText(ctx, key)})`
+  const optionalBitwise = bitwise && result?.representation.kind === 'optional'
+  const bitwiseText = (index: string): string => {
+    const value = `${receiverText}->elementForBitwise(${index})`
+    const carrier = result?.representation
+    return carrier?.kind === 'optional' && carrier.absence === 'undefined' && carrier.payload.kind === 'scalar'
+      ? `${cppTypeOf(carrier)}(static_cast<double>(${value}))`
+      : value
+  }
+  if (result !== null && ctx.numericComparisonReads.has(result.id)) {
+    const value = `${receiverText}->elementForNumber(${operandText(ctx, key)})`
+    return result.representation.kind === 'optional' ? `${cppTypeOf(result.representation)}(${value})` : value
+  }
   const staticKey = ctx.staticKeyTexts.get(key.value)
   if (staticKey === 'length') return `${receiverText}->length()`
   if (staticKey !== undefined) {
     const index = canonicalIndexLiteral(staticKey)
     if (index !== null && floatElementRead(ctx, receiver, result)) return `${receiverText}->elementFloatAtIndex(${index})`
     if (index !== null) {
-      const absentCapable = absentCapableNumericElementText(receiverText, index, result, 'hasElementAtIndex', 'elementAtIndex')
+      if (optionalBitwise) return bitwiseText(index)
+      const absentCapable = absentCapableNumericElementText(
+        receiverText,
+        index,
+        result,
+        'hasElementAtIndex',
+        integerTypedArrayElements.has(receiver.representation.element) ? 'elementIntegerAtIndex' : 'elementAtIndex'
+      )
       if (absentCapable !== null) return absentCapable
-      if (bitwise) return `${receiverText}->elementForBitwise(${index})`
+      if (bitwise) return bitwiseText(index)
       return integerElementRead(ctx, receiver.representation.element, result)
         ? `${receiverText}->elementIntegerAtIndex(${index})`
         : `${receiverText}->elementAtIndex(${index})`
@@ -568,12 +586,13 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
   }
   const reader = integerKey ? 'elementAtIndex' : 'elementAt'
   const keyText = operandText(ctx, key)
+  if (optionalBitwise) return bitwiseText(keyText)
   const absentCapable = absentCapableNumericElementText(
     receiverText,
     keyText,
     result,
     integerKey ? 'hasElementAtIndex' : 'hasElement',
-    reader
+    integerKey && integerTypedArrayElements.has(receiver.representation.element) ? 'elementIntegerAtIndex' : reader
   )
   if (absentCapable !== null) return absentCapable
   // An integer element read into a `long long` the integer census chose is
@@ -588,7 +607,7 @@ export const typedArrayAccessText = (ctx: EmitContext, receiver: IrOperand, key:
     }
     return `${receiverText}->${bitwise ? 'elementForBitwise' : 'elementIntegerAtIndex'}(${keyText})`
   }
-  if (bitwise) return `${receiverText}->elementForBitwise(${keyText})`
+  if (bitwise) return bitwiseText(keyText)
   return `${receiverText}->${reader}(${keyText})`
 }
 
@@ -615,7 +634,7 @@ export const absentCapableNumericElementText = (
   keyText: string,
   result: IrResult | null,
   has: 'hasElement' | 'hasElementAtIndex' = 'hasElement',
-  reader: 'elementAt' | 'elementAtIndex' = 'elementAt'
+  reader: 'elementAt' | 'elementAtIndex' | 'elementIntegerAtIndex' = 'elementAt'
 ): string | null => {
   const carrier = result?.representation
   if (carrier === undefined || carrier.kind !== 'optional' || carrier.absence !== 'undefined') return null
