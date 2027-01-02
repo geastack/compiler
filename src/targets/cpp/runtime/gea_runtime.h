@@ -11250,7 +11250,16 @@ struct ArrayObject {
     if (liveSource) return liveSource->undefined(index);
     if (indexedDescriptors && arrayIndexedDescriptorContains(indexedDescriptors, index))
       return arrayIndexedDescriptorUndefined(indexedDescriptors, index);
-    return index < undefineds.size() && undefineds[index] != 0;
+    return index < undefineds.size() && undefineds[index] == 1;
+  }
+
+  bool elementIsAbsentCapture(std::size_t index) const {
+    return !liveSource && index < undefineds.size() && undefineds[index] == 2;
+  }
+
+  void pushAbsentCapture() {
+    pushUndefined();
+    undefineds.back() = std::uint8_t{2};
   }
 
   /** One element as the pair of facts a traversal wants: whether it is there, and what it is. A view, not storage -- the storage is the two vectors above. */
@@ -43166,7 +43175,8 @@ struct MatchResult : gea::ArrayObject<std::string> {
 
   void pushCapture(const gea::Optional<std::string> &capture) {
     captureParticipation.push_back(capture.has_value() ? std::uint8_t{1} : std::uint8_t{0});
-    push(capture.has_value() ? *capture : std::string());
+    if (capture.has_value()) push(*capture);
+    else pushAbsentCapture();
   }
 
   void pushCapture(const std::string &capture) {
@@ -47418,12 +47428,12 @@ double strictlyEqualIndex(const ArrayObject<E>& array, const E& search, std::siz
     const auto* const cells = array.cells.data();
     const auto& holes = array.holes;
     for (; count > 0; --count, index += delta) {
-      if (strictlyEqual(cells[index].value, search) && (index >= holes.size() || holes[index] == 0)) return static_cast<double>(index);
+      if (strictlyEqual(cells[index].value, search) && (index >= holes.size() || holes[index] == 0) && !array.elementIsAbsentCapture(index)) return static_cast<double>(index);
     }
     return -1.0;
   }
   for (; count > 0; --count, index += delta) {
-    if (array.present(index) && strictlyEqual(array.readElementThroughStorage(index), search)) return static_cast<double>(index);
+    if (array.present(index) && !array.elementIsAbsentCapture(index) && strictlyEqual(array.readElementThroughStorage(index), search)) return static_cast<double>(index);
   }
   return -1.0;
 }
@@ -47510,6 +47520,7 @@ bool includes(const gea::Ref<ArrayObject<E>>& array, const std::type_identity_t<
         refuseHole("includes", index);
       }
     }
+    if (array->elementIsAbsentCapture(index)) continue;
     if (sameValueZero(array->readElement(index), search)) return true;
   }
   return false;
