@@ -20361,6 +20361,7 @@ struct PromiseStateBase {
   // keeps the state, and the reaction, alive until it settles.
   bool watched = false;
   bool watchHeld = false;
+  bool hasConsumer = false;
   PromiseReactions reactions;
 };
 
@@ -20412,6 +20413,7 @@ struct PromiseStateBase {
 }
 
 [[gnu::noinline]] inline void addPromiseReaction(PromiseStateBase& state, PromiseJob&& reaction) {
+  state.hasConsumer = true;
   if (state.settled) queuePromiseJob(std::move(reaction));
   else state.reactions.push_back(std::move(reaction));
 }
@@ -20651,6 +20653,15 @@ class Promise {
     });
   }
 
+  template <typename Rejected>
+  void watchUnconsumedRejection(Rejected rejected) const {
+    const bool hadConsumer = state_->hasConsumer;
+    observe([](const auto&...) {}, [state = state_.get(), rejected = std::move(rejected)](const std::exception_ptr& reason) mutable {
+      if (!state->hasConsumer) rejected(reason);
+    });
+    state_->hasConsumer = hadConsumer;
+  }
+
   template <typename Fulfilled, typename Rejected>
   void observe(Fulfilled fulfilled, Rejected rejected) const {
     addStateReadingReaction([state = state_.get(), fulfilled = std::move(fulfilled), rejected = std::move(rejected)]() mutable {
@@ -20849,6 +20860,15 @@ class Promise<void> {
       if (state->rejection.has_value()) target.reject(*state->rejection);
       else target.resolve();
     });
+  }
+
+  template <typename Rejected>
+  void watchUnconsumedRejection(Rejected rejected) const {
+    const bool hadConsumer = state_->hasConsumer;
+    observe([](const auto&...) {}, [state = state_.get(), rejected = std::move(rejected)](const std::exception_ptr& reason) mutable {
+      if (!state->hasConsumer) rejected(reason);
+    });
+    state_->hasConsumer = hadConsumer;
   }
 
   template <typename Fulfilled, typename Rejected>
@@ -21370,7 +21390,7 @@ void watchDiscardedResult(const T& result) {
   if constexpr (IsGeaPromise<T>::value) {
     const DiscardedRejectionObserver* observer = discardedRejectionObserver();
     if (observer == nullptr || (result.settled() && !result.rejected())) return;
-    result.observe([](const auto&...) {}, *observer);
+    result.watchUnconsumedRejection(*observer);
   } else if constexpr (IsOptional<T>::value) {
     if (result.has_value()) watchDiscardedResult(*result);
   } else if constexpr (IsTaggedUnion<T>::value) {
