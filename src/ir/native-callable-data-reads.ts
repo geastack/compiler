@@ -412,12 +412,13 @@ const assignedCallableReadOf = (
     !target ||
     !donor ||
     donor.representation.kind !== 'record' ||
-    donor.representation.fields.length !== 1 ||
+    donor.representation.fields.length === 0 ||
     donor.representation.accessors.length ||
     target.representation.kind !== 'function-value-dispatch'
   )
     return null
-  const field = donor.representation.fields[0]!
+  const field = donor.representation.fields.find((candidate) => candidate.key === key)
+  if (!field) return null
   const storage = field.value
   // An ordinary member definition may thread the object through its
   // result or leave the literal allocation itself as the argument.
@@ -426,17 +427,71 @@ const assignedCallableReadOf = (
   if (!installed || !source) return null
   const sourceAt = index.positions.get(source)
   if (!sourceAt || sourceAt.block !== installed.block || sourceAt.index >= installed.index) return null
-  const uses = installed.block.operations
-    .slice(sourceAt.index + 1, installed.index)
-    .filter((op) => operandsOfIrOperation(op).some((value) => value.value === donor.value))
-  const copied = source.kind === 'allocate-record' && uses.length === 1 ? uses[0] : uses.length === 0 ? source : null
+  const copied = (() => {
+    if (donor.representation.fields.length === 1) {
+      const uses = installed.block.operations
+        .slice(sourceAt.index + 1, installed.index)
+        .filter((op) => operandsOfIrOperation(op).some((value) => value.value === donor.value))
+      return source.kind === 'allocate-record' && uses.length === 1 ? uses[0] : uses.length === 0 ? source : null
+    }
+    // A multi-field literal stays one record identity while its own fields
+    // are defined. Authenticate the whole interval before selecting one key:
+    // an alias, computed write or exposed partial record cannot lend its
+    // final descriptor to the Function returned by Object.assign.
+    if (source.kind !== 'define-own-property' || source.result?.id !== donor.value) return null
+    const allocation = definitionOf(source.receiver.value)
+    if (allocation?.kind !== 'allocate-record') return null
+    const start = index.positions.get(allocation)
+    if (!start || start.block !== installed.block || start.index >= sourceAt.index) return null
+    const fields = new Map(donor.representation.fields.map((candidate) => [candidate.key, candidate]))
+    if (
+      fields.size !== donor.representation.fields.length ||
+      fields.has('__proto__') ||
+      [...fields.values()].some((candidate) => !candidate.required)
+    )
+      return null
+    const interval = installed.block.operations.slice(start.index + 1, installed.index)
+    const definitions = new Map<string, Extract<IrOperation, { kind: 'define-own-property' }>>()
+    const tracked = new Set<IrValueId>([allocation.result.id])
+    let lastDefinition: IrOperation | null = null
+    for (const action of interval) {
+      if (action.kind !== 'define-own-property' || action.receiver.value !== allocation.result.id) continue
+      const definedKey = definitionOf(action.key.value)
+      const name = definedKey?.kind === 'constant' && definedKey.literal === 'string' ? definedKey.text : null
+      const expected = name === null ? undefined : fields.get(name)
+      if (
+        name === null ||
+        !expected ||
+        definitions.has(name) ||
+        action.result === null ||
+        !action.attributes.writable ||
+        !action.attributes.enumerable ||
+        !action.attributes.configurable ||
+        representationKey(action.value.representation) !== representationKey(expected.value)
+      )
+        return null
+      definitions.set(name, action)
+      tracked.add(action.result.id)
+      lastDefinition = action
+    }
+    if (definitions.size !== fields.size || lastDefinition !== source) return null
+    const accepted = new Set<IrOperation>(definitions.values())
+    for (const action of interval) {
+      if (action.kind === 'define-own-property' && accepted.has(action)) {
+        if (tracked.has(action.key.value) || tracked.has(action.value.value)) return null
+        continue
+      }
+      if (operandsOfIrOperation(action).some((value) => tracked.has(value.value))) return null
+    }
+    return definitions.get(key) ?? null
+  })()
   if (
     field.key !== key ||
     !field.required ||
     !nativeCallableDataCarrierHasStorageIdentity(storage) ||
     copied?.kind !== 'define-own-property' ||
     !copied.attributes.enumerable ||
-    (source.kind === 'allocate-record' && copied.receiver.value !== donor.value) ||
+    (donor.representation.fields.length === 1 && source.kind === 'allocate-record' && copied.receiver.value !== donor.value) ||
     definitionOf(copied.receiver.value)?.kind !== 'allocate-record' ||
     representationKey(copied.value.representation) !== representationKey(storage)
   )

@@ -642,6 +642,51 @@ test('a closed factory copies the exact native field and observes it through eac
   assert.equal(receiptsOf(result).filter(({ receipt }) => receipt.key === 'field').length, 1)
 })
 
+const assignedMultiFieldFactory = `
+function make(value: number) {
+  const task = () => value
+  const field = () => value + 1
+  const other = () => value + 2
+  return Object.assign(task, { field, other })
+}
+const task = make(2)
+console.log(task.field(), task.other())
+`
+
+test('a closed multi-field literal authenticates each native Function data read from its own definition', () => {
+  const result = compileSource(assignedMultiFieldFactory)
+  assert.ok(result.certificate, JSON.stringify(result.refusals))
+  assert.ok(result.source, JSON.stringify(result.emissionRefusals))
+  assert.deepEqual(
+    receiptsOf(result)
+      .filter(({ operation }) => operation.kind === 'get')
+      .map(({ receipt }) => receipt.key)
+      .sort(),
+    ['field', 'other']
+  )
+  assert.match(result.source, /gea::callableNativeDataSet/)
+  assert.match(result.source, /gea::callableNativeDataGet/)
+})
+
+test('a multi-field donor cannot lend a native Function receipt after mutation, exposure or an open key', () => {
+  for (const donor of [
+    'const copy = { field, other }; copy.field = () => value + 4; return Object.assign(task, copy)',
+    'const copy = { field, other }; console.log(copy); return Object.assign(task, copy)',
+    "const copy = { field, other }; const key: 'field' | 'other' = value > 0 ? 'field' : 'other'; copy[key] = () => value + 4; return Object.assign(task, copy)",
+    'return Object.assign(task, { field, get other() { return () => value + 2 } })',
+    'return Object.assign(task, { field, other }, { field: () => value + 4 })',
+    'return Object.assign(task, { field, other, __proto__: { field: () => value + 4 } })'
+  ]) {
+    const source = assignedMultiFieldFactory.replace('return Object.assign(task, { field, other })', donor)
+    const result = compileSource(source)
+    assert.equal(result.certificate, null, donor)
+    assert.ok(
+      result.refusals.some((refusal) => refusal.key === 'property-access:function:get:native-data-slot'),
+      donor
+    )
+  }
+})
+
 test('a copied field cannot borrow a factory proof after unrelated publication or descriptor replacement', () => {
   for (const effect of [
     "Reflect.deleteProperty(task, 'field')",
