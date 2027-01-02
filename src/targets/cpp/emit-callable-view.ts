@@ -1,6 +1,6 @@
 import type { CallablePayloadPlan, CallableViewPlan } from '../../conversion/structural-plan.js'
 import { abiOfCallee } from '../../projection/callee.js'
-import { namedConversionText, recipeText, type ConversionSite } from './emit-narrowing.js'
+import { discardedResultText, namedConversionText, recipeText, type ConversionSite } from './emit-narrowing.js'
 import { abiKey, representationKey } from '../../representation/model.js'
 import { nativeCallReceiverText } from './emit-native-method.js'
 import { cppThunkName } from './emit-context.js'
@@ -95,7 +95,7 @@ export const callableViewText = (ctx: ConversionSite, plan: CallableViewPlan, te
     from.result.kind === 'void'
       ? `${invocation};${convertedResult === null ? '' : ` return ${convertedResult};`}`
       : to.result.kind === 'void'
-        ? `${invocation};`
+        ? `${discardedResultText(from.result, invocation)};`
         : `${cppTypeOf(from.result)} ${result} = ${invocation}; return ${convertedResult};`
   // A source the emitter saw allocated from one function whose frame IS the
   // source's: its entry is that function's thunk, so the adapter calls the

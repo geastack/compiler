@@ -2568,6 +2568,11 @@ inline void assignThrown(Target& target, const Thrown& thrown) noexcept {
 #define GEA_EH_UNREACHABLE
 #endif
 
+namespace detail {
+template <typename T>
+void watchDiscardedResult(const T& result);
+}
+
 /** A function pointer over the plan's exact ABI, plus its environment -- a separate field, not a lambda, since the ABI is a *physical* fact the plan publishes and a std::function erasure would hide it behind an allocation never chosen. Capture-free callables pass `nullptr`; the thunk ignores it. */
 template <typename Signature>
 struct CallableObject;
@@ -9431,33 +9436,9 @@ struct CallableObject<Result(Arguments...)> {
    * return type, precisely so a caller who ignores the result is never
    * forced to wrap it.
    *
-   * Discarding an async body's own `Promise<T>` is not a hazard THIS
-   * runtime's own async model can create: `Promise<V>` above is a
-   * settled-value box, never a coroutine frame (see its class comment) --
-   * every `await` this compiler emits is an ordinary synchronous read of an
-   * already-computed value (`emit.ts`'s `emitAwait`), so by the time an
-   * async function returns here, its ENTIRE body has already run to
-   * completion. There is no continuation parked on the returned `Promise`
-   * to lose by not reading it -- the identical guarantee that already makes
-   * `Promise<V>::then` run its callback immediately rather than queueing a
-   * job (see that method's own comment). So this is not a lossy "fire and
-   * forget": it is a plain, already-finished value being thrown away,
-   * exactly as `(void)someExpression;` throws one away in ordinary C++.
-   *
-   * A REJECTED promise is not silently lost either, for the same reason:
-   * this class has no rejection channel at all (see `Promise<V>`'s own class
-   * comment, "No rejection state") -- an uncaught `throw` inside an async
-   * body propagates the only way v2 already knows how to propagate a throw
-   * anywhere, as a plain C++ exception unwinding out of the function, before
-   * any `Promise` is ever constructed to hold a result. `discardResult`
-   * below does not add a `try`/`catch` of its own, so that exception keeps
-   * unwinding straight through this thunk exactly as it would have unwound
-   * through a caller that read the `Promise<T>` and then discarded it --
-   * discarding the value changes nothing about how an error already in
-   * flight propagates. Node's own `unhandledRejection` semantics have no
-   * analogue to preserve here for the identical reason `Promise<V>` has no
-   * rejection state to begin with: this port has not built the async model
-   * an unhandled *rejection* (as opposed to a synchronous throw) would need.
+   * A discarded `Promise<T>` can still reject after the call returns, so the
+   * thunk hands the result to `detail::watchDiscardedResult`: a host running
+   * a `DiscardedRejectionScope` learns of the rejection nothing else reads.
    *
    * Gated the same way the two constructors above gate themselves: only
    * `Result` and `SourceResult` differ (`Arguments...` is the SAME pack on
@@ -9522,12 +9503,12 @@ struct CallableObject<Result(Arguments...)> {
   /** The discarding constructor's own thunk: call the source with the SAME arguments the wider call received, and throw away whatever it returns -- there is nothing left to do with it, `Result` being `void`. */
   template <typename SourceResult>
   static Result discardResult(void* environment_, Arguments... arguments) {
-    static_cast<CallableObject<SourceResult(Arguments...)>*>(environment_)->callStable(arguments...);
+    detail::watchDiscardedResult(static_cast<CallableObject<SourceResult(Arguments...)>*>(environment_)->callStable(arguments...));
   }
 
   template <typename SourceResult>
   static Result discardResultWithReceiver(void* environment_, const NativeCallReceiver& receiver, Arguments... arguments) {
-    static_cast<CallableObject<SourceResult(Arguments...)>*>(environment_)->callWithReceiver(receiver, arguments...);
+    detail::watchDiscardedResult(static_cast<CallableObject<SourceResult(Arguments...)>*>(environment_)->callWithReceiver(receiver, arguments...));
   }
 
 
@@ -21361,6 +21342,43 @@ template <typename T>
 struct IsTaggedUnion : std::false_type {};
 template <typename... Arms>
 struct IsTaggedUnion<TaggedUnion<Arms...>> : std::true_type {};
+
+#define GEA_RUNTIME_DISCARDED_REJECTIONS 1
+
+using DiscardedRejectionObserver = std::function<void(const std::exception_ptr&)>;
+
+inline const DiscardedRejectionObserver*& discardedRejectionObserver() {
+  GEA_REALM_LOCAL(const DiscardedRejectionObserver*, observer, (nullptr));
+  return observer;
+}
+
+class DiscardedRejectionScope {
+ public:
+  explicit DiscardedRejectionScope(DiscardedRejectionObserver observer)
+      : observer_(std::move(observer)), enclosing_(std::exchange(discardedRejectionObserver(), &observer_)) {}
+  ~DiscardedRejectionScope() { discardedRejectionObserver() = enclosing_; }
+  DiscardedRejectionScope(const DiscardedRejectionScope&) = delete;
+  DiscardedRejectionScope& operator=(const DiscardedRejectionScope&) = delete;
+
+ private:
+  DiscardedRejectionObserver observer_;
+  const DiscardedRejectionObserver* enclosing_;
+};
+
+template <typename T>
+void watchDiscardedResult(const T& result) {
+  if constexpr (IsGeaPromise<T>::value) {
+    const DiscardedRejectionObserver* observer = discardedRejectionObserver();
+    if (observer == nullptr || (result.settled() && !result.rejected())) return;
+    result.observe([](const auto&...) {}, *observer);
+  } else if constexpr (IsOptional<T>::value) {
+    if (result.has_value()) watchDiscardedResult(*result);
+  } else if constexpr (IsTaggedUnion<T>::value) {
+    [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+      ((result.template is<Index>() ? watchDiscardedResult(result.template get<Index>()) : void()), ...);
+    }(std::make_index_sequence<T::arity>{});
+  }
+}
 
 /**
  * `await x` where `x` is a sum whose PromiseResolve is decided at run time --
