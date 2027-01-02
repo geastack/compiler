@@ -3756,7 +3756,7 @@ export const resultAdaptedCallableText = (
     adapter.from.result.kind === 'void'
       ? `${invocation};${adapter.convertedResult === null ? '' : ` return ${adapter.convertedResult};`}`
       : adapter.to.result.kind === 'void'
-        ? `${invocation};`
+        ? `${discardedResultText(adapter.from.result, invocation)};`
         : `${cppTypeOf(adapter.from.result)} ${adapterResultName} = ${invocation}; return ${adapter.convertedResult};`
   if (known === null && adapter.from.receiver === null) {
     const receiverActual =
@@ -4148,6 +4148,14 @@ export const rebasesRestOverLeadingParameters = (source: Representation, target:
         representationKey(parameter.value.payload) === elementKey
     )
 }
+
+const mayHoldPromise = (result: Representation): boolean =>
+  result.kind === 'promise' ||
+  (result.kind === 'optional' && mayHoldPromise(result.payload)) ||
+  (result.kind === 'tagged-union' && result.arms.some((arm) => mayHoldPromise(arm.value)))
+
+export const discardedResultText = (result: Representation, invocation: string): string =>
+  mayHoldPromise(result) ? `gea::detail::watchDiscardedResult(${invocation})` : invocation
 
 export const discardsResultIntoVoid = (source: Representation, target: Representation): boolean => {
   const from = callableObjectAbi(source)
