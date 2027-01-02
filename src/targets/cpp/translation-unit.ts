@@ -9,6 +9,7 @@ import { publishRealmStorage } from './realm-storage.js'
 import { publishLiteralCells } from './literal-cells.js'
 import { nativeSelectionHelpers } from './native-selection-helpers.js'
 import { nativeViewTargetsOf } from './native-view-targets.js'
+import { nativeFieldViewPlansOf } from '../../conversion/native-field-view.js'
 import { asyncPromiseViewOf, isAsyncCoroutineBody } from './coroutine-bodies.js'
 import { createCppEmitBlockedError } from './emit-context.js'
 import { instanceReparentTargetsOf } from '../../ir/instance-reparenting.js'
@@ -2336,12 +2337,12 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // thunks, field initializers, virtual dispatch adapters. Same census, same
   // drift list, one owner name.
   const certifiedConversions = new Set(input.certificate.conversionNodeIds)
-  const nativeViewTargets = nativeViewTargetsOf(
-    input.certificate.conversionNodeIds.flatMap((id) => {
-      const node = input.conversions.nodeById(id)
-      return node === null ? [] : [node]
-    })
-  )
+  const certifiedNodes = input.certificate.conversionNodeIds.flatMap((id) => {
+    const node = input.conversions.nodeById(id)
+    return node === null ? [] : [node]
+  })
+  const nativeViewTargets = nativeViewTargetsOf(certifiedNodes)
+  const liveFieldTargets = new Set(nativeFieldViewPlansOf(certifiedNodes).map((plan) => plan.target.shapeId))
   const { facts: preserveFunctionFacts, sources: preserveFunctionSources } = functionReflectionDemandOf(input.bodies, (store, key) =>
     nativeHostStoreTakesOperand(input.hosts.members, store, key)
   )
@@ -2361,6 +2362,7 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     }
   const programSite: ConversionSite = {
     conversionIsCertified: (id) => certifiedConversions.has(id),
+    liveFieldTarget: (shape) => liveFieldTargets.has(shape),
     ...(input.programConversionRecipes ? { programConversionRecipes: input.programConversionRecipes } : {}),
     abiOfCallable: (callable) => abiByBody.get(String(callable)) ?? null,
     conversions: input.conversions,
@@ -3196,7 +3198,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
         borrowSunkStores,
         safeArithmeticCalls,
         recordReuse,
-        transferFreshFields
+        transferFreshFields,
+        programSite.liveFieldTarget
       )
       // Accessors and field initializers enter through their instance, including
       // super and virtual calls. The lexical environment belongs to that
@@ -3321,8 +3324,8 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // declared at the end of that block, so a struct's own members may call
   // one, and defined once at `unitFunctionMarker`, after every struct body a
   // conversion builds and every body signature a record view's bound method
-  // or getter calls. They are `inline` where several units include the header
-  // that holds them.
+  // or getter calls. In a balanced build the template-heavy converters each
+  // have one definition outside the header. Every caller sees its prototype.
   // The published omissions (`ir/dynamic-protocol.ts`), spelled as the
   // runtime's `gea::detail::dynamicProtocolOmitted` specializations. Only a
   // type whose program structs this unit declares can be named, and several
@@ -3349,7 +3352,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
 
   const unionAliasMarker = '// gea-union-aliases'
   const unitFunctionMarker = '// gea-unit-functions'
-  const unitFunctionLinkage = perFile ? 'inline ' : '[[maybe_unused]] static '
+  const sharedConversions: CppUnitItem[] = []
+  const unitFunctionLinkage = (keepInline: boolean | undefined): string =>
+    !perFile ? '[[maybe_unused]] static ' : input.layout === 'balanced' && !keepInline ? '' : 'inline '
   // A boxed frame's record argument of another layout is read through the
   // certified live view (`dynamic-call-argument`, gea_runtime.h's
   // `DynamicArgumentView`). Each reader is a unit function, recorded while
@@ -3413,7 +3418,9 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     const block = [
       ...forwards,
       ...aliases.map(({ name, spelling }) => `using ${name} = ${spelling};`),
-      ...functions.map(({ signature, sourceOwner }) => `${sourceOwner === undefined ? unitFunctionLinkage : ''}${signature};`),
+      ...functions.map(
+        ({ signature, sourceOwner, keepInline }) => `${sourceOwner === undefined ? unitFunctionLinkage(keepInline) : ''}${signature};`
+      ),
       ...(omitted.length === 0 && argumentViews.length === 0 && records.length === 0
         ? []
         : [
@@ -3427,10 +3434,11 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
           ])
     ].join('\n')
     const definitions: string[] = []
-    for (const { signature, body, sourceOwner } of functions) {
+    for (const { signature, body, sourceOwner, keepInline } of functions) {
       const text = `${signature} { ${body} }`
       if (sourceOwner === undefined) {
-        definitions.push(unitFunctionLinkage + text)
+        if (input.layout === 'balanced' && !keepInline) sharedConversions.push([plain(text)])
+        else definitions.push(unitFunctionLinkage(keepInline) + text)
       } else {
         const owner = fileIdentityOf(sourceOwner)
         const items = sourceDefinitions.get(owner) ?? []
@@ -3607,13 +3615,31 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   header.append(plain(unitFunctionMarker))
   if (isolate) header.append(plain(namespaceClose))
 
+  // The field operation table owns its descriptor, indexed-property and
+  // mutation callbacks. Instantiate it beside the type's out-of-line
+  // dispatchers, rather than in every file that boxes that Ref. A qualified
+  // explicit instantiation must be at global scope, outside the app namespace.
+  const fieldTables = new Map<string, string>()
+  if (input.layout === 'balanced') {
+    for (const [structName, definitions] of structs.fieldDefinitionsByStruct) {
+      if (definitions.length === 0) continue
+      const target = isolate ? `::${namespaceName}::${structName}` : `::${structName}`
+      const definition = `template const gea::detail::NativeFieldOps* gea::detail::nativeFieldOpsFor<gea::Ref<${target}>>();`
+      header.append(plain(`extern ${definition}`))
+      fieldTables.set(structName, isolate ? `${namespaceClose}\n${definition}\n${namespaceOpen}` : definition)
+    }
+  }
+  const programHeader = spliceUnionAliases(render(header.seal()))
   const classStructNames = new Set([...input.classes.values()].map((layout) => cppClassName(layout.declaration)))
   const recordTables: CppUnitItem[] = []
   for (const [structName, definitions] of structs.fieldDefinitionsByStruct) {
     // Each field operation is an independent out-of-line member. A single
     // wide record (e.g. a node's swizzles) can exceed the unit budget even
     // on its own, so allow a cut between members of the same record.
-    if (!classStructNames.has(structName)) for (const definition of definitions) recordTables.push([plain(definition)])
+    if (classStructNames.has(structName)) continue
+    const table = fieldTables.get(structName)
+    if (table) recordTables.push([plain(table)])
+    for (const definition of definitions) recordTables.push([plain(definition)])
   }
   const methods: CppUnitItem[] = []
   if (selectionHelpers) for (const helper of selectionHelpers.values()) methods.push([plain(helper.definition)])
@@ -3644,6 +3670,11 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   // definitions of structs the header declares, so any unit may hold them.
   const unitOpen = [plain(include), ...(isolate ? [plain(namespaceOpen)] : [])]
   const unitClose = isolate ? [plain(namespaceClose)] : []
+  // Keep small programs together. Dynamic views can instantiate a family of
+  // adapter templates per field, so bound the larger owner units separately.
+  const conversionBudget = 512 * 1024
+  const splitConversions = sharedConversions.reduce((size, item) => size + item[0]!.text.length, 0) > conversionBudget
+  if (!splitConversions) methods.push(...sharedConversions)
   const programUnits = splitCppProgram(input.unitBaseName, programWith, unitOpen, unitClose, methods, recordTables)
 
   // Bodies and classes grouped by the file that declared them. The identity is
@@ -3663,10 +3694,14 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
   for (const rendered of renderedBodies) groupOf(fileIdentityOf(rendered.body.sourceOwner)).bodies.push(rendered)
   for (const construction of constructions) groupOf(fileIdentityOf(construction.declaration)).constructions.push(construction)
   for (const layout of input.classes.values()) {
-    const definitions = structs.fieldDefinitionsByStruct.get(cppClassName(layout.declaration))
-    if (definitions) groupOf(fileIdentityOf(layout.declaration)).fieldDefinitions.push(...definitions)
+    const structName = cppClassName(layout.declaration)
+    const definitions = structs.fieldDefinitionsByStruct.get(structName)
+    if (!definitions) continue
+    const fields = groupOf(fileIdentityOf(layout.declaration)).fieldDefinitions
+    const table = fieldTables.get(structName)
+    if (table) fields.push(table)
+    fields.push(...definitions)
   }
-  const programHeader = spliceUnionAliases(render(header.seal()))
   for (const owner of sourceDefinitions.keys()) groupOf(owner)
   const files = [...groups.keys()]
     .map((identity) => ({ identity, displayName: input.sourceFileNames.get(identity) ?? identity }))
@@ -3680,6 +3715,11 @@ const renderTranslationUnitSession = (input: CppTranslationUnitInput): CppTransl
     { role: 'header', fileName: headerName, sourceFile: null, source: programHeader },
     ...programUnits
   ]
+  if (splitConversions) {
+    chunkCppItems(unitOpen, sharedConversions, unitClose, conversionBudget).forEach((source, index) => {
+      units.push({ role: 'module', fileName: cppChunkFileName(`${input.unitBaseName}.conversions.cpp`, index), sourceFile: null, source })
+    })
+  }
   for (const file of files) {
     const group = groups.get(file.identity)
     if (!group) continue

@@ -51,6 +51,7 @@ import { proxyCarriersOf } from './proxy-carriers.js'
 import { staticFieldAbsenceOf, staticMembersOf, withStaticFieldAbsence } from './static-field-cells.js'
 import { unassignedBindingAbsenceOf } from './unassigned-binding-cells.js'
 import { unwrittenRecordMembersOf } from './unwritten-record-members.js'
+import { arrayFieldStorageOf, iteratedTuplesOf } from './array-field-storage.js'
 import type { RepresentationConflict, SealedRepresentationPlan } from './plan.js'
 import { createRepresentationPlanBuilder } from './plan.js'
 import type { RepresentationViolation } from './verify.js'
@@ -332,6 +333,13 @@ const nativeCursorIteratorOf = (
   // index into that Number. Bare only -- an absent typed array keeps its
   // unclaimed `optional(typed-array)` key.
   if (derived.kind === 'typed-array') return sequenceIterator({ kind: 'scalar', domain: 'number' })
+  if (
+    derived.kind === 'tagged-union' &&
+    !operandOf(operation, 'method') &&
+    derived.arms.length > 0 &&
+    derived.arms.every((arm) => arm.value.kind === 'typed-array')
+  )
+    return sequenceIterator({ kind: 'scalar', domain: 'number' })
   // A sum of Arrays (`seeds: string[] | HostAddress[]` in a constructor) -- or of Arrays and Sets (`isSuperset`'s rebound
   // `string[] | Set<string>`) -- walks whichever arm is live by that arm's
   // own storage walk. The element carrier is the iterator record's declared element --
@@ -896,7 +904,9 @@ export const publishRepresentations = (
     sourceCallableShapes,
     dynamicWrittenTypes,
     classCopies,
-    unwrittenMembers.members
+    unwrittenMembers.members,
+    arrayFieldStorageOf(graph),
+    iteratedTuplesOf(graph)
   )
   const absenceWidened = absenceWidenedWith(deriver)
   const builder = createRepresentationPlanBuilder()

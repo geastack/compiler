@@ -511,6 +511,7 @@ export const geaPlugin: CompilerPlugin = {
                       removeEventListener: { result: 'void', linkedArguments: [1], ordinaryArgumentsNeverPublish: [1] },
                       getAttribute: { result: 'independent' },
                       hasAttribute: { result: 'independent' },
+                      querySelector: { result: { nullableElement: 'querySelector' } },
                       querySelectorAll: indexedDocumentQuery,
                       getBoundingClientRect: { result: 'independent' },
                       compareDocumentPosition: { result: 'independent', linkedArguments: [0], ordinaryArgumentsNeverPublish: [0] }

@@ -1,4 +1,5 @@
 import { assignedArrayFrameOf, descriptorMapFrameOf } from '../../../ir/call-entry.js'
+import { nativeCallableDataCarrierHasStorageIdentity } from '../../../representation/native-callable-data-storage.js'
 import type { AbiParameter, CallableAbi, Ownership, RecordField, Representation } from '../../../representation/model.js'
 import { absenceCarrier, passingOf, representationKey } from '../../../representation/model.js'
 import { abiOfCallee } from '../../../projection/callee.js'
@@ -2977,6 +2978,9 @@ const assignIntoCallableText = (ctx: EmitContext, operation: CallOperation, targ
     return assignedKeyFields(ctx, sourceView)
       .map((field) => {
         const value = getOwnValue(ctx, sourceView, field)
+        // The Function owns the original native payload. Only an actual
+        // dynamic observer should run the certified observation recipe.
+        const native = nativeCallableDataCarrierHasStorageIdentity(value.representation)
         const converted = objectValueConversionText(
           ctx,
           operation,
@@ -2984,9 +2988,13 @@ const assignIntoCallableText = (ctx: EmitContext, operation: CallOperation, targ
           sourceIndex + 1,
           field.key,
           value.representation,
-          value.text
+          native ? 'gea_assigned' : value.text
         )
-        const store = setOwnCallableText(targetText, field.key, converted)
+        const store = native
+          ? `if (!gea::callableNativeDataSet<${nativeFieldPolicyType(value.representation)}>(${targetText}, gea::PropertyKey::string(${cppStringLiteral(field.key)}), ` +
+            `static_cast<${cppTypeOf(value.representation)}>(${value.text}), +[](const ${cppTypeOf(value.representation)}& gea_assigned) -> gea::Value { return ${converted}; })) ` +
+            'gea::host::throwRuntimeError("TypeError", "Cannot assign to read only property");'
+          : setOwnCallableText(targetText, field.key, converted)
         const presence = ownKeyPresenceText('assign', sourceView, field)
         return presence === null ? store : `if (${presence}) ${store}`
       })

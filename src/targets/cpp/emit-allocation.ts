@@ -21,6 +21,7 @@ import {
   templateObjectCapabilityKeyOf
 } from '../../representation/template-object.js'
 import { fieldPresenceOf, staticOwnFieldsOf } from '../../representation/record-fields.js'
+import { nullableHandle } from '../../representation/optional.js'
 import {
   regexpFlagSupportKeyOf,
   indexedRecordViewOf,
@@ -760,7 +761,10 @@ export const emitSpreadCopy = (ctx: EmitContext, lines: string[], operation: Spr
   // (`gea::detail::NativeOwnKeyOrder`).
   const prior = ctx.spreadPriorKeys.get(operation)
   if (prior !== undefined && tracksKeyOrder(ctx, receiver)) {
-    lines.push(staticKeyOrderText(operandText(ctx, operation.receiver), prior))
+    const owner = operandText(ctx, operation.receiver)
+    if (prior.length) lines.push(staticKeyOrderText(owner, prior))
+    else if (receiver.kind === 'record-with-index' && receiver.ownership === 'shared-refcount')
+      lines.push(`gea::detail::nativeOwnKeyOrderFor(gea::refCastToVoid(${owner}));`)
   }
   if (indexedRecordViewOf(ctx.deriver, receiver) !== null) {
     emitSpreadIntoIndexedRecord(ctx, lines, operation)
@@ -862,8 +866,14 @@ const emitSpreadSourceCopy = (
     lines.push('}')
     return
   }
+  const copyArm = (arm: Representation, text: string): void => {
+    const nullable = nullableHandle(arm)
+    if (nullable) lines.push(`if (${text}) {`)
+    emitSpreadArmCopy(ctx, lines, arm, text, receiver, receiverRef, keys)
+    if (nullable) lines.push('}')
+  }
   if (source.kind !== 'tagged-union') {
-    emitSpreadArmCopy(ctx, lines, source, sourceText, receiver, receiverRef, keys)
+    copyArm(source, sourceText)
     return
   }
   const arms = source.arms
@@ -874,7 +884,7 @@ const emitSpreadSourceCopy = (
     )
   }
   if (arms.length === 1) {
-    emitSpreadArmCopy(ctx, lines, arms[0]!.value, armAt(sourceText, 0), receiver, receiverRef, keys)
+    copyArm(arms[0]!.value, armAt(sourceText, 0))
     return
   }
   // Exactly one arm is live at runtime (`gea::TaggedUnion`'s own invariant),
@@ -884,7 +894,7 @@ const emitSpreadSourceCopy = (
   arms.forEach((arm, index) => {
     const isLast = index === arms.length - 1
     lines.push(index === 0 ? `if (${armIs(sourceText, index)}) {` : isLast ? '} else {' : `} else if (${armIs(sourceText, index)}) {`)
-    emitSpreadArmCopy(ctx, lines, arm.value, armAt(sourceText, index), receiver, receiverRef, keys)
+    copyArm(arm.value, armAt(sourceText, index))
   })
   lines.push('}')
 }
@@ -1335,12 +1345,9 @@ const emitSpreadIntoFields = (
       closeCopied()
       return
     }
-    // A shared class reference also carries `null` -- `T | null` folds onto
-    // the bare `Ref` (`representation/optional.ts`) -- and CopyDataProperties
-    // copies nothing from it. `{ ...options.preference, ...value }`
-    // reads a field an initializer may not have filled yet, and every member read
-    // below dereferenced the empty handle.
-    const nullable = from.kind === 'class-ref' && from.ownership === 'shared-refcount'
+    // T | null can fold onto a bare Ref. Skip both the ordered walk and
+    // its static fallback when CopyDataProperties sees an empty handle.
+    const nullable = nullableHandle(from)
     if (nullable) lines.push(`if (${text}) {`)
     const view = indexedRecordViewOf(ctx.deriver, from)
     const fields = view !== null ? view.fields : staticOwnFieldsOf(ctx.deriver, from)

@@ -14,6 +14,7 @@ import {
   cppRecordFieldKeyIsSymbol,
   cppRecordFieldPresenceName,
   fieldPropertyKeyText,
+  liveKeyText,
   unitFunctionName
 } from './types.js'
 import { propertyKeyText } from './emit-dynamic-properties.js'
@@ -31,17 +32,6 @@ const routeTokenOf = (value: Representation): string =>
 /** A static symbol member reaches the IR as its `sym(decl|...)` key text, never as a string property. */
 const viewKeyText = (key: string): string =>
   cppRecordFieldKeyIsSymbol(key) ? fieldPropertyKeyText(key) : `gea::PropertyKey::string(${cppStringLiteral(key)})`
-
-/**
- * The key a `readLiveField`/`writeLiveField` call names: a string key travels
- * as a literal (`gea::record::LiteralFieldKey`) the runtime turns into a
- * `PropertyKey` only for a receiver that is a live view, so the plain
- * allocation every hot read and write takes builds no key at all.
- */
-const liveKeyText = (key: string): string =>
-  cppRecordFieldKeyIsSymbol(key)
-    ? fieldPropertyKeyText(key)
-    : `gea::record::LiteralFieldKey{${cppStringLiteral(key)}, ${new TextEncoder().encode(key).length}}`
 
 /**
  * A view route whose source slot no arm of can be the declared field type: a

@@ -193,7 +193,7 @@ export interface IrBodyBuilder {
     intrinsicCarrierPredicate?: true,
     intrinsicReflection?: CallOperation['intrinsicReflection'],
     hostTemplate?: CallOperation['hostTemplate'],
-    forwarding?: { member: 'call' | 'apply'; shadowGuard: boolean },
+    forwarding?: { member: 'call' | 'apply'; shadowGuard: boolean; read?: IrValueId | undefined },
     thisArgument?: IrOperand,
     intrinsicReturnIdentity?: CallOperation['intrinsicReturnIdentity'],
     intrinsicIntegrity?: CallOperation['intrinsicIntegrity'],
@@ -680,7 +680,9 @@ export const createIrBodyBuilder = (
       ...(nativeHostNumericIndexRead === undefined ? {} : { nativeHostNumericIndexRead }),
       ...(stockArrayMethodPresent ? { stockArrayMethodPresent } : {}),
       ...(exactComputedPrototypeMethods === undefined ? {} : { exactComputedPrototypeMethods }),
-      ...(ordinaryObjectPrototypeKeyAbsent === undefined || !mayCarryOrdinaryObject(receiver.representation)
+      ...(ordinaryObjectPrototypeKeyAbsent === undefined ||
+      (!mayCarryOrdinaryObject(receiver.representation) &&
+        !(receiver.representation.kind === 'class-ref' && representation.kind === 'dynamic'))
         ? {}
         : { ordinaryObjectPrototypeKeyAbsent })
     })
@@ -860,6 +862,7 @@ export const createIrBodyBuilder = (
       ...(hostTemplate ? { hostTemplate } : {}),
       ...(fixedDataDefinition ? { fixedDataDefinition } : {}),
       ...(forwarding ? { forwardedBuiltin: forwarding.member } : {}),
+      ...(forwarding?.read ? { forwardedBuiltinRead: forwarding.read } : {}),
       ...(forwarding?.shadowGuard ? { builtinShadowGuard: forwarding.member } : {})
     })
     return result?.id ?? null

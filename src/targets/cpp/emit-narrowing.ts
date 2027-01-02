@@ -132,7 +132,7 @@ import { evaluatedOnceText } from './evaluated-once.js'
 import { nativeCallReceiverText, nativeUnboundMethodText } from './emit-native-method.js'
 import type { PromiseAdoptionRecipe } from '../../conversion/promise-adoption.js'
 import { dynamicWrapperPlanMatches, type DynamicWrapperPlan } from '../../conversion/dynamic-wrapper.js'
-import { nativeArrayViewText } from './emit-array-view.js'
+import { nativeArrayViewText, readOnlyArrayArmsText } from './emit-array-view.js'
 import { nativeFieldPolicyType } from './records.js'
 import { nullableHandle } from '../../representation/optional.js'
 
@@ -355,7 +355,17 @@ const taggedUnionArmText = (
     const found = exact.find((entry) => entry.index === index)
     if (found) return [found]
     const slot = `${text}.get<${index}>()`
-    const converted = tryCandidateText(() => convertedValueText(arm.value, target, slot) ?? narrowedLoadText(arm.value, target, slot))
+    const converted =
+      tryCandidateText(() => convertedValueText(arm.value, target, slot) ?? narrowedLoadText(arm.value, target, slot)) ??
+      // Nullable unions hold all non-null alternatives in one nested sum.
+      // Array.isArray can prove a subset plus a wider checker-only array
+      // arm. Check the nested discriminant before loading an exact home.
+      (unhomed === 'throw' &&
+      arm.value.kind === 'tagged-union' &&
+      target.kind === 'tagged-union' &&
+      target.arms.every(({ value }) => value.kind === 'array-object')
+        ? classFamilyDispatchText(arm.value, target, slot, false)
+        : null)
     return converted === null ? [] : [{ index, text: converted }]
   })
   const last = candidates[candidates.length - 1]
@@ -382,7 +392,13 @@ const taggedUnionArmText = (
   // without such a recipe must still test the final possible arm before it
   // reads the payload. A Function tag cannot tell two call frames apart.
   const unhomedCallableArm = candidates.length < union.arms.length && needsCallableArmDispatch(union, target)
-  if (last && (unhomedRecordArm || unhomedCallableArm)) {
+  // An Array tag cannot distinguish different element layouts. A guarded
+  // subset load must never reinterpret one ArrayObject specialization as
+  // another when the full live view could not be established.
+  const unhomedArrayArm =
+    target.kind === 'array-object' &&
+    union.arms.some((arm, index) => arm.value.kind === 'array-object' && !candidates.some((candidate) => candidate.index === index))
+  if (last && (unhomedRecordArm || unhomedCallableArm || unhomedArrayArm)) {
     let result = `gea::host::unhomedUnionArm<${cppTypeOf(target)}>(${text}.index())`
     for (const entry of [...candidates].reverse()) result = `${text}.is<${entry.index}>() ? ${entry.text} : (${result})`
     return `(${result})`
@@ -2583,20 +2599,21 @@ const recastedRecordToDictionaryText = (
   target: Extract<Representation, { kind: 'dictionary' }>,
   text: string,
   sourceType: string = cppTypeOf(source),
-  inCreationOrder = true
+  inCreationOrder = true,
+  entryAt?: (index: number, read: string) => string | null
 ): string | null => {
-  if (!recordCastableToDictionary(source, target)) return null
+  if (!entryAt && !recordCastableToDictionary(source, target)) return null
   const fieldArrow = source.ownership === 'shared-refcount' ? '->' : '.'
   const dictArrow = target.ownership === 'shared-refcount' ? '->' : '.'
   const container =
     target.key === 'number' ? 'gea::NumericDictionary' : target.key === 'symbol' ? 'gea::SymbolDictionary' : 'gea::Dictionary'
   // A recursive dictionary (`JsonObject`) is its own wrapper struct, the type its `Ref` names.
   const storage = target.recursive ? cppRecursiveContainerName(target.recursive.type) : `${container}<${cppTypeOf(target.value)}>`
-  const inserts = source.fields.map((field) => {
+  const inserts = source.fields.map((field, index) => {
     if (target.key === 'symbol') return null
     const key = cppStringLiteral(field.key)
     const read = `gea_from${fieldArrow}${cppRecordFieldName(field.key)}`
-    const converted = convertedValueText(field.value, target.value, read)
+    const converted = entryAt ? entryAt(index, read) : convertedValueText(field.value, target.value, read)
     if (converted === null) return null
     const insert = `gea_dict${dictArrow}operator[](${key}) = ${converted};`
     // An optional field never written is no own property, and the dictionary
@@ -2643,9 +2660,10 @@ export const recastedIndexedRecordToDictionaryText = (
   source: Extract<Representation, { kind: 'record-with-index' }>,
   target: Extract<Representation, { kind: 'dictionary' }>,
   text: string,
-  sourceType: string = cppTypeOf(source)
+  sourceType: string = cppTypeOf(source),
+  entryAt?: (index: number, read: string) => string | null
 ): string | null => {
-  if (!indexedRecordCastableToDictionary(source, target)) return null
+  if (!entryAt && !indexedRecordCastableToDictionary(source, target)) return null
   const index = source.indexes[0]!
   const fieldArrow = source.ownership === 'shared-refcount' ? '->' : '.'
   const dictArrow = target.ownership === 'shared-refcount' ? '->' : '.'
@@ -2654,7 +2672,8 @@ export const recastedIndexedRecordToDictionaryText = (
     target,
     'gea_from',
     sourceType,
-    false
+    false,
+    entryAt
   )
   const entry = convertedValueText(index.value, target.value, `gea_from${fieldArrow}${cppRecordIndexSidecarName}.read(gea_key)`)
   if (named === null || entry === null) return null
@@ -4378,7 +4397,20 @@ export const unboxedLoadText = (target: Representation, text: string, receiverFa
 /** A load no longer than this stays inline: naming a unit function costs about as much as it saves. */
 const unitLoadInlineLimit = 64
 
-const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory?: string, freshObject = false): string | null => {
+// A native property sidecar boxes the original carrier. Its shared-record
+// arms can therefore be recovered by exact payload identity, as in a
+// single-record property read. This is not a structural conversion from
+// an arbitrary dynamic object, which still needs a live field plan.
+export const unboxedPropertyUnionText = (target: Extract<Representation, { kind: 'tagged-union' }>, text: string): string | null =>
+  unboxedLoadTextAt(target, text, undefined, false, true)
+
+const unboxedLoadTextAt = (
+  target: Representation,
+  text: string,
+  receiverFactory?: string,
+  freshObject = false,
+  nativeProperty = false
+): string | null => {
   // A `Function` arm remains a Value because its ABI is unknown. Loading it
   // out of a broader dynamic boundary is an identity-preserving copy guarded
   // by the Function tag, not an adaptation to an invented signature.
@@ -4411,7 +4443,15 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
         : target.kind === 'function-family' || target.kind === 'function-value-family'
           ? target.members
           : null
-    if (members === null) return `[](const gea::Value& ${value}) -> ${type} { return ${load}; }(${text})`
+    // A structural callable read can probe an absent host property before
+    // invoking it. Preserve absence in the empty callable's invoke pointer.
+    // Actual argument conversion still goes through DynamicCarrier directly.
+    if (members === null)
+      return (
+        `[](const gea::Value& ${value}) -> ${type} { ` +
+        `if (${value}.tag() == gea::Value::Tag::Undefined || ${value}.tag() == gea::Value::Tag::Null) return {}; ` +
+        `return ${load}; }(${text})`
+      )
     if (members.length === 0) return null
     const membership = [...new Set(members)]
       .sort()
@@ -4538,9 +4578,17 @@ const unboxedLoadTextAt = (target: Representation, text: string, receiverFactory
     // An arm classifier selects one executable runtime member before its exact
     // payload load runs. TypeScript union annotations do not license
     // ToNumber/ToString coercion at this boundary.
-    const loads = target.arms.map((arm, index) =>
-      index === catchAll ? text : convertedValueText({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }, arm.value, text)
-    )
+    const loads = target.arms.map((arm, index) => {
+      if (index === catchAll) return text
+      if (
+        nativeProperty &&
+        arm.value.kind === 'record' &&
+        arm.value.ownership === 'shared-refcount' &&
+        arm.runtimeDiscriminator.kind === 'carrier'
+      )
+        return `gea::detail::unboxAs<${cppTypeOf(arm.value)}>(${text}, gea::Value::Tag::Object, "a native property union record")`
+      return convertedValueText({ kind: 'dynamic', reason: 'declared-any-never-narrowed' }, arm.value, text)
+    })
     if (loads.some((load) => load === null)) return null
     const armText = (index: number): string => `${targetType}::ofArm<${index}>(${loads[index]})`
     // A tag shared with another arm is not enough to pick this one -- the
@@ -5729,6 +5777,8 @@ export interface ConversionSite {
   readonly iteratorNextMethod?: { readonly conversion: string; readonly name: string }
   readonly programConversionRecipes?: readonly ProgramConversionRecipe[] | undefined
   readonly conversionIsCertified?: ((id: string) => boolean) | undefined
+  /** Shapes whose field storage can be behind a certified native view. */
+  readonly liveFieldTarget?: ((shape: string) => boolean) | undefined
   readonly conversions: ConversionCensus
   readonly nativeSelectionHelpers?: ReadonlyMap<string, NativeSelectionHelper> | undefined
   readonly printerDrift: PrinterDrift[]
@@ -6183,6 +6233,7 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
   if (node.capability.kind === 'atom' || node.capability.kind === 'static') {
     const materializer = node.capability.materializer
     if (materializer.nativeArrayView) return nativeArrayViewText(ctx, node, materializer.nativeArrayView, text)
+    if (materializer.readOnlyArrayArms) return readOnlyArrayArmsText(ctx, node, text)
     if (materializer.dynamicWrapper) return dynamicWrapperText(ctx, materializer.dynamicWrapper, node, text)
     if (
       node.source.kind === 'dynamic' &&
@@ -6423,6 +6474,34 @@ const renderedRecipeText = (ctx: ConversionSite, node: ConversionNode, text: str
     return helper
       ? `${helper.name}(${text})`
       : nativeSelectionText(node.capability.materializer.nativeSelection, node.source, node.target, text)
+  }
+  if (
+    node.capability.kind === 'static' &&
+    node.capability.materializer.id === 'view:optional-record-dictionary-entries' &&
+    node.source.kind === 'record' &&
+    node.target.kind === 'optional' &&
+    node.target.payload.kind === 'dictionary'
+  ) {
+    const [payload] = node.capability.materializer.dependencies ?? []
+    if (!payload || ctx.conversions.nodeById(payload.id) !== payload) return null
+    const converted = recipeText(ctx, payload, text)
+    return converted === null ? null : `${cppTypeOf(node.target)}{${converted}}`
+  }
+  if (
+    node.capability.kind === 'static' &&
+    node.capability.materializer.id === 'view:record-dictionary-entries' &&
+    (node.source.kind === 'record' || node.source.kind === 'record-with-index') &&
+    node.target.kind === 'dictionary'
+  ) {
+    const entries = node.capability.materializer.dependencies
+    if (!entries || entries.length !== node.source.fields.length) return null
+    const entryAt = (index: number, read: string) => {
+      const entry = entries[index]
+      return entry && ctx.conversions.nodeById(entry.id) === entry ? recipeText(ctx, entry, read) : null
+    }
+    return node.source.kind === 'record'
+      ? recastedRecordToDictionaryText(node.source, node.target, text, cppTypeOf(node.source), true, entryAt)
+      : recastedIndexedRecordToDictionaryText(node.source, node.target, text, cppTypeOf(node.source), entryAt)
   }
   // A named interface poured into a dictionary: the chain is ctx-free and a
   // `native-record-ref` only names its layout, so the field list is resolved

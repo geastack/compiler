@@ -169,7 +169,7 @@ const libArrayMember = (checker: ts.TypeChecker, name: ts.Identifier): boolean =
  * parameters to receive the array. Its arguments are checked as uses of their
  * own: one naming the array again is a separate, refused use.
  */
-const readingMemberCall = (checker: ts.TypeChecker, use: ts.Identifier): boolean => {
+const readingMemberCall = (checker: ts.TypeChecker, use: ts.Expression): boolean => {
   const access = use.parent
   if (!ts.isPropertyAccessExpression(access) || access.expression !== use || !ts.isIdentifier(access.name)) return false
   const call = access.parent
@@ -185,6 +185,17 @@ const readingMemberCall = (checker: ts.TypeChecker, use: ts.Identifier): boolean
     callback.parameters.length <= arity &&
     callback.parameters.every((parameter) => parameter.dotDotDotToken === undefined)
   )
+}
+
+/** The exact arrow receiving element and index but never the source array.
+ * The native call proof also authenticates the evaluated receiver and this
+ * function's allocation before using the source arity fact. */
+export const readingArrayCallbackOf = (checker: ts.TypeChecker, call: ts.CallExpression): ts.ArrowFunction | null => {
+  const callback = call.arguments[0]
+  if (!callback || !ts.isArrowFunction(callback) || !ts.isPropertyAccessExpression(call.expression)) return null
+  const member = call.expression.name.text
+  if (READING_ARRAY_MEMBERS.get(member) !== 2 || !readingMemberCall(checker, call.expression.expression)) return null
+  return callback
 }
 
 const isUpdate = (operator: ts.SyntaxKind): boolean =>

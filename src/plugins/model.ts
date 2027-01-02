@@ -223,6 +223,8 @@ export interface HostResultMethod {
   readonly result:
     | 'void'
     | 'independent'
+    /** A string lookup returns a host element of this declared shape or null. */
+    | { readonly nullableElement: string }
     | { readonly argument: number; readonly mayReturnNull?: true }
     | {
         readonly indexedElement: string

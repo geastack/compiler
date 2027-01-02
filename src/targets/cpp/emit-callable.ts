@@ -12,6 +12,7 @@ import { boxedValueText } from './emit-dynamic-properties.js'
 import { operationConversionText } from './emit-certified-conversion.js'
 import { functionConstructorArgumentKindOf } from '../../representation/function-constructor.js'
 import { nativeSumWidenable } from './emit-sum-widening.js'
+import { typedArrayConstructorDomains } from '../../projection/instance-test.js'
 import { nativeHeldFieldViewReadText } from './emit-native-field-view.js'
 import type { NativeEntryFieldReads } from '../../ir/native-entry-field-views.js'
 import type {
@@ -3384,6 +3385,43 @@ const emitTaggedUnionConstruct = (ctx: EmitContext, lines: string[], operation: 
   if (callee.kind !== 'tagged-union') return false
   if (callee.arms.length === 0)
     throw createCppEmitBlockedError('call-abi:tagged-union-construct', 'a constructor union has no live alternatives')
+  // A native typed-array constructor has overloads instead of one fixed
+  // construct ABI. For the length overload the selected protocol determines
+  // the element domain, independently of the order of the result arms.
+  const result = operation.result.representation
+  const size = operation.arguments[0]
+  if (
+    operation.newTarget.value === operation.callee.value &&
+    result.kind === 'tagged-union' &&
+    operation.arguments.length <= 1 &&
+    (!size || isNumberScalarCarrier(size.representation))
+  ) {
+    const target = cppTypeOf(result)
+    const branches: string[] = []
+    for (const [index, arm] of callee.arms.entries()) {
+      if (arm.value.kind !== 'native-handle' || arm.value.native !== null || arm.value.version !== 1) break
+      const domain = typedArrayConstructorDomains.get(arm.value.protocol)
+      if (!domain) break
+      const matches = result.arms.flatMap(({ value }, tag) =>
+        value.kind === 'typed-array' && value.element === domain && value.ownership === 'shared-refcount' && value.buffer === 'array-buffer'
+          ? [{ tag, value }]
+          : []
+      )
+      if (matches.length !== 1) break
+      const { tag, value } = matches[0]!
+      const allocation = `gea::makeRef<${typedArrayTargetSpelling(value)}>(gea_length)`
+      const body = `return ${target}::template ofArm<${tag}>(${allocation});`
+      branches.push(index === callee.arms.length - 1 ? body : `if (gea_union_constructor.is<${index}>()) { ${body} }`)
+    }
+    if (branches.length === callee.arms.length) {
+      const selected = operandText(ctx, operation.callee)
+      const length = size ? `gea::detail::typedArrayLengthIndex(gea::detail::toIntegerOrInfinity(${operandText(ctx, size)}))` : '0'
+      lines.push(
+        `${defineValue(ctx, operation.result)} = [&]() -> ${target} { const auto& gea_union_constructor = ${selected}; const auto gea_length = ${length}; ${branches.join(' ')} }();`
+      )
+      return true
+    }
+  }
   const branches = callee.arms.map((arm, index) => {
     const abi = constructConventionOf(arm.value)
     if (abi === null || abi.receiver !== null || abi.restFrom !== null) {

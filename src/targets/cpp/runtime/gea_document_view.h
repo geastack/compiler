@@ -1609,6 +1609,45 @@ const NativeDocumentOps* nativeRecordDocumentOpsFor() {
   return &operations;
 }
 
+// The operations table crosses translation units. Give each callback a
+// type-qualified symbol instead of relying on lambda invoker numbering
+// inside a function-template local static (including its discarded arms).
+template <typename T>
+struct NativeDocumentDispatch {
+  static bool read(const Ref<void>& source, const PropertyKey& key, Value& out) {
+    return nativeDocumentRead(source.template staticCast<T>(), key, out);
+  }
+  static bool set(const Ref<void>& source, const PropertyKey& key, const Value& value) {
+    return nativeDocumentSet(source.template staticCast<T>(), key, value);
+  }
+  static bool descriptor(const Ref<void>& source, const PropertyKey& key, PropertyDescriptor& out) {
+    return nativeDocumentDescriptor(source.template staticCast<T>(), key, out);
+  }
+  static bool define(const Ref<void>& source, const PropertyKey& key, const PropertyDescriptor& property) {
+    return nativeDocumentDefine(source.template staticCast<T>(), key, property);
+  }
+  static bool remove(const Ref<void>& source, const PropertyKey& key) {
+    return nativeDocumentDelete(source.template staticCast<T>(), key);
+  }
+  static bool has(const Ref<void>& source, const PropertyKey& key, bool own) {
+    return nativeDocumentHas(source.template staticCast<T>(), key, own);
+  }
+  static std::vector<PropertyKey> keys(const Ref<void>& source) { return nativeDocumentKeys(source.template staticCast<T>()); }
+  static bool enumerable(const Ref<void>& source, const PropertyKey& key) {
+    return nativeDocumentEnumerable(source.template staticCast<T>(), key);
+  }
+  static Value observe(const Ref<void>& source) {
+    if constexpr (std::is_same_v<T, DynamicObject>) return Value::fromDynamicObject(source.template staticCast<T>());
+    else return Value::box(Value::Tag::Object, source.template staticCast<T>());
+  }
+  static std::optional<bool> readNative(const Ref<void>& source, const PropertyKey& key, const NativeFieldRead& read) {
+    return nativeDocumentReadNative(source.template staticCast<T>(), key, read);
+  }
+  static bool setNative(const Ref<void>& source, const PropertyKey& key, const NativeDescriptorData& value, const NativeFieldWrite& written) {
+    return nativeDocumentSetNative(source.template staticCast<T>(), key, value, written);
+  }
+};
+
 template <typename T>
 const NativeDocumentOps* nativeDocumentOpsFor() {
   if constexpr (std::is_void_v<T> || refStandalone<T>) return nullptr;
@@ -1625,38 +1664,12 @@ const NativeDocumentOps* nativeDocumentOpsFor() {
           return makeRef<Map<Value, Value>>(std::make_shared<const DynamicMapSource<K, V>>(source.template staticCast<T>()));
         };
     }
+    using Dispatch = NativeDocumentDispatch<T>;
     static const NativeDocumentOps operations{
-      +[](const Ref<void>& source, const PropertyKey& key, Value& out) {
-        return nativeDocumentRead(source.template staticCast<T>(), key, out);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key, const Value& value) {
-        return nativeDocumentSet(source.template staticCast<T>(), key, value);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key, PropertyDescriptor& out) {
-        return nativeDocumentDescriptor(source.template staticCast<T>(), key, out);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key, const PropertyDescriptor& descriptor) {
-        return nativeDocumentDefine(source.template staticCast<T>(), key, descriptor);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key) {
-        return nativeDocumentDelete(source.template staticCast<T>(), key);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key, bool own) {
-        return nativeDocumentHas(source.template staticCast<T>(), key, own);
-      },
-      +[](const Ref<void>& source) { return nativeDocumentKeys(source.template staticCast<T>()); },
-      +[](const Ref<void>& source, const PropertyKey& key) { return nativeDocumentEnumerable(source.template staticCast<T>(), key); },
-      +[](const Ref<void>& source) {
-        if constexpr (std::is_same_v<T, DynamicObject>) return Value::fromDynamicObject(source.template staticCast<T>());
-        else return Value::box(Value::Tag::Object, source.template staticCast<T>());
-      },
+      Dispatch::read, Dispatch::set, Dispatch::descriptor, Dispatch::define, Dispatch::remove,
+      Dispatch::has, Dispatch::keys, Dispatch::enumerable, Dispatch::observe,
       payloadTypeTagFor<Ref<T>>(), IsArrayPayload<Ref<T>>::value, IsMapPayload<Ref<T>>::value, mapView,
-      +[](const Ref<void>& source, const PropertyKey& key, const NativeFieldRead& read) {
-        return nativeDocumentReadNative(source.template staticCast<T>(), key, read);
-      },
-      +[](const Ref<void>& source, const PropertyKey& key, const NativeDescriptorData& value, const NativeFieldWrite& written) {
-        return nativeDocumentSetNative(source.template staticCast<T>(), key, value, written);
-      }
+      Dispatch::readNative, Dispatch::setNative
     };
     return &operations;
   }

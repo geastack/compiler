@@ -25,7 +25,7 @@ import {
 } from '../../ir/construction-only-fields.js'
 import { everyStoreEffects, type WriteEffects } from '../../ir/write-effects.js'
 import { codeFreeGetOf } from '../../ir/plain-field-read.js'
-import { floatElementRead, isFloatHeldOperand } from './emit-carrier-members.js'
+import { floatElementRead, integerTypedArrayElements, isFloatHeldOperand } from './emit-carrier-members.js'
 import { borrowedIndexedCellsOf, borrowedWindowCellsOf, stableIntegerColumns } from '../../ir/borrowed-window-cells.js'
 import { borrowedFieldReadsOf } from '../../ir/borrowed-field-reads.js'
 import type { CodeFreeFieldRead } from '../../ir/field-read-reuse.js'
@@ -70,7 +70,7 @@ import type { EmitReturnAtYield } from './emit-exceptions.js'
 import { allOperationsOf } from '../../ir/model.js'
 import { operandsOfIrOperation, resultOfIrOperation } from '../../ir/queries.js'
 import { deferredMethodValuesOf } from '../../ir/native-method-frames.js'
-import { namesMoreThanOnce } from './evaluated-once.js'
+import { namesMoreThanOnce, pastedOperandBinding } from './evaluated-once.js'
 import type { CallableAbi, Representation } from '../../representation/model.js'
 import { carriesNativeUndefined, isOpenDocument, representationKey } from '../../representation/model.js'
 import { classFamilyMayAllocate, classFieldAccessorArmsOf } from '../../projection/dispatch.js'
@@ -156,6 +156,7 @@ import {
   isConstantExpression
 } from './emit-arrays.js'
 import type { IntegerMagnitude, IntegerStorageFacts } from '../../ir/integers.js'
+import { numericComparisonReadsOf } from '../../ir/integers.js'
 import { noInstantiationFacts, type InstantiationFacts } from '../../ir/instantiation.js'
 import { observesEveryCallableIdentity, type CallableIdentityDemand } from '../../ir/callable-identity-demand.js'
 import { stringConstantsOf } from '../../ir/dead-values.js'
@@ -2714,7 +2715,7 @@ const bindPastedOperandsOnce = (ctx: EmitContext, lines: string[], lineMark: num
     if (!namesMoreThanOnce(lines.slice(lineMark).join('\n'), text)) continue
     bound.add(operand.value)
     for (let index = lineMark; index < lines.length; index += 1) lines[index] = substitutePasted(lines[index]!, text, name)
-    lines.splice(lineMark, 0, `{ auto&& ${name} = ${text};`)
+    lines.splice(lineMark, 0, `{ ${pastedOperandBinding(text)} ${name} = ${text};`)
     lines.push('}')
   }
 }
@@ -3465,7 +3466,8 @@ export const emitBody = (
   sunkStores: ReadonlyMap<IrValueId, SunkStore> = noSunkStores,
   safeArithmeticCalls: ReadonlySet<IrNonTerminatorOperation> = new Set(),
   recordReuse: ReadonlyMap<IrValueId, RecordReuse> | null = new Map(),
-  transferFreshFields = true
+  transferFreshFields = true,
+  liveFieldTarget?: (shape: string) => boolean
 ): readonly CppArtifact[] => {
   // Every fact this body settles before a single line renders, computed here
   // -- from `body` and the plain, already-available inputs above -- and
@@ -3543,9 +3545,22 @@ export const emitBody = (
   // than retained and released (`nativeFieldViewBorrowedReadText`).
   const fieldReadUses = new Map<IrValueId, number>()
   const memberReceivers = new Set<IrValueId>()
+  const bitwiseOperands = new Set<IrValueId>()
   const fieldReads = new Set<IrValueId>()
+  const optionalIntegerReads = new Set<IrValueId>()
+  const numericProjectionSources = new Map<IrValueId, IrValueId>()
   for (const block of body.blocks.values()) {
     for (const operation of allOperationsOf(block)) {
+      if (
+        operation.kind === 'convert' &&
+        operation.source.representation.kind === 'optional' &&
+        operation.source.representation.absence === 'undefined' &&
+        operation.source.representation.payload.kind === 'scalar' &&
+        operation.source.representation.payload.domain === 'number' &&
+        operation.result.representation.kind === 'scalar' &&
+        operation.result.representation.domain === 'number'
+      )
+        numericProjectionSources.set(operation.result.id, operation.source.value)
       const cell = operation.kind === 'binding-read' ? allocationCells.get(operation.declaration) : undefined
       if (cell !== undefined && operation.kind === 'binding-read') {
         plainAllocationValues.add(operation.result.id)
@@ -3553,8 +3568,32 @@ export const emitBody = (
           allocationFieldKeys.set(operation.result.id, cell.keys)
       }
       for (const operand of operandsOfIrOperation(operation)) fieldReadUses.set(operand.value, (fieldReadUses.get(operand.value) ?? 0) + 1)
+      if (
+        operation.kind === 'compute' &&
+        ((operation.form === 'binary' && integerBitwiseOperators.has(operation.operator)) ||
+          (operation.form === 'unary' && operation.operator === '~'))
+      ) {
+        for (const operand of operation.operands)
+          if (
+            (operand.representation.kind === 'scalar' && operand.representation.domain === 'number') ||
+            (operand.representation.kind === 'optional' &&
+              operand.representation.absence === 'undefined' &&
+              operand.representation.payload.kind === 'scalar' &&
+              operand.representation.payload.domain === 'number')
+          )
+            bitwiseOperands.add(operand.value)
+      }
       if (operation.kind === 'get') {
         fieldReads.add(operation.result.id)
+        if (
+          operation.receiver.representation.kind === 'typed-array' &&
+          integerTypedArrayElements.has(operation.receiver.representation.element) &&
+          operation.result.representation.kind === 'optional' &&
+          operation.result.representation.absence === 'undefined' &&
+          operation.result.representation.payload.kind === 'scalar' &&
+          operation.result.representation.payload.domain === 'number'
+        )
+          optionalIntegerReads.add(operation.result.id)
         if (operation.key.value !== operation.receiver.value) memberReceivers.add(operation.receiver.value)
       }
       // Censused in the same pass, for `EmitBodyFacts.receiverValues`: a
@@ -3565,6 +3604,12 @@ export const emitBody = (
       if (operation.kind !== 'binding-write') continue
       bindingWriteCounts.set(operation.declaration, (bindingWriteCounts.get(operation.declaration) ?? 0) + 1)
     }
+  }
+  const bitwiseFieldReads = new Set([...bitwiseOperands].filter((value) => fieldReads.has(value) && fieldReadUses.get(value) === 1))
+  for (const value of bitwiseOperands) {
+    const source = numericProjectionSources.get(value)
+    if (source !== undefined && optionalIntegerReads.has(source) && fieldReadUses.get(source) === 1 && fieldReadUses.get(value) === 1)
+      bitwiseFieldReads.add(source)
   }
   const owningClass = classLayoutsConstructedBy(classes, body.sourceOwner)[0] ?? null
   const constructorOf = owningClass
@@ -3623,6 +3668,11 @@ export const emitBody = (
     allocationFieldKeys,
     deferredMethodValues: deferredMethodValuesOf(body),
     borrowedFieldReads: new Set([...fieldReads].filter((value) => memberReceivers.has(value) && fieldReadUses.get(value) === 1)),
+    bitwiseFieldReads,
+    numericComparisonReads: numericComparisonReadsOf(body, (cell) => {
+      const placement = placements.get(cell)
+      return placement?.storage.kind === 'local' && placement.storage.owner === body.sourceOwner && !captures.isCaptured(cell)
+    }),
     receiverValues,
     bindingWriteCounts,
     stableCellReads: stableCellReadsOf(body, (declaration) => placements.get(declaration)?.storage.kind === 'local'),
@@ -3723,7 +3773,8 @@ export const emitBody = (
     keyOrderUnobserved,
     conversionIsCertified,
     programConversionRecipes,
-    physicalIndexProtocols
+    physicalIndexProtocols,
+    liveFieldTarget
   )
   const ctx: EmitContext = debugSource === undefined ? baseCtx : { ...baseCtx, debugSource }
   // `ownedValues` stays a genuine render-time OUTPUT buffer (`EmitContext`'s

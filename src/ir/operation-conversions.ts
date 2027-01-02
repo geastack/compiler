@@ -86,6 +86,7 @@ export interface OperationConversionInput {
   readonly source: Representation
   readonly target: Representation
   readonly nativeCallableEntry?: NativeCallableEntryProof
+  readonly arrayResult?: true
 }
 
 export interface OperationConversion extends OperationConversionInput {
@@ -197,7 +198,13 @@ export const operationConversionInputsOf = (
         return
       }
     }
-    inputs.set(key, { role, source, target })
+    const arrayResult =
+      operation.kind === 'get' &&
+      role === 'field-read' &&
+      source.kind === 'array-object' &&
+      (target.kind === 'array-object' || (target.kind === 'optional' && target.payload.kind === 'array-object')) &&
+      representationKey(target) === representationKey(operation.result.representation)
+    inputs.set(key, { role, source, target, ...(arrayResult && { arrayResult: true as const }) })
   }
   if (operation.kind === 'call' || operation.kind === 'bind-callable') {
     const logical = genericNativeLogicalReceiverOf(operation)
@@ -644,10 +651,14 @@ const conversionNodeOf = (
   input: OperationConversionInput,
   conversions: Pick<
     ConversionCensus,
-    'nodeFor' | 'fieldReadFor' | 'absentIndexReadFor' | 'callArgumentFor' | 'nativeBaseViewFor' | 'nativeMethodFor'
+    'nodeFor' | 'fieldReadFor' | 'absentIndexReadFor' | 'callArgumentFor' | 'nativeBaseViewFor' | 'nativeMethodFor' | 'readOnlyArrayFor'
   >
-): ConversionNode =>
-  input.nativeCallableEntry
+): ConversionNode => {
+  if (input.arrayResult) {
+    const ordinary = conversions.fieldReadFor(input.source, input.target)
+    return ordinary.capability.kind === 'never' ? (conversions.readOnlyArrayFor(input.source, input.target) ?? ordinary) : ordinary
+  }
+  return input.nativeCallableEntry
     ? (conversions.nativeMethodFor(input.source, input.target) ?? conversions.nodeFor(input.source, input.target))
     : input.role === 'native-base-view'
       ? (conversions.nativeBaseViewFor(input.source, input.target) ?? conversions.nodeFor(input.source, input.target))
@@ -658,6 +669,7 @@ const conversionNodeOf = (
           : input.role === 'call-argument' || input.role === 'construct-argument'
             ? conversions.callArgumentFor(input.source, input.target)
             : conversions.nodeFor(input.source, input.target)
+}
 
 // Most operations convert nothing; one shared empty list instead of one per
 // operation, which on a large app was 900 thousand arrays held to the end.
@@ -667,7 +679,7 @@ export const operationConversionsOf = (
   inputs: readonly OperationConversionInput[],
   conversions: Pick<
     ConversionCensus,
-    'nodeFor' | 'fieldReadFor' | 'absentIndexReadFor' | 'callArgumentFor' | 'nativeBaseViewFor' | 'nativeMethodFor'
+    'nodeFor' | 'fieldReadFor' | 'absentIndexReadFor' | 'callArgumentFor' | 'nativeBaseViewFor' | 'nativeMethodFor' | 'readOnlyArrayFor'
   >
 ): readonly OperationConversion[] => {
   if (inputs.length === 0) return noOperationConversions
@@ -685,7 +697,14 @@ export const operationConversionsMatch = (
   actual: readonly OperationConversion[],
   conversions: Pick<
     ConversionCensus,
-    'nodeById' | 'nodeFor' | 'fieldReadFor' | 'absentIndexReadFor' | 'callArgumentFor' | 'nativeBaseViewFor' | 'nativeMethodFor'
+    | 'nodeById'
+    | 'nodeFor'
+    | 'fieldReadFor'
+    | 'absentIndexReadFor'
+    | 'callArgumentFor'
+    | 'nativeBaseViewFor'
+    | 'nativeMethodFor'
+    | 'readOnlyArrayFor'
   >
 ): boolean =>
   expected.length === actual.length &&
@@ -694,6 +713,7 @@ export const operationConversionsMatch = (
     const node = conversions.nodeById(value.conversion)
     return (
       input.role === value.role &&
+      input.arrayResult === value.arrayResult &&
       (input.nativeCallableEntry === undefined
         ? value.nativeCallableEntry === undefined
         : value.nativeCallableEntry?.ordinal === input.nativeCallableEntry.ordinal &&

@@ -42,6 +42,51 @@ int main() {
   Local hiddenKey(special);
   assert(hiddenKey.arrayNext().empty() && hiddenKey.done());
 
+  {
+    struct Cell { int n = 0; };
+    using Handle = gea::Ref<Cell>;
+    using Result = gea::Optional<Handle>;
+    gea::Dictionary<Handle> a, b;
+    for (int i = 0; i < 32; ++i) {
+      auto x = gea::makeRef<Cell>(), y = gea::makeRef<Cell>();
+      x->n = i;
+      y->n = -i;
+      a["key" + std::to_string(i)] = x;
+      b["key" + std::to_string(31 - i)] = y;
+    }
+    const auto read = [](const gea::Dictionary<Handle>& d, const std::string& key) {
+      return gea::dictionary::readIfPresent<Result>(d, key);
+    };
+    const auto keys = a.enumerableKeySnapshot();
+    allocations = 0;
+    counting = true;
+    for (int pass = 0; pass < 10; ++pass) {
+      int i = 0;
+      for (const auto& k : *keys) {
+        assert((*read(a, k))->n == i);
+        ++i;
+      }
+    }
+    counting = false;
+    assert(allocations == 0);
+    // Warm a sequential run and mutate the predicted slot before reading it.
+    for (int i = 0; i < 9; ++i) assert((*read(a, "key" + std::to_string(i)))->n == i);
+    auto replacement = gea::makeRef<Cell>();
+    replacement->n = 99;
+    a["key9"] = replacement;
+    assert((*read(a, "key9"))->n == 99);
+    a.erase("key10");
+    assert(!read(a, "key10").has_value());
+    a["key10"] = replacement;
+    assert((*read(a, "key10"))->n == 99);
+    for (int i = 11; i < 20; ++i) assert((*read(a, "key" + std::to_string(i)))->n == i);
+    // The following key is in another table at a different position.
+    assert((*read(b, "key20"))->n == -11);
+    for (int i = 19; i > 0; --i) assert((*read(b, "key" + std::to_string(i)))->n == i - 31);
+    for (int i = 0; i < 29; ++i) b.erase("key" + std::to_string(i));
+    assert(!read(b, "key0").has_value());
+    assert((*read(b, "key29"))->n == -2);
+  }
   auto table = gea::makeRef<gea::Dictionary<double>>();
   (*table)["directionalLightShadows"] = 3;
   (*table)["ambientLightColor"] = 4;

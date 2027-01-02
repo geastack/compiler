@@ -321,7 +321,9 @@ export const createRepresentationDeriver = (
   classCopies: ClassCopyPolicy = defaultClassCopyPolicy,
   // The required members some object of a record type is created without
   // (`unwritten-record-members.ts`), by the record's object shape.
-  unwrittenMembers: ReadonlyMap<StructuralTypeId, ReadonlySet<string>> = new Map<StructuralTypeId, ReadonlySet<string>>()
+  unwrittenMembers: ReadonlyMap<StructuralTypeId, ReadonlySet<string>> = new Map<StructuralTypeId, ReadonlySet<string>>(),
+  arrayFieldStorage: ReadonlyMap<StructuralTypeId, StructuralTypeId> = new Map(),
+  iteratedTuples: ReadonlySet<StructuralTypeId> = new Set()
 ): RepresentationDeriver => {
   const memo = new Map<StructuralTypeId, Representation>()
   // Every C++ spelling this deriver stamped on a Date's carrier, so `isDateCarrier` can read the fact back off a carrier.
@@ -2387,6 +2389,21 @@ export const createRepresentationDeriver = (
     // of ever needing one. Arity remains in the semantic tuple shape; it does
     // not require a different physical carrier.
     const first = shape.elements[0]
+    // A shorter array supplies a missing trailing position. Keep the
+    // array's length and presence bits so a default runs only on absence.
+    if (shape.readonly && first && !first.optional && shape.elements.some((entry) => entry.optional)) {
+      const element = deriveStored(first.type)
+      if (
+        element.kind === 'scalar' &&
+        shape.elements.every((entry) => {
+          if (entry.rest || entry.variadic) return false
+          const stored = deriveStored(entry.type)
+          const present = entry.optional && stored.kind === 'optional' && stored.absence === 'undefined' ? stored.payload : stored
+          return present.kind === 'scalar' && present.domain === element.domain
+        })
+      )
+        return { kind: 'array-object', element, ownership: ownership.forShape(shape, id), extension: null }
+    }
     const fixedArity = first !== undefined && shape.elements.every((element) => !element.optional && !element.rest && !element.variadic)
     // Homogeneous by CARRIER, not by structural type id. `['a', 'b'] as const`
     // is `readonly ["a", "b"]`: two distinct literal types, one physical
@@ -2450,7 +2467,7 @@ export const createRepresentationDeriver = (
     // and those are what the reads that know their position narrow to
     // (`spread-arguments.ts`'s open-tuple expansion, `structural-array-read.ts`).
     // Refusing the carrier outright cost 163 rows on one large program.
-    if (shape.elements.some((element) => element.rest || element.variadic)) {
+    if ((fixedArity && iteratedTuples.has(id)) || shape.elements.some((element) => element.rest || element.variadic)) {
       const members: StructuralTypeId[] = []
       for (const element of shape.elements) {
         if (!element.variadic) {
@@ -2490,7 +2507,7 @@ export const createRepresentationDeriver = (
     // `array-object` for; a heterogeneous tuple (`uniformElement === null`)
     // keeps its existing ownership untouched.
     const byValue = uniformElement !== null && valueRecords.forType(id)
-    return { kind: 'record', shapeId: id, fields, accessors: [], ownership: byValue ? 'owned' : ownership.forShape(shape, id) }
+    return { kind: 'record', tuple: true, shapeId: id, fields, accessors: [], ownership: byValue ? 'owned' : ownership.forShape(shape, id) }
   }
 
   /**
@@ -3498,7 +3515,12 @@ export const createRepresentationDeriver = (
         // has none of them. Selecting a buffer is a separate, proven decision.
         const extension = arrayExtensionFieldsOf(shape.extension)
         if (typeof extension === 'string') return unresolved(extension)
-        return { kind: 'array-object', element: deriveStored(shape.element), ownership: ownership.forShape(shape, id), extension }
+        return {
+          kind: 'array-object',
+          element: deriveStored(arrayFieldStorage.get(id) ?? shape.element),
+          ownership: ownership.forShape(shape, id),
+          extension
+        }
       case 'tuple':
         return deriveTuple(id, shape)
       case 'union':

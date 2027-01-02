@@ -1,4 +1,4 @@
-//! expect-refusal: has no selected live native array reader
+//! expect-refusal: a contextual array reader has an unproved mutation or escape
 // Each local below has a second holder, so no conversion may copy it:
 // `kept` is also stored on an object before it is returned (the caller's copy
 // would not be the array `holder.list` names), and `seen` is captured by a

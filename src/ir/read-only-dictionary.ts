@@ -4,10 +4,13 @@ import { operationOfResult } from '../identity/ids.js'
 import type { BindingPlacement } from '../projection/bindings.js'
 import type { CalleeRenderingInput } from '../projection/callee.js'
 import type { ClassLayout } from '../projection/classes.js'
+import { classMemberOf, recordFieldsOfShape } from '../projection/fields.js'
+import { extendsClass } from '../projection/dispatch.js'
 import type { Representation } from '../representation/model.js'
 import { closedCallFrameOf, hostTemplateFrameOf } from './call-entry.js'
 import { authenticatedArrayIsArrayCall, intrinsicCallFlagsMatch } from './intrinsic-call-facts.js'
 import { nativeClassConstructionOf } from './native-class-construction.js'
+import { nativePrototypeCallClaimsOf } from './native-prototype-calls.js'
 import { allOperationsOf, type IrBlockId, type IrBody, type IrOperation } from './model.js'
 import { observesNativeCarrierOnly, operandsOfIrOperation, resultOfIrOperation } from './queries.js'
 
@@ -37,16 +40,17 @@ export interface ReadOnlyDictionaryInputs {
   readonly conversions: Pick<ConversionCensus, 'nodeById'>
 }
 
-const holdsDictionary = (value: Representation): boolean => {
+const holdsCollection = (value: Representation, kind: 'array-object' | 'dictionary'): boolean => {
   switch (value.kind) {
     case 'dictionary':
-      return true
+    case 'array-object':
+      return value.kind === kind
     case 'optional':
-      return holdsDictionary(value.payload)
+      return holdsCollection(value.payload, kind)
     case 'borrowed-ref':
-      return holdsDictionary(value.referent)
+      return holdsCollection(value.referent, kind)
     case 'tagged-union':
-      return value.arms.some((arm) => holdsDictionary(arm.value))
+      return value.arms.some((arm) => holdsCollection(arm.value, kind))
     default:
       return false
   }
@@ -130,13 +134,79 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
     return body === null ? null : (parameters.get(body)?.get(ordinal) ?? null)
   }
 
+  // Follow stores of a view into a native data field to *all* its reads,
+  // including a base-class method reading a field written by a descendant.
+  // A computed lookup, copying the holder or passing it out through a
+  // reflective boundary cannot be accounted for by the direct read census.
+  const fieldReads = new Map<DeclarationId, Map<string, readonly IrValueId[] | null>>()
+  const readsOfField = (store: Extract<IrOperation, { kind: 'set' }>): readonly IrValueId[] | null => {
+    const receiver = store.receiver.representation
+    const key = definitions.get(store.key.value)
+    if (receiver.kind !== 'class-ref' || key?.kind !== 'constant' || key.literal !== 'string') return null
+    const member = classMemberOf(input.classes, receiver.declaration, key.text)
+    if (member?.kind !== 'field') return null
+    const field = input.classes.get(member.owner)?.fields.find((entry) => entry.key === key.text)
+    if (!field || field.syntheticSubclassMemberOverlay || field.representation?.kind !== 'array-object') return null
+    const cache = fieldReads.get(member.owner) ?? new Map<string, readonly IrValueId[] | null>()
+    fieldReads.set(member.owner, cache)
+    if (cache.has(key.text)) return cache.get(key.text)!
+    cache.set(key.text, null)
+    const family = new Set([member.owner])
+    for (const id of input.classes.keys()) {
+      if (extendsClass(input.classes, id, member.owner)) {
+        const inherited = classMemberOf(input.classes, id, key.text)
+        if (inherited?.kind !== 'field' || inherited.owner !== member.owner) return null
+        family.add(id)
+      } else if (extendsClass(input.classes, member.owner, id)) family.add(id)
+    }
+    const related = (carrier: Representation): boolean => {
+      if (carrier.kind === 'class-ref') return family.has(carrier.declaration)
+      if (carrier.kind === 'optional') return related(carrier.payload)
+      if (carrier.kind === 'borrowed-ref') return related(carrier.referent)
+      return carrier.kind === 'tagged-union' && carrier.arms.some(({ value }) => related(value))
+    }
+    const exposes = (carrier: Representation): boolean => {
+      if (carrier.kind === 'class-ref') return !family.has(carrier.declaration)
+      if (carrier.kind === 'optional') return exposes(carrier.payload)
+      if (carrier.kind === 'tagged-union') return carrier.arms.some(({ value }) => exposes(value))
+      if (carrier.kind === 'record') return carrier.fields.some((entry) => entry.key === key.text)
+      if (carrier.kind === 'native-record-ref' && input.calleeRendering) {
+        const fields = recordFieldsOfShape(input.calleeRendering.deriver, carrier.shapeId)
+        return fields === null || fields.some((entry) => entry.key === key.text)
+      }
+      return carrier.kind !== 'undefined' && carrier.kind !== 'null'
+    }
+    const reads: IrValueId[] = []
+    for (const [value, carrier] of representations) {
+      if (!related(carrier)) continue
+      for (const { operation } of uses.get(value) ?? []) {
+        if (operation.kind === 'get' && operation.receiver.value === value) {
+          const held = definitions.get(operation.key.value)
+          if (held?.kind !== 'constant') return null
+          if (held.literal === 'string' && held.text === key.text) {
+            if (operation.result.representation.kind !== 'array-object') return null
+            reads.push(operation.result.id)
+          }
+        } else if (operation.kind === 'convert' && operation.source.value === value && exposes(operation.result.representation)) return null
+        else if (operation.kind === 'spread-copy' && operation.source.value === value) return null
+        else if (operation.kind === 'call' && operation.hostTemplate && operation.arguments.some((arg) => arg.value === value)) return null
+      }
+    }
+    cache.set(key.text, reads)
+    return reads
+  }
+
   const proofOf = (root: IrValueId): ReadOnlyDictionaryProof | null => {
     const representation = representations.get(root)
-    if (representation === undefined || !holdsDictionary(representation)) return null
+    const array =
+      representation?.kind === 'array-object' || (representation?.kind === 'optional' && representation.payload.kind === 'array-object')
+    const holdsHandle = (value: Representation): boolean => holdsCollection(value, array ? 'array-object' : 'dictionary')
+    if (representation === undefined || !holdsHandle(representation)) return null
     const aliases = new Set<IrValueId>()
     const consumers = new Map<string, Consumer>()
     const pending = [root]
     const cursors = new Set<IrValueId>()
+    const flattened = new Set<IrValueId>()
     // Fresh objects the handle was stored into as a field (`{ params: view }`):
     // the handle is reachable through each, so each is followed like an alias,
     // and every use of it must be one that cannot expose or mutate the handle.
@@ -144,7 +214,7 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
     const retain = (value: IrValueId): boolean => {
       const carrier = representations.get(value)
       if (carrier === undefined || carrier.kind === 'dynamic') return false
-      if (holdsDictionary(carrier) || cursors.has(value) || containers.has(value)) pending.push(value)
+      if (holdsHandle(carrier) || cursors.has(value) || containers.has(value)) pending.push(value)
       return true
     }
     const contain = (value: IrValueId): boolean => {
@@ -174,7 +244,7 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
     const holderStep = (value: IrValueId): boolean => {
       const carrier = representations.get(value)
       if (carrier === undefined || carrier.kind === 'dynamic') return false
-      return holdsDictionary(carrier) ? retain(value) : objectLike(carrier) ? contain(value) : true
+      return holdsHandle(carrier) ? retain(value) : objectLike(carrier) ? contain(value) : true
     }
     const freshObject = (value: IrValueId): boolean => {
       const definition = definitions.get(value)
@@ -201,6 +271,47 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
             continue
           return null
         }
+        // A temporary literal consumed by the stock one-level flat reads
+        // its nested arrays immediately. No reference to one of them can
+        // escape through the result, which consists of their elements.
+        if (flattened.has(value)) {
+          if (operation.kind === 'get' && operation.receiver.value === value && operation.key.value !== value) {
+            const calls = uses.get(operation.result.id)
+            if (
+              !calls?.length ||
+              !calls.every(
+                ({ operation: call }) =>
+                  call.kind === 'call' &&
+                  call.callee.value === operation.result.id &&
+                  (call.receiver?.value === value || call.thisArgument?.value === value)
+              )
+            )
+              return null
+            continue
+          }
+          if (
+            operation.kind !== 'call' ||
+            operation.arguments.length ||
+            operation.argumentsAreSpread ||
+            (operation.receiver?.value !== value && operation.thisArgument?.value !== value)
+          )
+            return null
+          const method = definitions.get(operation.callee.value)
+          if (method?.kind !== 'get' || method.receiver.value !== value) return null
+          const claims = nativePrototypeCallClaimsOf(operation, (id) => definitions.get(id) ?? null, input.classes)
+          if (claims?.length !== 1 || claims[0]?.kind !== 'array-object' || claims[0].member !== 'flat') return null
+          continue
+        }
+        if (
+          array &&
+          operation.kind === 'allocate-array-object' &&
+          !containers.has(value) &&
+          operation.elements.every((entry) => entry.kind === 'element')
+        ) {
+          flattened.add(operation.result.id)
+          pending.push(operation.result.id)
+          continue
+        }
         // The handle stored as a field of a fresh object: that object now
         // reaches it, so it is followed in its turn.
         if (operation.kind === 'define-own-property' && operation.value.value === value && !containers.has(value)) {
@@ -214,6 +325,12 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
           continue
         }
         followingHolder = containers.has(value)
+        if (array && !followingHolder && operation.kind === 'set' && operation.value.value === value) {
+          if (operation.receiver.value === value || operation.key.value === value || operation.nativeFieldViewWrite) return null
+          const reads = readsOfField(operation)
+          if (!reads || !reads.every(retain) || (operation.result !== null && !retain(operation.result.id))) return null
+          continue
+        }
         if (containers.has(value)) {
           switch (operation.kind) {
             // Writing another value into the holder neither reads nor exposes
@@ -283,7 +400,8 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
             if (node === null || node.capability.kind === 'never' || operation.result.representation.kind === 'dynamic') return null
             // A native tag/absence projection may discard the dictionary arm.
             // It cannot expose the readonly handle through a foreign carrier.
-            if (!holdsDictionary(operation.result.representation)) {
+            if (!holdsHandle(operation.result.representation)) {
+              if (array) return null
               if (
                 node.capability.kind !== 'identity' &&
                 (!('materializer' in node.capability) ||
@@ -307,7 +425,13 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
             if (operation.receiver.value !== value) return null
             break
           case 'get-iterator':
-            if (operation.receiver.value !== value || operation.protocol !== 'enumerate' || operation.method !== null) return null
+            if (
+              operation.receiver.value !== value ||
+              (operation.protocol !== 'enumerate' &&
+                !(array && operation.protocol === 'iterator' && operation.receiver.representation.kind === 'array-object')) ||
+              operation.method !== null
+            )
+              return null
             cursors.add(operation.result.id)
             pending.push(operation.result.id)
             break
@@ -327,6 +451,47 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
               if (!follow(operation.result.id)) return null
             break
           case 'call': {
+            const rendering = input.calleeRendering
+            const semantic =
+              operation.lineage === null || rendering === undefined
+                ? null
+                : (rendering.graph.operations.get(operationOfResult(operation.lineage)) ?? null)
+            // Sequence iterators retain a live source but expose only indices
+            // and elements. A mapper or predicate receives the source as argument 3,
+            // so authenticate the exact callback that cannot observe it.
+            if (
+              array &&
+              !followingHolder &&
+              operation.thisArgument?.value === value &&
+              operation.receiver === null &&
+              operation.thisArgument.representation.kind === 'array-object' &&
+              !operation.argumentsAreSpread &&
+              operation.arguments.every((argument) => argument.value !== value)
+            ) {
+              const method = definitions.get(operation.callee.value)
+              if (method?.kind !== 'get' || method.receiver.value !== value) return null
+              const claims = nativePrototypeCallClaimsOf(operation, (id) => definitions.get(id) ?? null, input.classes)
+              const claim = claims?.length === 1 ? claims[0] : undefined
+              if (claim?.kind !== 'array-object') return null
+              if (operation.arguments.length === 0 && ['entries', 'values', 'keys'].includes(claim.member)) break
+              if (
+                claim.member === 'join' &&
+                operation.arguments.length <= 1 &&
+                operation.arguments.every((argument) => argument.representation.kind === 'string')
+              )
+                break
+              const callback = operation.arguments[0]
+              const allocation = callback && definitions.get(callback.value)
+              if (
+                (claim.member === 'map' || claim.member === 'find') &&
+                operation.arguments.length === 1 &&
+                semantic?.family === 'invocation' &&
+                allocation?.kind === 'allocate-callable' &&
+                allocation.functionId === semantic.readingArrayCallback
+              )
+                break
+              return null
+            }
             if (
               operation.callee.value === value ||
               operation.receiver?.value === value ||
@@ -334,11 +499,6 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
               operation.argumentsAreSpread
             )
               return null
-            const rendering = input.calleeRendering
-            const semantic =
-              operation.lineage === null || rendering === undefined
-                ? null
-                : (rendering.graph.operations.get(operationOfResult(operation.lineage)) ?? null)
             if (
               operation.hostTemplate === 'array-is-array' &&
               authenticatedArrayIsArrayCall(operation, semantic, rendering, (id) => definitions.get(id) ?? null) &&
@@ -356,28 +516,36 @@ export const createReadOnlyDictionaryAuthority = (input: ReadOnlyDictionaryInput
             )
               break
             const identity = operation.closedCallee
-            if (identity?.kind !== 'exact' || identity.nativeEntryAbi !== undefined) return null
+            if (!identity || identity.nativeEntryAbi !== undefined) return null
+            // A factory may supply one of several implementations. Prove
+            // that the callee and call agree on the entire dispatch family
+            // and trace each actual parameter in every possible target.
+            const ids = identity.kind === 'exact' ? [identity.functionId] : identity.functionIds
             // A rest frame puts the handle inside an array. Its element aliases
             // need their own proof before this authority can follow that frame.
-            if (bodyOf(identity.functionId)?.abi?.restFrom !== null) return null
+            if (ids.length === 0 || ids.some((id) => bodyOf(id)?.abi?.restFrom !== null)) return null
             const producer = definitions.get(operation.callee.value)
+            const held = producer?.kind === 'binding-read' || producer?.kind === 'get' ? producer.closedCallable : null
             const actual =
               producer?.kind === 'allocate-callable'
-                ? producer.functionId
-                : producer?.kind === 'binding-read' || producer?.kind === 'get'
-                  ? producer.closedCallable?.kind === 'exact'
-                    ? producer.closedCallable.functionId
-                    : null
-                  : null
+                ? [producer.functionId]
+                : held?.kind === 'exact'
+                  ? [held.functionId]
+                  : held?.functionIds
             if (
-              actual !== identity.functionId ||
+              !actual ||
+              actual.length !== ids.length ||
+              actual.some((id) => !ids.includes(id)) ||
+              ids.some((id) => !actual.includes(id)) ||
               closedCallFrameOf(operation, identity, (id) => bodyOf(id)?.abi ?? null, observed, input.conversions) === undefined
             )
               return null
             for (const [ordinal, argument] of operation.arguments.entries()) {
               if (argument.value !== value) continue
-              const target = formal(identity.functionId, ordinal)
-              if (target === null || !follow(target)) return null
+              for (const id of ids) {
+                const target = formal(id, ordinal)
+                if (target === null || !follow(target)) return null
+              }
             }
             break
           }

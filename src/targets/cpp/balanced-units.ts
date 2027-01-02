@@ -8,12 +8,20 @@ const bucketOf = (name: string): number => {
   return (hash >>> 0) % 16
 }
 
-/** Fixed buckets keep an edit from repacking unrelated compilation units. */
+/**
+ * Amortize processing the shared declarations when the header alone is
+ * larger than a full implementation chunk. Keep fine-grained incremental
+ * builds for smaller programs. Fixed buckets limit repacking to one bucket.
+ */
 export const balanceCppUnits = (units: readonly CppRenderedUnit[], stem: string): readonly CppRenderedUnit[] => {
+  const largeHeader = units.some((unit) => unit.role === 'header' && Buffer.byteLength(unit.source, 'utf8') > cppUnitByteBudget)
+  const budget = largeHeader ? cppUnitByteBudget : 64 * 1024
+  const largestMember = largeHeader ? budget : 16 * 1024
+  const maxMembers = largeHeader ? 32 : 16
   const result: CppRenderedUnit[] = []
   const buckets = new Map<number, CppRenderedUnit[]>()
   for (const unit of units) {
-    if (unit.role !== 'module' || Buffer.byteLength(unit.source, 'utf8') > 16 * 1024) {
+    if (unit.role !== 'module' || unit.sourceFile === null || Buffer.byteLength(unit.source, 'utf8') > largestMember) {
       result.push(unit)
       continue
     }
@@ -46,7 +54,11 @@ export const balanceCppUnits = (units: readonly CppRenderedUnit[], stem: string)
     }
     for (const unit of members.sort((left, right) => left.fileName.localeCompare(right.fileName))) {
       const size = Buffer.byteLength(unit.source, 'utf8')
-      if (group.length >= 16 || bytes + size > 64 * 1024) publish()
+      // Chunks of one source can repeat inline template-object definitions.
+      // Keep them in separate units even when two small tails fit together.
+      if (group.length >= maxMembers || bytes + 1 + size > budget || group.some((member) => member.sourceFile === unit.sourceFile))
+        publish()
+      if (group.length > 0) bytes++ // render joins the documents with a newline.
       group.push(unit)
       bytes += size
     }

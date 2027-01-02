@@ -1354,6 +1354,7 @@ export const currentCppRuntimeCapabilities: CppRuntimeCapabilities = Object.free
     // entry-reader constructor (`emit-iterator.ts`); `producers/shared.ts`'s
     // `hasNativeIterationCursor` keeps a `get-method` step from being minted.
     'protocol:iterator:get-iterator:typed-array',
+    'protocol:iterator:get-iterator:tagged-union(typed-array-arms)',
     // A `Generator<T, TReturn, TNext>` (ECMA-262 27.5), carried as the same
     // `iterator(T)` cursor because a generator IS its own iterator:
     // `%GeneratorPrototype%[@@iterator]` returns `this`, so `get-iterator` over

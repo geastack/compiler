@@ -29,16 +29,19 @@ they can keep internal.
 
 ## The three layouts
 
-| Layout     | What it produces                                                                                                                                        |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single`   | One unit. The default, and what the build consumed before the others existed.                                                                           |
-| `per-file` | One unit per module, plus the declaration and runtime headers and the program unit. Maximum build parallelism, maximum cross-unit linkage.              |
-| `balanced` | Per-file, then module units of at most 16 KiB are grouped into deterministic batches bounded by 64 KiB and 16 modules. Large modules stay on their own. |
+| Layout     | What it produces                                                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `single`   | One unit. The default, and what the build consumed before the others existed.                                                              |
+| `per-file` | One unit per module, plus the declaration and runtime headers and the program unit. Maximum build parallelism, maximum cross-unit linkage. |
+| `balanced` | Per-file, then deterministic batches sized to amortize the shared header.                                                                  |
 
-`balanced` exists because per-file on a program of many small modules spends
-more time starting compiler processes than compiling. Its grouping uses fixed
-filename hash buckets, so editing one module does not repack unrelated groups
-and the warm cache survives.
+`balanced` reduces compiler startup and repeated processing of the shared
+header. For headers up to 1.5 MiB, it groups modules of at most 16 KiB into
+batches of up to 64 KiB and 16 modules. Larger headers use the same 1.5 MiB
+implementation budget as the per-file splitter, with at most 32 modules per
+batch. The program and its separate record and method tables stay independent.
+Chunks of the same source cannot share a batch because each can repeat inline
+definitions. Fixed filename hash buckets keep edits from repacking other buckets.
 
 ## The sources list
 

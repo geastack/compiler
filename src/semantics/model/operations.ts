@@ -444,6 +444,8 @@ export interface InvocationOperation extends SemanticOperationBase {
    * the same rule.
    */
   readonly intrinsicCarrierPredicate?: true
+  /** A direct array callback whose source parameters never receive the array itself. */
+  readonly readingArrayCallback?: FunctionId
   /**
    * The member call's body returns an array no other reference holds
    * (`unshared-array-result.ts`), so its result may be copied once into the
@@ -460,6 +462,11 @@ export interface InvocationOperation extends SemanticOperationBase {
    * whole admission and lowering needs no second one.
    */
   readonly unsharedFunctionArrayResult?: true
+  /** Map insertion directly consumes a newly returned literal record. The listed
+   * fields are freshly allocated intrinsic arrays, unobservable before insertion. */
+  readonly freshEntryArrays?: readonly string[]
+  /** The stock array iteration method of a fixed tuple receiver. */
+  readonly tupleArrayIteration?: true
   /**
    * The call is the standard library's own `Array.prototype` method that
    * answers a NEW array (`map`, `filter`, `slice`, `concat`, `flat`,

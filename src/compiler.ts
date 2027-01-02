@@ -132,7 +132,7 @@ import { codeFreeFieldReadOf, reuseFieldReads } from './ir/field-read-reuse.js'
 import { programCellConstantsOf } from './ir/integers.js'
 import { dropUnreadPureConversions } from './ir/pure-conversion-reuse.js'
 import { publishEmissionRepresentationsOf, type EmissionRepresentationPublication } from './ir/emission-representations.js'
-import { finalizeTypedComputedReads, reflectionExposureOf, type ReflectionExposure } from './ir/reflection-demand.js'
+import { createReflectionAnalysis, finalizeTypedComputedReads, type ReflectionExposure } from './ir/reflection-demand.js'
 import { confirmUnboxedMethodBinds } from './ir/boxed-bind-assumptions.js'
 import { finalizeAbsentClassArms } from './ir/absent-class-arm.js'
 import { closePhysicalClassReflection } from './ir/physical-class-reflection.js'
@@ -1979,7 +1979,10 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   // of the program's IR -- or an array or iterator over one -- alive through
   // every later round and on into certification.
   const dispatchRound = (exposure: ReflectionExposure | undefined): void => {
+    const started = stageStartedAt ? performance.now() : null
     const recipes = publishNativeOperationFacts(takeDispatched, shaken!.classes, 'provisional')
+    const published = stageStartedAt ? performance.now() : null
+    if (started !== null && published !== null) process.stderr.write(`[DISPATCH] native-facts ${(published - started).toFixed(0)}ms\n`)
     dispatchedBodies = keepUnchangedBodies(
       recipes,
       fillCallDispatchTargets(
@@ -1994,6 +1997,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         exposure
       )
     )
+    if (published !== null) process.stderr.write(`[DISPATCH] fill-targets ${(performance.now() - published).toFixed(0)}ms\n`)
   }
   if (dispatchedBodies && shaken && dispatchVerdict) dispatchRound(undefined)
   stage('call-dispatch')
@@ -2041,8 +2045,18 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
   stage('emission-carriers')
   // Candidate native reads become executable only after the one reflection
   // census proves their layouts stay closed across the reachable program.
+  // Keep the existing stage timer intact so totals stay comparable with
+  // earlier builds. The sub-timers do not trigger another GC or snapshot.
+  const reflectionPart = <T>(name: string, run: () => T): T => {
+    if (!stageStartedAt) return run()
+    const start = performance.now()
+    const value = run()
+    process.stderr.write(`[REFLECTION] ${name} ${(performance.now() - start).toFixed(0)}ms\n`)
+    return value
+  }
+  let reflectionAnalysis = shaken ? createReflectionAnalysis(shaken.classes, representations.deriver) : null
   const firstReflectionOf = (): ReflectionExposure =>
-    reflectionExposureOf([...dispatchedBodies!.values()], shaken!.classes, representations.deriver, {
+    reflectionAnalysis!([...dispatchedBodies!.values()], {
       representations: emissionRepresentations?.representations ?? [...representations.plan.selected.values()],
       wellKnownSymbols: frontend.wellKnownSymbols,
       physicalClasses: physicalClassLayoutsOf(
@@ -2055,7 +2069,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       trace: request.includeIr === true,
       shakeComplete: shaken!.refused === null && emissionRepresentations?.complete === true
     })
-  let reflection = shaken ? firstReflectionOf() : undefined
+  let reflection = shaken ? reflectionPart('exposure', firstReflectionOf) : undefined
   // Closed containers can transport callable records through their native
   // fields. Newly authenticated calls can close further containers. Grow the
   // same call/reflection censuses to a fixed point before ownership or emission
@@ -2085,7 +2099,7 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
         representations: emissionRepresentations?.representations ?? [...representations.plan.selected.values()]
       })
     const nextReflectionOf = (emission: NonNullable<typeof emissionRepresentations>): ReflectionExposure =>
-      reflectionExposureOf([...dispatchedBodies!.values()], shaken.classes, representations.deriver, {
+      reflectionAnalysis!([...dispatchedBodies!.values()], {
         representations: emission.representations,
         wellKnownSymbols: frontend.wellKnownSymbols,
         physicalClasses: physicalClassLayoutsOf(shaken.classes, emission.representations).layouts,
@@ -2098,7 +2112,8 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       })
     let programSignature = ''
     for (;;) {
-      nativeProgramConversions = programRecipesOf(reflection)
+      const current = reflection
+      nativeProgramConversions = reflectionPart('recipes', () => programRecipesOf(current))
       const nextProgramSignature = JSON.stringify(
         // Joined before sorting: the default order compares each entry's
         // string form, and a pair's is exactly this join.
@@ -2106,15 +2121,16 @@ const compileRequest = (request: CompilationRequest): CompilationResult => {
       )
       const programChanged = nextProgramSignature !== programSignature
       programSignature = nextProgramSignature
-      dispatchRound(reflection)
+      reflectionPart('dispatch', () => dispatchRound(current))
       const nextCount = closedFactsOf()
       stage('reflection-round')
       if (nextCount <= count && !programChanged) break
       count = nextCount
       emissionRepresentations = emissionRepresentationsOf()
-      reflection = nextReflectionOf(emissionRepresentations)
+      reflection = reflectionPart('exposure', () => nextReflectionOf(emissionRepresentations!))
     }
   }
+  reflectionAnalysis = null
   // Two statements rather than one nested call, so the dispatched generation
   // is released before the finalizing pass runs (see the prune stage above).
   let finalizedReads =

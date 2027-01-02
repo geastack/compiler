@@ -1,4 +1,6 @@
 import { propagateIgnoredReceivers } from './callable-receiver-flow.js'
+import { classFamilyLacksKey } from './absent-class-arm.js'
+import { EXACT_ARM_MATERIALIZER } from '../conversion/nodes.js'
 import { getHeapStatistics } from 'node:v8'
 import { nativeBodyIgnoresLogicalReceiver } from './native-logical-receiver-body.js'
 import {
@@ -1471,6 +1473,29 @@ const solveNativeCallableFlow = (
         viewMethodFields.set(fields.target.shapeId, methods)
       }
   }
+  const optionalDataField = (carrier: Representation, key: string): boolean => {
+    const layout =
+      carrier.kind === 'native-record-ref' && carrier.native === null ? deriver?.layoutOf(carrier.shapeId as StructuralTypeId) : carrier
+    return layout?.kind === 'record' && layout.accessors.length === 0 && layout.fields.some((field) => field.key === key && !field.required)
+  }
+  const optionalClassExtension = (cell: OriginCell, declaration: DeclarationId, shape: string, key: string): boolean => {
+    for (const id of cell.fieldViews) {
+      const node = conversions?.nodeById(id)
+      if (!node || !nativeFieldViewIdentityTransportOf(node) || !('materializer' in node.capability)) continue
+      const views = node.capability.materializer.recordView?.fieldViews
+      if (!views) continue
+      for (const [plan, fields] of views)
+        if (
+          fields.target.shapeId === shape &&
+          plan.kind === 'fields' &&
+          plan.source.kind === 'class-ref' &&
+          plan.source.declaration === declaration &&
+          plan.fields.some(({ field, read }) => field.key === key && !field.required && read.kind === 'absent')
+        )
+          return true
+    }
+    return false
+  }
   const producers = new ValueTable<IrOperation>(false)
   const bodyById = new Map<FunctionId, IrBody | null>()
   const physicalBodiesBySource = new Map<FunctionId, IrBody[]>()
@@ -1478,6 +1503,7 @@ const solveNativeCallableFlow = (
   // super() consumes the frame receiver even when the body never spells this
   // and lowering therefore produces no receiver SSA operation.
   const frameReceivers = new Map<FunctionId, OriginCell>()
+  const allocatingBodies = new Map<FunctionId, IrBody | null>()
   const parameters = new Map<FunctionId, Extract<IrOperation, { kind: 'parameter' | 'receiver' }>[]>()
   // An operation's source owner is its physical body's: one table, not a
   // second of the same half million operations. Only the kinds asked about
@@ -1504,9 +1530,56 @@ const solveNativeCallableFlow = (
     for (const block of body.blocks.values())
       for (const operation of [...block.operations, block.terminator]) {
         if (ownedOperationKinds.has(operation.kind)) physicalOwner.set(operation, body)
+        if (operation.kind === 'allocate-callable') {
+          const previous = allocatingBodies.get(operation.functionId)
+          allocatingBodies.set(operation.functionId, previous === undefined || previous === body ? body : null)
+        }
         if (operation.kind === 'parameter' || operation.kind === 'receiver') inputs.push(operation)
       }
     parameters.set(id, inputs)
+  }
+  // An arrow's lexical receiver is installed at allocation, not supplied
+  // by a later invocation. An external callback entry must still open every
+  // argument and the result, but cannot overwrite that captured receiver.
+  // Require one precise allocating frame and matching physical capture.
+  const lexicalReceivers = new Map<FunctionId, OriginCell>()
+  const capturedFrame = (parent: IrBody, captured: Representation): OriginCell | undefined => {
+    // An arrow may allocate another arrow. Follow the actual closure
+    // allocations back through every forwarded capture, including a parent
+    // that never itself reads this. Never infer the allocation from its type.
+    const seen = new Set<IrBody>()
+    let enclosing: IrBody | null | undefined = parent
+    while (enclosing && !seen.has(enclosing)) {
+      seen.add(enclosing)
+      const owner = enclosing.sourceOwner as FunctionId
+      if (bodyById.get(owner) !== enclosing || !enclosing.abi) return undefined
+      const source = enclosing.abi.receiver ?? enclosing.facts?.capturedReceiver
+      if (!source || representationKey(source) !== representationKey(captured)) return undefined
+      if (enclosing.abi.receiver !== null) return frameReceivers.get(owner)
+      enclosing = allocatingBodies.get(owner)
+    }
+    return undefined
+  }
+  for (const [id, parent] of allocatingBodies) {
+    const body = bodyById.get(id)
+    const captured = body?.facts?.capturedReceiver
+    if (!parent || !body || captured?.kind !== 'class-ref' || body.abi?.receiver !== null) continue
+    const frame = capturedFrame(parent, captured)
+    const inputs = parameters.get(id)
+    if (!frame || !inputs) continue
+    const receivers = inputs.filter((input) => input.kind === 'receiver')
+    if (
+      !receivers.length ||
+      !receivers.every(
+        (input) => input.origin === 'lexical' && representationKey(input.result.representation) === representationKey(captured)
+      )
+    )
+      continue
+    lexicalReceivers.set(id, frame)
+    parameters.set(
+      id,
+      inputs.filter((input) => input.kind !== 'receiver')
+    )
   }
   for (const operation of operations) {
     const result = resultOfIrOperation(operation)
@@ -1530,8 +1603,23 @@ const solveNativeCallableFlow = (
   const arrayInsertions = new Map<IrOperation, NativeArrayInsertion>()
   const callableMapAccesses = new Map<IrOperation, NativeCallableMapAccess>()
   const fusedReads = new Set<IrOperation>()
+  const forwardedReads = new Set<Extract<IrOperation, { kind: 'get' }>>()
   for (const operation of operations) {
     if (operation.kind !== 'call') continue
+    // The forwarded call enters the original callable directly. A retained,
+    // unused Get of that same builtin is not a second external publication.
+    // The runtime own-shadow guard, where required, stays on the call.
+    if (operation.forwardedBuiltin && operation.forwardedBuiltinRead) {
+      const read = producers.get(operation.forwardedBuiltinRead)
+      if (
+        read?.kind === 'get' &&
+        read.receiver.value === operation.callee.value &&
+        read.receiver.representation.kind === 'function-value-dispatch'
+      ) {
+        const key = producers.get(read.key.value)
+        if (key?.kind === 'constant' && key.literal === 'string' && key.text === operation.forwardedBuiltin) forwardedReads.add(read)
+      }
+    }
     const insertion = nativeArrayInsertionOf(operation, (id) => producers.get(id) ?? null, classes, conversions)
     if (insertion !== null) arrayInsertions.set(operation, insertion)
     else {
@@ -1544,9 +1632,11 @@ const solveNativeCallableFlow = (
   // of every value's users was a `Set` per value of the program, held through
   // the whole solve.
   const uses = new Map<IrValueId, Set<IrOperation>>()
+  for (const read of forwardedReads) uses.set(read.result.id, new Set<IrOperation>())
   for (const access of accesses) uses.set(access.read.result.id, new Set<IrOperation>())
   if (uses.size > 0)
     for (const operation of operations) for (const operand of operandsOfIrOperation(operation)) uses.get(operand.value)?.add(operation)
+  for (const read of forwardedReads) if (!uses.get(read.result.id)?.size) fusedReads.add(read)
   // An extracted method can be published or rebound. Only the exact fused
   // uses above can keep its receiver's allocation closed.
   for (const access of accesses) {
@@ -2397,6 +2487,61 @@ const solveNativeCallableFlow = (
     const returned = returns.get(id)
     if (result && returned) link(returned, result)
   }
+  // Receiverless structural members still receive the original instance on a
+  // direct call. Require an actual native method view and identical receiver,
+  // so this does not authorize detached functions or arbitrary ABI changes.
+  const directViewMethod = (
+    operation: Extract<IrOperation, { kind: 'call' }>,
+    id: FunctionId,
+    held: CallableAbi,
+    own: CallableAbi
+  ): boolean => {
+    const read = producers.get(operation.callee.value)
+    if (read?.kind !== 'get' || read.receiver.value !== operation.thisArgument?.value) return false
+    const receiver = read.receiver.representation
+    if (receiver.kind !== 'record' && receiver.kind !== 'native-record-ref') return false
+    const key = keyOf(read.key)
+    if (key === null) return false
+    // A bound-method adapter may also change parameter or result carriers.
+    // Only propagate origins directly when the actual body and the held
+    // frame agree on every transported value. A void caller drops the result.
+    const result = held.result
+    if (
+      held.restFrom !== own.restFrom ||
+      held.argumentsFrame !== own.argumentsFrame ||
+      held.parameters.length !== own.parameters.length ||
+      (result.kind !== 'void' && representationKey(result) !== representationKey(own.result)) ||
+      !held.parameters.every((parameter, index) => {
+        const actual = own.parameters[index]
+        return actual !== undefined && representationKey(actual.value) === representationKey(parameter.value)
+      })
+    )
+      return false
+    for (const view of value(read.receiver.value).fieldViews) {
+      const node = conversions?.nodeById(view)
+      if (!node || !nativeFieldViewIdentityTransportOf(node) || !('materializer' in node.capability)) continue
+      for (const [plan, fields] of node.capability.materializer.recordView?.fieldViews ?? []) {
+        if (plan.kind !== 'fields' || plan.source.kind !== 'class-ref' || fields.target.shapeId !== receiver.shapeId) continue
+        const member = classMemberOf(classes, plan.source.declaration, key)
+        if (
+          member?.kind !== 'method' ||
+          member.method.callable !== id ||
+          classPrototypeMethodMutableOf(classes, plan.source.declaration, key)
+        )
+          continue
+        if (
+          plan.fields.some(
+            ({ field, read }) =>
+              field.key === key &&
+              read.kind === 'bound-method' &&
+              representationKey(field.value) === representationKey(operation.callee.representation)
+          )
+        )
+          return true
+      }
+    }
+    return false
+  }
   const pendingCalls: Extract<IrOperation, { kind: 'call' }>[] = []
   const fieldReads: Extract<IrOperation, { kind: 'get' }>[] = []
   const seedMethodValue = (cell: OriginCell, representation: Representation): void => {
@@ -2688,7 +2833,36 @@ const solveNativeCallableFlow = (
     if (operation.kind === 'get' || operation.kind === 'set') {
       const receiver = operation.receiver.representation
       const viewKey = keyOf(operation.key)
-      if (nativeFieldViewCarrierNeedsReceipt(receiver, viewShapes) && viewKey !== null) {
+      // The representation of a structural parameter can retain the
+      // concrete class beside the declared record. Follow both arms to
+      // the original heap, as for an explicit live projection.
+      // Specialization can eliminate the structural arm entirely, leaving
+      // a read of an optional unknown member on a concrete class. Retain the
+      // source prototype proof and reject inherited or subclass members.
+      const specializedExtension =
+        operation.kind === 'get' &&
+        receiver.kind === 'class-ref' &&
+        operation.result.representation.kind === 'dynamic' &&
+        viewKey !== null &&
+        operation.ordinaryObjectPrototypeKeyAbsent === true &&
+        classFamilyLacksKey(classes, receiver.declaration, viewKey)
+      const missingClassSlots =
+        specializedExtension && receiver.kind === 'class-ref'
+          ? [receiver.declaration]
+          : operation.kind === 'get' &&
+              receiver.kind === 'tagged-union' &&
+              viewKey !== null &&
+              operation.ordinaryObjectPrototypeKeyAbsent === true &&
+              receiver.arms.some(({ value }) => optionalDataField(value, viewKey)) &&
+              receiver.arms.every(({ value }) => value.kind === 'class-ref' || optionalDataField(value, viewKey))
+            ? // A guarded second read can have a narrowed, present-only result.
+              // This effect proves no getter on the class, never an undefined
+              // result. The result origin stays open regardless of its carrier.
+              receiver.arms.flatMap(({ value }) =>
+                value.kind === 'class-ref' && classFamilyLacksKey(classes, value.declaration, viewKey) ? [value.declaration] : []
+              )
+            : null
+      if ((missingClassSlots?.length || nativeFieldViewCarrierNeedsReceipt(receiver, viewShapes)) && viewKey !== null) {
         if (operation.kind === 'get') fieldReads.push(operation)
         // Keyed by the receiver, like every other slot effect: it reads only the
         // receiver's own cell and the heap layouts (`heapEpoch`), and replaying
@@ -2770,6 +2944,25 @@ const solveNativeCallableFlow = (
                 const slot = heap.fields.get(viewKey)
                 if (!heap.valid || !slot) {
                   if (operation.kind === 'get' && originalDescriptorAbsent(operation, viewKey, heap)) continue
+                  // A live class projection can supply an optional data
+                  // extension with no physical field on the instance.
+                  // Reading the extension does not expose the instance.
+                  // Later writes can change the result, so give the result
+                  // an unknown origin rather than assuming it is absent.
+                  if (
+                    operation.kind === 'get' &&
+                    operation.ordinaryObjectPrototypeKeyAbsent === true &&
+                    !original.unknown &&
+                    heap.valid &&
+                    heap.declaration !== null &&
+                    member === null &&
+                    (missingClassSlots?.includes(heap.declaration) ||
+                      ((receiver.kind === 'record' || receiver.kind === 'native-record-ref') &&
+                        optionalClassExtension(original, heap.declaration, receiver.shapeId, viewKey)))
+                  ) {
+                    external(value(operation.result.id), operation.result.representation, 'native-optional-class-extension')
+                    continue
+                  }
                   // A read cannot reject its own missing-slot proof before
                   // allocation and alias origins have reached the fixed point.
                   // Unresolved effects are rejected by the final worklist.
@@ -2995,7 +3188,8 @@ const solveNativeCallableFlow = (
       case 'proxy-trap-check':
         break
       case 'receiver': {
-        const receiver = frameReceivers.get(owner.get(operation)!)
+        const id = owner.get(operation)!
+        const receiver = lexicalReceivers.get(id) ?? frameReceivers.get(id)
         if (receiver) link(receiver, value(operation.result.id))
         break
       }
@@ -3124,6 +3318,18 @@ const solveNativeCallableFlow = (
         }
         if (key !== null && slotTemplatesOf(operation.receiver.representation, key) !== null) {
           fieldReads.push(operation)
+          // A checked record-arm projection may have no surviving heap
+          // when every caller supplied a class without this optional key.
+          // The record's own data load has no accessor or prototype effect.
+          // Losing its result origin must not publish the discarded arms.
+          const projected = producers.get(operation.receiver.value)
+          const selection = projected?.kind === 'convert' ? conversions?.nodeById(projected.conversionUse) : null
+          const projectedData =
+            operation.ordinaryObjectPrototypeKeyAbsent === true &&
+            selection?.capability.kind === 'static' &&
+            selection.capability.materializer.id === EXACT_ARM_MATERIALIZER &&
+            representationKey(selection.target) === representationKey(operation.receiver.representation) &&
+            optionalDataField(selection.target, key)
           const progress: SlotLinkProgress = { done: 0, epoch: -1 }
           heapEffect(
             operation,
@@ -3151,7 +3357,7 @@ const solveNativeCallableFlow = (
               linkedThrough(progress, sources.length, startEpoch)
               return sources.length > 0
             },
-            undefined,
+            projectedData ? () => external(value(operation.result.id), operation.result.representation, 'empty-record-arm') : undefined,
             operation.receiver.value
           )
         } else if (operation.closedCallable) {
@@ -3241,7 +3447,14 @@ const solveNativeCallableFlow = (
               linkedThrough(progress, targets.length, startEpoch)
               if (
                 operation.kind === 'define-own-property' &&
-                operation.receiver.representation.kind === 'record' &&
+                // A named record literal flows through the same heap slots
+                // as an anonymous record. Exclude native-backed layouts and
+                // recursive references without a complete field inventory.
+                (operation.receiver.representation.kind === 'record' ||
+                  (operation.receiver.representation.kind === 'native-record-ref' &&
+                    operation.receiver.representation.native === null &&
+                    operation.receiver.representation.ownership === 'shared-refcount' &&
+                    operation.receiver.representation.recursive === undefined)) &&
                 isNativeCallableCarrier(operation.value.representation.kind)
               )
                 callableFieldInstallations.set(operation, targets)
@@ -3407,9 +3620,15 @@ const solveNativeCallableFlow = (
                 return inputs.length > 0
               })
             }
-        } else if (nativePayloadTransportMatches(from, to, node))
-          linkPayload(value(operation.source.value), value(operation.result.id), [to])
-        else if (
+        } else if (nativePayloadTransportMatches(from, to, node)) {
+          // Removing just an absence tag or a borrow cannot discard a heap.
+          // A field read may have installed a structural view over a class;
+          // filtering by the view's record layout loses that class instance.
+          const payload = from.kind === 'optional' ? from.payload : from.kind === 'borrowed-ref' ? from.referent : null
+          if (payload && representationKey(payload) === representationKey(to))
+            link(value(operation.source.value), value(operation.result.id))
+          else linkPayload(value(operation.source.value), value(operation.result.id), [to])
+        } else if (
           representationKey(from) === representationKey(to) ||
           nativeClassReferenceTransportMatches(from, to, node) ||
           nativeFieldViewIdentityTransportOf(node) ||
@@ -4027,7 +4246,12 @@ const solveNativeCallableFlow = (
           // Only an observed, certified native adapter can enter the original
           // body through its public held frame. All
           // identity propagation into this cell already crossed proven edges.
-          const adaptedReceiver = abi && held ? adaptedReceiverOf(abi, held) : null
+          const adaptedReceiver =
+            abi?.receiver && held?.receiver === null && directViewMethod(operation, id, held, abi)
+              ? 'logical'
+              : abi && held
+                ? adaptedReceiverOf(abi, held)
+                : null
           const adaptsFrame = adaptedReceiver !== null
           const argumentsForBody = adaptsFrame && abi ? operation.arguments.slice(0, abi.parameters.length) : operation.arguments
           if (
@@ -4040,6 +4264,47 @@ const solveNativeCallableFlow = (
               ? operation.receiver !== null
               : operation.receiver === null || representationKey(held.receiver) !== representationKey(operation.receiver.representation))
           ) {
+            // A replacement body can have a different argument convention,
+            // but a receiverless arrow cannot publish the method receiver.
+            // Open its arguments, result and body independently of the other
+            // targets. Unknown callees still open the entire call above.
+            const variants = physicalBodiesBySource.get(id)
+            if (
+              operation.forwardedBuiltin &&
+              operation.thisArgument &&
+              abi?.receiver &&
+              held?.receiver === null &&
+              held.restFrom === 0 &&
+              !operation.argumentsAreSpread &&
+              representationKey(abi.receiver) === representationKey(operation.thisArgument.representation) &&
+              nativeArgumentsMatch(held, operation.arguments, conversions)
+            ) {
+              const reason = 'call:' + operation.lineage
+              for (const arg of operation.arguments) escape(value(arg.value), reason, operation)
+              for (const parameter of parameters.get(id) ?? [])
+                if (parameter.kind !== 'receiver') external(value(parameter.result.id), parameter.result.representation, reason)
+              invoke(id, [], value(operation.thisArgument.value), null)
+              const returned = returns.get(id)
+              if (returned) escape(returned, reason, operation)
+              if (operation.result) external(value(operation.result.id), operation.result.representation, reason)
+              matchedCalls.add(operation)
+              continue
+            }
+            if (
+              abi?.receiver === null &&
+              held?.receiver &&
+              operation.receiver &&
+              !operation.argumentsAreSpread &&
+              variants?.length &&
+              variants.every(nativeBodyIgnoresLogicalReceiver)
+            ) {
+              const reason = 'call:' + operation.lineage
+              for (const arg of operation.arguments) escape(value(arg.value), reason, operation)
+              externalEntry(id, reason)
+              if (operation.result) external(value(operation.result.id), operation.result.representation, reason)
+              matchedCalls.add(operation)
+              continue
+            }
             untrusted(operation)
             continue
           }

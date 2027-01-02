@@ -156,6 +156,9 @@ export interface SemanticOperand {
    * identity; the caller's array is left as it was.
    */
   readonly readOnlyArrayArgument?: true
+  /** An instance array field entering an explicitly ReadonlyArray method
+   * parameter. Storage candidate only, never evidence of a pure reader. */
+  readonly readonlyArrayFieldInput?: true
   /**
    * A store's `value` operand that names a fresh open table no other
    * reference can observe again (`fresh-table-last-use.ts`): a `const` local

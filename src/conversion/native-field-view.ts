@@ -50,12 +50,13 @@ export const nativeFieldViewPlanOf = (
   // An interface may extend a class with optional fields. Those fields
   // start absent on the instance, but cannot turn the inherited data into
   // snapshots: a method read through the view still receives the class.
-  // Limit this route to method-bearing views. Independent data projections
-  // can give the same optional key different record layouts, so they must
-  // retain the structural conversion instead of sharing an exact typed slot.
+  // A data-only projection can use the same instance extension protocol
+  // when its existing fields are direct physical slots. Accessors, nested
+  // projections and subclass fields require their own descriptor protocols.
   const classExtension =
     plan.source.kind === 'class-ref' &&
-    plan.fields.some(({ read }) => read.kind === 'bound-method' || read.kind === 'method-value') &&
+    (plan.fields.some(({ read }) => read.kind === 'bound-method' || read.kind === 'method-value') ||
+      plan.fields.every(({ read }) => read.kind === 'held' || read.kind === 'absent')) &&
     plan.fields.some(({ read }) => read.kind === 'held') &&
     plan.fields.some(({ read }) => read.kind === 'absent' || (read.kind === 'sidecar' && read.from === 'class'))
   if (

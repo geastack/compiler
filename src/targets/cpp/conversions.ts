@@ -16,7 +16,7 @@ import type {
 } from '../../conversion/algebra.js'
 import { callablePayloadPlan, callableViewPlan, certifiedRecordViewPlan, recordToArrayPlan } from '../../conversion/structural-plan.js'
 import { recipeClosureOf } from '../../conversion/recipe-closure.js'
-import { nativeFieldViewPlanIsLive } from '../../conversion/native-field-view.js'
+import { nativeFieldViewPlanIsLive, nativeFieldViewIdentityTransportOf } from '../../conversion/native-field-view.js'
 import { promiseAdoptionPlanOf } from '../../conversion/promise-adoption.js'
 import { composedDictionaryViewPlan } from '../../conversion/dictionary-view.js'
 import {
@@ -2691,13 +2691,13 @@ const cppConversionTables = (
             domain: `coercion:${operation}:${representationKey(source)}`,
             allocates: operation === 'ToString'
           },
-    nativeArrayViewRecipe: (source, target, lookup, read, resolve) => {
-      const base = nativeArrayViewBasePlanOf(source, target, lookup, read, resolve)
+    nativeArrayViewRecipe: (source, target, lookup, read, resolve, readOnly) => {
+      const base = nativeArrayViewBasePlanOf(source, target, lookup, read, resolve, readOnly)
       if (base === null) return null
       const observationTarget: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
       const observed = nativeArrayViewWithObservation(base, lookup(base.storage.element, observationTarget), resolve)
       const plan =
-        observed !== null && source.kind === 'array-object' && observed.write.kind === 'conversion'
+        observed !== null && source.kind === 'array-object' && observed.write.kind !== 'native-entry'
           ? nativeArrayViewWithOwnerObservation(observed, lookup(observed.storage, observationTarget), resolve)
           : observed
       if (plan === null) return null
@@ -2737,6 +2737,9 @@ const cppConversionTables = (
           }
       }
       if (source.kind !== 'dynamic' || target.kind === 'dynamic') return null
+      // A live dictionary view reads through the original Document. Its
+      // entries need not already carry the projected dictionary's native tag.
+      if (target.kind === 'dictionary' && 'materializer' in capability && capability.materializer.dictionaryView) return null
       if (target.kind === 'null' || target.kind === 'undefined')
         return {
           id: 'view:checked-dictionary-entry',
@@ -2813,6 +2816,41 @@ const cppConversionTables = (
       }
       const nativeDependencies = (nodes: readonly ConversionNode[]): boolean =>
         [...recipeClosureOf(nodes, resolve).values()].every((node) => transfersNativeStorage(node.capability))
+      // Closed records can supply a dictionary of shared entries when every
+      // entry has a certified live view. A structural copy of an entry would
+      // detach writes through the dictionary from the original field.
+      if (source.kind === 'record' && target.kind === 'optional' && target.payload.kind === 'dictionary') {
+        const payload = lookup(source, target.payload)
+        if (payload.capability.kind === 'static' && payload.capability.materializer.id === 'view:record-dictionary-entries')
+          return {
+            id: 'view:optional-record-dictionary-entries',
+            domain: 'static:optional-record-dictionary-entries',
+            allocates: true,
+            dependencies: [payload]
+          }
+      }
+      if (
+        target.kind === 'dictionary' &&
+        target.key === 'string' &&
+        !target.recursive &&
+        ((source.kind === 'record' && source.accessors.length === 0) ||
+          (source.kind === 'record-with-index' &&
+            source.indexes.length === 1 &&
+            source.indexes[0]?.key === 'string' &&
+            representationKey(source.indexes[0].value) === representationKey(target.value))) &&
+        source.fields.length &&
+        ((target.value.kind === 'native-record-ref' && target.value.native === null) ||
+          (target.value.kind === 'record' && target.value.ownership === 'shared-refcount'))
+      ) {
+        const entries = source.fields.map((field) => lookup(field.value, target.value))
+        if (entries.every((entry) => entry.capability.kind === 'identity' || nativeFieldViewIdentityTransportOf(entry)))
+          return {
+            id: 'view:record-dictionary-entries',
+            domain: 'static:record-dictionary-entries',
+            allocates: true,
+            dependencies: entries
+          }
+      }
       // `writeDocumentNativeEntry` stores through `nativeDocumentSetNative`,
       // which checks an Array owner's element lane before an index store.
       const documentRecordView = composedDocumentRecordViewPlanOf(source, target, layouts, accepted, dictionaryRead ?? accepted, resolve, {

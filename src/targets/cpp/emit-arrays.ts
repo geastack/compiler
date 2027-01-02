@@ -455,6 +455,12 @@ export const emitAllocateArrayObject = (ctx: EmitContext, lines: string[], opera
       if (spread.kind === 'tagged-union' && slot.from === 0) {
         const element = representationKey(representation.element)
         const appends = spread.arms.map(({ value }, index) => {
+          if (value.kind === 'typed-array' && representation.element.kind === 'scalar' && representation.element.domain === 'number')
+            return (
+              `const auto& gea_view = gea_spread_union.get<${index}>(); ` +
+              'if (gea_view) for (std::size_t gea_i = 0; gea_i < gea_view->size(); ++gea_i) ' +
+              `${name}->push(static_cast<double>((*gea_view)[gea_i]));`
+            )
           if (value.kind === 'array-object' && representationKey(value.element) === element)
             return `${name}->appendRange(*gea_spread_union.get<${index}>(), 0);`
           if (value.kind === 'keyed-collection' && value.family === 'set' && representationKey(value.key) === element)
@@ -464,7 +470,7 @@ export const emitAllocateArrayObject = (ctx: EmitContext, lines: string[], opera
         if (appends.some((append) => append === null)) {
           throw createCppEmitBlockedError(
             `conversion:${representationKey(spread)}->${representationKey(representation.element)}`,
-            `a spread union's arm is not a range-copyable array or Set of this array's "${element}" element carrier`
+            `a spread union's arm is not a range-copyable array, typed array or Set of this array's "${element}" element carrier`
           )
         }
         const branches = appends.map((append, index) =>

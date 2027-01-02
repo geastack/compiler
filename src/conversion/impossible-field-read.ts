@@ -28,12 +28,34 @@ const bufferKinds: ReadonlySet<Representation['kind']> = new Set(['typed-array',
  * than reading the slot through an incompatible layout.
  */
 export const impossibleFieldReadOf = (source: Representation, target: Representation): boolean => {
+  // A narrowed read preserves the JS primitive type. Integer and floating
+  // point storage are all Number, so different numeric widths may overlap.
+  if (source.kind === 'scalar' && target.kind === 'scalar')
+    return (source.domain === 'boolean') !== (target.domain === 'boolean') || (source.domain === 'bigint') !== (target.domain === 'bigint')
+  if (target.kind === 'tagged-union') return target.arms.length > 0 && target.arms.every((arm) => impossibleFieldReadOf(source, arm.value))
   if ((source.kind === 'string' || source.kind === 'scalar') && objectKinds.has(target.kind)) return true
+  // A narrowed property read performs neither ToNumber nor ToString. A
+  // program class instance, Array or byte container cannot supply the
+  // primitive arm of a live slot, even if it has a valueOf method.
+  if (
+    ((source.kind === 'class-ref' && source.nativeBase === undefined) || source.kind === 'array-object' || bufferKinds.has(source.kind)) &&
+    (target.kind === 'scalar' || target.kind === 'string')
+  )
+    return true
+  // Two disjoint program class hierarchies have no common physical
+  // instance. Keep both upcasts and checked downcasts on their normal path.
+  if (source.kind === 'class-ref' && target.kind === 'class-ref' && !source.nativeBase && !target.nativeBase)
+    return (
+      source.declaration !== target.declaration &&
+      !source.ancestors.includes(target.declaration) &&
+      !target.ancestors.includes(source.declaration)
+    )
   // A byte container is an integer-indexed exotic object, never an Array
   // exotic one: a slot holding one cannot hold the Array a narrowed read
   // names (a `{ value: chunk }` iterator result reached through a dead
   // union arm of a Map entry step, whose own checked view would throw too).
-  if (bufferKinds.has(source.kind) && target.kind === 'array-object') return true
+  if ((bufferKinds.has(source.kind) || (source.kind === 'class-ref' && source.nativeBase === undefined)) && target.kind === 'array-object')
+    return true
   const record =
     source.kind === 'record' || source.kind === 'record-with-index' || (source.kind === 'native-record-ref' && source.native === null)
   return record && (target.kind === 'typed-array' || target.kind === 'array-buffer' || target.kind === 'data-view')

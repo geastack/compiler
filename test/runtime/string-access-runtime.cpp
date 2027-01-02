@@ -2,7 +2,52 @@
 #include <cassert>
 #include <cmath>
 
+static void checkUnits(const std::string &text) {
+  using namespace gea::runtime::string;
+  // Independent scalar reference, including the runtime's permissive decoding
+  // of truncated input, WTF-8 surrogates and malformed continuation bytes.
+  std::u16string expected;
+  for (std::size_t i = 0; i < text.size();) {
+    std::size_t width = 0;
+    const auto cp = decodeCodePointAt(text, i, width);
+    if (cp >= 0x10000 && cp <= 0x10ffff) {
+      expected.push_back(static_cast<char16_t>(0xd800 + ((cp - 0x10000) >> 10)));
+      expected.push_back(static_cast<char16_t>(0xdc00 + (cp & 1023)));
+    } else expected.push_back(static_cast<char16_t>(cp));
+    i += width;
+  }
+  assert(utf16CodeUnits(text) == expected);
+  const auto regex = utf16RegexUnits(text);
+  assert(regex.size() == expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) assert(regex[i] == static_cast<gea::runtime::RegexUnit>(expected[i]));
+  // Metadata counts individual leading bytes even on malformed inputs.
+  std::size_t count = 0, prefix = 0;
+  for (const unsigned char c : text) {
+    if ((c & 0xc0) != 0x80) count += (c & 0xf8) == 0xf0 ? 2 : 1;
+  }
+  while (prefix < text.size() && static_cast<unsigned char>(text[prefix]) < 128) ++prefix;
+  const auto meta = utf16Metadata(text);
+  assert(meta.units == count && meta.basicLatin == (prefix == text.size()));
+  for (std::size_t end = 0; end <= text.size(); ++end) {
+    assert(asciiPrefixLength(text, end) == std::min(end, prefix));
+    if (end <= prefix) assert(substringUtf16(text, end / 2, end) == text.substr(end / 2, end - end / 2));
+  }
+}
+
 int main() {
+  for (std::size_t n = 0; n <= 130; ++n) {
+    std::string prefix(n, 'x');
+    if (n) prefix[n / 2] = '\0';
+    checkUnits(prefix);
+    const auto mixed = prefix + "\xf0\x9f\x98\x80" + std::string(135, 'a') + "\xc3\xa9";
+    assert(gea::runtime::string::substringUtf16(mixed, n + 1, n + 137) == "\xed\xb8\x80" + std::string(135, 'a'));
+    assert(gea::runtime::string::substringUtf16(mixed, n + 67, n + 138) == std::string(70, 'a') + "\xc3\xa9");
+    for (const std::string part : {"\xc3\xa9", "\xf0\x9f\x98\x80", "\xed\xa0\x80", "\xed\xbf\xbf",
+                                   "\x80", "\xff", "\xf7\xbf\xbf\xbf", "\xe2\x82", "\xf0\x9f", "\xc0\x80"}) {
+      checkUnits(prefix + part);
+      checkUnits(prefix + part + std::string(73, 'y'));
+    }
+  }
   // Every short length and byte position, including the overlapping-load
   // boundaries (one word to eight bytes, two overlapping words to sixteen), must classify exactly; byte values cover NUL and high bits.
   for (std::size_t length = 0; length <= 18; ++length) {

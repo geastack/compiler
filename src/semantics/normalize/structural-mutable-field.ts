@@ -92,6 +92,42 @@ interface KeyedWrites {
 // slots from are the program's, not the copy's: indexed per copy, the same
 // whole-program table was rebuilt and held once per copy.
 const writesByKey = new WeakMap<ValueFlowIndex, KeyedWrites>()
+// A string-indexed unknown write may reach any named member through a
+// document alias. Preserve the declared unknown boundary only for slots
+// explicitly read that way. A nominal optional field otherwise keeps its
+// native storage, and even in the mixed case typed writes keep the class
+// arm and typed reads still require a checked selection.
+const unknownFieldReads = new WeakMap<ValueFlowIndex, Map<ts.PropertySignature, ts.Type>>()
+const unknownFieldReadsOf = (flow: ValueFlowIndex, checker: ts.TypeChecker): Map<ts.PropertySignature, ts.Type> => {
+  const cached = unknownFieldReads.get(flow)
+  if (cached) return cached
+  const slots = new Map<ts.PropertySignature, ts.Type>()
+  unknownFieldReads.set(flow, slots)
+  const hasOpenWriter = flow.allWrites.some(({ propertyAccess, value }) => {
+    if (!propertyAccess || !ts.isElementAccessExpression(propertyAccess) || !value) return false
+    if (!(checker.getTypeAtLocation(propertyAccess.argumentExpression).flags & ts.TypeFlags.String)) return false
+    const entry = checker.getIndexTypeOfType(checker.getTypeAtLocation(propertyAccess.expression), ts.IndexKind.String)
+    return !!entry && !!(entry.flags & ts.TypeFlags.Unknown) && !!(checker.getTypeAtLocation(value).flags & ts.TypeFlags.Unknown)
+  })
+  if (!hasOpenWriter) return slots
+  for (const access of flow.propertyAccesses) {
+    const binding = access.parent
+    if (!ts.isVariableDeclaration(binding) || binding.initializer !== access || binding.type?.kind !== ts.SyntaxKind.UnknownKeyword)
+      continue
+    const key = keyOf(access)
+    if (key === null) continue
+    const member = checker.getPropertyOfType(checker.getTypeAtLocation(access.expression), key)?.valueDeclaration
+    if (
+      member &&
+      ts.isPropertySignature(member) &&
+      member.questionToken &&
+      member.type &&
+      checker.getTypeFromTypeNode(member.type).isClass()
+    )
+      slots.set(member, checker.getTypeFromTypeNode(binding.type))
+  }
+  return slots
+}
 const writesByKeyOf = (flow: ValueFlowIndex): KeyedWrites => {
   const known = writesByKey.get(flow)
   if (known !== undefined) return known
@@ -150,7 +186,7 @@ export const createMutableFieldResolver = (
   const pending = new Set<DataDeclaration>()
   const caughtSlotLayouts = new WeakMap<DataDeclaration, StructuralTypeId>()
   const unattributedLayouts = new WeakMap<DataDeclaration, { floor: StructuralTypeId; storage: StructuralTypeId }>()
-  const constructedReceivers = new WeakMap<ts.Node, { storage: StructuralTypeId; receiver: StructuralTypeId; typedArray: boolean }>()
+  const constructedReceivers = new WeakMap<ts.Node, { storage: StructuralTypeId; receiver: StructuralTypeId; indexed: boolean }>()
   const watchedRecordOrigin = process.env['GEA_RECORD_LAYOUT_ORIGIN_DEBUG']
   const cache = new Map<DataDeclaration, Map<StructuralTypeId, StructuralTypeId | null>>()
   const receiverOriginsOf = (receiver: ts.Expression) =>
@@ -1104,6 +1140,10 @@ export const createMutableFieldResolver = (
   }
   const storageTypeOf = (symbol: ts.Symbol, stated: StructuralTypeId): StructuralTypeId | null => {
     const method = symbol.valueDeclaration
+    if (flow && method && ts.isPropertySignature(method)) {
+      const observed = unknownFieldReadsOf(flow, checker).get(method)
+      if (observed) return table.intern({ kind: 'union', members: [stated, typeOf(observed)] })
+    }
     if (method && ts.isMethodDeclaration(method)) return methodStorage(method, symbol.getName(), stated)
     const declaration = dataDeclarationOf(symbol)
     if (watchedRecordOrigin && declaration) {
@@ -2058,7 +2098,9 @@ export const createMutableFieldResolver = (
         !projectedWriter &&
         unattributed !== null &&
         ts.isPropertyAssignment(declaration) &&
-        ts.isNewExpression(declaration.initializer) &&
+        (ts.isNewExpression(declaration.initializer) ||
+          ts.isNumericLiteral(declaration.initializer) ||
+          (literalFloor && checker.isArrayType(literalFloor))) &&
         (declaration.getSourceFile().flags & ts.NodeFlags.JavaScriptFile) === 0
       )
         unattributedLayouts.set(declaration, { floor: stated, storage: layout })
@@ -2626,10 +2668,18 @@ export const createMutableFieldResolver = (
     ordinaryNamedDataWriteAt,
     constructedReceiverAt: (node, storage, indexed) => {
       const view = constructedReceivers.get(node)
-      return view && view.storage === storage && (!indexed || view.typedArray) && table.reusable(view.receiver) ? view.receiver : null
+      return view && view.storage === storage && (!indexed || view.indexed) && table.reusable(view.receiver) ? view.receiver : null
     },
     readTypeAt: (node) => {
       if (!session || (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node))) return null
+      if (flow && ts.isVariableDeclaration(node.parent) && node.parent.type?.kind === ts.SyntaxKind.UnknownKeyword) {
+        const key = keyOf(node)
+        const member = key !== null && checker.getPropertyOfType(checker.getTypeAtLocation(node.expression), key)?.valueDeclaration
+        if (member && ts.isPropertySignature(member)) {
+          const observed = unknownFieldReadsOf(flow, checker).get(member)
+          if (observed) return typeOf(observed)
+        }
+      }
       constructedReceivers.delete(node)
       if (ts.isPropertyAccessExpression(node)) {
         if (
@@ -2823,9 +2873,28 @@ export const createMutableFieldResolver = (
       const readType = typeOf(observed)
       const result = join([readType, ...storage])
       if (constructedReceiver && readType !== result && closedValueType(result) && !observed.isUnionOrIntersection()) {
+        // The layout also reserves space for structurally compatible writes
+        // whose receiver could not be attributed to an allocation. At a
+        // typed numeric comparison, ask the Get for its checked number
+        // result just as an intervening numeric local would. Keep genuine
+        // union reads and all writes in their full storage domain.
+        const use = node.parent
+        if (
+          (observed.flags & ts.TypeFlags.Number) !== 0 &&
+          typeOf(constructedReceiver) === readType &&
+          ts.isBinaryExpression(use) &&
+          (use.operatorToken.kind === ts.SyntaxKind.LessThanToken ||
+            use.operatorToken.kind === ts.SyntaxKind.LessThanEqualsToken ||
+            use.operatorToken.kind === ts.SyntaxKind.GreaterThanToken ||
+            use.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken) &&
+          (checker.getTypeAtLocation(use.left === node ? use.right : use.left).flags & ts.TypeFlags.NumberLike) !== 0
+        )
+          return readType
         const symbol = observed.getSymbol()
-        if (symbol && (symbol.flags & ts.SymbolFlags.Class) !== 0 && typeOf(constructedReceiver) === readType)
-          constructedReceivers.set(node, { storage: result, receiver: readType, typedArray: false })
+        if (checker.isArrayType(observed) && typeOf(constructedReceiver) === readType)
+          constructedReceivers.set(node, { storage: result, receiver: readType, indexed: true })
+        else if (symbol && (symbol.flags & ts.SymbolFlags.Class) !== 0 && typeOf(constructedReceiver) === readType)
+          constructedReceivers.set(node, { storage: result, receiver: readType, indexed: false })
         // A declared view can admit a wider backing buffer than its own
         // constructor creates. Require the exact lib view and assignment.
         else if (
@@ -2836,7 +2905,7 @@ export const createMutableFieldResolver = (
           isStandardInterfaceType(checker, node, symbol.name, observed) &&
           checker.isTypeAssignableTo(constructedReceiver, observed)
         )
-          constructedReceivers.set(node, { storage: result, receiver: readType, typedArray: true })
+          constructedReceivers.set(node, { storage: result, receiver: readType, indexed: true })
       }
       return result
     }

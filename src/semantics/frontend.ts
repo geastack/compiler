@@ -120,6 +120,7 @@ import { sourceExecutionGuardsOf } from './normalize/flow/private-initial-condit
 import { namedDeclarationAt, ordinarySourceClassInstanceTestOf } from './normalize/flow/member-call-forwarding.js'
 import { runtimeParametersOf } from './normalize/flow/targets.js'
 import { outermostErasureOf, unwrapErasedExpression } from './normalize/producers/erasure.js'
+import { retainedCallableDeclarations } from './normalize/retained-callables.js'
 import { isBitwiseOperator } from './normalize/flow/number-completion.js'
 import { sourceNativeClassAliasTypeAt } from './normalize/flow/source-native-class-alias.js'
 import { sourceNativeExplicitInvocationTypeAt } from './normalize/flow/source-native-explicit-invocation.js'
@@ -7396,6 +7397,12 @@ const runFrontendAttempt = (
           for (const id of copies) {
             unenteredCallableBodies.add(id)
             if (execution === 'unallocated') unallocatedCallableBodies.add(id)
+          }
+        }
+        for (const body of retainedCallableDeclarations(unenteredAstBodies, compiled.checker, sealedOrSwitchExcludes)) {
+          for (const id of callableBodyCopies.get(body) ?? []) {
+            unenteredCallableBodies.delete(id)
+            unallocatedCallableBodies.delete(id)
           }
         }
         callableBodyCopies.clear()

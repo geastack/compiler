@@ -88,6 +88,8 @@ export interface MaterializerContract {
   readonly dynamicWrapper?: import('./dynamic-wrapper.js').DynamicWrapperPlan
   /** Element callbacks retain their exact source Array storage and native entry holders. */
   readonly nativeArrayView?: import('./array-view.js').NativeArrayViewPlan
+  /** One authenticated leaf per possible array storage, in source tag order. */
+  readonly readOnlyArrayArms?: readonly ConversionNode[]
   /** Copied original descriptors retain native storage and defer public field projections. */
   readonly nativeDescriptorSnapshot?: import('./native-descriptor-snapshot.js').NativeDescriptorSnapshotPlan
   /** Exact nested recipes whose capabilities must also be certified. */

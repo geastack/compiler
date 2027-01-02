@@ -156,16 +156,16 @@ struct Sum {
 
  private:
   template <typename Number>
-  static constexpr bool small = std::is_integral_v<Number> && (sizeof(Number) < 4 || (sizeof(Number) == 4 && std::is_signed_v<Number>));
+  static constexpr bool fitsSigned32 = std::is_integral_v<Number> && (sizeof(Number) < 4 || (sizeof(Number) == 4 && std::is_signed_v<Number>));
   template <typename Number>
   [[gnu::always_inline]] static constexpr std::uintptr_t lowOf(Number x) {
-    if constexpr (small<Number>) return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(x));
+    if constexpr (fitsSigned32<Number>) return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(x));
     else return static_cast<std::uintptr_t>(static_cast<std::int64_t>(x));
   }
   // Bits from the 29th on are set unless x lies within 2^28 of zero.
   template <typename Number>
   [[gnu::always_inline]] static constexpr std::uint32_t widthOf(Number x) {
-    if constexpr (small<Number>) return static_cast<std::uint32_t>(static_cast<std::int32_t>(x)) + 0x10000000u;
+    if constexpr (fitsSigned32<Number>) return static_cast<std::uint32_t>(static_cast<std::int32_t>(x)) + 0x10000000u;
     else {
       const auto whole = static_cast<std::int64_t>(x);
       return whole >= -0x10000000 && whole < 0x10000000 ? 0u : 0x20000000u;

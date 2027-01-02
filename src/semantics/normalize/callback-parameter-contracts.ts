@@ -173,6 +173,37 @@ export function literalMapContract(checker: ts.TypeChecker, flow: ValueFlowIndex
   return { intrinsic: contract.intrinsic, literalReceiver, requirements: contract.intrinsic.protocolRequirements }
 }
 
+/** A local const does not publish an arrow outside its body when every
+ * reference is a closed intrinsic callback frame. Count each receiver so
+ * narrowing a stated interface cannot silently discard a second array. */
+const localArrowContracts = (
+  checker: ts.TypeChecker,
+  flow: ValueFlowIndex,
+  arrow: ts.ArrowFunction
+): readonly CallbackParameterContract[] | null => {
+  const binding = arrow.parent
+  if (
+    !ts.isVariableDeclaration(binding) ||
+    binding.initializer !== arrow ||
+    binding.type ||
+    !ts.isIdentifier(binding.name) ||
+    !ts.isVariableDeclarationList(binding.parent) ||
+    !(binding.parent.flags & ts.NodeFlags.Const) ||
+    !functionLocalBindingWritesAreComplete(flow, binding)
+  )
+    return null
+  const symbol = checker.getSymbolAtLocation(binding.name)
+  if (!symbol || symbol.declarations?.length !== 1) return null
+  const contracts: CallbackParameterContract[] = []
+  for (const reference of new Set([...flow.referencesToDeclaration(binding), ...flow.referencesToSymbol(symbol)])) {
+    if (reference === binding.name) continue
+    const contract = intrinsicArrayContractAt(checker, flow, reference)
+    if (!contract) return null
+    contracts.push(contract)
+  }
+  return contracts.length ? contracts : null
+}
+
 /**
  * Every stated callback input contract receiving a local named function.
  * These signatures are additional caller evidence, never a substitute for
@@ -188,7 +219,7 @@ export const callbackParameterContractsFor = (
 ): readonly CallbackParameterContract[] | null => {
   if (ts.isArrowFunction(declaration)) {
     const contract = literalMapContract(checker, flow, declaration)
-    return contract ? [contract] : null
+    return contract ? [contract] : localArrowContracts(checker, flow, declaration)
   }
   if (!ts.isFunctionDeclaration(declaration) || !declaration.name || !declaration.body) return null
   if ((ts.getCombinedModifierFlags(declaration) & (ts.ModifierFlags.Export | ts.ModifierFlags.Default)) !== 0) return null

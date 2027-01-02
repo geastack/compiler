@@ -11,6 +11,7 @@ import {
   annotationStatesNothing,
   exactEmptyObjectLiteralType,
   arrayPredicateNarrowedElementTypeOf,
+  arrayTypeWithElement,
   derivedExpressionType,
   disjointUnionMembersOf,
   disjointUnionTypeOf,
@@ -26,6 +27,7 @@ import {
   intrinsicCopyCellType,
   objectAssignTargetType,
   isEmptyObjectType,
+  isStandardInterfaceType,
   synthesizedUnionArmsAt,
   unwrapExplicitThisCall,
   withoutUndefinedMember,
@@ -59,6 +61,7 @@ import { forEachReachableStatement, type ProgramReachability } from './reachabil
 import { emptyCommonJsModuleRecordCensus, type CommonJsModuleRecordCensus } from './commonjs-module-record.js'
 import { censusRefusal, type CensusRefusal } from './census-refusal.js'
 import { assertedReceiverArmMayLackMember } from './asserted-arm-absence.js'
+import { typedArrayInstanceInterfaceNames } from '../host-protocols.js'
 import { contextTypedLiteralThisOf } from './structural-receiver.js'
 import { NullableMemo } from './nullable-memo.js'
 import {
@@ -1674,13 +1677,68 @@ export const censusLocalBindings = (
     return other !== null && (checker.getTypeAtLocation(other).flags & ts.TypeFlags.Undefined) !== 0
   }
 
+  // An immediate filter can observe an indexed read through its array
+  // literal, even when unchecked indexing gave the whole literal number[].
+  // Carry that absence through the input and callback, leaving the output
+  // to the predicate's narrowing.
+  const registerFilteredIndexedAbsence = (array: ts.ArrayLiteralExpression): void => {
+    const member = array.parent
+    if (!ts.isPropertyAccessExpression(member) || member.expression !== array || member.name.text !== 'filter') return
+    const call = member.parent
+    if (!ts.isCallExpression(call) || call.expression !== member || !checker.isArrayType(checker.getTypeAtLocation(array))) return
+    if (!checker.getResolvedSignature(call)?.getDeclaration()?.getSourceFile().hasNoDefaultLib) return
+    const predicate = call.arguments[0]
+    if (!predicate || !(ts.isArrowFunction(predicate) || ts.isFunctionExpression(predicate)) || predicate.parameters.length !== 1) return
+    const parameter = predicate.parameters[0]!
+    if (!ts.isIdentifier(parameter.name) || parameter.type || parameter.initializer || parameter.dotDotDotToken) return
+    const signature = checker.getSignatureFromDeclaration(predicate)
+    if (!signature || !checker.getTypePredicateOfSignature(signature)) return
+    const value = checker.getTypeAtLocation(parameter)
+    if (!(value.flags & ts.TypeFlags.Number)) return
+    const observing = flow.referencesToDeclaration(parameter).filter(ts.isIdentifier).filter(directUndefinedComparison)
+    if (!observing.length) return
+    const reads: ts.ElementAccessExpression[] = []
+    const collect = (node: ts.Expression): void => {
+      if (ts.isParenthesizedExpression(node)) return collect(node.expression)
+      if (ts.isConditionalExpression(node)) {
+        collect(node.whenTrue)
+        collect(node.whenFalse)
+      }
+      if (!ts.isElementAccessExpression(node) || !(checker.getTypeAtLocation(node.argumentExpression).flags & ts.TypeFlags.NumberLike))
+        return
+      const source = checker.getTypeAtLocation(node.expression)
+      if (!checker.getIndexTypeOfType(source, ts.IndexKind.Number)) return
+      if (checker.getTypeAtLocation(node).flags & ts.TypeFlags.NumberLike) reads.push(node)
+    }
+    for (const element of array.elements) collect(element)
+    if (!reads.length) return
+    const optional = checker.getNullableType(value, ts.TypeFlags.Undefined)
+    const list = arrayTypeWithElement(checker, optional)
+    if (!list) return
+    observedIndexedAbsence.set(array, list)
+    for (const node of [parameter, parameter.name, ...observing, ...reads]) observedIndexedAbsence.set(node, optional)
+  }
+
   const registerObservedIndexedAbsence = (declaration: ts.VariableDeclaration): void => {
     if (declaration.type || ts.getJSDocType(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer) return
     let initializer: ts.Expression = declaration.initializer
-    while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression
+    let erasedPresence = false
+    while (ts.isParenthesizedExpression(initializer) || ts.isNonNullExpression(initializer)) {
+      if (ts.isNonNullExpression(initializer)) erasedPresence = true
+      initializer = initializer.expression
+    }
     if (!ts.isElementAccessExpression(initializer) && !ts.isPropertyAccessExpression(initializer)) return
     const key = ts.isElementAccessExpression(initializer) ? checker.getTypeAtLocation(initializer.argumentExpression) : null
     const receiver = checker.getTypeAtLocation(initializer.expression)
+    // `!` is erased JavaScript syntax. A typed-array element outside the view
+    // still evaluates to undefined, even when TypeScript narrows the local to
+    // number. Keep its actual carrier through every use of this binding.
+    const erasedTypedArrayElement =
+      erasedPresence &&
+      ts.isElementAccessExpression(initializer) &&
+      (receiver.isUnion() ? receiver.types : [receiver]).every((arm) =>
+        typedArrayInstanceInterfaceNames.some((name) => isStandardInterfaceType(checker, initializer.expression, name, arm))
+      )
     const stringIndex = key && stringIndexPresence(receiver, key)
     if (stringIndex === 'present') return
     const constituents = receiver.isUnion() ? receiver.types : [receiver]
@@ -1730,7 +1788,7 @@ export const censusLocalBindings = (
       const expected = checker.getContextualType(reference)
       return expected !== undefined && holdsUndefined(expected)
     })
-    if (!exportedIndex && observing.length === 0) return
+    if (!exportedIndex && !erasedTypedArrayElement && observing.length === 0) return
     if (untyped) {
       untypedObservedAbsence.push({ declaration, nodes: [declaration, declaration.name, ...observing] })
       return
@@ -1741,7 +1799,7 @@ export const censusLocalBindings = (
     observedIndexedAbsence.set(declaration.name, optional)
     observedIndexedAbsence.set(declaration.initializer, optional)
     observedIndexedAbsence.set(initializer, optional)
-    for (const reference of observing) observedIndexedAbsence.set(reference, optional)
+    for (const reference of erasedTypedArrayElement ? references : observing) observedIndexedAbsence.set(reference, optional)
     // With unchecked indexing the checker assumes a number[] lookup is
     // always a number. The other branch of a typeof test then narrows to
     // never even when it runs on an out-of-range lookup. An immutable
@@ -2854,6 +2912,7 @@ export const censusLocalBindings = (
    */
   const visit = (node: ts.Node): void => {
     if (reachable.memberIsPruned(node)) return
+    if (ts.isArrayLiteralExpression(node)) registerFilteredIndexedAbsence(node)
     if (ts.isVariableDeclaration(node)) {
       registerObservedIndexedAbsence(node)
       registerCorrectedSnapshot(node)

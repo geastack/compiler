@@ -83,6 +83,6 @@ export const widenedNativeSumText = (source: Representation, target: Representat
   const body = `using ${sumTargetAliasName} = ${targetText}; return ${renderNativeSumPlan(conversion, '__gea_sum_value', spell)};`
   // Captureless, so it depends on the two carriers alone: one unit function
   // per pair, called at every widening of that pair (`unitFunctionName`).
-  const named = unitFunctionName('gea_sum_widen', (name) => `${targetText} ${name}(${cppTypeOf(source)} __gea_sum_value)`, body)
+  const named = unitFunctionName('gea_sum_widen', (name) => `${targetText} ${name}(${cppTypeOf(source)} __gea_sum_value)`, body, 'inline')
   return named !== null ? `${named}(${text})` : `([](${cppTypeOf(source)} __gea_sum_value) -> ${targetText} { ${body} })(${text})`
 }

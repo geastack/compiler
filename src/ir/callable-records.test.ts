@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { closedRecordCallablesOf } from './callable-records.js'
+import { closedRecordCallablesOf, type CallableRecordFields } from './callable-records.js'
+import type { DeclarationId } from '../identity/ids.js'
 import { exactReachingBindingWritesOf } from './callable-class-flow.js'
 import { fillCallDispatchTargets } from './call-dispatch.js'
 import type { IrBlockId, IrBody, IrNonTerminatorOperation, IrOperand, IrOperation } from './model.js'
@@ -562,7 +563,7 @@ const holderRead = (): IrNonTerminatorOperation => ({
   key: operand('holder-key', string),
   result: result('stored-methods')
 })
-const holderContext = (full = false, complete = true, initializer: string | null = null) => ({
+const holderContext = (full = false, complete = true, initializer: string | null = null): CallableRecordFields => ({
   classes: new Map([
     [
       'Holder' as never,
@@ -610,6 +611,24 @@ test('a closed native class field preserves its stored record identity', () => {
   assert.deepEqual(holderFacts().get('method' as never), exact)
   assert.equal(holderFacts([], holderContext(true)).size, 0)
   assert.equal(holderFacts([], holderContext(false, false)).size, 0)
+})
+
+test('field eligibility tracks exposure across rounds without admitting unrelated classes', () => {
+  const context = holderContext()
+  const owner = 'Holder' as DeclarationId
+  const unrelated = 'Unrelated' as DeclarationId
+  const parent = context.classes.get(owner)!
+  const demand = context.exposure.classes.get(owner)!
+  const classes = new Map(context.classes)
+  classes.set(unrelated, { ...parent, declaration: unrelated })
+  const exposure = new Map(context.exposure.classes)
+  exposure.set(unrelated, { ...demand, level: 'full' })
+  const fields = { classes, exposure: { ...context.exposure, classes: exposure } }
+  assert.deepEqual(holderFacts([], fields).get('method' as never), exact)
+  exposure.set(owner, { ...demand, level: 'full' })
+  assert.equal(holderFacts([], fields).size, 0)
+  exposure.set(owner, demand)
+  assert.deepEqual(holderFacts([], fields).get('method' as never), exact)
 })
 
 test('native optional class references preserve field aliases through the cited wrap and presence load', () => {

@@ -5870,6 +5870,18 @@ export const censusParameterBindings = (
     if (!bound.isUnion()) return bound
     const checked = checker.getTypeAtLocation(read)
     if ((checked.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return bound
+    // A caller can supply exactly the parameter's declared union (for
+    // example, an indexed read of that same union). The census then adds
+    // no storage information. Preserve all flow guards on the declared
+    // parameter, including typeof and Array.isArray, not only null checks.
+    const stated = checker.getTypeAtLocation(parameter)
+    if (
+      (checked.flags & ts.TypeFlags.Never) === 0 &&
+      stated.isUnion() &&
+      stated.types.length === bound.types.length &&
+      stated.types.every((arm, index) => arm === bound.types[index])
+    )
+      return checked
     const flagsOf = (type: ts.Type): number => (type.isUnion() ? type.types : [type]).reduce((flags, part) => flags | part.flags, 0)
     const present = flagsOf(checked)
     // The checker's read lacks an absence only as evidence that its flow ruled
@@ -5880,7 +5892,7 @@ export const censusParameterBindings = (
     // every mention, so stripping on that basis undid the widening at each
     // read: `premultipliedAlpha === true` converted the omitted
     // argument to a bare boolean and threw where the language answers false.
-    const declared = flagsOf(checker.getTypeAtLocation(parameter))
+    const declared = flagsOf(stated)
     const dropped = (ts.TypeFlags.Undefined | ts.TypeFlags.Null) & ~present & declared
     // A narrowed `BufferSource` read under `ArrayBuffer.isView(data)` is an
     // `ArrayBufferView` to the checker: the arms its flow ruled out are the

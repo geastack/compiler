@@ -22,6 +22,22 @@ const union: Representation = {
   }))
 }
 
+test('optional invocation inspects the entry of a bare CallableObject before dispatch', () => {
+  const callback: Representation = {
+    kind: 'function-value-dispatch',
+    abi: { receiver: null, parameters: [], result: { kind: 'void' }, restFrom: null }
+  }
+  const present = '((handler).invoke != nullptr)'
+  assert.equal(presenceTestText('handler', callback), present)
+  assert.equal(booleanTestText('handler', callback), present)
+  assert.equal(definedTestText('handler', callback), present)
+  const wrapped = presenceTestText('handler', { kind: 'optional', payload: callback, absence: 'undefined' })
+  assert.ok(wrapped.includes('has_value()') && wrapped.includes('.invoke != nullptr'))
+  const value = { text: 'handler', representation: callback }
+  assert.equal(absenceComparisonText('===', value, { text: 'undefined', representation: { kind: 'undefined' } }), `!(${present})`)
+  assert.equal(absenceComparisonText('===', value, { text: 'nullptr', representation: { kind: 'null' } }), 'false')
+})
+
 test('host truthiness reads only carriers that can encode null', () => {
   const nullable: Extract<Representation, { kind: 'native-handle' }> = {
     kind: 'native-handle',

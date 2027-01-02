@@ -1,4 +1,5 @@
 import type { CallOperation } from '../../../ir/model.js'
+import { isNativeError } from '../error-types.js'
 import { nativeReflectFieldTransportOf, reflectedCallableRecordOf } from '../../../ir/native-reflect-field.js'
 import { operationConversionText } from '../emit-certified-conversion.js'
 import { createCppEmitBlockedError, operandText, type EmitContext } from '../emit-context.js'
@@ -134,6 +135,10 @@ export const nativeReflectCallText = (ctx: EmitContext, operation: CallOperation
   if (!key) return refuse('the property key is missing')
   const receiver = operandText(ctx, target)
   const site = `Reflect.${method} on a native target`
+  // Use the same identity and descriptor-aware write as Object.assign on Error.
+  if (method === 'set' && isNativeError(representation)) {
+    return `gea::nativeDynamicSet(${receiver}, ${propertyKeyText(ctx, key, site)}, ${boxedValueText(ctx, operation.arguments[2]!, site)})`
+  }
   const callable =
     representation.kind === 'function' ||
     representation.kind === 'function-family' ||

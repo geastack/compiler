@@ -41,18 +41,28 @@ export const nativeClassOriginsOf = (
       writes.set(operation.declaration, values)
     }
   }
-  const constructorOf = (id: IrValueId, seen = new Set<IrValueId>()): DeclarationId | null => {
-    if (seen.has(id)) return null
+  // The write graph is fixed only for this invocation. A nested result can
+  // depend on a cycle through the caller, so only root queries read or fill
+  // these caches. Keep entries only for local reads that expand the graph.
+  const constructors = new Map<IrValueId, DeclarationId | null>()
+  const callables = new Map<IrValueId, readonly FunctionId[]>()
+  const constructorOf = (id: IrValueId, seen?: Set<IrValueId>): DeclarationId | null => {
+    if (seen?.has(id)) return null
     const operation = producers.get(id)
     if (operation?.kind === 'allocate-constructor') return operation.declaration
     if (operation?.kind !== 'binding-read' || !local(operation.declaration)) return null
-    seen.add(id)
-    const values = writes.get(operation.declaration)?.map((value) => constructorOf(value.value, seen))
-    seen.delete(id)
-    return values?.length && values[0] !== null && values.every((value) => value === values[0]) ? values[0]! : null
+    const cached = seen === undefined ? constructors.get(id) : undefined
+    if (cached !== undefined) return cached
+    const path = seen ?? new Set<IrValueId>()
+    path.add(id)
+    const values = writes.get(operation.declaration)?.map((value) => constructorOf(value.value, path))
+    path.delete(id)
+    const result = values?.length && values[0] !== null && values.every((value) => value === values[0]) ? values[0]! : null
+    if (seen === undefined) constructors.set(id, result)
+    return result
   }
-  const functionsOf = (id: IrValueId, seen = new Set<IrValueId>()): readonly FunctionId[] => {
-    if (seen.has(id)) return []
+  const functionsOf = (id: IrValueId, seen?: Set<IrValueId>): readonly FunctionId[] => {
+    if (seen?.has(id)) return []
     const operation = producers.get(id)
     if (operation?.kind === 'allocate-callable') return [operation.functionId]
     const constructor = constructorOf(id)
@@ -65,10 +75,15 @@ export const nativeClassOriginsOf = (
       if (identity) return identity.kind === 'exact' ? [identity.functionId] : identity.functionIds
     }
     if (operation?.kind !== 'binding-read' || !local(operation.declaration)) return []
-    seen.add(id)
-    const targets = writes.get(operation.declaration)?.map((value) => functionsOf(value.value, seen))
-    seen.delete(id)
-    return targets?.length && targets.every((target) => target.length > 0) ? [...new Set(targets.flat())] : []
+    const cached = seen === undefined ? callables.get(id) : undefined
+    if (cached !== undefined) return cached
+    const path = seen ?? new Set<IrValueId>()
+    path.add(id)
+    const targets = writes.get(operation.declaration)?.map((value) => functionsOf(value.value, path))
+    path.delete(id)
+    const result = targets?.length && targets.every((target) => target.length > 0) ? [...new Set(targets.flat())] : []
+    if (seen === undefined) callables.set(id, result)
+    return result
   }
   const unsafe = new Set<FunctionId>()
   const escapedConstructors = new Set<DeclarationId>()
@@ -158,6 +173,18 @@ export const nativeClassOriginsOf = (
     const declarations = initializedClasses.get(id)
     return !!declarations?.length && !unsafe.has(id) && declarations.every((declaration) => !escapedConstructors.has(declaration))
   }
+  // Keep the null terminators: one valueless return blocks an ownership
+  // proof. The caller still checks all target identities and escape facts.
+  const returnsByFunction = new Map<FunctionId, readonly (IrOperand | null)[]>()
+  const returnsOf = (fn: FunctionId): readonly (IrOperand | null)[] => {
+    const cached = returnsByFunction.get(fn)
+    if (cached !== undefined) return cached
+    const values = [...bodiesById.get(fn)!.blocks.values()].flatMap((block) =>
+      block.terminator.kind === 'return' ? [block.terminator.value] : []
+    )
+    returnsByFunction.set(fn, values)
+    return values
+  }
   const cache = new Map<IrValueId, boolean>()
   const owned = (id: IrValueId, seen = new Set<IrValueId>()): boolean => {
     if (cache.has(id)) return cache.get(id)!
@@ -212,9 +239,7 @@ export const nativeClassOriginsOf = (
     } else if (operation?.kind === 'call') {
       const functions = functionsOf(operation.callee.value)
       if (functions.length > 0 && functions.every((fn) => !unsafe.has(fn) && bodiesById.get(fn))) {
-        const returns = functions.flatMap((fn) =>
-          [...bodiesById.get(fn)!.blocks.values()].flatMap((block) => (block.terminator.kind === 'return' ? [block.terminator.value] : []))
-        )
+        const returns = functions.flatMap(returnsOf)
         if (returns.length > 0 && returns.every((value) => value !== null)) sources = returns
       }
     }

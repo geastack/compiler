@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConversionNode } from './algebra.js'
-import { nativeArrayViewPlanMatches, nativeArrayViewPlanOf, nativeArrayViewPlansOf, nativeArrayRootViewPlansOf } from './array-view.js'
+import {
+  nativeArrayViewBasePlanOf,
+  nativeArrayViewPlanMatches,
+  nativeArrayViewPlanOf,
+  nativeArrayViewPlansOf,
+  nativeArrayRootViewPlansOf
+} from './array-view.js'
+import type { StructuralTypeId } from '../identity/ids.js'
 import { createConversionNodes } from './nodes.js'
 import { recipeClosureOf } from './recipe-closure.js'
 import { createCppConversionRegistry } from '../targets/cpp/conversions.js'
@@ -30,6 +37,36 @@ const layouts = {
   indexesForShape: () => []
 }
 const censusOf = () => createConversionNodes({ registry: createCppConversionRegistry(layouts), nodes: new Map() })
+test('a live array callback cannot load the numeric array arm of an untested tuple union', () => {
+  const census = censusOf()
+  const number: Representation = { kind: 'scalar', domain: 'number' }
+  const numbers = arrayOf(number)
+  const tuple: Representation = {
+    ...record,
+    ownership: 'owned',
+    fields: ['0', '1', '2'].map((key) => ({ key, required: true, value: number }))
+  }
+  const element: Representation = {
+    kind: 'tagged-union',
+    arms: [tuple, numbers].map((value, index) => ({
+      tag: String(index),
+      value,
+      semanticType: String(index) as StructuralTypeId,
+      runtimeDiscriminator: { kind: 'carrier' }
+    }))
+  }
+  const { capability } = census.nodeFor(element, numbers)
+  assert.ok('materializer' in capability && capability.materializer.armSelection === 'guarded-load')
+  const mixed = arrayOf(element)
+  const uniform = arrayOf(numbers)
+  const view = (source: Representation, target: Representation, readOnly: boolean) =>
+    nativeArrayViewBasePlanOf(source, target, census.nodeFor, census.nodeFor, census.nodeById, readOnly)
+  assert.equal(view(mixed, uniform, true), null)
+  assert.equal(view(mixed, uniform, false), null)
+  assert.equal(view(uniform, mixed, false), null)
+  assert.ok(view(uniform, mixed, true))
+})
+
 const siteOf = (census: ReturnType<typeof censusOf>, node: ConversionNode): ConversionSite => {
   const closure = recipeClosureOf([node], census.nodeById)
   return {

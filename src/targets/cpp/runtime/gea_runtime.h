@@ -1780,7 +1780,7 @@ public:
 // every one of them in that namespace and out of reach of the global-scope
 // uses the Apple SDK's own `simd/logic.h` makes. Six iOS programs stopped
 // compiling on exactly that.
-#if defined(__SSE2__)
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
 #include <emmintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -13480,6 +13480,12 @@ class TypedArray {
   }
 
   [[gnu::always_inline]] double elementAt(double key) const { return static_cast<double>(readUnchecked(requireIndex(key))); }
+  // Only for proven numeric consumers. ToNumber(undefined) is NaN.
+  [[gnu::always_inline]] double elementForNumber(double key) const {
+    std::size_t index;
+    if (!indexOf(key, index)) return std::numeric_limits<double>::quiet_NaN();
+    return static_cast<double>(readUnchecked(index));
+  }
 
   /**
    * `elementAt`'s integer-keyed twin, for a key the integer census narrowed.
@@ -13501,9 +13507,11 @@ class TypedArray {
     return static_cast<unsigned long long>(key) < length;
   }
   // Evaluate the index exactly once, including on a failed guard.
+  template <bool Bitwise = false>
   [[gnu::always_inline]] static long long readColumn(const auto& receiver, const T* data, std::size_t size, auto index) {
     if (columnContains(index, size)) [[likely]]
       return readIntegerInBounds(data, static_cast<std::size_t>(index));
+    if constexpr (Bitwise) return receiver->elementForBitwise(index);
     return receiver->readColumnSlow(index);
   }
   // Shared buffers and failed bounds guards retain the complete indexed
@@ -13534,6 +13542,19 @@ class TypedArray {
     const T value = readIndexed(key);
     if constexpr (std::is_same_v<T, ClampedUint8>) return value.bits;
     else return static_cast<long long>(value);
+  }
+  // Only for reads with a sole bitwise consumer. ToInt32 and ToUint32
+  // both map an absent element's undefined to zero. Present uint32 values
+  // retain all their bits until the consuming operator performs its coercion.
+  [[gnu::always_inline]] long long elementForBitwise(auto key) const
+    requires(std::is_integral_v<T> || std::is_same_v<T, ClampedUint8>)
+  {
+    if constexpr (std::is_integral_v<decltype(key)>) {
+      if (!hasElementAtIndex(key)) return 0;
+    } else {
+      if (!hasElement(static_cast<double>(key))) return 0;
+    }
+    return elementIntegerAtIndex(static_cast<long long>(key));
   }
   /**
    * A key straight from `charCodeAt` -- a `gea::runtime::string::CodeUnit`, a
@@ -13783,6 +13804,16 @@ class TypedArray {
       if (callAt<Arity>(view, fn, i)) return true;
     }
     return false;
+  }
+
+  template <std::size_t Arity, typename Callable>
+  static bool every(gea::Ref<TypedArray> view, const Callable& fn) {
+    view->bytes_->requireAttached();
+    const std::size_t length = view->size();
+    for (std::size_t i = 0; i < length; ++i) {
+      if (!callAt<Arity>(view, fn, i)) return false;
+    }
+    return true;
   }
 
   template <std::size_t Arity, typename Callable>
@@ -15886,6 +15917,15 @@ inline std::uint32_t internDictionaryLayout(const std::string& encoded) {
   layouts->emplace(encoded, id);
   return id;
 }
+
+// Dynamic reads in an enumeration often follow insertion order. Share one
+// numeric hint per thread, never a table pointer, value or borrowed key.
+// The next lookup checks both bounds and the live key before trusting it.
+struct DictionaryReadSequence {
+  std::size_t next = 0;
+  bool ordered = false;
+};
+inline thread_local DictionaryReadSequence dictionaryReadSequence;
 }  // namespace detail
 
 template <typename V>
@@ -16116,6 +16156,19 @@ class Dictionary {
     if constexpr (!aliasable) {
       if (!view_) [[likely]] {
         if (first_ && first_->first == key) return Carrier(first_->second);
+        if constexpr (IsRefElement<V>::value) {
+          if (!index_.empty()) {
+            auto& hint = detail::dictionaryReadSequence;
+            if (hint.ordered && hint.next < entries_.size() && entries_[hint.next].first == key)
+              return Carrier(entries_[hint.next++].second);
+            // Sparse or random lookups stay on the hash index until two
+            // consecutive positions are observed again.
+            const auto found = findPosition(key);
+            hint.ordered = found != npos && found == hint.next;
+            hint.next = found == npos ? 0 : found + 1;
+            return found == npos ? Carrier() : Carrier(entries_[found].second);
+          }
+        }
         const std::size_t found = findPosition(key);
         return found == npos ? Carrier() : Carrier(entries_[found].second);
       }
@@ -32956,6 +33009,11 @@ inline void freezeArrayIndexedDescriptors(const Ref<DynamicObject>& descriptors)
 }
 
 template <typename Element>
+struct ArrayReferenceUnion : std::false_type {};
+template <typename... Arms>
+struct ArrayReferenceUnion<TaggedUnion<Arms...>> : std::bool_constant<(detail::IsRefPayload<Arms>::value && ...)> {};
+
+template <typename Element>
 Element readArrayIndexedDescriptor(const ArrayObject<Element>& array, std::size_t index) {
   const auto* descriptor = array.indexedDescriptors->ownProperty(arrayIndexedKey(index));
   if (!descriptor) host::throwRuntimeError("TypeError", "an array descriptor disappeared during its native read");
@@ -32971,6 +33029,13 @@ Element readArrayIndexedDescriptor(const ArrayObject<Element>& array, std::size_
                     detail::DynamicCarrier<Element>::supported) {
         if (!descriptor->nativeValue && detail::DynamicCarrier<Element>::accepts(descriptor->value))
           return detail::DynamicCarrier<Element>::in(descriptor->value, index);
+      } else if constexpr (ArrayReferenceUnion<Element>::value) {
+        // A dynamic array alias stores the live object, without the native
+        // union tag. Recover it only if one arm accepts this object. The
+        // callable discriminator rejects overlapping base and derived arms.
+        using Carrier = detail::DynamicCallableCarrier<Element>;
+        if (!descriptor->nativeValue && Carrier::accepts(descriptor->value))
+          return Carrier::in(descriptor->value, index);
       } else if constexpr (is_optional_v<Element>) {
         // A dynamic store into an `(T | undefined)[]` (an `any` alias of a
         // sparse literal) installs a plain descriptor. Only undefined is the
@@ -35256,6 +35321,23 @@ Result readLiveField(
   if (!readFieldView(held, key, read) || !answer)
     host::throwRuntimeError("TypeError", "a native view read has no certified carrier route");
   return std::move(*answer);
+}
+
+// A structural copy consumes the field in its declared carrier, before
+// the copy's own conversion. A live producer can provide that carrier via
+// its certified declared-field route. Exact policy matters even when the
+// C++ types coincide, e.g. an optional whose absence denotes null.
+template <typename Result, typename Policy, typename Receiver, typename Key, typename Fallback>
+Result readLiveFieldExact(const gea::Ref<Receiver>& receiver, const Key& key, Fallback&& fallback) {
+  const auto accepts = +[](const void* type, const void* policy) {
+    return type == detail::payloadTypeTagFor<Result>() && policy == detail::payloadTypeTagFor<Policy>();
+  };
+  return readLiveField<Result>(receiver, key,
+      [accepts](void* slot, const void* type, const void* policy, const void* value) {
+        if (!accepts(type, policy)) return false;
+        static_cast<std::optional<Result>*>(slot)->emplace(*static_cast<const Result*>(value));
+        return true;
+      }, accepts, std::forward<Fallback>(fallback));
 }
 
 /**
@@ -38220,22 +38302,54 @@ inline std::uint32_t decodeCodePointAt(const std::string &s, std::size_t i, std:
  * other native operation; this is a lossless execution view, not a second
  * string representation carried by values.
  */
-inline std::u16string utf16CodeUnits(const std::string &s) {
-  std::u16string out;
-  out.reserve(s.size());
+template <typename Unit>
+inline std::basic_string<Unit> decodeUtf16Units(const std::string &s) {
+  // Every UTF-8 byte yields at most one unit, including malformed inputs.
+  // Write into the final matcher buffer, avoiding an intermediate u16string.
+  std::basic_string<Unit> out(s.size(), Unit{});
+  std::size_t written = 0;
   for (std::size_t byte = 0; byte < s.size();) {
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+    if (s.size() - byte >= 16 && static_cast<unsigned char>(s[byte]) < 128) {
+      const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s.data() + byte));
+      if (_mm_movemask_epi8(bytes) == 0) {
+        const auto zero = _mm_setzero_si128();
+        const auto lo = _mm_unpacklo_epi8(bytes, zero), hi = _mm_unpackhi_epi8(bytes, zero);
+        auto *dst = out.data() + written;
+        if constexpr (sizeof(Unit) == 2) {
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), lo);
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 8), hi);
+        } else {
+          static_assert(sizeof(Unit) == 4);
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_unpacklo_epi16(lo, zero));
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 4), _mm_unpackhi_epi16(lo, zero));
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 8), _mm_unpacklo_epi16(hi, zero));
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 12), _mm_unpackhi_epi16(hi, zero));
+        }
+        written += 16;
+        byte += 16;
+        continue;
+      }
+    }
+#endif
     std::size_t width = 1;
     const std::uint32_t codePoint = decodeCodePointAt(s, byte, width);
     if (codePoint >= 0x10000 && codePoint <= 0x10FFFF) {
       const std::uint32_t adjusted = codePoint - 0x10000;
-      out.push_back(static_cast<char16_t>(0xD800u | (adjusted >> 10)));
-      out.push_back(static_cast<char16_t>(0xDC00u | (adjusted & 0x3FFu)));
+      out[written++] = static_cast<Unit>(0xD800u | (adjusted >> 10));
+      out[written++] = static_cast<Unit>(0xDC00u | (adjusted & 0x3FFu));
     } else {
-      out.push_back(static_cast<char16_t>(codePoint));
+      // Preserve the original char16_t truncation for out-of-range sequences.
+      out[written++] = static_cast<Unit>(static_cast<char16_t>(codePoint));
     }
     byte += width;
   }
+  out.resize(written);
   return out;
+}
+
+inline std::u16string utf16CodeUnits(const std::string &s) {
+  return decodeUtf16Units<char16_t>(s);
 }
 
 /** Convert a matcher capture back into this runtime's UTF-8/WTF-8 strings. */
@@ -38248,11 +38362,7 @@ inline std::string stringFromUtf16CodeUnits(const std::u16string &units) {
 
 /** UTF-16 code units as matcher units (see `RegexUnit`). */
 inline RegexUnits utf16RegexUnits(const std::string &s) {
-  const std::u16string units = utf16CodeUnits(s);
-  RegexUnits out;
-  out.reserve(units.size());
-  for (const char16_t unit : units) out.push_back(static_cast<RegexUnit>(unit));
-  return out;
+  return decodeUtf16Units<RegexUnit>(s);
 }
 
 inline std::string stringFromUtf16RegexUnits(const RegexUnits &units) {
@@ -38372,35 +38482,37 @@ inline bool isAsciiWord(const unsigned char *bytes) {
   return (word & 0x8080808080808080ull) == 0;
 }
 
-/** How many of the first `limit` bytes (at most `s.size()`) lead `s` as ASCII. */
-inline std::size_t asciiPrefixLength(const std::string &s, std::size_t limit) {
-  const unsigned char *d = reinterpret_cast<const unsigned char *>(s.data());
-  std::size_t i = 0;
+/** First non-ASCII byte in [i, limit), or limit when the run is all ASCII. */
+inline std::size_t asciiRunEnd(const unsigned char *d, std::size_t i, std::size_t limit) {
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+  // One high-bit test per complete cache line. Revisit only the final
+  // partial or mixed line with the exact word/byte scan below.
+  while (limit - i >= 64) {
+    const auto *p = d + i;
+    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+    const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16));
+    const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 32));
+    const auto e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 48));
+    if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, e)))) break;
+    i += 64;
+  }
+#endif
   while (i + 8 <= limit && isAsciiWord(d + i)) i += 8;
   while (i < limit && !(d[i] & 0x80)) ++i;
   return i;
+}
+
+inline std::size_t asciiPrefixLength(const std::string &s, std::size_t limit) {
+  return asciiRunEnd(reinterpret_cast<const unsigned char *>(s.data()), 0, limit);
 }
 
 inline Utf16Metadata utf16Metadata(const std::string &s) {
   // A short name answers from two loads; `OnDemandDocument.isElementName`
   // takes the metadata of the name it compares once per element.
   if (isShortBasicLatin(s)) return {s.size(), true, {}};
-  // Word-at-a-time (SWAR) high-bit scan: 8 bytes per step. The data-dependent
-  // early-exit byte loop below does not auto-vectorize, so for the common
-  // all-ASCII case (JSON, English) this is the difference between memory-bound
-  // and ~1 byte/cycle. The instant any high bit appears we drop to the exact
-  // per-byte decode, preserving semantics.
   const unsigned char *d = reinterpret_cast<const unsigned char *>(s.data());
   const std::size_t len = s.size();
-  std::size_t i = 0;
-  constexpr std::uint64_t high = 0x8080808080808080ull;
-  while (i + 8 <= len) {
-    std::uint64_t word;
-    std::memcpy(&word, d + i, 8);
-    if (word & high) break;
-    i += 8;
-  }
-  while (i < len && !(d[i] & 0x80)) ++i;
+  std::size_t i = asciiPrefixLength(s, len);
   const bool basicLatin = i == len;
   std::size_t n = len;
   if (!basicLatin) {
@@ -38411,9 +38523,15 @@ inline Utf16Metadata utf16Metadata(const std::string &s) {
       else n += 1;
     };
     // Each byte counts on its own, so whole words can be classified at once.
-    for (; i + 8 <= len; i += 8) {
-      if (isAsciiWord(d + i)) n += 8;
-      else for (std::size_t k = 0; k < 8; ++k) count(d[i + k]);
+    while (i + 8 <= len) {
+      if (isAsciiWord(d + i)) {
+        const auto end = asciiRunEnd(d, i + 8, len);
+        n += end - i;
+        i = end;
+      } else {
+        for (std::size_t k = 0; k < 8; ++k) count(d[i + k]);
+        i += 8;
+      }
     }
     for (; i < len; ++i) count(d[i]);
   }
@@ -38610,12 +38728,15 @@ inline std::string substringUtf16(const std::string &s, std::size_t startUnit, s
   std::size_t unitPosition = asciiPrefix < startUnit ? asciiPrefix : startUnit;
   std::size_t i = unitPosition;
   while (i < s.size() && unitPosition < endUnit) {
-    // An ASCII word is eight units: counted wholly before the range, copied wholly inside it.
-    if (i + 8 <= s.size() && (unitPosition + 8 <= startUnit || (unitPosition >= startUnit && unitPosition + 8 <= endUnit)) &&
-        isAsciiWord(d + i)) {
-      if (unitPosition >= startUnit) out.append(s, i, 8);
-      i += 8;
-      unitPosition += 8;
+    // Resume bulk scanning after a non-ASCII span. Stop at either slice
+    // boundary so no skipped bytes can end up in the result.
+    const std::size_t boundary = unitPosition < startUnit ? startUnit : endUnit;
+    const std::size_t available = std::min(s.size() - i, boundary - unitPosition);
+    if (available >= 8 && isAsciiWord(d + i)) {
+      const auto end = asciiRunEnd(d, i + 8, i + available);
+      if (unitPosition >= startUnit) out.append(s, i, end - i);
+      unitPosition += end - i;
+      i = end;
       continue;
     }
     unsigned char b = static_cast<unsigned char>(s[i]);
@@ -40213,7 +40334,7 @@ class SplitCursor {
     // The first bytes one at a time: a string just built (`a + ',' + b`) was
     // written by stores of several widths, a word load spanning them waits for
     // all to retire, and a byte load is always inside one. Most parts end here.
-    for (const std::size_t near = size < from + 16 ? size : from + 16; at < near; ++at)
+    for (const std::size_t prefixEnd = size < from + 16 ? size : from + 16; at < prefixEnd; ++at)
       if (data[at] == byte) return at;
     for (; at < size && at + 8 <= limit; at += 8) {
       std::uint64_t word;

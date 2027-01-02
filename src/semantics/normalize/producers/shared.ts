@@ -669,7 +669,32 @@ const calleeFrames = new WeakMap<ProducerContext, (node: ts.Expression) => Struc
 export const resolvedCalleeSignatureType = (context: ProducerContext, node: ts.Expression): StructuralTypeId | null => {
   let resolve = calleeFrames.get(context)
   if (!resolve) {
-    resolve = producerTypeAt((expression: ts.Expression) => resolveCalleeFrame(context, expression), context.table)
+    resolve = producerTypeAt((expression: ts.Expression) => {
+      const frame = resolveCalleeFrame(context, expression)
+      if (!frame || !ts.isPropertyAccessExpression(expression)) return frame
+      const shape = context.table.get(frame).shape
+      if (shape.kind !== 'signature' || shape.call.length !== 1 || !shape.call[0]!.thisParameter) return frame
+      // On a union of classes a member may be a prototype method on one
+      // arm and a stored function on another. TypeScript picks one matching
+      // declaration for the common arguments. Its physical receiver cannot
+      // describe the sibling, so both arms use the native logical receiver.
+      const receiver = context.types.rawTypeAt(expression.expression)
+      if (!receiver.isUnion()) return frame
+      let method = false,
+        field = false
+      for (const arm of receiver.types) {
+        if (!arm.isClass()) return frame
+        const member = context.checker.getPropertyOfType(arm, expression.name.text)
+        const declaration = member?.valueDeclaration
+        if (!member || member.flags & ts.SymbolFlags.Optional || !declaration) return frame
+        const signatures = context.checker.getTypeOfSymbolAtLocation(member, expression).getCallSignatures()
+        if (signatures.length !== 1 || signatures[0]!.thisParameter || signatures[0]!.typeParameters?.length) return frame
+        if (ts.isMethodDeclaration(declaration)) method = true
+        else if (ts.isPropertyDeclaration(declaration)) field = true
+        else return frame
+      }
+      return method && field ? context.table.intern({ ...shape, call: [{ ...shape.call[0]!, thisParameter: null }] }) : frame
+    }, context.table)
     calleeFrames.set(context, resolve)
   }
   return resolve(node)
@@ -1612,6 +1637,7 @@ export const hasNativeIterationCursor = (context: ProducerContext, type: Structu
   const arms = presentUnionArms(context, type)
   if (arms === null) return false
   if (arms.every((arm) => isPlainArrayType(context, arm))) return true
+  if (arms.length > 0 && arms.every((arm) => isTypedArraySpreadSource(context, arm))) return true
   // Arrays and Sets together: a function `isSuperset(set: Set<any> | any[], ...)`
   // that rebinds a `string[]` argument to `new Set(set)`, so the cell walked is
   // `string[] | Set<string>`. Each arm's walk is a storage walk settled
@@ -1629,9 +1655,9 @@ export const hasNativeIterationCursor = (context: ProducerContext, type: Structu
   // protocol instead, and its element steps then read position 0 of the
   // ITERATOR RECORD the protocol published -- a `record` whose layout has no
   // field keyed "0", which is how such a destructuring refused.
-  // A union mixing arms of different KINDS stays false: the carrier is a
-  // tagged union the native path refuses by name, exactly as above.
-  return arms.every((arm) => isFixedArityTupleType(context, arm))
+  // A tuple and a plain array both use Array iteration. A homogeneous
+  // tuple can share the array's physical layout, leaving no tagged sum.
+  return arms.every((arm) => isFixedArityTupleType(context, arm) || isPlainArrayType(context, arm))
 }
 
 const presentUnionArms = (context: ProducerContext, type: StructuralTypeId): readonly StructuralTypeId[] | null => {

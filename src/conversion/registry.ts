@@ -32,7 +32,8 @@ export interface ConversionRuntimeRegistry {
     target: Representation,
     lookup: (source: Representation, target: Representation) => ConversionNode,
     read: (source: Representation, target: Representation) => ConversionNode | null,
-    resolve: (id: string) => ConversionNode | null
+    resolve: (id: string) => ConversionNode | null,
+    readOnly?: boolean
   ) => ClassifierMaterializerPair | null
   /** A contextual view with no writer; admission additionally requires a closed SSA-use proof. */
   readonly readOnlyDictionaryRecipe?: (

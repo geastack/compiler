@@ -317,15 +317,25 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
       loopReads ? publishDenseLoopPlan(published, input.placements, input.conversions, loopReads.plain, loopReads.codeFree) : published
     )
   }
-  const needsReadProof = [...bodies.values()].some((body) =>
-    [...body.blocks.values()].some((block) =>
-      block.operations.some((operation) => {
-        if (operation.kind !== 'convert') return false
-        const node = input.conversions.nodeById(operation.conversionUse)
-        return node?.capability.kind === 'static' && node.capability.materializer.readOnlyDictionary !== undefined
-      })
+  const needsReader = (operation: IrOperation): operation is Extract<IrOperation, { kind: 'convert' | 'get' }> => {
+    if (operation.kind === 'get')
+      return (
+        operation.conversionRecipes?.some((recipe) => {
+          if (!recipe.arrayResult) return false
+          const node = input.conversions.nodeById(recipe.conversion)
+          return node?.capability.kind === 'static' && node.capability.materializer.nativeArrayView?.write.kind === 'read-only'
+        }) === true
+      )
+    if (operation.kind !== 'convert') return false
+    const node = input.conversions.nodeById(operation.conversionUse)
+    return (
+      node?.capability.kind === 'static' &&
+      (node.capability.materializer.readOnlyDictionary !== undefined ||
+        node.capability.materializer.readOnlyArrayArms !== undefined ||
+        node.capability.materializer.nativeArrayView?.write.kind === 'read-only')
     )
-  )
+  }
+  const needsReadProof = [...bodies.values()].some((body) => [...body.blocks.values()].some((block) => block.operations.some(needsReader)))
   if (!needsReadProof) return bodies
   const readonly = createReadOnlyDictionaryAuthority({
     ...(input.calleeRendering === undefined ? {} : { calleeRendering: input.calleeRendering }),
@@ -345,9 +355,7 @@ export const publishConversionRecipes = (input: PublishConversionRecipesInput): 
             {
               ...block,
               operations: block.operations.map((operation) => {
-                if (operation.kind !== 'convert') return operation
-                const node = input.conversions.nodeById(operation.conversionUse)
-                if (node?.capability.kind !== 'static' || node.capability.materializer.readOnlyDictionary === undefined) return operation
+                if (!needsReader(operation)) return operation
                 const proof = readonly.proofOf(operation.result.id)
                 return proof === null ? operation : { ...operation, readOnlyDictionaryProof: proof }
               })

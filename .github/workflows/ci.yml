@@ -51,6 +51,14 @@ jobs:
             core/**/package-lock.json
       - name: Install the gold linker
         run: compiler/scripts/ci/shared/install-gold-linker.sh
+      - name: Install the Lua test dependencies
+        run: |
+          sudo apt-get install -y -qq pkg-config libluajit-5.1-dev python3-venv
+          pkg-config --cflags --libs luajit
+          python3 -m venv "$RUNNER_TEMP/lua-tools"
+          "$RUNNER_TEMP/lua-tools/bin/pip" install --disable-pip-version-check uv==0.12.22
+          "$RUNNER_TEMP/lua-tools/bin/uv" --version
+          echo "$RUNNER_TEMP/lua-tools/bin" >> "$GITHUB_PATH"
       - name: Prepare framework integration
         run: bash core/scripts/prepare-compiler-ci.sh
       - working-directory: compiler

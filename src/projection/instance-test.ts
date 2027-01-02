@@ -1,7 +1,7 @@
 import type { DeclarationId } from '../identity/ids.js'
 import type { Representation, TypedArrayElementDomain } from '../representation/model.js'
 import { isOpenDocument, representationKey } from '../representation/model.js'
-import type { ClassLayout } from './classes.js'
+import { runtimeClassLayoutsOf, type ClassLayout } from './classes.js'
 import { extendsClass } from './dispatch.js'
 
 /** Authenticated constructor protocols map to native payload identities here. */
@@ -38,6 +38,10 @@ export type ClassInstanceTest =
    */
   | { readonly kind: 'viewed-typed-array'; readonly domain: TypedArrayElementDomain }
   | { readonly kind: 'class-family'; readonly members: readonly DeclarationId[]; readonly boxed: boolean }
+  | {
+      readonly kind: 'constructor-dispatch'
+      readonly arms: readonly { readonly declaration: DeclarationId; readonly test: ClassInstanceTest }[]
+    }
   /**
    * A shared structural view tested through the class instance it was built
    * from, which the view remembers boxed (`gea::record::viewOrigin`). A view
@@ -144,6 +148,42 @@ export const classInstanceTestOf = (
     }
     const domain = typedArrayConstructorDomains.get(right.protocol)
     if (domain !== undefined) return typedArrayInstanceTestOf(left, domain)
+  }
+  if (right.kind === 'constructor-value-dispatch') {
+    const instance = right.abi.result
+    if (instance.kind !== 'class-ref') return undefined
+    const candidates = new Set<DeclarationId>()
+    const collect = (value: Representation): boolean => {
+      if (value.kind === 'optional') return collect(value.payload)
+      if (value.kind === 'tagged-union') return value.arms.every((arm) => collect(arm.value))
+      // An Array arm (T | T[]) cannot be an instance of a program class
+      // without a native base. Its discriminant selects the false branch.
+      if (value.kind === 'array-object' && !instance.nativeBase) return true
+      if (value.kind === 'class-ref') candidates.add(value.declaration)
+      else if (nonObjectTargetOf(value) === null) return false
+      return true
+    }
+    if (!collect(left)) return undefined
+    // The result type alone cannot distinguish sibling constructors. Select
+    // by the evaluated constructor and reuse each class's prototype census.
+    const arms: { declaration: DeclarationId; test: ClassInstanceTest }[] = []
+    for (const layout of runtimeClassLayoutsOf(classes)) {
+      const declaration = layout.declaration
+      if (layout.construct === null) continue
+      if (
+        ![...candidates].some(
+          (candidate) =>
+            declaration === candidate || extendsClass(classes, declaration, candidate) || extendsClass(classes, candidate, declaration)
+        )
+      )
+        continue
+      const family: Representation = { kind: 'constructor-family', members: [declaration], abi: layout.construct }
+      const recipe = classInstanceTestOf(left, family, classes, prototypes)
+      if (!recipe) return undefined
+      arms.push({ declaration, test: recipe.test })
+    }
+    if (!arms.length) return undefined
+    return { test: { kind: 'constructor-dispatch', arms } }
   }
   if (right.kind !== 'constructor-family') return undefined
   const belongs = (declaration: DeclarationId, members: readonly DeclarationId[]): boolean =>

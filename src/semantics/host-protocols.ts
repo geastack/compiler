@@ -1793,24 +1793,18 @@ const bindAmbientValue = (
   const type = input.checker.getTypeOfSymbolAtLocation(symbol, reference)
   if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) return null
   const typeId = input.types.typeOf(type)
-  // What carries a namespace ROOT, recorded before anything asks what SHAPE it
-  // has -- and deliberately not folded into the shape-gated branch below.
-  //
-  // The two answer different questions. That branch decides what the closure
-  // walk does with a root's own MEMBERS, and its gate is about the member
-  // walk's needs. This one decides what the ROOT ITSELF is carried by, and the
-  // shape is exactly the thing that must not gate it: `window`'s type is
-  // `Window & typeof globalThis`, an `intersection`, so the branch below never
-  // fires for the one global that most needs an answer, and the root fell
-  // through to `deriveIntersection` flattening lib.dom's `Window` into a
-  // 26-field struct naming protocol tags no host declares. The plugin's own
-  // table is the whole of the authority: a root it states no type for records
-  // nothing and derives exactly as it did before.
+  // The authenticated declaration supplies a namespace path even when
+  // the root type has no symbol of its own. For example, adding a device
+  // API by intersection must preserve the path to nested host methods.
+  // As in bindAmbientGlobalMember, a value carrier is registered only
+  // when the plugin supplies one. The closure still visits every member.
   const namespaceRoot = isHostNamespaceRoot(input, symbol)
   if (namespaceRoot) {
     census.hostNamespaceBindings.add(externalId)
     const rootType = input.hostNamespaceRootTypes.get(symbol.name)
     if (rootType !== undefined) census.namespaceRoots.set(typeId, rootType)
+    seedPaths.set(type, symbol.name)
+    return type
   }
   const shape = input.table.get(typeId)?.shape
   // An ambient `declare class`'s value reference (`UIColor` read, not
@@ -1853,18 +1847,7 @@ const bindAmbientValue = (
       declaration.type !== undefined &&
       ts.isTypeLiteralNode(declaration.type)
     const protocol = inlineConstructor ? `${symbol.name}Constructor` : type.getSymbol()?.name
-    // A namespace root claims nothing: a host states that name as a PATH, and
-    // a path has no value to carry. Demanding `Window@1` here refused every
-    // program that merely names a host path.
-    if (protocol && namespaceRoot) {
-      // The seed is still returned below and still walked by
-      // `bindHostObjectClosure` -- a namespace root's OWN members are exactly
-      // as reachable as `document`'s are (`window.navigator`,
-      // `navigator.mediaDevices`) -- but recorded under the root's own name so
-      // that walk can tell a member that only continues the path from one
-      // that hands back a real, separately-claimed host object.
-      seedPaths.set(type, symbol.name)
-    } else if (protocol) {
+    if (protocol) {
       if (process.env['GEA_PROTOCOL_TRACE'] && protocol.includes(String(process.env['GEA_PROTOCOL_TRACE']))) {
         const where = (type.getSymbol()?.declarations ?? [])[0]?.getSourceFile().fileName ?? '?'
         process.stderr.write(

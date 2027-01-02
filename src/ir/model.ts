@@ -207,6 +207,8 @@ export interface GetOperation extends IrOperationBase {
   readonly nativeFieldOwnerRead?: import('./native-field-owner.js').NativeFieldOwnerRead
   /** Exact native source-slot reads behind a shared structural view. */
   readonly nativeFieldViewRead?: import('./native-field-view-facts.js').NativeFieldViewRead
+  /** Closed consumers of a contextual live array projection returned by this read. */
+  readonly readOnlyDictionaryProof?: import('./read-only-dictionary.js').ReadOnlyDictionaryProof
   readonly nativeDocumentEntry?: import('./native-document-entries.js').NativeDocumentEntry
   /** Callable identity proved from an unmodified compiler-owned record allocation. */
   readonly closedCallable?: CallCalleeIdentity
@@ -463,6 +465,8 @@ export interface CallOperation extends IrOperationBase {
   readonly builtinShadowGuard?: 'call' | 'apply'
   /** The callee is the original callable. The supplied thisArgument is not a builtin method base. */
   readonly forwardedBuiltin?: 'call' | 'apply'
+  /** The original property read consumed by this forwarding rewrite, when still present. */
+  readonly forwardedBuiltinRead?: IrValueId
   /**
    * Which of the three ways this call can bypass the callee's own
    * `CallableObject` invoke pointer, or `unresolved` for the ordinary

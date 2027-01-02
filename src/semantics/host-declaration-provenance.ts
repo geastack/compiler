@@ -259,6 +259,23 @@ export const declarationMatchesNativeResultMethod = (
   if (method.result === 'void') return declaration.type.kind === ts.SyntaxKind.VoidKeyword
   if (method.result === 'independent') return declaration.type.kind !== ts.SyntaxKind.VoidKeyword
   const result = checker.getTypeFromTypeNode(declaration.type)
+  if ('nullableElement' in method.result) {
+    const parameter = declaration.parameters[0]
+    if (
+      declaration.parameters.length !== 1 ||
+      parameter?.type?.kind !== ts.SyntaxKind.StringKeyword ||
+      parameter.dotDotDotToken ||
+      parameter.questionToken ||
+      !result.isUnion() ||
+      result.types.length !== 2 ||
+      !result.types.some((arm) => (arm.flags & ts.TypeFlags.Null) !== 0)
+    )
+      return false
+    const element = result.types.find((arm) => (arm.flags & ts.TypeFlags.Null) === 0)
+    const type = element && defaultedMethodTypeParameterOf(checker, declaration, element)
+    const shapes = nativeGlobalResultTypes(checker, receiver, host, method.result.nullableElement)
+    return type !== undefined && shapes.length !== 0 && shapes.every((shape) => shape === type)
+  }
   if ('indexedElement' in method.result) {
     const indexed = checker.getIndexTypeOfType(result, ts.IndexKind.Number)
     const elements = (indexed?.isUnion() ? indexed.types.filter((arm) => (arm.flags & ts.TypeFlags.Undefined) === 0) : [indexed]).map(

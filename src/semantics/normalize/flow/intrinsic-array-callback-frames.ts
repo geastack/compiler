@@ -122,7 +122,7 @@ const literalMemberKey = (callee: ts.Expression): string | null => {
 
 const unionParts = (type: ts.Type): readonly ts.Type[] => (type.isUnion() ? type.types.flatMap(unionParts) : [type])
 
-const standardArrayMember = (checker: ts.TypeChecker, anchor: ts.Node, declaration: ts.Declaration): boolean => {
+export const standardArrayMember = (checker: ts.TypeChecker, anchor: ts.Node, declaration: ts.Declaration): boolean => {
   const owner = declaration.parent
   return (
     ts.isInterfaceDeclaration(owner) &&

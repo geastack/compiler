@@ -8,7 +8,7 @@ import { representationKey } from '../../representation/model.js'
 import { nativeFieldPolicyType } from './records.js'
 import { cppUndefinedValue } from './types.js'
 import type { GetOperation } from '../../ir/model.js'
-import { propertyKeyText } from './emit-dynamic-properties.js'
+import { propertyKeyText, unboxedReadText } from './emit-dynamic-properties.js'
 import type { NativeCallablePrototype } from '../../ir/native-callable-prototype.js'
 
 export const nativeCallablePrototypeReadText = (ctx: EmitContext, receipt: NativeCallablePrototype): string => {
@@ -42,7 +42,7 @@ export const nativeCallablePrototypeObservationText = (
  * family's common native payload type. Neither missing data nor a mismatched
  * holder can be silently interpreted as a present payload.
  */
-export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: GetOperation): string | null => {
+export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: GetOperation, presentReceiver?: string): string | null => {
   const receipt = operation.nativeCallableDataSlot
   if (!receipt?.optionalRead && !receipt?.presentRead) return null
   const convert = (id: string, value: string): string => {
@@ -62,6 +62,18 @@ export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: 
   }
   if (!receipt.optionalRead) return null
   const absent = convert(receipt.optionalRead.absent, cppUndefinedValue)
+  const observed = receipt.optionalRead.observedDescriptor
+  const mismatch = 'gea::detail::refusePayloadMismatch("an authenticated native Function data slot changed its carrier");'
+  const missingHolder = observed
+    ? '{ const auto* gea_descriptor = gea_data_identity->properties->ownProperty(gea_data_key); ' +
+      `if (gea_descriptor && gea_descriptor->nativeValue) ${mismatch} return ` +
+      unboxedReadText(
+        operation.result.representation,
+        'gea::callableDynamicGet(gea_data_owner, gea_data_key)',
+        'an observed Function sidecar descriptor'
+      ) +
+      '; }'
+    : mismatch
   // Direct return and injection consume the value as a whole. A payload
   // conversion can access a member, so its unary dereference must bind first.
   const target = operation.result.representation
@@ -69,14 +81,14 @@ export const nativeCallableOptionalDataReadText = (ctx: EmitContext, operation: 
   const direct = stored === representationKey(target) || (target.kind === 'optional' && stored === representationKey(target.payload))
   const present = convert(receipt.optionalRead.present, direct ? '*gea_data_value' : '(*gea_data_value)')
   return (
-    `([&]() -> ${cppTypeOf(operation.result.representation)} { const auto& gea_data_owner = ${operandText(ctx, operation.receiver)}; ` +
+    `([&]() -> ${cppTypeOf(operation.result.representation)} { const auto& gea_data_owner = ${presentReceiver ?? operandText(ctx, operation.receiver)}; ` +
     `const gea::PropertyKey gea_data_key = ${propertyKeyText(ctx, operation.key, 'native Function optional data read')}; ` +
     'const auto& gea_data_identity = gea_data_owner.functionObjectIdentity(); ' +
     'if (!gea_data_identity) gea::host::throwRuntimeError("TypeError", "Cannot read a property of an absent Function"); ' +
     'gea::installCallableOwnFacts(gea_data_identity, gea_data_owner.name(), gea_data_owner.length()); ' +
-    `if (!gea_data_identity->properties->ownProperty(gea_data_key)) return ${absent}; ` +
+    (observed ? '' : `if (!gea_data_identity->properties->ownProperty(gea_data_key)) return ${absent}; `) +
     `const auto gea_data_value = gea_data_identity->properties->readNativeData<${cppTypeOf(receipt.storage)}>(gea_data_key); ` +
-    'if (!gea_data_value) gea::detail::refusePayloadMismatch("an authenticated native Function data slot changed its carrier"); ' +
+    `if (!gea_data_value) ${missingHolder} ` +
     `return ${present}; })()`
   )
 }

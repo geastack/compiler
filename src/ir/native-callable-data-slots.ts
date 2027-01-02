@@ -72,6 +72,9 @@ export interface NativeCallableDataSlot {
   /** Optional reads observe the actual table instead of inventing installation
    * presence from a shared source FunctionId or an annotation. */
   readonly optionalRead?: {
+    /** The native key is uniquely installed but the actual Function may
+     * arrive through an open frame with an ordinary sidecar descriptor. */
+    readonly observedDescriptor?: true
     readonly owners: readonly FunctionId[]
     readonly present: ConversionNodeId
     readonly absent: ConversionNodeId
@@ -400,6 +403,7 @@ export const nativeCallableDataSlotMatches = (
   (expected.optionalRead === undefined
     ? actual.optionalRead === undefined
     : actual.optionalRead !== undefined &&
+      expected.optionalRead.observedDescriptor === actual.optionalRead.observedDescriptor &&
       expected.optionalRead.present === actual.optionalRead.present &&
       expected.optionalRead.absent === actual.optionalRead.absent &&
       expected.optionalRead.installations.length === actual.optionalRead.installations.length &&

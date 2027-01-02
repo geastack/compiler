@@ -67,7 +67,8 @@ export const nativeSelectionText = (
   const named = unitFunctionName(
     'gea_native_selection',
     (name) => `${cppTypeOf(target)} ${name}(const ${cppTypeOf(source)}& gea_selection)`,
-    body
+    body,
+    'inline'
   )
   return named !== null ? `${named}(${text})` : `([](const auto& gea_selection) -> ${cppTypeOf(target)} { ${body} })(${text})`
 }

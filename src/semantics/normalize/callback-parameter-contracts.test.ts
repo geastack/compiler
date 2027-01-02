@@ -173,6 +173,33 @@ const lightSource = `
   function byShadow(lightA, lightB) { return (lightB.castShadow ? 1 : 0) - (lightA.castShadow ? 1 : 0); }
 `
 
+test('a local arrow bound only to intrinsic array frames admits all receivers and refuses an escaping use', () => {
+  for (const escape of [false, true]) {
+    const checked = intrinsicCallbacks(
+      `
+      function pack(a: Float32Array, b: Uint16Array) {
+        const bytes = (view: ArrayBufferView) => view.byteLength
+        const first = [a].map(bytes)
+        const next = [b].map(bytes)
+        return ${escape ? 'bytes' : '[first, next]'}
+      }
+    `,
+      undefined,
+      ts.ScriptKind.TS
+    )
+    const statement = checked.functionNamed('pack').body?.statements[0]
+    assert.ok(statement && ts.isVariableStatement(statement))
+    const arrow = statement.declarationList.declarations[0]?.initializer
+    assert.ok(arrow && ts.isArrowFunction(arrow))
+    const contracts = callbackParameterContractsFor(checked.checker, checked.flow, arrow, new Set())
+    if (escape) assert.equal(contracts, null)
+    else {
+      assert.equal(contracts?.length, 2)
+      assert.ok(contracts?.every((entry) => 'intrinsic' in entry))
+    }
+  }
+})
+
 test('a rejected Array callback requirement withholds argument inference', () => {
   const source = `${lightSource}
     const lights = [new Light(0), new Light(1)];

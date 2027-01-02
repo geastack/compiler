@@ -1,6 +1,6 @@
 {
   "name": "@geastack/compiler",
-  "version": "1.0.107",
+  "version": "1.0.108",
   "description": "The geastack TypeScript-to-C++ compiler: one semantic spine, no source-shaped authority, no boxing of statically typed values.",
   "license": "Apache-2.0",
   "repository": {
@@ -88,7 +88,7 @@
     "test:inventory-regressions": "node --test --test-name-pattern=\"source invocation refusal settles\" dist/semantics/normalize/flow/invocation-dispatch.test.js && node test/inventory-reactive-fields.mjs && node scripts/run-runtime-tests.mjs --only jsx-derived-getter-local-binding,inventory-fractional-reducers --jobs 1 --runtime single"
   },
   "dependencies": {
-    "@geastack/node-compat": "1.0.26",
+    "@geastack/node-compat": "^1.0.26",
     "typescript": "^5.9.3"
   },
   "devDependencies": {
@@ -96,15 +96,15 @@
     "fastify": "^5.0.0",
     "find-my-way": "9.6.0",
     "prettier": "^3.8.3",
-    "@geastack/core": "0.1.96",
-    "@geastack/host": "0.1.43",
-    "@geastack/engine": "0.1.64",
-    "@geastack/elements": "0.1.10",
-    "@geastack/geaos": "0.2.0",
-    "@geastack/apple": "0.2.48",
-    "@geastack/geatsc-plugin-gea": "0.1.43",
-    "@geastack/geatsc-plugin-apple-native": "0.1.4",
-    "@geastack/native-webgl-angle": "0.1.30"
+    "@geastack/core": "0.1.106",
+    "@geastack/host": "0.1.48",
+    "@geastack/engine": "0.1.73",
+    "@geastack/elements": "0.1.11",
+    "@geastack/geaos": "0.4.2",
+    "@geastack/apple": "0.2.54",
+    "@geastack/geatsc-plugin-gea": "0.1.48",
+    "@geastack/geatsc-plugin-apple-native": "0.1.5",
+    "@geastack/native-webgl-angle": "0.1.31"
   },
   "peerDependencies": {
     "@geastack/apple": ">=0.2.14",

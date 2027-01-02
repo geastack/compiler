@@ -307,7 +307,9 @@ export const lowerAllocation = (ctx: LoweringContext, block: IrBlockId, operatio
             const armsCopy = source.representation.arms.every(({ value }) =>
               value.kind === 'array-object'
                 ? representationKey(value.element) === element
-                : value.kind === 'keyed-collection' && value.family === 'set' && representationKey(value.key) === element
+                : value.kind === 'typed-array'
+                  ? tuple.element.kind === 'scalar' && tuple.element.domain === 'number'
+                  : value.kind === 'keyed-collection' && value.family === 'set' && representationKey(value.key) === element
             )
             if (armsCopy) return { kind: 'spread', value: source, from: 0 }
           }

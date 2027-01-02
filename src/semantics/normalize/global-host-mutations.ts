@@ -2306,6 +2306,32 @@ export const censusGlobalHostMutations = (
         symbol.declarations?.every(
           (declaration) => declaration.getSourceFile().isDeclarationFile && !isStandardLibraryDeclaration(declaration)
         )
+      // A declared global extension can also live in a module's ambient
+      // global augmentation. Initializing it to an empty ordinary object
+      // introduces no callable. Keep recording the write and its exact key.
+      const emptyGlobalInitializer =
+        ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        isProvenGlobalObject(node.expression) &&
+        symbol?.declarations?.some((declaration) => ts.isVariableDeclaration(declaration)) === true &&
+        symbol.declarations.every(
+          (declaration) =>
+            ts.isVariableDeclaration(declaration) &&
+            !isStandardLibraryDeclaration(declaration) &&
+            ts.findAncestor(
+              declaration,
+              (ancestor) => ts.isModuleDeclaration(ancestor) && (ancestor.flags & ts.NodeFlags.GlobalAugmentation) !== 0
+            ) !== undefined
+        ) &&
+        node.name.text !== '__proto__' &&
+        node.name.text !== 'prototype' &&
+        !hostAccessorNames.has(node.name.text) &&
+        !flow.accessorNames.has(node.name.text) &&
+        ts.isBinaryExpression(node.parent) &&
+        node.parent.left === node &&
+        node.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken &&
+        ts.isObjectLiteralExpression(node.parent.right) &&
+        node.parent.right.properties.length === 0
       const preservesExtensionCallables =
         extension &&
         ts.isPropertyAccessExpression(node) &&
@@ -2324,7 +2350,12 @@ export const censusGlobalHostMutations = (
       // Clearing an extension or restoring its captured value
       // introduces no new callable. The key still changes property presence
       // or descriptors, and remains in the normal mutation census.
-      if (!ts.isDeleteExpression(node.parent) && !preservesExtensionCallables && replacesStandardGlobalMember(node.expression)) {
+      if (
+        !ts.isDeleteExpression(node.parent) &&
+        !emptyGlobalInitializer &&
+        !preservesExtensionCallables &&
+        replacesStandardGlobalMember(node.expression)
+      ) {
         if (!intrinsicSurfaceMemberReplaced && process.env['GEA_DEBUG_GLOBAL_MUTATION'])
           debugSite(node, 'first intrinsic surface replacement invalidates reflection trust')
         intrinsicSurfaceMemberReplaced = true
@@ -7569,6 +7600,30 @@ export const censusGlobalHostMutations = (
     argumentStampRefusals.set(reason, (argumentStampRefusals.get(reason) ?? 0) + 1)
     return false
   }
+  // A declare field in an implemented class emits no host binding. For a
+  // direct this read, check the concrete data slot and its installed bodies.
+  // This is only an argument-write bound, after the host escape check below.
+  const sourceInstalledCallback = (callee: ts.Expression, symbol: ts.Symbol): boolean => {
+    if (!ts.isPropertyAccessExpression(callee) || callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return false
+    if (!sourceClassThisIsRepresented(callee.expression) || symbol.declarations?.length !== 1) return false
+    const field = symbol.declarations[0]
+    if (!field || !ts.isPropertyDeclaration(field) || !ts.isClassLike(field.parent) || isAmbientDeclaration(field.parent)) return false
+    if (field.parent.heritageClauses?.some((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)) return false
+    const key = staticKeyOf(callee)
+    if (key === null || flow.accessorNames.has(key) || hostAccessorNames.has(key)) return false
+    if (ts.findAncestor(callee, ts.isClassLike) !== field.parent || field.initializer) return false
+    if ((ts.getCombinedModifierFlags(field) & ts.ModifierFlags.Static) !== 0) return false
+    const returns = sourceConstructorReturnValuesOf(checker, flow, field.parent)
+    if (!returns || returns.some((result) => unwrapErasedExpression(result).kind !== ts.SyntaxKind.ThisKeyword)) return false
+    const writes = flow.writesToDeclaration(field).filter((write) => write.slot === 'whole')
+    return (
+      writes.length > 0 &&
+      writes.every((write) => {
+        const value = write.value && unwrapErasedExpression(write.value)
+        return value !== null && (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) && flow.callableBodyIsIndexed(value)
+      })
+    )
+  }
   const unknownCalleeStampIsNarrowed = (call: ts.CallExpression): boolean => {
     if (!intrinsicReflectionIsIntact()) return stampRefusal('intrinsic-reflection-broken')
     if (dynamicCodeCalleeExists()) return stampRefusal('eval-or-function-callee')
@@ -7615,7 +7670,7 @@ export const censusGlobalHostMutations = (
     // bounding what runs.
     const resolved = checker.getResolvedSignature(call)?.declaration
     const library = resolved !== undefined && resolved.getSourceFile().hasNoDefaultLib
-    const supplied = ambientCallableIsProgramSupplied(symbol)
+    const supplied = ambientCallableIsProgramSupplied(symbol) || sourceInstalledCallback(callee, symbol)
     const row = `${supplied ? 'program-supplied' : library ? 'lib' : resolved === undefined ? 'unresolved' : 'host'} ${symbol.getName()}`
     hostNativeCallees.set(row, (hostNativeCallees.get(row) ?? 0) + 1)
     // A direct call of a STANDARD-LIBRARY declaration is not a reason to stamp

@@ -18,6 +18,7 @@ import {
   type ConversionNodeResolver
 } from '../conversion/algebra.js'
 import { recipeIsMaterializableWithoutPriorSourceGuard } from '../conversion/recipe-closure.js'
+import { nativeFieldViewIdentityTransportOf } from '../conversion/native-field-view.js'
 import { nativeSumLeavesOf } from '../conversion/native-sum.js'
 import { boxRetainsValue } from '../conversion/boxed-value.js'
 import { SIBLING_CLASS_ARGUMENT } from '../conversion/sibling-class.js'
@@ -465,8 +466,12 @@ export const convertTo = (
   // program use census to prove that every alias stays readonly.
   const node =
     exact === null &&
-    (ordinary.capability.kind === 'never' || conversionRequiresSourceGuard(ordinary.capability, ctx.program.conversions.nodeById))
-      ? (ctx.program.conversions.readOnlyDictionaryFor(operand.representation, slot) ?? ordinary)
+    (ordinary.capability.kind === 'never' ||
+      conversionRequiresSourceGuard(ordinary.capability, ctx.program.conversions.nodeById) ||
+      (slot.kind === 'array-object' && selectsGuardedArm(ordinary.capability)))
+      ? (ctx.program.conversions.readOnlyDictionaryFor(operand.representation, slot) ??
+        (operand.representation.kind === 'tagged-union' ? ctx.program.conversions.readOnlyArrayFor(operand.representation, slot) : null) ??
+        ordinary)
       : ordinary
   if (node.capability.kind === 'never') return presentPayloadEntry(ctx, block, lineage, operand, slot, via)
   const value = ctx.builder.convert(block, lineage, node.id, operand, slot)
@@ -612,6 +617,7 @@ export const enter = (
     assertedArmEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
     freshIntrinsicArrayEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
     unsharedOperandArrayEntry(ctx, block, lineage, operand, resolved, answer.representation) ??
+    readOnlyArrayEntry(ctx, block, lineage, resolved, answer.representation) ??
     assertedViewEntry(ctx, block, lineage, operand, resolved, answer.representation)
   if (entered !== null) return entered
   recordDrift(ctx, block, operation.id, operand.role, operand.ordinal, resolved.representation, answer.representation)
@@ -799,6 +805,13 @@ const unprovenArmEntry = (
       ctx.program.conversions.nodeFor(arm.value, slot).capability.kind === 'never'
   )
   if (uncovered === undefined) return null
+  // The slot of a local alias can keep the declared array type even when
+  // the field it reads holds multiple native array layouts. Matching that
+  // declared type to one arm supplies no proof of the current tag.
+  if (source.kind === 'tagged-union' && slot.kind === 'array-object') {
+    const view = ctx.program.conversions.readOnlyArrayFor(source, slot)
+    if (view) return { value: ctx.builder.convert(block, lineage, view.id, resolved, slot), representation: slot }
+  }
   const exact = exactArmIndexOf(source, slot) === null ? null : ctx.program.conversions.exactArmFor(source, slot)
   if (exact !== null) {
     const value = ctx.builder.convert(block, lineage, exact.id, resolved, slot)
@@ -1515,11 +1528,35 @@ const unsharedOperandArrayEntry = (
   }))
 }
 
-const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {
+// A caller that still owns the array must see its subsequent mutations, even
+// while the consumer is running. Install the live reader only after fresh
+// array transfers have had their opportunity to supply a writable array.
+const readOnlyArrayEntry = (
+  ctx: LoweringContext,
+  block: IrBlockId,
+  lineage: SemanticResultId,
+  resolved: IrOperand,
+  slot: Representation
+): IrOperand | null => {
+  if (resolved.representation.kind !== 'array-object') return null
+  const arm = soleArrayLeafOf(slot)
+  if (!arm) return null
+  const node = ctx.program.conversions.readOnlyArrayFor(resolved.representation, arm)
+  if (!node) return null
+  return throughArrayArm(ctx, block, lineage, slot, arm, () => ({
+    value: ctx.builder.convert(block, lineage, node.id, resolved, arm),
+    representation: arm
+  }))
+}
+
+export const elementCrossesByIdentity = (element: ConversionNode, resolve: ConversionNodeResolver): boolean => {
   const capability = element.capability
   if (capability.kind === 'identity' || boxRetainsValue(element)) return true
   if (capability.kind !== 'atom' && capability.kind !== 'static') return false
-  return !capability.materializer.allocates && recipeIsMaterializableWithoutPriorSourceGuard(element, resolve)
+  return (
+    (!capability.materializer.allocates || nativeFieldViewIdentityTransportOf(element)) &&
+    recipeIsMaterializableWithoutPriorSourceGuard(element, resolve)
+  )
 }
 
 /**
@@ -1657,7 +1694,7 @@ export const convertOrDrift = (
         ? operand
         : { value: ctx.builder.convert(block, lineage, node.id, operand, target), representation: target }
   }
-  const converted = convertTo(ctx, block, lineage, operand, target, via)
+  const converted = convertTo(ctx, block, lineage, operand, target, via) ?? readOnlyArrayEntry(ctx, block, lineage, operand, target)
   if (converted !== null) return converted
   recordDrift(ctx, block, operation, role, ordinal, operand.representation, target)
   const node = ctx.program.conversions.nodeFor(operand.representation, target)

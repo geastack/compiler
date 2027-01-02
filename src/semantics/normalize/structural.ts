@@ -2522,6 +2522,41 @@ const structuralRules: readonly StructuralRule<StructuralView>[] = [
     }
   },
   {
+    // A structural parameter can carry both its declared record and concrete
+    // class instances. The checker knows only the declared record. Storing
+    // a conditional in an inferred const must not select that smaller union
+    // and discard the class before the first read of a common property.
+    name: 'conditional-local-class-arms',
+    forms: [ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Identifier],
+    resolve(node) {
+      const local = ts.isVariableDeclaration(node)
+        ? node
+        : ts.isIdentifier(node)
+          ? this.checker.getSymbolAtLocation(node)?.valueDeclaration
+          : undefined
+      if (
+        !local ||
+        !ts.isVariableDeclaration(local) ||
+        local.type ||
+        !ts.isIdentifier(local.name) ||
+        !local.initializer ||
+        !ts.isConditionalExpression(local.initializer) ||
+        !ts.isVariableDeclarationList(local.parent) ||
+        !(local.parent.flags & ts.NodeFlags.Const) ||
+        ts.getJSDocType(local)
+      )
+        return null
+      const declared = this.checker.getTypeAtLocation(local)
+      if (!declared.isUnion() || !declared.types.every((arm) => arm.flags & ts.TypeFlags.Object)) return null
+      // Respect a control-flow narrowing at the read.
+      if (node !== local && this.checker.getTypeAtLocation(node) !== declared) return null
+      const branches = [local.initializer.whenTrue, local.initializer.whenFalse]
+      if (!branches.some((branch) => ts.isIdentifier(branch) && this.parameters.unionArmsAt(branch)?.some((arm) => arm.isClass())))
+        return null
+      return this.recoverInferredConditionalTypeAt(local.initializer)
+    }
+  },
+  {
     // The local-writer census reads the initializer before there is a
     // computation operation to cite. Recover the same merge from its actual
     // branches when JavaScript inference erased the selected value.
@@ -3386,8 +3421,28 @@ class StructuralView extends StructuralViewInputs {
       const member = this.memberOf(property, location, originalDataMembers?.get(property))
       return member ? [member] : []
     })
-    const mapped = members === 'all' && !excluded ? this.withPhantomMembers(type, stated) : stated
+    let mapped = members === 'all' && !excluded ? this.withPhantomMembers(type, stated) : stated
     const indexes = [...this.indexesOf(type)]
+    // A single finite computed name contributes one optional slot per
+    // possible key. Its inferred string index duplicates those same slots.
+    if (!stated.length && mapped.length && indexes.length === 1 && indexes[0]?.key === 'string') {
+      const literal = type.getSymbol()?.declarations?.[0]
+      if (
+        literal &&
+        ts.isObjectLiteralExpression(literal) &&
+        literal.properties.length === 1 &&
+        ts.isPropertyAssignment(literal.properties[0]!) &&
+        ts.isComputedPropertyName(literal.properties[0]!.name)
+      ) {
+        indexes.pop()
+        const missing = this.typeOf(this.checker.getUndefinedType())
+        mapped = mapped.map((member) => {
+          const value = this.table.get(member.type).shape
+          const parts = value.kind === 'union' ? value.members : [member.type]
+          return parts.includes(missing) ? member : { ...member, type: this.table.intern({ kind: 'union', members: [missing, ...parts] }) }
+        })
+      }
+    }
     const stored = indexes.length === 1 && this.freshDictionaries.absentEntries.get(type)
     if (stored) indexes[0] = { ...indexes[0]!, value: this.typeOf(stored) }
     if (location && ts.isObjectLiteralExpression(location) && members === 'all') {

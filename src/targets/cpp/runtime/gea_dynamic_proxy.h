@@ -264,14 +264,44 @@ inline bool dynamicLooselyEquals(const Value& x, const Value& y) {
   return false;
 }
 
+inline constexpr const char* dynamicArrayMethodNames[] = {
+    "push", "pop", "join", "toString", "map", "filter", "forEach", "slice", "some", "every", "entries", "at"};
+
 inline bool dynamicArrayPrototypeHas(const PropertyKey& key) {
   if (key.isSymbol()) return false;
   std::size_t index = 0;
   if (detail::arrayIndexOfKey(key, index)) return arrayPrototypeObject()->present(index);
-  for (const char* name : {"push", "pop", "join", "toString", "map", "filter", "forEach", "slice", "some"})
+  for (const char* name : dynamicArrayMethodNames)
     if (key.text() == name) return true;
   return false;
 }
+
+namespace runtime::iterator {
+struct ArrayEntryCursor {
+  Value source;
+  std::uint64_t position = 0;
+  friend void geaTraceRefs(const ArrayEntryCursor& cursor, detail::RefVisitor& visitor) {
+    detail::traceRefs(cursor.source, visitor);
+  }
+};
+
+inline Value arrayEntryNext(void* environment) {
+  auto& cursor = *static_cast<ArrayEntryCursor*>(environment);
+  if (cursor.source.tag() == Value::Tag::Undefined) return result(Value(), true);
+  // CreateArrayIterator rereads length each step and uses Get even for holes.
+  // Once exhausted, it stays exhausted even if the source later grows.
+  const double length = dynamicToNumber(cursor.source.getProperty(PropertyKey::string("length")));
+  if (!(static_cast<double>(cursor.position) < std::min(std::floor(length), 9007199254740991.0))) {
+    cursor.source = Value();
+    return result(Value(), true);
+  }
+  const auto index = cursor.position++;
+  auto pair = makeRef<ArrayObject<Value>>();
+  pair->push(Value::box(Value::Tag::Number, static_cast<double>(index)));
+  pair->push(cursor.source.getProperty(PropertyKey::string(std::to_string(index))));
+  return result(Value::box(Value::Tag::Object, pair), false);
+}
+}  // namespace runtime::iterator
 
 inline Value dynamicArrayPrototypeGet(const PropertyKey& key, const Value& receiver) {
   if (key.isSymbol()) return Value();
@@ -285,6 +315,34 @@ inline Value dynamicArrayPrototypeGet(const PropertyKey& key, const Value& recei
   }
   using Args = gea::Ref<ArrayObject<Value>>;
   using Method = CallableObject<Value(Value, Args)>;
+  if (key.text() == "at") {
+    static const Value method = Value::boxMethod<1>(Method(+[](void*, Value source, Args args) -> Value {
+      if (source.tag() == Value::Tag::Null || source.tag() == Value::Tag::Undefined)
+        host::throwRuntimeError("TypeError", "Array.prototype.at called on null or undefined");
+      // Snapshot length before coercing the argument. Get the live property
+      // only for an in-range index, including inherited values at holes.
+      const double raw = dynamicToNumber(source.getProperty(PropertyKey::string("length")));
+      const double length = raw > 0 ? std::min(std::floor(raw), 9007199254740991.0) : 0;
+      const double relative = args->size() ? detail::toIntegerOrInfinity(dynamicToNumber(args->readElement(0))) : 0;
+      const double position = relative < 0 ? length + relative : relative;
+      if (position < 0 || position >= length) return Value();
+      return source.getProperty(PropertyKey::string(std::to_string(static_cast<std::uint64_t>(position))));
+    }, nullptr));
+    return method;
+  }
+  if (key.text() == "entries") {
+    static const Value method = Value::boxMethod<1>(Method(+[](void*, Value source, Args) -> Value {
+      if (source.tag() == Value::Tag::Undefined || source.tag() == Value::Tag::Null)
+        host::throwRuntimeError("TypeError", "Array.prototype.entries called on null or undefined");
+      CallableObject<Value()> next(&runtime::iterator::arrayEntryNext, packEnvironment(runtime::iterator::ArrayEntryCursor{source}));
+      static const Value self = Value::boxMethod<1>(Method(+[](void*, Value iterator, Args) -> Value { return iterator; }, nullptr));
+      Value iterator = Value::object();
+      iterator.setProperty(PropertyKey::string("next"), Value::box(Value::Tag::Function, next));
+      iterator.setProperty(PropertyKey::symbol(wellKnownSymbol(detail::WellKnownSymbol::Iterator)), self);
+      return iterator;
+    }, nullptr));
+    return method;
+  }
   if (key.text() == "push") {
     static const Value method = Value::boxMethod<1>(Method(+[](void*, Value receiver, Args args) -> Value {
       double length = dynamicToNumber(receiver.getProperty(PropertyKey::string("length")));
@@ -294,12 +352,14 @@ inline Value dynamicArrayPrototypeGet(const PropertyKey& key, const Value& recei
     }, nullptr));
     return method;
   }
-  if (key.text() == "some") {
+  // Both predicates snapshot length, then check presence and read each live
+  // index. Separate template instantiations preserve each method's identity.
+  const auto predicate = []<bool Every>() -> Value {
     static const Value method = Value::boxMethod<1>(Method(+[](void*, Value receiver, Args args) -> Value {
       if (receiver.tag() == Value::Tag::Null || receiver.tag() == Value::Tag::Undefined)
-        host::throwRuntimeError("TypeError", "Array.prototype.some called on null or undefined");
+        host::throwRuntimeError("TypeError", Every ? "Array.prototype.every called on null or undefined" : "Array.prototype.some called on null or undefined");
       if (receiver.tag() != Value::Tag::Object && receiver.tag() != Value::Tag::Function)
-        host::throwRuntimeError("TypeError", "Native Array.prototype.some does not support primitive wrappers");
+        host::throwRuntimeError("TypeError", Every ? "Native Array.prototype.every does not support primitive wrappers" : "Native Array.prototype.some does not support primitive wrappers");
       const double rawLength = dynamicToNumber(receiver.getProperty(PropertyKey::string("length")));
       const std::uint64_t length = rawLength > 0
           ? static_cast<std::uint64_t>(std::min(std::floor(rawLength), 9007199254740991.0)) : 0;
@@ -311,14 +371,16 @@ inline Value dynamicArrayPrototypeGet(const PropertyKey& key, const Value& recei
         const auto index = PropertyKey::string(std::to_string(i));
         if (!receiver.hasProperty(index)) continue;
         const Value item = receiver.getProperty(index);
-        if (host::detail::toBoolean(callback.callWithReceiver(thisArg,
-            {item, Value::box(Value::Tag::Number, static_cast<double>(i)), receiver})))
-          return Value::box(Value::Tag::Boolean, true);
+        const bool passed = host::detail::toBoolean(callback.callWithReceiver(thisArg,
+            {item, Value::box(Value::Tag::Number, static_cast<double>(i)), receiver}));
+        if (passed != Every) return Value::box(Value::Tag::Boolean, !Every);
       }
-      return Value::box(Value::Tag::Boolean, false);
+      return Value::box(Value::Tag::Boolean, Every);
     }, nullptr));
     return method;
-  }
+  };
+  if (key.text() == "some") return predicate.template operator()<false>();
+  if (key.text() == "every") return predicate.template operator()<true>();
   if (key.text() == "pop") {
     static const Value method = Value::boxMethod<1>(Method(+[](void*, Value receiver, Args) -> Value {
       double length = dynamicToNumber(receiver.getProperty(PropertyKey::string("length")));
@@ -541,7 +603,7 @@ inline Value dynamicBooleanPrototypeGet(const PropertyKey& key) {
 inline Ref<ArrayObject<Value>> arrayPrototypeObject() {
   static const Ref<ArrayObject<Value>> prototype = [] {
     auto object = makeRef<ArrayObject<Value>>();
-    for (const char* name : {"push", "pop", "join", "toString", "map", "filter", "forEach", "slice", "some"}) {
+    for (const char* name : dynamicArrayMethodNames) {
       const auto key = PropertyKey::string(name);
       auto descriptor = PropertyDescriptor::assignment(dynamicArrayPrototypeGet(key));
       descriptor.enumerable = false;

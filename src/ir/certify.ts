@@ -58,7 +58,7 @@ import { isNativeCallableCarrier } from '../representation/callable-object.js'
 import type { DeclarationId, FunctionId, IrValueId, SemanticResultId, StructuralTypeId } from '../identity/ids.js'
 import { recipeClosureOf } from '../conversion/recipe-closure.js'
 import type { ConversionNode } from '../conversion/algebra.js'
-import { nativeArrayViewPlanMatches } from '../conversion/array-view.js'
+import { nativeArrayViewPlanMatches, readOnlyArrayArmsMatch } from '../conversion/array-view.js'
 import { nativeDescriptorSnapshotPlanMatches } from '../conversion/native-descriptor-snapshot.js'
 import { nativeArrayDescriptorSnapshotMatches, nativeArrayDescriptorReinstallationOf } from './native-array-descriptor-snapshot.js'
 import { operationOfResult } from '../identity/ids.js'
@@ -641,6 +641,22 @@ const ownDemandsOf = (operation: IrOperation, ctx: CertifyContext): CapabilityDe
         ]
       // The exact cited node decides the pair; rejected conversions stop here.
       const node = ctx.conversions.nodeById(operation.conversionUse)
+      if (
+        node?.capability.kind === 'static' &&
+        (node.capability.materializer.nativeArrayView?.write.kind === 'read-only' ||
+          node.capability.materializer.readOnlyArrayArms !== undefined) &&
+        (operation.rebuild !== undefined ||
+          (node.capability.materializer.readOnlyArrayArms !== undefined && !readOnlyArrayArmsMatch(node, ctx.conversions.nodeById)) ||
+          ctx.conversions.readOnlyArrayFor(operation.source.representation, operation.result.representation) !== node ||
+          ctx.readOnlyDictionary?.matches(operation.result.id, operation.readOnlyDictionaryProof) !== true)
+      )
+        return [
+          {
+            key: `conversion:${operation.conversionUse}`,
+            verdict: 'missing',
+            detail: 'a contextual array reader has an unproved mutation or escape'
+          }
+        ]
       if (
         node?.capability.kind === 'static' &&
         node.capability.materializer.readOnlyDictionary !== undefined &&
@@ -2154,7 +2170,20 @@ const internalConversionDemandsOf = (operation: IrOperation, ctx: CertifyContext
   // join's store into the declared type selected one arm unchecked.
   const demands: CapabilityDemand[] = []
   if (flagsAuthentic && unionTargetAuthentic && operationConversionsMatch(expected, actual, ctx.conversions))
-    for (const recipe of actual) demands.push({ key: `conversion:${recipe.conversion}` })
+    for (const recipe of actual) {
+      const node = recipe.arrayResult ? ctx.conversions.nodeById(recipe.conversion) : null
+      if (
+        node?.capability.kind === 'static' &&
+        node.capability.materializer.nativeArrayView?.write.kind === 'read-only' &&
+        (operation.kind !== 'get' || ctx.readOnlyDictionary?.matches(operation.result.id, operation.readOnlyDictionaryProof) !== true)
+      )
+        demands.push({
+          key: `conversion:${recipe.conversion}`,
+          verdict: 'missing',
+          detail: 'a contextual array property reader has an unproved mutation or escape'
+        })
+      else demands.push({ key: `conversion:${recipe.conversion}` })
+    }
   else
     demands.push({
       key: 'runtime-helper:internal-conversion-recipes',

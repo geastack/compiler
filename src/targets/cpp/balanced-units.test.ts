@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { balanceCppUnits, splitCppProgram, type CppUnitItem } from './balanced-units.js'
+import { balanceCppUnits, cppUnitByteBudget, splitCppProgram, type CppUnitItem } from './balanced-units.js'
 import { createCppDocumentBuilder, emptyCppFacts, render } from './document.js'
 import type { CppRenderedUnit } from './translation-unit.js'
 
@@ -41,6 +41,45 @@ test('large and non-module units remain separate; unrelated buckets stay stable 
     after.map((entry) => entry.fileName)
   )
   assert.equal(before.filter((entry, index) => entry.source !== after[index]?.source).length, 1)
+})
+
+test('a large shared header amortizes medium modules while respecting the per-file byte budget', () => {
+  const header = { ...unit('header', cppUnitByteBudget), role: 'header' as const }
+  const table = { ...unit('table', 2000), sourceFile: null }
+  const huge = unit('huge', cppUnitByteBudget + 1)
+  const modules = Array.from({ length: 256 }, (_, i) => unit(`m-${i}`, 64 * 1024))
+  const input = [header, table, huge, ...modules]
+  const groups = balanceCppUnits(input, 'app')
+  assert.deepEqual(groups.slice(0, 3), [header, table, huge])
+  assert.ok(groups.length < modules.length / 6)
+  assert.deepEqual(
+    groups
+      .slice(3)
+      .flatMap((entry) => entry.sourceFiles ?? (entry.sourceFile ? [entry.sourceFile] : []))
+      .sort(),
+    modules.map((entry) => entry.sourceFile).sort()
+  )
+  for (const group of groups.slice(3)) {
+    assert.ok(Buffer.byteLength(group.source) <= cppUnitByteBudget)
+    assert.ok((group.sourceFiles?.length ?? 1) <= 32)
+  }
+  assert.deepEqual(balanceCppUnits([header, table, huge, ...modules.reverse()], 'app'), groups)
+})
+
+test('balanced batches count UTF-8 bytes and never recombine split definitions from one owner', () => {
+  const header = { ...unit('header', cppUnitByteBudget), role: 'header' as const }
+  const modules = Array.from({ length: 64 }, (_, i) => unit(`part-${i}`))
+  // Find two members in a single bucket without depending on the hash function.
+  const batch = balanceCppUnits([header, ...modules], 'app').find((entry) => entry.sourceFiles !== undefined)
+  assert.ok(batch?.sourceFiles)
+  const [first, second] = modules.filter((entry) => batch.sourceFiles?.includes(entry.sourceFile ?? ''))
+  assert.ok(first && second)
+  const builder = createCppDocumentBuilder()
+  builder.append({ text: 'é'.repeat(cppUnitByteBudget / 4), facts: emptyCppFacts })
+  const source = render(builder.seal())
+  assert.equal(balanceCppUnits([header, { ...first, source }, { ...second, source }], 'app').length, 3)
+  assert.equal(balanceCppUnits([header, first, { ...second, sourceFile: first.sourceFile }], 'app').length, 3)
+  assert.equal(balanceCppUnits([header, first, second], 'app').length, 2)
 })
 
 test('large programs split tables and virtual methods without moving the globals', () => {
