@@ -221,7 +221,7 @@ test('computed-key class binding TDZ observation is retained before public bindi
   )
 })
 
-test('exact console-constructor TDZ probe retains unsupported stringification refusal', () => {
+test('exact console-constructor TDZ probe compiles and boxes the class before its binding is initialized', () => {
   const result = compile({
     rootFileNames: [entry],
     projectFileName: null,
@@ -233,8 +233,8 @@ test('exact console-constructor TDZ probe retains unsupported stringification re
     ])
   })
   assert.ok(result.certificate)
-  assert.equal(result.source, null)
-  assert.ok(result.refusals.some((refusal) => refusal.key === 'host-member-call:Console.log'))
+  assert.ok(result.source)
+  assert.deepEqual(result.refusals, [])
   const key = [...result.graph.operations.values()].find(
     (operation) => operation.family === 'allocation' && operation.functionName === 'key'
   )

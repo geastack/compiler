@@ -9,7 +9,7 @@ import { stableBorrowEntryAccepts, stableBorrowEntryCopies, type StableBorrowEnt
 import { callableMemberAlternateSlot, callableMemberSlot } from '../../ir/callable-member-candidates.js'
 import { transferWhere } from '../../ir/transfer.js'
 import { boxedValueText } from './emit-dynamic-properties.js'
-import { operationConversionText } from './emit-certified-conversion.js'
+import { certifiedConversionText, operationConversionText } from './emit-certified-conversion.js'
 import { functionConstructorArgumentKindOf } from '../../representation/function-constructor.js'
 import { nativeSumWidenable } from './emit-sum-widening.js'
 import { typedArrayConstructorDomains } from '../../projection/instance-test.js'
@@ -37,6 +37,7 @@ import {
   emptyArraySentinelText,
   movedValueText,
   namedConversionText,
+  nullableFrameText,
   recipeText,
   unboxedLoadText
 } from './emit-narrowing.js'
@@ -2509,10 +2510,13 @@ export const emitAllocateCallable = (ctx: EmitContext, lines: string[], operatio
     const callableType = `gea::CallableObject<${cppAbiType(abi)}>`
     const boxText = (payloadText: string): string => {
       const callable = identified(payloadText)
-      if (abi.receiver !== null)
-        return `gea::Value::boxMethod<${abi.restFrom === null ? -1 : abi.restFrom + 1}, ${abi.argumentsFrame === 'actual'}>(${callable})`
-      if (abi.restFrom === null) return `gea::Value::box(gea::Value::Tag::Function, ${callable})`
-      return `gea::Value::boxCallable<${abi.restFrom}, ${abi.argumentsFrame === 'actual'}>(${callable})`
+      const boxed =
+        abi.receiver !== null
+          ? `gea::Value::boxMethod<${abi.restFrom === null ? -1 : abi.restFrom + 1}, ${abi.argumentsFrame === 'actual'}>(${callable})`
+          : abi.restFrom === null
+            ? `gea::Value::box(gea::Value::Tag::Function, ${callable})`
+            : `gea::Value::boxCallable<${abi.restFrom}, ${abi.argumentsFrame === 'actual'}>(${callable})`
+      return nullableFrameText(abi, callableType, boxed)
     }
     if (admission.kind === 'none') {
       lines.push(
@@ -3684,8 +3688,18 @@ export const emitConstruct = (ctx: EmitContext, lines: string[], operation: Cons
           `static_cast<gea::NativeClassMethodState*>(${operandText(ctx, operation.callee)}.environment)`,
           ...physicalArguments
         ].join(', ')})`
+  const constructed =
+    abi.result.kind !== 'dynamic' && operation.result.representation.kind === 'dynamic'
+      ? certifiedConversionText(ctx, abi.result, operation.result.representation, invocation)
+      : invocation
+  if (constructed === null) {
+    throw createCppEmitBlockedError(
+      `conversion:${representationKey(abi.result)}->${representationKey(operation.result.representation)}`,
+      `a construction through "any" publishes a "${abi.result.kind}" instance this backend has no box tag for`
+    )
+  }
   const name = defineValue(ctx, operation.result)
-  lines.push(`${name} = ${invocation};`)
+  lines.push(`${name} = ${constructed};`)
 }
 
 /**

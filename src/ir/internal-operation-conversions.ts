@@ -15,6 +15,7 @@ const stringValue: Representation = { kind: 'string' }
 const numberValue: Representation = { kind: 'scalar', domain: 'number' }
 const dynamic: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
 const dynamicResult: Representation = { kind: 'dynamic', reason: 'opt-in-fallback' }
+const comparedValue: Representation = { kind: 'dynamic', reason: 'declared-any-never-narrowed' }
 
 /** Values produced by the operation's native primitive must enter its declared result explicitly. */
 export const internalOperationConversionInputsOf = (
@@ -178,12 +179,18 @@ export const internalOperationConversionInputsOf = (
     const [first, second] = operation.operands
     const target = operation.result.representation
     if (first && second && operation.operator === '+' && target.kind !== 'string') {
-      const oneDynamic = (first.representation.kind === 'dynamic') !== (second.representation.kind === 'dynamic')
+      const eitherDynamic = first.representation.kind === 'dynamic' || second.representation.kind === 'dynamic'
       const anyDynamic = operation.operands.some(
         (operand) => operand.representation.kind === 'dynamic' || operand.representation.kind === 'tagged-union'
       )
-      if (oneDynamic || (deriver.dynamicFallback && anyDynamic)) add('compute-result', dynamicResult, target)
+      if (eitherDynamic || (deriver.dynamicFallback && anyDynamic)) add('compute-result', dynamicResult, target)
     }
+    const comparesByRuntimeType = operation.operands.some((operand) =>
+      ['dynamic', 'tagged-union', 'optional'].includes(operand.representation.kind)
+    )
+    if (first && second && comparesByRuntimeType && ['<', '<=', '>', '>='].includes(operation.operator))
+      for (const operand of operation.operands)
+        if (operand.representation.kind !== 'dynamic') add('compute-result', operand.representation, comparedValue)
     if (first && second && ['===', '!==', '==', '!='].includes(operation.operator)) {
       if (first.representation.kind === 'callable-identity') add('compute-result', second.representation, first.representation)
       else if (second.representation.kind === 'callable-identity') add('compute-result', first.representation, second.representation)

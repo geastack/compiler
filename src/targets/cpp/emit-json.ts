@@ -1828,7 +1828,14 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
       `gea_json_read(gea_json_reader, gea_json_result); gea_json_reader.finish(); return gea_json_result; }()`
     )
   }
-  return `[&]() { const std::string& gea_json_text = ${textArgument}; gea::json::Reader gea_json_reader(gea_json_text); ${resultType} gea_json_result{}; gea_json_read(gea_json_reader, gea_json_result); gea_json_reader.finish(); return gea_json_result; }()`
+  if (textOperand.representation.kind !== 'string' && textOperand.representation.kind !== 'dynamic') {
+    throw createCppEmitBlockedError(
+      'host-member-call:JSON.parse',
+      `JSON.parse's text carries "${representationKey(textOperand.representation)}"; only a string or a dynamic value is rendered`
+    )
+  }
+  const parsedText = jsonParseTextOf(textOperand, textArgument)
+  return `[&]() { const std::string& gea_json_text = ${parsedText}; gea::json::Reader gea_json_reader(gea_json_text); ${resultType} gea_json_result{}; gea_json_read(gea_json_reader, gea_json_result); gea_json_reader.finish(); return gea_json_result; }()`
 }
 
 /**
@@ -1848,6 +1855,9 @@ export const jsonCallText = (ctx: EmitContext, member: 'stringify' | 'parse', op
  * parameters or result the program narrowed to a static type would need a
  * checked conversion at each call; that is not rendered here.
  */
+const jsonParseTextOf = (operand: IrOperand, text: string): string =>
+  operand.representation.kind === 'dynamic' ? `gea::host::detail::toString(${text})` : text
+
 const jsonParseWithReviverText = (ctx: EmitContext, operation: CallOperation): string => {
   if (operation.result !== null && operation.result.representation.kind !== 'dynamic') {
     throw createCppEmitBlockedError(
@@ -1857,10 +1867,10 @@ const jsonParseWithReviverText = (ctx: EmitContext, operation: CallOperation): s
   }
   const text = operation.arguments[0] as IrOperand
   const reviver = operation.arguments[1] as IrOperand
-  if (text.representation.kind !== 'string') {
+  if (text.representation.kind !== 'string' && text.representation.kind !== 'dynamic') {
     throw createCppEmitBlockedError(
       'host-member-call:JSON.parse',
-      `JSON.parse's text carries "${representationKey(text.representation)}"; only a string is rendered with a reviver`
+      `JSON.parse's text carries "${representationKey(text.representation)}"; only a string or a dynamic value is rendered with a reviver`
     )
   }
   const leaves: Array<{ readonly condition: string; readonly text: string; readonly representation: Representation }> = []
@@ -1920,7 +1930,7 @@ const jsonParseWithReviverText = (ctx: EmitContext, operation: CallOperation): s
     abi.result.kind === 'dynamic' ? `return ${invoke};` : `const auto __gea_answer = ${invoke}; return ${invoked('__gea_answer')};`
   const plain = `[&]() { gea::json::Reader gea_json_reader(__gea_text); gea::Value gea_json_result = gea_json_reader.readDynamicValue(); gea_json_reader.finish(); return gea_json_result; }()`
   return (
-    `([&]() -> gea::Value { const std::string& __gea_text = ${operandText(ctx, text)}; const auto& __gea_reviver = ${operandText(ctx, reviver)}; ` +
+    `([&]() -> gea::Value { const std::string& __gea_text = ${jsonParseTextOf(text, operandText(ctx, text))}; const auto& __gea_reviver = ${operandText(ctx, reviver)}; ` +
     `if (${selected.condition}) { const auto& __gea_callable = ${selected.text}; ` +
     `return gea::json::parseWithReviver(__gea_text, ` +
     `[&](const gea::Value& __gea_holder, const std::string& __gea_key, const gea::Value& __gea_member) -> gea::Value { ` +

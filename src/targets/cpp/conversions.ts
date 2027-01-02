@@ -574,6 +574,11 @@ const dynamicCarrierSupported = (representation: Representation, seen = new Set<
       return representation.ownership === 'shared-refcount' || representation.ownership === 'owned'
     case 'promise':
       return dynamicCarrierSupported(representation.value, nested)
+    case 'iterator':
+      return (
+        dynamicCarrierSupported(representation.element, nested) &&
+        (representation.completion.kind === 'undefined' || dynamicCarrierSupported(representation.completion, nested))
+      )
     case 'function':
     case 'function-family':
     case 'function-value-family':

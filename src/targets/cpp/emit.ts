@@ -520,7 +520,13 @@ const dynamicComparisonOperators = new Set(['<', '>', '<=', '>=', '===', '!==', 
 const dynamicComparisonText = (ctx: EmitContext, operation: ComputeOperation, first: IrOperand, second: IrOperand): string | null => {
   const firstDynamic = first.representation.kind === 'dynamic'
   const secondDynamic = second.representation.kind === 'dynamic'
-  if (!firstDynamic && !secondDynamic) return null
+  const comparesByRuntimeType =
+    relationalOperators.has(operation.operator) &&
+    (first.representation.kind === 'tagged-union' ||
+      second.representation.kind === 'tagged-union' ||
+      first.representation.kind === 'optional' ||
+      second.representation.kind === 'optional')
+  if (!firstDynamic && !secondDynamic && !comparesByRuntimeType) return null
   if (!dynamicComparisonOperators.has(operation.operator)) return null
   const left = firstDynamic ? operandText(ctx, first) : boxedValueText(ctx, first, 'dynamic comparison')
   const right = secondDynamic ? operandText(ctx, second) : boxedValueText(ctx, second, 'dynamic comparison')
@@ -1155,7 +1161,10 @@ const emitCompute = (ctx: EmitContext, lines: string[], operation: ComputeOperat
   const sides = [first, second].map((operand) => ({ text: operandText(ctx, operand), representation: operand.representation }))
   const absent = sides[0] && sides[1] ? absenceComparisonText(operation.operator, sides[0], sides[1]) : null
   if (absent !== null) {
-    lines.push(`${defineValue(ctx, operation.result)} = ${absent};`)
+    // A live view may hold a value its declared type denies, and only the read finds out.
+    const viewed = sides.find((side) => side.text.includes('gea::record::readLiveField'))
+    const settled = viewed && (absent === 'true' || absent === 'false') ? `(static_cast<void>(${viewed.text}), ${absent})` : absent
+    lines.push(`${defineValue(ctx, operation.result)} = ${settled};`)
     return
   }
   // Function equality is allocation identity even when the two statically

@@ -190,6 +190,12 @@ const raw = (role: RawRole): SlotAnswer => ({ kind: 'raw', role })
 const coerce = (operation: CoercionOperation): SlotAnswer => ({ kind: 'coerce', operation, representation: coercionTargetOf(operation) })
 /** IsLessThan's four spellings; `==`/`===` are the `equality` form, a different rule (`emit-equality.ts`). */
 const relationalOperators: ReadonlySet<string> = new Set(['<', '>', '<=', '>='])
+
+const mayHoldString = (carrier: Representation): boolean =>
+  carrier.kind === 'dynamic' ||
+  carrier.kind === 'string' ||
+  (carrier.kind === 'optional' && mayHoldString(carrier.payload)) ||
+  (carrier.kind === 'tagged-union' && carrier.arms.some((arm) => mayHoldString(arm.value)))
 const unclassified = (reason: string): SlotAnswer => ({ kind: 'unclassified', reason })
 /** `number | undefined` as its native carrier: an optional whose payload is a Number. */
 const absentCapableNumber = (carrier: Representation): boolean =>
@@ -525,7 +531,10 @@ export const createSlotCensus = (input: SlotCensusInput): SlotCensus => {
     if (operand.role !== 'left' && operand.role !== 'right') return raw('compute-operand')
     const leftString = provablyStringPrimitive(leftCarrier, input.deriver)
     const rightString = provablyStringPrimitive(rightCarrier, input.deriver)
-    if (relationalOperators.has(operation.operator)) return leftString && rightString ? coerce('ToString') : coerce('ToNumber')
+    if (relationalOperators.has(operation.operator)) {
+      if (leftString && rightString) return coerce('ToString')
+      return mayHoldString(leftCarrier) && mayHoldString(rightCarrier) ? raw('compute-operand') : coerce('ToNumber')
+    }
     if (operation.operator === '+') {
       if (resultCarrier(operation, 'value')?.kind === 'string') return raw('compute-operand')
       // A tagged union's live arm is as unknown here as a dynamic operand's

@@ -499,6 +499,10 @@ export const emitDateConstruct = (
       lines.push(`${name} = gea::makeRef<${cppDateType}>(${operandText(ctx, first)});`)
       return
     }
+    if (carrier.kind === 'dynamic') {
+      lines.push(`${name} = gea::dateFromDynamic(${operandText(ctx, first)});`)
+      return
+    }
     throw createCppEmitBlockedError(
       'host-invocation:Date.construct',
       `constructs a Date from a single "${representationKey(carrier)}" argument; ECMA-262 21.4.2.1 step 4 applies ` +
